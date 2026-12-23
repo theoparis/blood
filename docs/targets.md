@@ -28,6 +28,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
 | `watchos-sim-arm64` | `arm64-apple-watchos10.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
+| `none-x64` | `x86_64-unknown-none` | `staticlib`, `ir` | Bare ELF (not freestanding yet; needs host C/TLS) |
 
 ## Other accepted spellings
 
@@ -35,10 +36,13 @@ The compiler reads every target from `TARGET_PROFILES` in
 - **Linux triples:** Vendor tokens from `clang -dumpmachine`, `amd64`, and `arm64` are accepted.
 - **Apple triples:** Omitted or newer versions normalize to the floor (macOS 15.0 / `darwin24`); lower `macos`/`macosx`, `darwin<N>` and Apple app versions are refused. Override macOS with `MACOSX_DEPLOYMENT_TARGET` ([defaults](blood-defaults.md#macos-version)). `arm64_32`, `arm64e` and 32-bit Apple targets are unsupported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.
+- **Bare ELF triples:** `-elf` is an accepted environment alias (e.g. `x86_64-unknown-none-elf`).
 
 ## Notes
 
-- `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
+- `staticlib` works only for arm64 Apple, Linux ELF (glibc/musl) and bare ELF (`none-x64`, not freestanding yet) targets.
+- `none-x64` is not freestanding yet: it strips eager hosted `std.rt.*` roots and omits POSIX signal, `mmap`, `environ` and `errno` declarations plus `@llvm.global_ctors`, while still linking the shared per-unit runtime (interim `write` stderr sink, `_setjmp` trap firewall and 17 unresolved C/TLS/pthread references). Without `std.rt.str_{clone,free}_val`, static and inline SSO strings stay on the fast path; retaining a borrowed `str` or dropping a heap `str` routes through `@__blood_rt_trap` (caught by the active `_setjmp` trap firewall in `staticlib`).
+- Deferred `none-x64` ABI and C-build assumptions: `--target=x86_64-unknown-none -march=x86-64` keeps the 128-byte SysV red zone enabled (no `noredzone` / `-mno-red-zone`), keeps SSE/SSE2 enabled (while hardware crypto dispatch stays scalar/software with no `cpuid` probes), emits inline 4 KiB stack probes (`"probe-stack"="inline-asm"`, `"stack-probe-size"="4096"`), and builds PIC (`-fPIC`, and `-mllvm -relocation-model=pic` on LTO `ld.lld -r` prelinks). `Ffi.none` `c_sources` currently compile with `__STDC_HOSTED__` = 1 (no automatic `-ffreestanding` or `-nostdlibinc`), and `c_flag_allowed` does not yet admit `-ffreestanding`, `-nostdlibinc`, `-fno-builtin`, `-mno-red-zone`, `-mgeneral-regs-only`, `-msoft-float`, or `-mcmodel=kernel`.
 - Linux glibc cross-builds: if Clang lacks a sysroot, set `BLOOD_CC` to a wrapper named `clang` or `<triple>-clang` (no `.sh` suffix) passing `--target=<triple> --sysroot=<dir>` (optional `-B<gcc-dir>`).
 - Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
