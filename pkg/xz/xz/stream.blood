@@ -1,0 +1,1652 @@
+/// Bounded incremental XZ stream decoder: arbitrary-size input fragments, caller-drained
+/// output, real stream/block/index/footer validation, incremental CRC32/CRC64/SHA-256,
+/// streamed Delta/BCJ reverse filters, concatenated streams, single-stream and ignore-check
+/// policy. Uses the package Options limits and retains only bounded framing/dictionary state.
+namespace xz
+
+priv const XZ_STREAM_MAGIC: [u8; 6] = [0xfdu8, 0x37u8, 0x7au8, 0x58u8, 0x5au8, 0x00u8]
+
+// Top-level state machine modes.
+priv const SM_HEADER: u8 = 0u8
+priv const SM_AFTER_STREAM: u8 = 1u8
+priv const SM_BLOCK_OR_INDEX: u8 = 2u8
+priv const SM_BLOCK_HEADER: u8 = 3u8
+priv const SM_BLOCK_DATA: u8 = 4u8
+priv const SM_BLOCK_PAD: u8 = 5u8
+priv const SM_BLOCK_CHECK: u8 = 6u8
+priv const SM_INDEX_COUNT: u8 = 7u8
+priv const SM_INDEX_UNPADDED: u8 = 8u8
+priv const SM_INDEX_UNCOMP: u8 = 9u8
+priv const SM_INDEX_PAD: u8 = 10u8
+priv const SM_INDEX_CRC: u8 = 11u8
+priv const SM_FOOTER: u8 = 12u8
+priv const SM_DONE: u8 = 13u8
+
+// LZMA2 stream framing sub-modes inside a block.
+priv const LZ_CONTROL: u8 = 0u8
+priv const LZ_STORED_HDR: u8 = 1u8
+priv const LZ_STORED_DATA: u8 = 2u8
+priv const LZ_COMP_HDR: u8 = 3u8
+priv const LZ_COMP_PROPS: u8 = 4u8
+priv const LZ_COMP_DATA: u8 = 5u8
+/// Shared streaming work preallocation ceiling: declared-size blocks allocate their bounded
+/// target up front; unsized blocks reserve up to this ceiling once work history plus the next
+/// chunk or stored slice reaches the small-history threshold, while tiny or many-small unsized
+/// blocks stay demand-grown.
+priv const LZMA_STREAM_PREALLOC_MAX: u64 = 8u64 * 1024u64 * 1024u64
+/// Smallest unsized work history plus next compressed chunk claim or stored slice that enables
+/// one bounded preallocation above demand growth.
+priv const LZMA_STREAM_PREALLOC_MIN: u64 = 65_536u64
+
+/// Incremental XZ stream decoder. Construct with Options plus single_stream/ignore_check,
+/// feed arbitrary input fragments with push, drain the bytes appended to out after each call,
+/// or deliver final output directly to a sink with push_sink/finish_sink; call finish (Vec) or
+/// finish_sink (sink) once at EOF. Limits are lifetime limits for this decoder.
+pub struct StreamDecoder {
+    priv options: Options,
+    priv single_stream: bool,
+    priv ignore_check: bool,
+    priv allow_warnings: bool,
+    priv warning_count: u64,
+    priv warning_id: Option<u8>,
+    priv mode: u8,
+    priv finished: bool,
+    priv failed: bool,
+    priv consumed: u64,
+    priv hdr: Vec<u8>,
+    priv after_stream: bool,
+    priv flags0: u8,
+    priv flags1: u8,
+    priv check: Check,
+    priv check_size: u64,
+    priv stream_index_size: u64,
+    priv block_records: Vec<u64>,
+    priv block_usizes: Vec<u64>,
+    priv blocks_used: u64,
+    priv total_decoded: u64,
+    priv idx_bytes: u64,
+    priv idx_crc: u32,
+    priv idx_count: u64,
+    priv idx_pos: u64,
+    priv idx_vli_value: u64,
+    priv idx_vli_shift: u64,
+    priv idx_vli_count: u64,
+    priv idx_pad_remaining: u64,
+    priv pad_mod: u64,
+    priv block_header_size: u64,
+    priv has_csz: bool,
+    priv declared_csz: u64,
+    priv has_usz: bool,
+    priv declared_usz: u64,
+    priv block_decoded: u64,
+    priv block_out: u64,
+    priv emitted: u64,
+    priv emit_rejected: bool,
+    priv block_csz: u64,
+    priv block_actual_csz: u64,
+    priv block_pad_remaining: u64,
+    priv block_work_target: u64,
+    priv block_work_ready: bool,
+    priv check_len: u64,
+    priv check_buf: [u8; 64],
+    priv crc32v: u32,
+    priv crc64v: u64,
+    priv sha: std.crypto.Sha256,
+    priv lz: LzmaDecoderState,
+    priv lz_need_dict_reset: bool,
+    priv lz_mode: u8,
+    priv lz_control: u8,
+    priv lz_hdr: [u8; 4],
+    priv lz_hdr_len: u64,
+    priv lz_unpack: u64,
+    priv lz_comp: u64,
+    priv lz_salvage: u64,
+    priv lz_reset: u64,
+    priv lz_remaining: u64,
+    priv lz_deferred: bool,
+    priv lz_stored_overrun: bool,
+    priv lz_payload: Vec<u8>,
+    priv transforms: Vec<Transform>,
+    priv scratch: Vec<u8>,
+    priv pipe_a: Vec<u8>,
+    priv pipe_b: Vec<u8>,
+}
+
+/// Result of unsupported-check warnings observed by a decoder.
+@derive(Eq, Show, Copy)
+pub struct UnsupportedWarnings {
+    pub count: u64,
+    pub first_id: Option<u8>,
+}
+
+/// Why a direct-sink call stopped: an XZ decode error or a sink rejection, with the exact
+/// logical byte count accepted by the sink during that call before the stop (the rejecting
+/// slice is excluded). Accepted counts slices that returned Ok(()) during this call, not
+/// physical bytes persisted: a sink that writes part of a slice and then returns Err still
+/// excludes the whole triggering slice and should carry any physical progress in E.
+@derive(Copy)
+pub enum SinkFailure<E> {
+    Decode { error: Error, accepted: u64 }
+    Sink { error: E, accepted: u64 }
+}
+
+/// Typed event delivered synchronously during a direct-sink decode call. Output slices are
+/// valid only for the duration of the callback; Warning is delivered when a stream header with
+/// an unsupported check ID is parsed, before any output decoded after that header. Warning carries
+/// the decoder's exact consumed-input and total-decoded counters at that header boundary so a
+/// verbose caller can emit a native midstream progress line before the warning text.
+@derive(Copy)
+pub enum SinkEvent {
+    Output { data: [u8] }
+    Warning { id: u8, consumed_bytes: u64, decoded_bytes: u64 }
+}
+
+/// Shared partial-output outcome for Vec and direct-sink push/finish paths.
+@derive(Copy)
+priv enum StreamPartialOutcome {
+    Done { delivered: u64 }
+    Rejected { delivered: u64 }
+    Failed { error: Error, delivered: u64 }
+}
+
+priv fn stream_decoder_new(options: Options, allow_warnings: bool) -> StreamDecoder {
+    StreamDecoder {
+        options: options,
+        single_stream: options.single_stream,
+        ignore_check: options.ignore_check,
+        allow_warnings: allow_warnings,
+        warning_count: 0u64,
+        warning_id: .None,
+        mode: SM_HEADER,
+        finished: false,
+        failed: false,
+        consumed: 0u64,
+        hdr: Vec.new<u8>(),
+        after_stream: false,
+        flags0: 0u8,
+        flags1: 0u8,
+        check: Check.None,
+        check_size: 0u64,
+        stream_index_size: 0u64,
+        block_records: Vec.new<u64>(),
+        block_usizes: Vec.new<u64>(),
+        blocks_used: 0u64,
+        total_decoded: 0u64,
+        idx_bytes: 0u64,
+        idx_crc: 0u32,
+        idx_count: 0u64,
+        idx_pos: 0u64,
+        idx_vli_value: 0u64,
+        idx_vli_shift: 0u64,
+        idx_vli_count: 0u64,
+        idx_pad_remaining: 0u64,
+        pad_mod: 0u64,
+        block_header_size: 0u64,
+        has_csz: false,
+        declared_csz: 0u64,
+        has_usz: false,
+        declared_usz: 0u64,
+        block_decoded: 0u64,
+        block_out: 0u64,
+        emitted: 0u64,
+        emit_rejected: false,
+        block_csz: 0u64,
+        block_actual_csz: 0u64,
+        block_pad_remaining: 0u64,
+        block_work_target: 0u64,
+        block_work_ready: true,
+        check_len: 0u64,
+        check_buf: [0u8; 64],
+        crc32v: 0u32,
+        crc64v: 0u64,
+        sha: std.crypto.Sha256.new(),
+        lz: LzmaDecoderState.new(4096u64),
+        lz_need_dict_reset: true,
+        lz_mode: LZ_CONTROL,
+        lz_control: 0u8,
+        lz_hdr: [0u8; 4],
+        lz_hdr_len: 0u64,
+        lz_unpack: 0u64,
+        lz_comp: 0u64,
+        lz_salvage: 0u64,
+        lz_reset: 0u64,
+        lz_remaining: 0u64,
+        lz_deferred: false,
+        lz_stored_overrun: false,
+        lz_payload: Vec.new<u8>(),
+        transforms: Vec.new<Transform>(),
+        scratch: Vec.new<u8>(),
+        pipe_a: Vec.new<u8>(),
+        pipe_b: Vec.new<u8>(),
+    }
+}
+
+/// Creates an incremental decoder. Options supplies max_out/max_dict/max_blocks lifetime
+/// limits plus single_stream/ignore_check policy. Strict default: an unsupported check ID
+/// fails UnsupportedCheck unless ignore_check is set (ignore_check decodes it unverified).
+pub fn StreamDecoder.new(options: Options) -> StreamDecoder {
+    stream_decoder_new(options, false)
+}
+
+/// Like new, but accepts unsupported check IDs without failing: each stream header with an
+/// unsupported check ID decodes unverified and increments the warning count (first ID kept),
+/// unless ignore_check is set, in which case warnings are suppressed.
+pub fn StreamDecoder.with_warnings(options: Options) -> StreamDecoder {
+    stream_decoder_new(options, true)
+}
+
+/// Unsupported check warning count (one per stream header) and first unsupported check ID.
+/// Under ignore_check warnings are suppressed and both answer zero/None.
+pub fn StreamDecoder.unsupported_warnings(d: StreamDecoder) -> UnsupportedWarnings {
+    UnsupportedWarnings { count: d.warning_count, first_id: d.warning_id }
+}
+
+/// Total input bytes consumed monotonically by the parser so far (never decreases across calls;
+/// for single_stream, stops at the end of the first stream). Framing and successfully decoded
+/// compressed payloads count when committed; buffered compressed payload read-ahead does not.
+/// Strict push/finish rollback counts only committed framing for a failed compressed chunk.
+/// Partial/sink corrupt-prefix fallback and EOF partial-chunk finish (including tail release)
+/// commit compressed bytes actually advanced by the range coder: a valid 1..4-byte payload
+/// prefix counts its available bytes, a nonzero first range byte counts none, and a lookahead
+/// byte is excluded while pending and counted only when range normalization consumes it on
+/// resolution. Strict finish on a nondeferred truncated compressed chunk counts committed framing
+/// only. Input bytes committed to consumed are independent of sink acceptance: rejecting an
+/// output slice excludes it from accepted but does not roll back committed input progress.
+/// Stored-chunk csz-overrun recovery stops at the declared block compressed-size boundary so
+/// bytes after it are never consumed.
+pub fn StreamDecoder.consumed(d: StreamDecoder) -> u64 {
+    d.consumed
+}
+
+/// Whether finish has completed successfully or a single_stream decoder has reached the end of
+/// its first stream (SM_DONE). An SM_DONE decoder accepts push/push_partial/push_sink as no-ops
+/// (0/Ok(0), no sink call) until finish/finish_partial/finish_sink marks it finished; after
+/// explicit finish, push/push_partial fail Malformed and push_sink returns Decode(Malformed, 0).
+pub fn StreamDecoder.finished(d: StreamDecoder) -> bool {
+    d.finished || d.mode == SM_DONE
+}
+
+priv fn stream_check_supported(id: u8) -> bool {
+    id == 0u8 || id == 1u8 || id == 4u8 || id == 10u8
+}
+
+/// XZ check field size by check ID (0, 4, 8, 16, 32, or 64 bytes), used for framing even when
+/// an unsupported check ID is accepted under ignore_check.
+priv fn stream_check_size_bytes(id: u8) -> u64 {
+    if id == 0u8 { return 0u64 }
+    if id <= 3u8 { return 4u64 }
+    if id <= 6u8 { return 8u64 }
+    if id <= 9u8 { return 16u64 }
+    if id <= 12u8 { return 32u64 }
+    if id <= 15u8 { return 64u64 }
+    0u64
+}
+
+priv fn stream_check_from_id(id: u8) -> Check fails { Error } {
+    if id == 0u8 { return Check.None }
+    if id == 1u8 { return Check.Crc32 }
+    if id == 4u8 { return Check.Crc64 }
+    if id == 10u8 { return Check.Sha256 }
+    fail Error.UnsupportedCheck
+    Check.None
+}
+
+/// Appends final output bytes to a caller buffer, using the drained-buffer growth policy:
+/// a drained (empty) output buffer releases its old block before allocating and grows
+/// geometrically bounded by one maximum LZMA2 chunk for chunks that fit that window, so drained
+/// near-max chunks do not realloc on every near-size increase. Non-drained appends fall through
+/// to push_bytes, whose growth may exceed one chunk window.
+priv fn stream_out_append(mut out: Vec<u8>, data: [u8]) {
+    if data.len == 0u64 { return }
+    let n: u64 = data.len
+    if out.len() == 0u64 && out.cap() < n {
+        let target: u64 = n
+        if out.cap() > 0u64 {
+            let doubled: u64 = if out.cap() <= std.u64.MAX / 2u64 { out.cap() * 2u64 } else { std.u64.MAX }
+            if doubled > target { target = doubled }
+            if n <= LZMA2_MAX_UNPACK && target > LZMA2_MAX_UNPACK {
+                target = LZMA2_MAX_UNPACK
+            }
+        }
+        out = Vec.new<u8>()
+        out = Vec.with_capacity_u8(target)
+    }
+    out.push_bytes(data)
+}
+
+/// Delivers decoded final bytes through dispatch, then updates output counters and checksums.
+/// dispatch returns false to reject the triggering slice (for example when a sink write fails); the
+/// decoder is marked emit_rejected and the caller returns without consuming more input.
+priv fn stream_emit_final(
+    mut d: StreamDecoder, data: [u8], dispatch: |SinkEvent| -> bool from { dispatch },
+) {
+    if data.len == 0u64 { return }
+    let n: u64 = data.len
+    if !dispatch(SinkEvent.Output { data: data }) {
+        d.emit_rejected = true
+        return
+    }
+    d.block_out += n
+    d.emitted += n
+    if !d.ignore_check {
+        match d.check {
+            .None => (),
+            .Crc32 => { d.crc32v = std.hash.crc32_from(d.crc32v, data) },
+            .Crc64 => { d.crc64v = crc64_from(d.crc64v, data) },
+            .Sha256 => { d.sha.update(data) },
+        }
+    }
+}
+
+/// Feeds decoded LZMA2 bytes through the block's reverse filter chain and into final output.
+priv fn stream_feed_filtered(
+    mut d: StreamDecoder, data: [u8], dispatch: |SinkEvent| -> bool from { dispatch },
+) {
+    if d.transforms.len() == 0u64 {
+        stream_emit_final(mut d, data, dispatch)
+        return
+    }
+    d.pipe_a.clear()
+    let _: u64 = Transform.push(mut d.transforms[0u64], data, mut d.pipe_a)
+    let i: u64 = 1u64
+    while i < d.transforms.len() {
+        d.pipe_b.clear()
+        let _: u64 = Transform.push(mut d.transforms[i], d.pipe_a.view_of(), mut d.pipe_b)
+        std.mem.swap<Vec<u8>>(mut d.pipe_a, mut d.pipe_b)
+        i += 1u64
+    }
+    let final_data: Vec<u8> = std.mem.replace(mut d.pipe_a, Vec.new<u8>())
+    stream_emit_final(mut d, final_data.view_of(), dispatch)
+    std.mem.swap<Vec<u8>>(mut d.pipe_a, mut final_data)
+}
+
+/// Flushes each reverse filter's pending tail at end of block and emits remaining output.
+priv fn stream_finish_filters(
+    mut d: StreamDecoder, dispatch: |SinkEvent| -> bool from { dispatch },
+) {
+    if d.transforms.len() == 0u64 { return }
+    d.pipe_a.clear()
+    let _: u64 = Transform.finish(mut d.transforms[0u64], mut d.pipe_a)
+    let i: u64 = 1u64
+    while i < d.transforms.len() {
+        d.pipe_b.clear()
+        let _: u64 = Transform.push(mut d.transforms[i], d.pipe_a.view_of(), mut d.pipe_b)
+        let _: u64 = Transform.finish(mut d.transforms[i], mut d.pipe_b)
+        std.mem.swap<Vec<u8>>(mut d.pipe_a, mut d.pipe_b)
+        i += 1u64
+    }
+    let final_data: Vec<u8> = std.mem.replace(mut d.pipe_a, Vec.new<u8>())
+    stream_emit_final(mut d, final_data.view_of(), dispatch)
+    std.mem.swap<Vec<u8>>(mut d.pipe_a, mut final_data)
+}
+
+/// Decode errors that prove corrupted input and may release pending reverse-filter tails.
+/// Limits, trailing data, and clean EOF truncation must leave pending tails untouched.
+priv fn stream_corrupt_tail_error(e: Error) -> bool {
+    e is Error.Corrupt || e is Error.SizeMismatch
+}
+
+/// Whether `hdr` matches XZ stream magic up to the shorter of its length and the 6-byte magic.
+priv fn stream_header_magic_prefix_ok(hdr: [u8]) -> bool {
+    let limit: u64 = std.num.min<u64>(hdr.len, 6u64)
+    let i: u64 = 0u64
+    while i < limit {
+        if hdr[i] != XZ_STREAM_MAGIC[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn stream_parse_header(
+    mut d: StreamDecoder, dispatch: |SinkEvent| -> bool from { dispatch },
+) -> () fails { Error } {
+    if d.hdr.len() != 12u64 { fail Error.Truncated }
+    let hv: [u8] = d.hdr.view_of()
+    if !stream_header_magic_prefix_ok(hv) {
+        if d.after_stream { fail Error.Corrupt }
+        fail Error.BadMagic
+    }
+    let flags0: u8 = hv[6u64]
+    let flags1: u8 = hv[7u64]
+    if std.bytes.load_u32_le(hv, 8u64) != crc32(hv[6u64..8u64]) {
+        fail Error.HeaderChecksumMismatch
+    }
+    if flags0 != 0u8 || (flags1 & 0xf0u8) != 0u8 { fail Error.Malformed }
+    let check_id: u8 = flags1 & 0x0fu8
+    let supported: bool = stream_check_supported(check_id)
+    let warn_id: Option<u8> = .None
+    if !supported {
+        if !d.ignore_check {
+            if d.allow_warnings {
+                d.warning_count += 1u64
+                if d.warning_id is .None { d.warning_id = .Some(check_id) }
+                warn_id = .Some { value: check_id }
+            } else {
+                fail Error.UnsupportedCheck
+            }
+        }
+    }
+    let check: Check = if supported { stream_check_from_id(check_id)? } else { Check.None }
+    d.flags0 = flags0
+    d.flags1 = flags1
+    d.check = check
+    d.check_size = stream_check_size_bytes(check_id)
+    d.block_records.clear()
+    d.block_usizes.clear()
+    d.hdr.clear()
+    d.mode = SM_BLOCK_OR_INDEX
+    match warn_id {
+        .Some { value: id } => {
+            let event: SinkEvent = SinkEvent.Warning {
+                id: id, consumed_bytes: d.consumed, decoded_bytes: d.total_decoded,
+            }
+            if !dispatch(event) { d.emit_rejected = true }
+        },
+        .None => (),
+    }
+}
+
+priv fn stream_parse_footer(mut d: StreamDecoder) -> () fails { Error } {
+    if d.hdr.len() != 12u64 { fail Error.Truncated }
+    let hv: [u8] = d.hdr.view_of()
+    if hv[10u64] != 0x59u8 || hv[11u64] != 0x5au8 { fail Error.BadFooterMagic }
+    if std.bytes.load_u32_le(hv, 0u64) != crc32(hv[4u64..10u64]) {
+        fail Error.FooterChecksumMismatch
+    }
+    if hv[8u64] != d.flags0 || hv[9u64] != d.flags1 { fail Error.FooterMismatch }
+    let backward: u64 = std.bytes.load_u32_le(hv, 4u64).to_u64()
+    if (backward + 1u64) * 4u64 != d.stream_index_size { fail Error.FooterMismatch }
+    d.hdr.clear()
+    if d.single_stream {
+        d.mode = SM_DONE
+    } else {
+        d.mode = SM_AFTER_STREAM
+        d.pad_mod = 0u64
+    }
+}
+
+/// Maximum useful work capacity for a streaming block: bounded by the block output budget
+/// and by the retained-history trigger (dictionary plus trim slack) plus one chunk/append
+/// of new output.
+priv fn stream_block_work_cap_limit(
+    dict_size: u64, block_limit: u64, trim_slack: u64, extra: u64,
+) -> u64 {
+    let useful: u64 = dict_size + trim_slack + extra
+    std.num.min<u64>(block_limit, useful)
+}
+
+/// Shared bounded ceiling for streaming work preallocation: remaining output budget,
+/// max_dict, max_memusage, and the fixed streaming preallocation ceiling.
+priv fn stream_work_ceiling(d: StreamDecoder) -> u64 {
+    let ceiling: u64 = LZMA_STREAM_PREALLOC_MAX
+    let remaining_out: u64 = d.options.max_out - d.total_decoded + d.block_decoded
+    if remaining_out < ceiling { ceiling = remaining_out }
+    if d.options.max_dict < ceiling { ceiling = d.options.max_dict }
+    if d.options.max_memusage < ceiling { ceiling = d.options.max_memusage }
+    ceiling
+}
+
+/// Bounded one-step work-capacity target for an unsized block once real history or a large
+/// pending chunk/slice reaches the small-history threshold.
+priv fn stream_unsized_work_target(d: StreamDecoder, cap_limit: u64) -> u64 {
+    let target: u64 = if cap_limit < LZMA_STREAM_PREALLOC_MAX { cap_limit } else { LZMA_STREAM_PREALLOC_MAX }
+    std.num.min<u64>(target, stream_work_ceiling(d))
+}
+
+/// Grows the streaming work buffer to an exact preallocation target while preserving retained
+/// dictionary history, without the runtime's doubling rounding on a reserve.
+priv fn stream_prealloc_work(mut d: StreamDecoder, target: u64) {
+    if target <= d.lz.work.cap() { return }
+    let used: u64 = d.lz.work.len()
+    if used == 0u64 {
+        d.lz.work = Vec.with_capacity_u8(target)
+    } else if target > used {
+        let fresh: Vec<u8> = Vec.with_capacity_u8(target)
+        fresh.push_bytes(d.lz.work.view_of())
+        d.lz.work = fresh
+    }
+}
+
+/// Whether unsized work history plus the next compressed chunk claim or stored slice has reached
+/// the small-history preallocation threshold without overflowing.
+priv fn stream_work_prealloc_due(d: StreamDecoder, add: u64) -> bool {
+    let len: u64 = d.lz.work.len()
+    if len >= LZMA_STREAM_PREALLOC_MIN { return true }
+    add >= LZMA_STREAM_PREALLOC_MIN - len
+}
+
+/// Bounded work-capacity target for a declared-size block: grows geometrically for repeated
+/// slightly larger blocks while respecting the shared ceiling. Zero means demand-grown.
+priv fn stream_declared_work_target(d: StreamDecoder, cap_limit: u64) -> u64 {
+    if cap_limit == 0u64 || cap_limit > LZMA_STREAM_PREALLOC_MAX { return 0u64 }
+    let cap: u64 = d.lz.work.cap()
+    let target: u64 = cap_limit
+    if cap >= cap_limit {
+        target = cap
+    } else if cap > 0u64 {
+        let doubled: u64 = if cap <= LZMA_STREAM_PREALLOC_MAX / 2u64 { cap * 2u64 } else { LZMA_STREAM_PREALLOC_MAX }
+        if doubled > target { target = doubled }
+    }
+    let ceiling: u64 = stream_work_ceiling(d)
+    if target > ceiling { target = ceiling }
+    target
+}
+
+priv fn stream_parse_block_header(mut d: StreamDecoder) -> () fails { Error } {
+    let header_size: u64 = d.block_header_size
+    let hv: [u8] = d.hdr.view_of()
+    if hv.len != header_size { fail Error.Malformed }
+    let hd: BlockHeader = parse_block_header(hv, 0u64, header_size, d.check_size)?
+    let chain: Chain = hd.chain
+    let dict_size: u64 = hd.dict_size
+    enforce_chain_limits(chain, dict_size, d.options)?
+    let filters: [Filter] = Chain.filters(chain)
+    let remaining_out: u64 = d.options.max_out - d.total_decoded
+    if hd.has_usz && hd.declared_usz > remaining_out { fail Error.OutputTooLarge }
+
+    d.block_header_size = header_size
+    d.has_csz = hd.has_csz
+    d.declared_csz = hd.declared_csz
+    d.has_usz = hd.has_usz
+    d.declared_usz = hd.declared_usz
+    d.block_decoded = 0u64
+    d.block_out = 0u64
+    d.block_csz = 0u64
+    d.block_actual_csz = 0u64
+    d.block_pad_remaining = 0u64
+    d.check_len = 0u64
+    d.crc32v = 0u32
+    d.crc64v = 0u64
+    d.sha = std.crypto.Sha256.new()
+    let work_target: u64 = 0u64
+    let keep_cap: u64 = dict_size
+    if hd.has_usz {
+        let slack: u64 = lzma_stream_trim_slack(dict_size)
+        let cap_limit: u64 = stream_block_work_cap_limit(dict_size, hd.declared_usz, slack, LZMA2_MAX_UNPACK)
+        work_target = stream_declared_work_target(d, cap_limit)
+        if work_target > keep_cap { keep_cap = work_target }
+    }
+    lzma_reset_block(mut d.lz, dict_size, keep_cap)
+    d.block_work_target = work_target
+    d.block_work_ready = false
+    d.lz_need_dict_reset = true
+    d.lz_mode = LZ_CONTROL
+    d.lz_control = 0u8
+    d.lz_salvage = 0u64
+    d.lz_hdr_len = 0u64
+    d.lz_unpack = 0u64
+    d.lz_comp = 0u64
+    d.lz_reset = 0u64
+    d.lz_remaining = 0u64
+    d.lz_deferred = false
+    d.lz_stored_overrun = false
+    d.lz_payload.clear()
+    d.transforms.clear()
+    let ti: u64 = filters.len - 1u64
+    while ti > 0u64 {
+        ti -= 1u64
+        let tf: Transform = Transform.new(filters[ti], Direction.Reverse) catch { e => {
+            let mapped: Error = filter_error(e)
+            fail mapped
+        } }
+        d.transforms.push(tf)
+    }
+    d.hdr.clear()
+    d.mode = SM_BLOCK_DATA
+}
+
+priv fn stream_finalize_block(mut d: StreamDecoder) -> () fails { Error } {
+    let check_size: u64 = d.check_size
+    if !d.ignore_check {
+        match d.check {
+            .None => (),
+            .Crc32 => {
+                if std.bytes.load_u32_le(d.check_buf[0u64..4u64], 0u64) != d.crc32v { fail Error.ChecksumMismatch }
+            },
+            .Crc64 => {
+                if std.bytes.load_u64_le(d.check_buf[0u64..8u64], 0u64) != d.crc64v { fail Error.ChecksumMismatch }
+            },
+            .Sha256 => {
+                let digest: [u8; 32] = [0u8; 32]
+                d.sha.finish_into(mut digest)
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    if d.check_buf[i] != digest[i] { fail Error.ChecksumMismatch }
+                    i += 1u64
+                }
+            },
+        }
+    }
+    d.block_records.push(d.block_header_size + d.block_actual_csz + check_size)
+    d.block_usizes.push(d.block_out)
+    d.blocks_used += 1u64
+    d.mode = SM_BLOCK_OR_INDEX
+}
+
+priv fn stream_prepare_compressed(mut d: StreamDecoder) -> () fails { Error } {
+    if d.lz_reset == 3u64 {
+        d.lz.reset_dictionary()
+        d.lz_need_dict_reset = false
+        d.lz.reset_state()?
+    } else if d.lz_reset == 2u64 {
+        if d.lz_need_dict_reset { fail Error.Corrupt }
+        d.lz.reset_state()?
+    } else if d.lz_reset == 1u64 {
+        if d.lz_need_dict_reset { fail Error.Corrupt }
+        if !d.lz.props_set() { fail Error.Corrupt }
+        d.lz.reset_state()?
+    } else {
+        if d.lz_need_dict_reset { fail Error.Corrupt }
+        if !d.lz.state_set() || !d.lz.props_set() { fail Error.Corrupt }
+    }
+    if d.lz_unpack > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+    d.lz_salvage = 0u64
+    let remaining: u64 = d.lz_comp
+    if d.has_csz {
+        let csz_rem: u64 = d.declared_csz - d.block_csz
+        if d.lz_comp > csz_rem {
+            d.lz_salvage = 1u64
+            remaining = csz_rem
+        }
+    }
+    if d.has_usz && d.lz_unpack > d.declared_usz - d.block_decoded && d.lz_salvage == 0u64 {
+        d.lz_salvage = 2u64
+    }
+    if remaining == 0u64 {
+        if d.lz_salvage == 1u64 { fail Error.Corrupt }
+        if d.lz_salvage == 2u64 { fail Error.SizeMismatch }
+    }
+    d.lz_payload.clear()
+    if d.lz_payload.cap() < d.lz_comp { d.lz_payload.reserve_u8(d.lz_comp) }
+    d.lz_remaining = remaining
+    d.lz_deferred = false
+    d.lz_stored_overrun = false
+    d.lz_mode = LZ_COMP_DATA
+}
+
+priv fn stream_corrupt_chunk_fallback(
+    mut d: StreamDecoder,
+    lookahead: Option<u8>,
+    dispatch: |SinkEvent| -> bool from { dispatch },
+) -> () fails { Error } {
+    let comp: u64 = d.lz_payload.len()
+    let unpack: u64 = d.lz_unpack
+    let salvage: u64 = d.lz_salvage
+    let cap: u64 = unpack
+    let out_rem: u64 = d.options.max_out - d.total_decoded
+    if cap > out_rem { cap = out_rem }
+    if d.has_usz {
+        let blk_rem: u64 = d.declared_usz - d.block_decoded
+        if cap > blk_rem { cap = blk_rem }
+    }
+    let chunk_data: Vec<u8> = std.mem.replace(mut d.scratch, Vec.new<u8>())
+    chunk_data.clear()
+    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+        mut d.lz, d.lz_payload.view_of(), 0u64, comp, cap, lookahead, mut chunk_data)
+    let res: LzmaPartialResult = progress.result
+    d.consumed += progress.consumed
+    d.lz_payload.clear()
+    d.lz_deferred = false
+    if res.written > 0u64 {
+        d.block_decoded += res.written
+        d.total_decoded += res.written
+        stream_feed_filtered(mut d, chunk_data.view_of(), dispatch)
+    }
+    std.mem.swap<Vec<u8>>(mut d.scratch, mut chunk_data)
+    if d.emit_rejected { return }
+    if salvage == 1u64 { fail Error.Corrupt }
+    if salvage == 2u64 { fail Error.SizeMismatch }
+    if !res.exact || res.written != unpack {
+        if !res.corrupt && lookahead is .None && res.written < unpack {
+            fail Error.Truncated
+        }
+        fail Error.Corrupt
+    }
+    d.lz_mode = LZ_CONTROL
+}
+
+priv fn stream_handle_block_data(
+    mut d: StreamDecoder, input: [u8], mut at: u64, partial_output: bool,
+    dispatch: |SinkEvent| -> bool from { dispatch },
+) -> u64 fails { Error } {
+    if !d.block_work_ready {
+        d.block_work_ready = true
+        if d.block_work_target > d.lz.work.cap() {
+            d.lz.work = Vec.with_capacity_u8(d.block_work_target)
+        }
+    }
+    while at < input.len && d.mode == SM_BLOCK_DATA {
+        if d.lz_mode == LZ_STORED_DATA {
+            let take: u64 = std.num.min<u64>(d.lz_remaining, input.len - at)
+            let part: [u8] = input[at..at + take]
+            let stored_dict: u64 = d.lz.dict_size()
+            let stored_slack: u64 = lzma_stream_trim_slack(stored_dict)
+            let stored_cap_limit: u64 = stream_block_work_cap_limit(
+                stored_dict,
+                if d.has_usz {
+                    d.declared_usz
+                } else {
+                    d.options.max_out - d.total_decoded + d.block_decoded
+                },
+                stored_slack,
+                65_536u64,
+            )
+            if !d.has_usz && stream_work_prealloc_due(d, take) {
+                let prealloc_target: u64 = stream_unsized_work_target(d, stored_cap_limit)
+                stream_prealloc_work(mut d, prealloc_target)
+            }
+            lzma_append_stored_history_limited(mut d.lz, part, stored_cap_limit, stored_slack)?
+            d.block_csz += take
+            at += take
+            d.consumed += take
+            d.lz_remaining -= take
+            let overrun_end: bool = d.lz_stored_overrun && d.lz_remaining == 0u64
+            let overrun_usz: bool = overrun_end && d.block_csz < d.declared_csz
+            if d.lz_remaining == 0u64 {
+                d.lz_stored_overrun = false
+                d.lz_mode = LZ_CONTROL
+            }
+            stream_feed_filtered(mut d, part, dispatch)
+            if d.emit_rejected { return at }
+            if overrun_end {
+                if overrun_usz { fail Error.SizeMismatch }
+                fail Error.Corrupt
+            }
+            continue
+        }
+        if d.lz_mode == LZ_COMP_DATA {
+            let take: u64 = std.num.min<u64>(d.lz_remaining, input.len - at)
+            d.lz_payload.push_bytes(input[at..at + take])
+            at += take
+            d.block_csz += take
+            d.lz_remaining -= take
+            if d.lz_remaining == 0u64 {
+                let comp: u64 = d.lz_payload.len()
+                let unpack: u64 = d.lz_unpack
+                let salvage: u64 = d.lz_salvage
+                let cap: u64 = unpack
+                let out_rem: u64 = d.options.max_out - d.total_decoded
+                if cap > out_rem { cap = out_rem }
+                if d.has_usz {
+                    let blk_rem: u64 = d.declared_usz - d.block_decoded
+                    if cap > blk_rem { cap = blk_rem }
+                }
+                let fast: bool = salvage == 0u64 && cap == unpack
+                let done_fast: bool = false
+                if fast && d.lz.dict_size() != 0u64 && d.lz.props_set() && d.lz.state_set() {
+                    let old_len: u64 = d.lz.work.len()
+                    if d.lz.total >= old_len {
+                        let old_total: u64 = d.lz.total
+                        let origin: u64 = old_total - old_len
+                        let st_state: u64 = d.lz.st.state
+                        let st_rep0: u64 = d.lz.st.rep0
+                        let st_rep1: u64 = d.lz.st.rep1
+                        let st_rep2: u64 = d.lz.st.rep2
+                        let st_rep3: u64 = d.lz.st.rep3
+                        let st_lc: u64 = d.lz.st.lc
+                        let st_lp: u64 = d.lz.st.lp
+                        let st_pb: u64 = d.lz.st.pb
+                        let st_lit_probs: u64 = d.lz.st.lit_probs
+                        let st_dict_size: u64 = d.lz.st.dict_size
+                        let st_props_set: bool = d.lz.st.props_set
+                        let st_state_set: bool = d.lz.st.state_set
+                        let st_need_dict_reset: bool = d.lz.st.need_dict_reset
+                        let prob_backup: [u16; 16384] = d.lz.probs.probs
+                        let chunk_dict: u64 = d.lz.dict_size()
+                        let chunk_slack: u64 = lzma_stream_trim_slack(chunk_dict)
+                        let work_cap_limit: u64 = stream_block_work_cap_limit(
+                            chunk_dict,
+                            if d.has_usz {
+                                d.declared_usz
+                            } else {
+                                d.options.max_out - d.total_decoded + d.block_decoded
+                            },
+                            chunk_slack,
+                            LZMA2_MAX_UNPACK,
+                        )
+                        if !d.has_usz && stream_work_prealloc_due(d, unpack) {
+                            let prealloc_target: u64 = stream_unsized_work_target(d, work_cap_limit)
+                            stream_prealloc_work(mut d, prealloc_target)
+                        }
+                        let dec: Result<(), Error> = try {
+                            .Ok(lzma_decode_chunk(
+                                d.lz_payload.view_of(), 0u64, comp, unpack, 0u64, origin,
+                                work_cap_limit, mut d.lz.probs, mut d.lz.st, mut d.lz.work)?)
+                        } catch { e => .Err(e) }
+                        let ok_fast: bool = false
+                        match dec {
+                            .Ok { value: _ } => {
+                                let new_len: u64 = d.lz.work.len()
+                                if new_len == old_len + unpack {
+                                    d.lz.total = old_total + unpack
+                                    let decoded: [u8] = d.lz.work.view_of()[old_len..new_len]
+                                    d.lz_payload.clear()
+                                    d.block_decoded += unpack
+                                    d.total_decoded += unpack
+                                    d.consumed += comp
+                                    stream_feed_filtered(mut d, decoded, dispatch)
+                                    if d.emit_rejected { return at }
+                                    lzma_state_trim_chunk(mut d.lz)
+                                    d.lz_mode = LZ_CONTROL
+                                    ok_fast = true
+                                }
+                            },
+                            .Err { error: _ } => (),
+                        }
+                        if ok_fast {
+                            done_fast = true
+                        } else {
+                            d.lz.work.truncate(old_len)
+                            d.lz.st.state = st_state
+                            d.lz.st.rep0 = st_rep0
+                            d.lz.st.rep1 = st_rep1
+                            d.lz.st.rep2 = st_rep2
+                            d.lz.st.rep3 = st_rep3
+                            d.lz.st.lc = st_lc
+                            d.lz.st.lp = st_lp
+                            d.lz.st.pb = st_pb
+                            d.lz.st.lit_probs = st_lit_probs
+                            d.lz.st.dict_size = st_dict_size
+                            d.lz.st.props_set = st_props_set
+                            d.lz.st.state_set = st_state_set
+                            d.lz.st.need_dict_reset = st_need_dict_reset
+                            d.lz.probs.probs = prob_backup
+                            d.lz.total = old_total
+                        }
+                    }
+                }
+                if !done_fast {
+                    if partial_output {
+                        // Partial/sink routes may defer exact-end corrupt fallback for the next
+                        // real lookahead byte or EOF, preserving the rolled-back state.
+                        let next_permitted: bool = !d.has_csz || d.block_csz < d.declared_csz
+                        if at >= input.len && next_permitted {
+                            d.lz_deferred = true
+                            return at
+                        }
+                        let lookahead: Option<u8> = .None
+                        if at < input.len && next_permitted {
+                            lookahead = .Some { value: input[at] }
+                        }
+                        stream_corrupt_chunk_fallback(mut d, lookahead, dispatch)?
+                        if d.emit_rejected { return at }
+                    } else {
+                        // Strict push never defers or emits corrupt prefixes: fail immediately
+                        // and rollback this call's output, keeping the fast-path state rollback.
+                        if salvage == 2u64 { fail Error.SizeMismatch }
+                        fail Error.Corrupt
+                    }
+                }
+            }
+            continue
+        }
+        if d.has_csz && d.block_csz >= d.declared_csz { fail Error.Corrupt }
+        let b: u8 = input[at]
+        if d.lz_mode == LZ_CONTROL {
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if b == 0u8 {
+                if d.has_csz && d.block_csz != d.declared_csz { fail Error.Corrupt }
+                let actual: u64 = if d.has_csz { d.declared_csz } else { d.block_csz }
+                d.block_actual_csz = actual
+                stream_finish_filters(mut d, dispatch)
+                if d.emit_rejected { return at }
+                if d.block_out != d.block_decoded { fail Error.Corrupt }
+                if d.has_usz && d.declared_usz != d.block_decoded { fail Error.SizeMismatch }
+                d.block_pad_remaining = (4u64 - (actual % 4u64)) % 4u64
+                if d.block_pad_remaining > 0u64 {
+                    d.mode = SM_BLOCK_PAD
+                } else {
+                    d.check_len = 0u64
+                    if d.check_size == 0u64 {
+                        stream_finalize_block(mut d)?
+                    } else {
+                        d.mode = SM_BLOCK_CHECK
+                    }
+                }
+            } else if b == 1u8 || b == 2u8 {
+                d.lz_control = b
+                d.lz_hdr_len = 0u64
+                d.lz_mode = LZ_STORED_HDR
+            } else if b < 0x80u8 {
+                fail Error.Corrupt
+            } else {
+                d.lz_control = b
+                d.lz_hdr_len = 0u64
+                d.lz_mode = LZ_COMP_HDR
+            }
+            continue
+        }
+        if d.lz_mode == LZ_STORED_HDR {
+            d.lz_hdr[d.lz_hdr_len] = b
+            d.lz_hdr_len += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if d.lz_hdr_len == 2u64 {
+                let size: u64 = ((d.lz_hdr[0u64].to_u64() << 8u64) | d.lz_hdr[1u64].to_u64()) + 1u64
+                if d.lz_control == 1u8 {
+                    d.lz.reset_dictionary()
+                    d.lz.clear_props_and_state()
+                    d.lz_need_dict_reset = false
+                } else if d.lz_need_dict_reset {
+                    fail Error.Corrupt
+                }
+                d.lz_stored_overrun = false
+                let csz_rem: u64 = 0u64
+                let overrun: bool = false
+                if d.has_csz {
+                    csz_rem = d.declared_csz - d.block_csz
+                    overrun = size > csz_rem
+                }
+                if overrun {
+                    // Strict routes fail now and roll back; partial/sink routes recover only
+                    // bytes inside declared csz, never reading past it, respecting usz/max_out.
+                    if !partial_output { fail Error.Corrupt }
+                    if csz_rem == 0u64 {
+                        if d.has_usz && d.block_decoded >= d.declared_usz { fail Error.SizeMismatch }
+                        fail Error.Corrupt
+                    }
+                    let take: u64 = csz_rem
+                    if d.has_usz {
+                        let usz_rem: u64 = d.declared_usz - d.block_decoded
+                        if usz_rem == 0u64 { fail Error.SizeMismatch }
+                        if take > usz_rem { take = usz_rem }
+                    }
+                    if take > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+                    d.block_decoded += take
+                    d.total_decoded += take
+                    d.lz_remaining = take
+                    d.lz_stored_overrun = true
+                    d.lz_mode = LZ_STORED_DATA
+                } else {
+                    if d.has_usz && size > d.declared_usz - d.block_decoded { fail Error.SizeMismatch }
+                    if size > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+                    d.block_decoded += size
+                    d.total_decoded += size
+                    d.lz_remaining = size
+                    d.lz_mode = LZ_STORED_DATA
+                }
+            }
+            continue
+        }
+        if d.lz_mode == LZ_COMP_HDR {
+            d.lz_hdr[d.lz_hdr_len] = b
+            d.lz_hdr_len += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if d.lz_hdr_len == 4u64 {
+                let unpack_m1: u64 = ((d.lz_control & 0x1fu8).to_u64() << 16u64)
+                    + ((d.lz_hdr[0u64].to_u64() << 8u64) | d.lz_hdr[1u64].to_u64())
+                d.lz_unpack = unpack_m1 + 1u64
+                d.lz_comp = ((d.lz_hdr[2u64].to_u64() << 8u64) | d.lz_hdr[3u64].to_u64()) + 1u64
+                d.lz_reset = (d.lz_control.to_u64() >> 5u64) & 3u64
+                if d.lz_reset >= 2u64 {
+                    d.lz_mode = LZ_COMP_PROPS
+                } else {
+                    stream_prepare_compressed(mut d)?
+                }
+            }
+            continue
+        }
+        if d.lz_mode == LZ_COMP_PROPS {
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            d.lz.set_props(b)?
+            stream_prepare_compressed(mut d)?
+            continue
+        }
+    }
+    at
+}
+
+priv fn stream_idx_vli_byte(mut d: StreamDecoder, b: u8) -> Option<u64> fails { Error } {
+    let count: u64 = d.idx_vli_count + 1u64
+    if count == 9u64 && (b & 0x80u8) != 0u8 { fail Error.Malformed }
+    d.idx_vli_value |= (b & 0x7fu8).to_u64() << d.idx_vli_shift
+    d.idx_vli_count = count
+    if (b & 0x80u8) == 0u8 {
+        if count > 1u64 && b == 0u8 { fail Error.Malformed }
+        let value: u64 = d.idx_vli_value
+        d.idx_vli_value = 0u64
+        d.idx_vli_shift = 0u64
+        d.idx_vli_count = 0u64
+        return .Some(value)
+    }
+    if count >= 9u64 { fail Error.Malformed }
+    d.idx_vli_shift += 7u64
+    .None
+}
+
+priv fn stream_index_after_records(mut d: StreamDecoder) {
+    let pad: u64 = (4u64 - (d.idx_bytes % 4u64)) % 4u64
+    if pad == 0u64 {
+        d.hdr.clear()
+        d.mode = SM_INDEX_CRC
+    } else {
+        d.idx_pad_remaining = pad
+        d.mode = SM_INDEX_PAD
+    }
+}
+
+/// `partial_output` is the route policy: false for strict push (immediate trailing and corrupt
+/// chunk failure with rollback, no peek/defer), true for partial/sink routes (emit partial output
+/// and defer trailing-header classification or exact-end corrupt fallback until next nonempty push
+/// or EOF).
+priv fn stream_push_inner(
+    mut d: StreamDecoder, input: [u8], partial_output: bool,
+    dispatch: |SinkEvent| -> bool from { dispatch },
+) -> u64 fails { Error } {
+    let emitted_start: u64 = d.emitted
+    if !partial_output && d.after_stream && d.mode == SM_HEADER && !stream_header_magic_prefix_ok(d.hdr.view_of()) {
+        fail Error.TrailingData
+    }
+    if d.mode == SM_BLOCK_DATA && d.lz_deferred {
+        if !partial_output {
+            d.lz_deferred = false
+            if d.lz_salvage == 2u64 { fail Error.SizeMismatch }
+            fail Error.Corrupt
+        }
+        if input.len > 0u64 {
+            stream_corrupt_chunk_fallback(mut d, .Some { value: input[0u64] }, dispatch)?
+        }
+    }
+    if d.mode == SM_BLOCK_DATA && d.lz_stored_overrun && !partial_output {
+        d.lz_stored_overrun = false
+        fail Error.Corrupt
+    }
+    let at: u64 = 0u64
+    while at < input.len {
+        if d.mode == SM_DONE { break }
+        if d.emit_rejected { break }
+        if d.mode == SM_BLOCK_DATA {
+            at = stream_handle_block_data(mut d, input, mut at, partial_output, dispatch)?
+            continue
+        }
+        if d.mode == SM_HEADER {
+            let b: u8 = input[at]
+            let idx: u64 = d.hdr.len()
+            if idx < 6u64 && b != XZ_STREAM_MAGIC[idx] && (!d.after_stream || !partial_output) {
+                if d.after_stream { fail Error.TrailingData }
+                fail Error.BadMagic
+            }
+            d.hdr.push(b)
+            at += 1u64
+            d.consumed += 1u64
+            if d.hdr.len() == 12u64 {
+                stream_parse_header(mut d, dispatch)?
+            }
+            continue
+        }
+        if d.mode == SM_AFTER_STREAM {
+            if input[at] == 0u8 {
+                let start: u64 = at
+                while at < input.len && input[at] == 0u8 { at += 1u64 }
+                let n: u64 = at - start
+                d.pad_mod = (d.pad_mod + (n % 4u64)) % 4u64
+                d.consumed += n
+                continue
+            }
+            if d.pad_mod != 0u64 { fail Error.Corrupt }
+            let b: u8 = input[at]
+            if !partial_output && b != XZ_STREAM_MAGIC[0u64] { fail Error.TrailingData }
+            d.hdr.clear()
+            d.hdr.push(b)
+            d.after_stream = true
+            at += 1u64
+            d.consumed += 1u64
+            d.mode = SM_HEADER
+            continue
+        }
+        if d.mode == SM_BLOCK_OR_INDEX {
+            let b: u8 = input[at]
+            at += 1u64
+            d.consumed += 1u64
+            if b == 0u8 {
+                d.idx_bytes = 1u64
+                d.idx_crc = std.hash.crc32_from(0u32, input[at - 1u64..at])
+                d.idx_vli_value = 0u64
+                d.idx_vli_shift = 0u64
+                d.idx_vli_count = 0u64
+                d.idx_count = 0u64
+                d.idx_pos = 0u64
+                d.mode = SM_INDEX_COUNT
+            } else {
+                if d.blocks_used >= d.options.max_blocks { fail Error.TooManyBlocks }
+                let header_size: u64 = (b.to_u64() + 1u64) * 4u64
+                d.block_header_size = header_size
+                d.hdr.clear()
+                d.hdr.push(b)
+                d.mode = SM_BLOCK_HEADER
+            }
+            continue
+        }
+        if d.mode == SM_BLOCK_HEADER {
+            let need: u64 = d.block_header_size - d.hdr.len()
+            let take: u64 = std.num.min<u64>(need, input.len - at)
+            d.hdr.push_bytes(input[at..at + take])
+            at += take
+            d.consumed += take
+            if d.hdr.len() == d.block_header_size {
+                stream_parse_block_header(mut d)?
+            }
+            continue
+        }
+        if d.mode == SM_BLOCK_PAD {
+            let b: u8 = input[at]
+            at += 1u64
+            d.consumed += 1u64
+            if b != 0u8 { fail Error.Malformed }
+            d.block_pad_remaining -= 1u64
+            if d.block_pad_remaining == 0u64 {
+                d.check_len = 0u64
+                if d.check_size == 0u64 {
+                    stream_finalize_block(mut d)?
+                } else {
+                    d.mode = SM_BLOCK_CHECK
+                }
+            }
+            continue
+        }
+        if d.mode == SM_BLOCK_CHECK {
+            let target: u64 = d.check_size
+            let need: u64 = target - d.check_len
+            let take: u64 = std.num.min<u64>(need, input.len - at)
+            let i: u64 = 0u64
+            while i < take {
+                d.check_buf[d.check_len + i] = input[at + i]
+                i += 1u64
+            }
+            d.check_len += take
+            at += take
+            d.consumed += take
+            if d.check_len == target {
+                stream_finalize_block(mut d)?
+            }
+            continue
+        }
+        if d.mode == SM_INDEX_COUNT || d.mode == SM_INDEX_UNPADDED || d.mode == SM_INDEX_UNCOMP {
+            let b: u8 = input[at]
+            d.idx_crc = std.hash.crc32_from(d.idx_crc, input[at..at + 1u64])
+            d.idx_bytes += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            let got: Option<u64> = stream_idx_vli_byte(mut d, b)?
+            if got is .Some(value) {
+                if d.mode == SM_INDEX_COUNT {
+                    if value != d.block_records.len() { fail Error.IndexMismatch }
+                    d.idx_count = value
+                    d.idx_pos = 0u64
+                    if value == 0u64 {
+                        stream_index_after_records(mut d)
+                    } else {
+                        d.mode = SM_INDEX_UNPADDED
+                    }
+                } else if d.mode == SM_INDEX_UNPADDED {
+                    if value != d.block_records[d.idx_pos] { fail Error.IndexMismatch }
+                    d.mode = SM_INDEX_UNCOMP
+                } else {
+                    if value != d.block_usizes[d.idx_pos] { fail Error.IndexMismatch }
+                    d.idx_pos += 1u64
+                    if d.idx_pos == d.idx_count {
+                        stream_index_after_records(mut d)
+                    } else {
+                        d.mode = SM_INDEX_UNPADDED
+                    }
+                }
+            }
+            continue
+        }
+        if d.mode == SM_INDEX_PAD {
+            let b: u8 = input[at]
+            d.idx_crc = std.hash.crc32_from(d.idx_crc, input[at..at + 1u64])
+            d.idx_bytes += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            if b != 0u8 { fail Error.Malformed }
+            d.idx_pad_remaining -= 1u64
+            if d.idx_pad_remaining == 0u64 {
+                d.hdr.clear()
+                d.mode = SM_INDEX_CRC
+            }
+            continue
+        }
+        if d.mode == SM_INDEX_CRC {
+            let need: u64 = 4u64 - d.hdr.len()
+            let take: u64 = std.num.min<u64>(need, input.len - at)
+            d.hdr.push_bytes(input[at..at + take])
+            at += take
+            d.consumed += take
+            if d.hdr.len() == 4u64 {
+                if std.bytes.load_u32_le(d.hdr.view_of(), 0u64) != d.idx_crc {
+                    fail Error.IndexChecksumMismatch
+                }
+                d.stream_index_size = d.idx_bytes + 4u64
+                d.hdr.clear()
+                d.mode = SM_FOOTER
+            }
+            continue
+        }
+        if d.mode == SM_FOOTER {
+            let need: u64 = 12u64 - d.hdr.len()
+            let take: u64 = std.num.min<u64>(need, input.len - at)
+            d.hdr.push_bytes(input[at..at + take])
+            at += take
+            d.consumed += take
+            if d.hdr.len() == 12u64 {
+                stream_parse_footer(mut d)?
+            }
+            continue
+        }
+        break
+    }
+    d.emitted - emitted_start
+}
+
+/// Processes one arbitrary input fragment, appending newly decoded final bytes to out and
+/// returning the number appended. Caller may drain out after each push. On failure out is
+/// restored to its length at entry and the decoder is marked failed.
+/// Strict trailing-data policy: after a complete stream and valid padding, a non-magic or
+/// mismatching magic byte fails immediately as TrailingData, including across fragments;
+/// partial/sink APIs buffer a candidate next-stream header and defer exact-end corrupt compressed
+/// chunk fallback to the next nonempty push or EOF. Strict push never defers or peeks ahead: a
+/// malformed complete compressed chunk or a stored LZMA2 chunk exceeding remaining declared block
+/// csz fails immediately (Corrupt/SizeMismatch) and restores out to its length at entry.
+pub fn StreamDecoder.push(mut d: StreamDecoder, input: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    let out_start: u64 = out.len()
+    errdefer out.truncate(out_start)
+    if d.finished { fail Error.Malformed }
+    if d.failed { fail Error.Corrupt }
+    let r: Result<u64, Error> = try {
+        .Ok(stream_push_inner(mut d, input, false, |event: SinkEvent| -> bool {
+            match event {
+                .Output { data } => { stream_out_append(mut out, data); true },
+                .Warning { .. } => true,
+            }
+        })?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok { value: n } => n,
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
+
+/// Shared partial-push validation/terminal logic for push_partial and push_sink.
+/// A sink rejection stops immediately, marks the decoder failed, and returns Rejected with the
+/// accepted byte count; decoder errors return Failed with the accepted prefix.
+priv fn stream_push_partial_core(
+    mut d: StreamDecoder, input: [u8],
+    dispatch: |SinkEvent| -> bool from { dispatch },
+) -> StreamPartialOutcome {
+    if d.finished { return .Failed { error: Error.Malformed, delivered: 0u64 } }
+    if d.failed { return .Failed { error: Error.Corrupt, delivered: 0u64 } }
+    let start: u64 = d.emitted
+    let r: Result<u64, Error> = try { .Ok(stream_push_inner(mut d, input, true, dispatch)?) } catch { e => .Err(e) }
+    match r {
+        .Ok { value: _ } => {
+            let delivered: u64 = d.emitted - start
+            if d.emit_rejected {
+                d.failed = true
+                .Rejected { delivered: delivered }
+            } else {
+                .Done { delivered: delivered }
+            }
+        },
+        .Err { error: e } => {
+            if !d.emit_rejected && stream_corrupt_tail_error(e) {
+                stream_finish_filters(mut d, dispatch)
+            }
+            let delivered: u64 = d.emitted - start
+            d.failed = true
+            if d.emit_rejected {
+                .Rejected { delivered: delivered }
+            } else {
+                .Failed { error: e, delivered: delivered }
+            }
+        },
+    }
+}
+
+/// Transactional push's partial-output counterpart for streaming CLI use: completed chunks
+/// emitted before an error stay visible in out (bytes before this call are untouched), proven
+/// corruption errors release pending reverse-filter tails, and the decoder is marked failed.
+/// On success identical to push.
+/// Partial trailing-data policy: post-stream non-padding bytes buffer as a candidate next stream
+/// header in the shared header parser; a complete 12-byte invalid header fails Corrupt, an
+/// incomplete non-matching prefix at finish_partial fails TrailingData, and an incomplete matching
+/// magic prefix fails Truncated (matching xz 5.8.4 timing).
+/// At an exact-end corrupt compressed chunk, the fast attempt is rolled back and fallback waits
+/// (without allocating or peeking) until the next nonempty push supplies a real lookahead byte or
+/// finish_partial/finish_sink resolves EOF. Empty pushes do not resolve the wait. A stored LZMA2
+/// chunk declaring more bytes than remaining declared block csz recovers only bytes inside that
+/// csz (never reading past it), capped by remaining declared block usz (SizeMismatch) and max_out
+/// (OutputTooLarge), and fails Corrupt at the csz boundary; EOF before the boundary keeps the
+/// available stored prefix and finish_partial reports Truncated.
+pub fn StreamDecoder.push_partial(mut d: StreamDecoder, input: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    match stream_push_partial_core(mut d, input, |event: SinkEvent| -> bool {
+        match event {
+            .Output { data } => { stream_out_append(mut out, data); true },
+            .Warning { .. } => true,
+        }
+    }) {
+        .Done { delivered } => delivered,
+        .Rejected { delivered: _ } => fail Error.Corrupt,
+        .Failed { error: e, delivered: _ } => fail e,
+    }
+}
+
+priv fn stream_sink_result<E>(
+    outcome: StreamPartialOutcome, move rejected: Option<E>,
+) -> Result<u64, SinkFailure<E>> {
+    match outcome {
+        .Done { delivered } => .Ok { value: delivered },
+        .Rejected { delivered } => match move rejected {
+            .Some { value: error } => .Err { error: SinkFailure<E>.Sink { error: error, accepted: delivered } },
+            .None => .Err { error: SinkFailure<E>.Decode { error: Error.Corrupt, accepted: delivered } },
+        },
+        .Failed { error: e, delivered } => .Err { error: SinkFailure<E>.Decode { error: e, accepted: delivered } },
+    }
+}
+
+/// Processes one arbitrary input fragment, delivering typed events synchronously without an
+/// intermediate output buffer. Output slices are valid only during the callback. Warning { id,
+/// consumed_bytes, decoded_bytes } is delivered when a stream header with an unsupported check ID
+/// is parsed under with_warnings and not ignore_check, before any Output decoded after that
+/// header; consumed_bytes and decoded_bytes are the decoder counters at that header boundary.
+/// The decoder warning counter and first warning id are recorded before dispatching the Warning
+/// event, so they include a warning whose event callback rejects it. Rejecting either event
+/// excludes the triggering event/slice from accepted, stops immediately with no further callbacks,
+/// marks the decoder failed, and returns SinkFailure.Sink with the accepted byte count for this
+/// call; accepted counts only prior Output bytes accepted in this call (0 when the first warning
+/// is rejected, and the earlier stream's accepted bytes when a later warning is rejected).
+/// Subsequent push_sink_events/push_sink calls on the failed decoder are terminal: they return
+/// SinkFailure.Decode (Corrupt, accepted 0) with zero callbacks. Decoder errors mark the decoder
+/// failed and return SinkFailure.Decode with the accepted prefix; proven corruption errors first
+/// release pending reverse-filter tails, and a callback rejection during that release takes
+/// precedence as SinkFailure.Sink. Already accepted bytes stay delivered. After finish has marked
+/// it finished, push_sink_events returns Decode (Malformed, accepted 0) without callbacks. A
+/// single_stream decoder already at SM_DONE returns Ok(0) without callbacks (it is not yet
+/// explicitly finished: finish_sink marks it finished and returns Ok(0)). Failures are terminal.
+/// Trailing-data and corrupt-chunk timing match push_sink/push_partial. finish_sink/finish_partial
+/// never parse stream headers and cannot deliver Warning events.
+pub fn StreamDecoder.push_sink_events<E>(
+    mut d: StreamDecoder,
+    input: [u8],
+    dispatch: |SinkEvent| -> Result<(), E> from {},
+) -> Result<u64, SinkFailure<E>> {
+    let rejected: Option<E> = .None
+    let outcome: StreamPartialOutcome = stream_push_partial_core(mut d, input, |event: SinkEvent| -> bool {
+        match dispatch(event) {
+            .Ok { value: _ } => true,
+            .Err { error } => {
+                rejected = .Some { value: error }
+                false
+            },
+        }
+    })
+    stream_sink_result<E>(outcome, move rejected)
+}
+
+/// Processes one arbitrary input fragment, delivering newly decoded final output slices directly
+/// to sink without an intermediate output buffer. Each slice is valid only during its sink call.
+/// The sink has type |[u8]| -> Result<(), E> from {}: E must be an owning error independent of
+/// the sink's captures and its [u8] slice. The sink returns Ok(()) to accept the entire slice or
+/// Err(error) to reject it; rejection excludes the triggering slice, stops immediately with no
+/// further sink calls, marks the decoder failed, and returns SinkFailure.Sink with the logical
+/// accepted count for this call. That count excludes the triggering slice even if the sink
+/// partially wrote it before returning Err; carry physical progress in E when needed. Decoder
+/// errors mark the decoder failed and return SinkFailure.Decode with the accepted prefix;
+/// proven corruption errors first release pending reverse-filter tails, and a sink rejection
+/// during that release takes precedence as SinkFailure.Sink. Already accepted bytes stay
+/// delivered. A failed decoder returns Decode (Corrupt, accepted 0)
+/// without calling sink. After finish has marked it finished, push_sink returns Decode
+/// (Malformed, accepted 0) without calling sink. A single_stream decoder already at SM_DONE
+/// returns Ok(0) without calling sink (it is not yet explicitly finished: finish_sink marks it
+/// finished and returns Ok(0)). Failures are terminal. Trailing-data timing matches
+/// push_partial: bytes are classified at the complete 12-byte next header or EOF; accepted counts
+/// include decoded bytes delivered before a Corrupt failure in the same call, while terminal calls
+/// accept 0 without calling the sink. Corrupt-chunk fallback at an exact-end payload similarly
+/// waits only on partial/sink routes until the next nonempty push or EOF; an empty push is a no-op
+/// and does not call the sink. Stored-chunk csz overrun follows the same partial/sink recovery
+/// bounds as push_partial, with sink rejection taking precedence over the boundary Corrupt.
+/// Warning events are ignored by this convenience wrapper; use push_sink_events to observe them
+/// synchronously, including the warning counter increment even when a Warning callback rejects.
+/// finish_sink never parses stream headers and cannot deliver Warning events.
+pub fn StreamDecoder.push_sink<E>(
+    mut d: StreamDecoder,
+    input: [u8],
+    sink: |[u8]| -> Result<(), E> from {},
+) -> Result<u64, SinkFailure<E>> {
+    StreamDecoder.push_sink_events<E>(mut d, input, |event: SinkEvent| -> Result<(), E> {
+        match event {
+            .Output { data } => sink(data),
+            .Warning { .. } => .Ok { value: () },
+        }
+    })
+}
+
+priv fn stream_finish_inner(mut d: StreamDecoder) -> () fails { Error } {
+    if d.mode == SM_DONE {
+        d.finished = true
+        return
+    }
+    if d.mode == SM_AFTER_STREAM {
+        if d.pad_mod != 0u64 { fail Error.Corrupt }
+        d.finished = true
+        return
+    }
+    if d.mode == SM_HEADER && d.after_stream {
+        if stream_header_magic_prefix_ok(d.hdr.view_of()) { fail Error.Truncated }
+        fail Error.TrailingData
+    }
+    if d.mode == SM_BLOCK_DATA && d.lz_deferred {
+        if d.lz_salvage == 2u64 { fail Error.SizeMismatch }
+        fail Error.Corrupt
+    }
+    if d.mode == SM_BLOCK_DATA && d.lz_stored_overrun {
+        d.lz_stored_overrun = false
+        fail Error.Corrupt
+    }
+    if d.mode == SM_BLOCK_DATA && d.has_csz && d.block_csz >= d.declared_csz {
+        fail Error.Corrupt
+    }
+    fail Error.Truncated
+}
+
+
+priv fn stream_partial_chunk_eof(
+    mut d: StreamDecoder, dispatch: |SinkEvent| -> bool from { dispatch },
+) -> Option<Error> {
+    if d.mode == SM_BLOCK_DATA && d.lz_deferred {
+        let r: Result<(), Error> = try {
+            .Ok(stream_corrupt_chunk_fallback(mut d, .None, dispatch)?)
+        } catch { e => .Err(e) }
+        return match r {
+            .Ok { value: _ } => .None,
+            .Err { error: e } => .Some { value: e },
+        }
+    }
+    if d.mode == SM_BLOCK_DATA && d.lz_stored_overrun {
+        d.lz_stored_overrun = false
+        if d.has_csz && d.block_csz >= d.declared_csz {
+            return .Some { value: Error.Corrupt }
+        }
+        return .Some { value: Error.Truncated }
+    }
+    if d.mode != SM_BLOCK_DATA || d.lz_mode != LZ_COMP_DATA || d.lz_remaining == 0u64 {
+        return .None
+    }
+    let payload_len: u64 = d.lz_payload.len()
+    if payload_len == 0u64 { return .None }
+    let cap: u64 = d.lz_unpack
+    let out_rem: u64 = d.options.max_out - d.total_decoded
+    if cap > out_rem { cap = out_rem }
+    if d.has_usz {
+        let blk_rem: u64 = d.declared_usz - d.block_decoded
+        if cap > blk_rem { cap = blk_rem }
+    }
+    // Zero output cap is a no-op: keep the chunk undecoded and let finish report truncation.
+    if cap == 0u64 { return .None }
+    let chunk_data: Vec<u8> = std.mem.replace(mut d.scratch, Vec.new<u8>())
+    chunk_data.clear()
+    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+        mut d.lz, d.lz_payload.view_of(), 0u64, payload_len, cap, .None, mut chunk_data)
+    let res: LzmaPartialResult = progress.result
+    let leftover: bool = progress.consumed < payload_len
+    d.consumed += progress.consumed
+    if res.written > 0u64 {
+        d.block_decoded += res.written
+        d.total_decoded += res.written
+        stream_feed_filtered(mut d, chunk_data.view_of(), dispatch)
+    }
+    std.mem.swap<Vec<u8>>(mut d.scratch, mut chunk_data)
+    if res.corrupt || (cap == d.lz_unpack && res.written == cap && leftover) {
+        return .Some { value: Error.Corrupt }
+    }
+    .None
+}
+
+/// Shared partial-finish validation/terminal logic for finish_partial and finish_sink.
+/// Sink rejection during the EOF prefix stops immediately, marks the decoder failed, and returns
+/// Rejected with the accepted count; rejection takes precedence over corrupt/truncated EOF errors.
+priv fn stream_finish_partial_core(
+    mut d: StreamDecoder,
+    dispatch: |SinkEvent| -> bool from { dispatch },
+) -> StreamPartialOutcome {
+    if d.finished { return .Done { delivered: 0u64 } }
+    if d.failed { return .Failed { error: Error.Corrupt, delivered: 0u64 } }
+    if d.mode == SM_DONE {
+        d.finished = true
+        return .Done { delivered: 0u64 }
+    }
+    if d.mode == SM_AFTER_STREAM && d.pad_mod == 0u64 {
+        d.finished = true
+        return .Done { delivered: 0u64 }
+    }
+    let start: u64 = d.emitted
+    let partial_err: Option<Error> = stream_partial_chunk_eof(mut d, dispatch)
+    if d.emit_rejected {
+        let delivered: u64 = d.emitted - start
+        d.failed = true
+        return .Rejected { delivered: delivered }
+    }
+    match partial_err {
+        .Some { value: e } => {
+            if stream_corrupt_tail_error(e) {
+                stream_finish_filters(mut d, dispatch)
+            }
+            let delivered: u64 = d.emitted - start
+            d.failed = true
+            if d.emit_rejected {
+                return .Rejected { delivered: delivered }
+            }
+            return .Failed { error: e, delivered: delivered }
+        },
+        .None => (),
+    }
+    let r: Result<(), Error> = try { .Ok(stream_finish_inner(mut d)?) } catch { e => .Err(e) }
+    match r {
+        .Ok { value: _ } => {
+            let delivered: u64 = d.emitted - start
+            .Done { delivered: delivered }
+        },
+        .Err { error: e } => {
+            if stream_corrupt_tail_error(e) {
+                stream_finish_filters(mut d, dispatch)
+            }
+            let delivered: u64 = d.emitted - start
+            d.failed = true
+            if d.emit_rejected {
+                .Rejected { delivered: delivered }
+            } else {
+                .Failed { error: e, delivered: delivered }
+            }
+        },
+    }
+}
+
+/// CLI partial-output finish: on EOF truncation inside a compressed LZMA2 chunk, or a deferred
+/// exact-end corrupt fallback, decodes every complete symbol available from the buffered partial
+/// payload (bounded by max_out and declared block size) into out before failing, without reading
+/// past the supplied input. Stored-chunk csz-overrun prefixes are delivered during push; EOF before
+/// the declared csz boundary keeps that prefix and fails Truncated without tail release. Proven
+/// corruption/SizeMismatch errors release pending reverse-filter tails; clean truncation keeps them
+/// withheld, and rejection during tail release takes precedence.
+/// On success behaves like finish; unlike strict finish, output appended before an error stays
+/// visible.
+pub fn StreamDecoder.finish_partial(mut d: StreamDecoder, mut out: Vec<u8>) -> u64 fails { Error } {
+    match stream_finish_partial_core(mut d, |event: SinkEvent| -> bool {
+        match event {
+            .Output { data } => { stream_out_append(mut out, data); true },
+            .Warning { .. } => true,
+        }
+    }) {
+        .Done { delivered } => delivered,
+        .Rejected { delivered: _ } => fail Error.Corrupt,
+        .Failed { error: e, delivered: _ } => fail e,
+    }
+}
+
+/// CLI partial-output finish's direct-sink counterpart: on EOF truncation inside a compressed
+/// LZMA2 chunk, delivers every complete symbol available from the buffered partial payload to
+/// sink, then reports corrupt/truncated EOF failure. Each slice is valid only during its sink
+/// call. The sink has the push_sink |[u8]| -> Result<(), E> from {} owning-error contract, and
+/// accepted is the same per-call logical acceptance count (a partially written slice that returns
+/// Err is excluded; carry physical progress in E if needed). Ok(()) accepts the entire slice;
+/// Err(error) rejects the triggering slice (excluded from accepted), stops immediately with no
+/// further sink calls, and marks the decoder failed. A sink rejection during the EOF prefix or
+/// corruption tail release takes precedence over decode errors and returns SinkFailure.Sink with
+/// the accepted prefix; if the sink accepts the prefix and decoding then fails,
+/// SinkFailure.Decode carries the accepted prefix. Terminal failure rules match push_sink, except
+/// finish_sink is idempotent:
+/// repeated calls on a finished decoder return Ok(0) without calling sink. A single_stream
+/// decoder at SM_DONE is completed and returns Ok(0); a failed decoder returns Decode (Corrupt,
+/// accepted 0) without calling sink. finish_sink cannot deliver Warning events because warnings
+/// are only produced while parsing stream headers during push/push_partial routes.
+pub fn StreamDecoder.finish_sink<E>(
+    mut d: StreamDecoder,
+    sink: |[u8]| -> Result<(), E> from {},
+) -> Result<u64, SinkFailure<E>> {
+    let rejected: Option<E> = .None
+    let outcome: StreamPartialOutcome = stream_finish_partial_core(mut d, |event: SinkEvent| -> bool {
+        match event {
+            .Output { data } => match sink(data) {
+                .Ok { value: _ } => true,
+                .Err { error } => {
+                    rejected = .Some { value: error }
+                    false
+                },
+            },
+            .Warning { .. } => true,
+        }
+    })
+    stream_sink_result<E>(outcome, move rejected)
+}
+
+/// Marks end of input, validating that all streams/members and padding are complete.
+/// Appends any final bytes to out (normally none; per-block filter tails flush at block end)
+/// and returns bytes appended. Rejects truncated streams and misaligned trailing padding.
+/// Strict one-shot behavior remains: single_stream finishes at the first stream and ignores
+/// trailing bytes; a matching incomplete next header is Truncated, while a mismatching prefix
+/// left by a mixed partial call fails TrailingData. A corrupt chunk deferred by a mixed partial
+/// call fails immediately here (Corrupt/SizeMismatch) without emitting a prefix and rolls back out.
+pub fn StreamDecoder.finish(mut d: StreamDecoder, mut out: Vec<u8>) -> u64 fails { Error } {
+    let out_start: u64 = out.len()
+    errdefer out.truncate(out_start)
+    if d.finished { return 0u64 }
+    if d.failed { fail Error.Corrupt }
+    let r: Result<(), Error> = try { .Ok(stream_finish_inner(mut d)?) } catch { e => .Err(e) }
+    match r {
+        .Ok { value: _ } => out.len() - out_start,
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
