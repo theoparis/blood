@@ -35,6 +35,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 
 - Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
 - Try `blood build` with `--lto thin` (for a Linux target it needs `ld.lld`), `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
+- ELF/COFF Release images: `--lto thin --thinlto-distributor PATH` delegates backends to an external DTLTO distributor; repeat `--thinlto-distributor-arg ARG`. Add `--thinlto-split-stable PATH` to split ThinLTO bitcode into stable pieces for per-piece distributor caching. Matching Clang/LLD is required. Blood disables incompatible local caches; the distributor owns backend caching. Bare targets, staticlibs, Mach-O, and Wasm are rejected.
 - `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
 - When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
 - To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).

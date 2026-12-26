@@ -75,12 +75,18 @@ blood load --stage-only .
 | `--dev`, `--release` | No optimization, for a quick try; or the default, a release build |
 | `--opt` | Set the optimization level |
 | `--lto`, `--pgo` | Tune a release build |
+| `--thinlto-distributor PATH`, `--thinlto-distributor-arg ARG`, `--thinlto-split-stable PATH` | Delegate `--lto thin` backend jobs on ELF/COFF image links to an external DTLTO distributor; repeat `ARG` and use matching Clang/LLD. `--thinlto-split-stable` runs a pre-link `llvm-split-stable` splitter so distributor actions cache per stable piece |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
+
+Distributed links bypass Blood's ThinLTO and finished-artifact caches: LLVM does not share DTLTO and
+in-process entries, and Blood cannot prove a remote distributor's bytes. Bare targets, static libraries,
+Mach-O, and WebAssembly are rejected. `--thinlto-split-stable PATH` requires every object to be LLVM
+ThinLTO bitcode and passes all non-empty `<prefix><i>.bc` pieces to the linker in index order.
 
 On Linux and macOS, a program that runs with ASan skips the runtime's cache of freed blocks, so a read of a
 freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCACHE=0` doesn't turn the
