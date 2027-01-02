@@ -7,7 +7,7 @@ One `Poll.Live` loop drives both ends of a persistent TCP connection on `127.0.0
 Each phase offers 64 one-byte requests on an absolute schedule. Late sends catch up without
 waiting for replies. Latency starts at the scheduled arrival, so driver stalls count. The
 same connection, poller and admission queue stay open across rounds. Statistics reset only
-after the two `PoolTasks` handlers drain and join.
+after the two `Tasks.Live` handlers drain and join.
 
 | Phase | Arrival interval | Service wait | Required outcome |
 | --- | ---: | ---: | --- |
@@ -30,7 +30,7 @@ A queued or later storm admission must also return cancelled. Each ID must retur
 client exactly once with the predicted status; reserved statuses, duplicate replies,
 unconsumed results and mismatched gate counts fail the run.
 
-`PoolTasks` runs up to four CPU lanes concurrently, bounded by the sampled pool budget.
+`Tasks.Live` runs up to four CPU lanes concurrently, bounded by the sampled pool budget.
 Each lane runs 16,384 xorshift steps per tile and checks a generation-tagged stop between
 tiles. Every phase must see completed tiles.
 

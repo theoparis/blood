@@ -1,4 +1,4 @@
-/* Cross-platform stub for `pkg/ui_desktop` on Linux and Windows. */
+/* Unsupported stub for `pkg/ui/desktop` on Linux. */
 #include "desktop_abi.h"
 
 #include <stddef.h>

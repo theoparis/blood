@@ -8,7 +8,7 @@ It lives outside root `workspace.blood` (registered as `status: "planned"` in `b
 
 | ID | Server entry point | Request / reply |
 | --- | --- | --- |
-| `http_app` | `http.serve_on` (`http.App`) | `GET /` -> `200 OK` `ok` |
+| `http_app` | `http.server.serve_on` (`GET /` router) | `GET /` -> `200 OK` `ok` |
 | `http_exchange` | `http.serve_exchange_on` (`http.Exchange`, `PipeLane.None`) | `GET /` -> `200 OK` `ok` |
 | `http_worker` | `http.BoundServer.run` (`http.Exchange` + `BodyPlan.Worker` + `WorkerLane.FromPool` + in-memory `pkg/bsqlite` pool) | `GET /item?id=<1..1000>` -> `200 OK` `<id>:<v>:tag-<grp>` |
 | `grpc_unary` | `grpc.serve_unary_reactor` (`grpc.FastUnaryHandler`) | `/bench.Echo/Unary` 32-byte deterministic payload echo |

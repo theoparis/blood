@@ -22,14 +22,17 @@
 /// quarantine; larger freelist buckets and the ring itself are drained only once the cursor has no
 /// room. A recycled span wider than the request by at least 2 pages is split and its tail pushed
 /// to the freelist (1-page slivers are dropped), and a one-shot stderr warning marks a fallback to
-/// the host allocator on exhaustion or page-commit refusal.
+/// the host allocator on exhaustion or page-commit refusal. On Linux, vault open also reads
+/// `/proc/sys/vm/max_map_count` once (defaulting to `65530` on any failure) and caps simultaneous
+/// live guarded allocations with headroom so `mprotect` splits do not exhaust `vm.max_map_count`.
 ///
 /// Because the page size is a multiple of every alignment the vault serves, the user pointer always
 /// lies in its span's first page, so its meta entry is found in O(1) with no hashing.
 ///
 /// Knobs: `BLOOD_RT_GUARD=1` enables the vault; `BLOOD_RT_GUARD_UNDERFLOW=1` left-justifies
 /// payloads so `ptr[-1]` faults; `BLOOD_RT_GUARD_QUARANTINE=N` sets the ring size (`0` never
-/// recycles, larger counts saturate at `GUARD_MAX_QUARANTINE`).
+/// recycles, larger counts saturate at `GUARD_MAX_QUARANTINE`). On Apple app targets (including
+/// simulators and Mac Catalyst), `BLOOD_RT_GUARD` is skipped and [[guard_ensure]] returns `0`.
 ///
 /// Nothing here runs unless the flag is set: the allocator seams in `std/rt/buf.blood` test one
 /// flag bit before calling in, so an ordinary build pays no page work at all.
@@ -104,7 +107,21 @@ priv const GUARD_CTL_WARNED: u64 = 80u64
 priv const GUARD_WARN_EXHAUSTED: u64 = 1u64
 priv const GUARD_WARN_COMMIT: u64 = 2u64
 priv const GUARD_CTL_FREE_HEADS: u64 = 88u64
-priv const GUARD_CTL_BYTES: u64 = GUARD_CTL_FREE_HEADS + GUARD_FREE_CLASSES * 8u64
+/// Live guarded allocation count (reserved before claiming a span, released on failed claim,
+/// failed commit, or completed free) and its per-vault ceiling.
+priv const GUARD_CTL_LIVE: u64 = GUARD_CTL_FREE_HEADS + GUARD_FREE_CLASSES * 8
+priv const GUARD_CTL_LIVE_CAP: u64 = GUARD_CTL_LIVE + 8
+priv const GUARD_CTL_BYTES: u64 = GUARD_CTL_LIVE_CAP + 8
+
+/// Linux default `vm.max_map_count`, used when `/proc/sys/vm/max_map_count` is unreadable,
+/// malformed, overflows `u64`, or reports `0`.
+priv const GUARD_DEFAULT_MAX_MAP_COUNT: u64 = 65530
+/// Lower and upper bounds on the VMA headroom reserved outside the guard vault on Linux.
+priv const GUARD_MAP_HEADROOM_MIN: u64 = 256
+priv const GUARD_MAP_HEADROOM_MAX: u64 = 16384
+/// Stack buffer capacity for reading `/proc/sys/vm/max_map_count` (`std.u64.MAX` plus `'\n'` is 21
+/// bytes; 32 or more bytes are treated as malformed, even if EOF follows byte 32).
+priv const GUARD_MAP_COUNT_BUF_BYTES: u64 = 32
 
 /// `GUARD_CTL_FLAGS` bits.
 pub const GUARD_FLAG_UNDERFLOW: u64 = 1u64;
@@ -274,6 +291,7 @@ pub fn guard_knobs_word(env: u64) -> u64 {
 @overflow(trap)
 priv fn guard_fallback_env() -> u64 {
     if std.os.target_os() == 3u8 { return 0u64 }
+    if is_apple_app() { return 0u64 }
     if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 || pool_state() != POOL_IDLE || host_multi_threaded() { 0u64 }
     else { rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure()) }
 }
@@ -441,6 +459,86 @@ priv fn guard_free_pop_from(ctl: u64, meta: u64, start_cls: u64, min_span: u64) 
     }
 }
 
+/// Maximum simultaneous live guarded allocations for a Linux `vm.max_map_count` of
+/// `max_map_count`. Each live payload splits the `PROT_NONE` vault by up to two VMAs, so this
+/// reserves `clamp(max_map_count >> 4, 256, 16384)` VMAs for baseline process mappings, the
+/// vault's own fixed mappings, host-allocator fallbacks, and transient splits, then halves the
+/// remainder (`0` when `max_map_count <= 257`).
+@overflow(trap)
+priv fn guard_live_cap_for(max_map_count: u64) -> u64 {
+    let scaled = max_map_count >> 4
+    let headroom = if scaled < GUARD_MAP_HEADROOM_MIN {
+        GUARD_MAP_HEADROOM_MIN
+    } else if scaled > GUARD_MAP_HEADROOM_MAX {
+        GUARD_MAP_HEADROOM_MAX
+    } else {
+        scaled
+    }
+    if max_map_count <= headroom { 0 } else { (max_map_count - headroom) >> 1 }
+}
+
+/// Parses a decimal `vm.max_map_count` via [[pids_max_parse]] (optional trailing ASCII blanks),
+/// returning [[GUARD_DEFAULT_MAX_MAP_COUNT]] on `0`, `max`, empty input, trailing junk, or
+/// overflow so a bad read never yields an unlimited cap.
+priv fn guard_parse_max_map_count(bytes: [u8]) -> u64 {
+    let parsed = pids_max_parse(bytes)
+    if parsed == 0 { GUARD_DEFAULT_MAX_MAP_COUNT } else { parsed }
+}
+
+/// Reads `/proc/sys/vm/max_map_count` once on Linux without allocating, reusing
+/// [[cgroup_live_read_to_slot]] (`O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW`, bounded `EINTR`
+/// retries on `open` and `read`, single unconditional `close` inside [[pool_env_run_linux]]'s
+/// step-uncounted trap firewall). Closes the descriptor before parsing and degrades every failure
+/// or 32-byte-or-longer read (`CG_MORE`) to [[GUARD_DEFAULT_MAX_MAP_COUNT]].
+@cold
+@overflow(trap)
+priv fn guard_read_max_map_count() -> u64 {
+    if !std.os.linux() { return GUARD_DEFAULT_MAX_MAP_COUNT }
+    let path: [u8] = b"/proc/sys/vm/max_map_count"
+    let path_buf = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 }
+    let path_a = job_env_addr(path_buf)
+    for i in 0..path.len() { rt_store_u8(path_a, i, path[i]) }
+    rt_store_u8(path_a, path.len(), 0)
+    let data_buf = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 }
+    let data_a = job_env_addr(data_buf)
+    let raw: [u8; 32] = [0; 32]
+    let slot = JobEnv { cell: 0, w1: CG_ERROR.to_u64(), w2: data_a, w3: GUARD_MAP_COUNT_BUF_BYTES, w4: 0 }
+    let slot_a = job_env_addr(slot)
+    cgroup_live_read_to_slot(path, path_a, slot_a)
+    let _ = std.u64.black_box(path_a)
+    let kind = rt_load_u64(slot_a, 8)
+    let n = rt_load_u64(slot_a, 32)
+    let _ = std.u64.black_box(slot_a)
+    if kind != CG_OK.to_u64() || n >= raw.len() {
+        let _ = std.u64.black_box(data_a)
+        return GUARD_DEFAULT_MAX_MAP_COUNT
+    }
+    for i in 0..n { raw[i] = rt_load_u8(data_a, i) }
+    let _ = std.u64.black_box(data_a)
+    guard_parse_max_map_count(raw[0..n])
+}
+
+/// Reserves one live-allocation slot against `GUARD_CTL_LIVE_CAP`, returning `false` once full.
+@inline
+@overflow(trap)
+priv fn guard_live_reserve(ctl: u64) -> bool {
+    let cap = guard_ctl(ctl, GUARD_CTL_LIVE_CAP)
+    let live_at = ctl + GUARD_CTL_LIVE
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(live_at, .Acquire)) {
+        if cur >= cap { break false }
+        let (seen, won) = std.rt.atomic_cas_at<u64>(live_at, cur, cur + 1, .AcqRel, .Acquire)
+        if won { break true }
+        continue(seen)
+    }
+}
+
+/// Releases one live-allocation slot previously reserved by [[guard_live_reserve]].
+@inline
+@overflow(trap)
+priv fn guard_live_release(ctl: u64) {
+    let _ = std.rt.atomic_fetch_sub_at<u64>(ctl + GUARD_CTL_LIVE, 1, .AcqRel)
+}
+
 /// Stack scratch passed to [[rt_once_commit_u32]] by [[guard_ensure]] (`unmap_count = 4`):
 /// `+0` `done`, `+8` `ctl_ret`, `+16/+24` `(base, vault_bytes)`, `+32/+40` `(meta, meta_bytes)`,
 /// `+48/+56` `(ring, ring_bytes)`, `+64/+72` `(ctl, page)`.
@@ -493,12 +591,14 @@ priv fn guard_vault_open_into(out_a: u64) -> u64 {
         return 0u64
     }
     zero_bytes(ctl, GUARD_CTL_BYTES)
+    let live_cap = if std.os.linux() { guard_live_cap_for(guard_read_max_map_count()) } else { std.u64.MAX }
     rt_store_u64(ctl, GUARD_CTL_SHIFT, shift)
     rt_store_u64(ctl, GUARD_CTL_FLAGS, flags)
     rt_store_u64(ctl, GUARD_CTL_CURSOR, GUARD_FIRST_PAGE)
     rt_store_u64(ctl, GUARD_CTL_RING_CAP, ring_cap)
     rt_store_u64(ctl, GUARD_CTL_RING_BASE, ring)
     rt_store_u64(ctl, GUARD_CTL_PAGE_BYTES, page)
+    rt_store_u64(ctl, GUARD_CTL_LIVE_CAP, live_cap)
     rt_atomic_store_u64(root_at(ROOT_GUARD_BASE), 0u64, base)
     rt_atomic_store_u64(root_at(ROOT_GUARD_PAGES), 0u64, pages)
     rt_atomic_store_u64(root_at(ROOT_GUARD_META), 0u64, meta)
@@ -509,6 +609,7 @@ priv fn guard_vault_open_into(out_a: u64) -> u64 {
 @overflow(trap)
 pub fn guard_ensure() -> u64 {
     if std.os.target_os() == 3u8 { return 0u64 }
+    if is_apple_app() { return 0u64 }
     let state_at: u64 = root_at(ROOT_GUARD_STATE)
     let ctl_at: u64 = root_at(ROOT_GUARD_CTL)
     loop (spins: u64 = 0u64) {
@@ -663,11 +764,15 @@ priv fn guard_return_uncommitted(ctl: u64, meta: u64, p0: u64, span: u64, from_c
         let (_, rewound): (u64, bool) = std.rt.atomic_cas_at<u64>(
             ctl + GUARD_CTL_CURSOR, p0 + span, p0, .AcqRel, .Relaxed,
         )
-        if rewound { return }
+        if rewound {
+            guard_live_release(ctl)
+            return
+        }
     }
     if guard_ctl(ctl, GUARD_CTL_RING_CAP) != 0u64 {
         guard_free_push(ctl, meta, p0, span)
     }
+    guard_live_release(ctl)
 }
 
 /// Moves the roving scan head from `head` to `next` (callers pass `next <= tail`). A forward hit
@@ -843,8 +948,12 @@ priv fn guard_alloc_claim(ctl: u64, base: u64, pages: u64, meta: u64, bytes: u64
     if shift >= 64u64 || (bytes >> shift) >= pages { return GuardClaim {} }
     let rw_pages: u64 = (bytes + page - 1u64) >> shift
     if pages <= GUARD_FIRST_PAGE || rw_pages >= pages - GUARD_FIRST_PAGE { return GuardClaim {} }
+    if !guard_live_reserve(ctl) { return GuardClaim { exhausted: true } }
     let (p0, claimed_span, from_cursor): (u64, u64, bool) = guard_claim_span(ctl, meta, pages, rw_pages + 1u64)
-    if p0 == 0u64 { return GuardClaim { exhausted: true } }
+    if p0 == 0u64 {
+        guard_live_release(ctl)
+        return GuardClaim { exhausted: true }
+    }
     GuardClaim { p0, claimed_span, from_cursor, rw_pages, rw_base: base + (p0 << shift), rw_bytes: rw_pages << shift, align: a }
 }
 
@@ -954,6 +1063,7 @@ priv fn guard_free_in(ctl: u64, base: u64, pages: u64, meta: u64, addr: u64) {
         guard_release(rw_base, rw_pages << shift)
     }
     guard_ring_push(ctl, meta, p0, rw_pages + 1u64)
+    guard_live_release(ctl)
 }
 
 /// Frees a guarded block: any later read or write of its bytes faults, and a second free, an

@@ -1,0 +1,860 @@
+namespace backend.opt
+
+priv fn cse_ro_grow(mut ro: CseRoState) {
+    let old_cap = ro.buckets.len()
+    let new_cap: u64 = if old_cap == 0 { 64 } else { old_cap * 2 }
+    let new_mask = new_cap - 1
+    backend.ir.fill_u32(mut ro.buckets, new_cap, backend.ir.NONE)
+    let ne = ro.entries.len()
+    for i in 0..ne {
+        let s = ro.entries[i].hash.to_u64() & new_mask
+        ro.entries[i].prev = ro.buckets[s]
+        ro.buckets[s] = i.to_u32()
+    }
+    ro.mask = new_mask
+}
+
+@derive(Copy, Eq)
+priv enum CseWriterKind {
+    NonWriter,
+    Store,
+    MemOp,
+    AtomicWrite,
+    Call,
+    Lifetime,
+    Barrier,
+}
+
+/// Classify `op` for CSE memory-writer tracking and invalidation. Every
+/// `may_write_mem()` op plus `LifetimeStart`/`LifetimeEnd` maps to a variant
+/// other than `NonWriter` (checked across all `ir.Op` tags in `cse_tests.blood`).
+@inline(always)
+priv fn cse_classify_writer(op: backend.ir.Op) -> CseWriterKind {
+    match op {
+        .Store => .Store,
+        .Memcpy | .Memmove | .Memset => .MemOp,
+        .AtomicStore | .AtomicRmw | .AtomicCas => .AtomicWrite,
+        .Call | .CallIndirect => .Call,
+        .LifetimeStart | .LifetimeEnd => .Lifetime,
+        .AtomicLoad | .Fence | .CompilerBarrier | .VaStart | .DynAlloca => .Barrier,
+        _ => .NonWriter,
+    }
+}
+
+// Direct writer `MemLoc`; `.None` for zero-len or other ops (caller checks sync).
+@inline(always)
+priv fn cse_writer_loc(f: backend.ir.Func, ai: AliasInfo, iid: backend.ir.InstId, inst: backend.ir.Inst) -> Option<MemLoc> {
+    match aa_write_loc(ai, f, iid, inst) {
+        .Exact(loc) | .UnknownLen(loc) | .Atomic(loc) => .Some(loc),
+        .ZeroLen(_) | .Other | .NonWriter => .None,
+    }
+}
+
+priv fn cse_ro_split_writers(f: backend.ir.Func, ai: AliasInfo, mut ro: CseRoState) {
+    ro.wr_split = true
+    let nw = ro.writers.len()
+    for wi in 0..nw {
+        let wid = ro.writers[wi]
+        if wid.idx() >= f.insts.len() { continue }
+        let inst = f.insts[wid.idx()]
+        match cse_classify_writer(inst.op) {
+            .Store | .MemOp => {
+                if cse_writer_loc(f, ai, wid, inst) is .Some(loc) { ro.wr_locs.push(loc) }
+            }
+            .AtomicWrite => {
+                if inst.is_atomic_sync() {
+                    ro.wr_other.push(wid)
+                } else if cse_writer_loc(f, ai, wid, inst) is .Some(loc) {
+                    ro.wr_locs.push(loc)
+                }
+            }
+            .Call | .Lifetime | .Barrier | .NonWriter => ro.wr_other.push(wid),
+        }
+    }
+}
+
+// True when any reachable `LifetimeStart`/`LifetimeEnd` slot may alias `loc`.
+// Uses `query_addr` (ignoring TBAA) because storage-lifetime boundaries
+// invalidate even `const`-TBAA and `MEM_INVARIANT` loads.
+priv fn cse_ro_has_aliasing_lifetime(ai: AliasInfo, loc: MemLoc, ro: CseRoState) -> bool {
+    if ro.lt_overflow { return true }
+    let n = ro.lt_slots.len()
+    for i in 0..n {
+        let s = backend.ir.SlotId { id: ro.lt_slots[i] }
+        if ai.query_addr(cse_lifetime_loc(s), loc) != .NoAlias {
+            return true
+        }
+    }
+    false
+}
+
+// Caller must verify `!plan.has_compiler_barrier`, `!cse_loc_is_imm(m, ai, loc)`,
+// and `!plan.has_atomic_fence || !aa_loc_may_be_shared_at(ai, m, loc, ir.NONE, 0)`,
+// and only keep `TbaaOnly` when `!plan.has_atomic_fence`.
+// Distinguishes non-TBAA readonly (`Exact`) from TBAA-dependent readonly (`TbaaOnly`)
+// so entries kept solely via TBAA cannot be forwarded into differently-tagged loads.
+priv fn cse_readonly(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, loc: MemLoc, h: u32, mut ro: CseRoState) -> CseRoKind {
+    if loc.base is .Unknown { return .Mutable }
+    if ro.wr_overflow { return .Mutable }
+    let check_lt = (ro.lt_overflow || !ro.lt_slots.is_empty()) && aa_base_may_alias_slot(loc.base)
+    if check_lt && ro.lt_overflow { return .Mutable }
+    if ro.writers.is_empty() && !check_lt { return .Exact }
+    if ro.has_clobber_call {
+        let esc_base = match loc.base {
+            .Global(_) | .Tls(_) => true,
+            .Ptr(_) => ai.sel_pairs.is_empty(),
+            _ => false,
+        }
+        if esc_base && !(loc.tbaa != 0 && m.has_tbaa() && m.tbaa_is_const(loc.tbaa)) {
+            return .Mutable
+        }
+    }
+    if !ro.buckets.is_empty() {
+        let cur = ro.buckets[h.to_u64() & ro.mask]
+        while cur != backend.ir.NONE {
+            let e = ro.entries[cur.to_u64()]
+            if e.hash == h && e.loc == loc { return e.kind }
+            cur = e.prev
+        }
+    }
+    let lt_hit = check_lt && cse_ro_has_aliasing_lifetime(ai, loc, ro)
+    let used_tbaa = false
+    let ok = if lt_hit {
+        false
+    } else if ro.writers.is_empty() {
+        true
+    } else {
+        if !ro.wr_split {
+            cse_ro_split_writers(f, ai, mut ro)
+        }
+        let has_tbaa = loc.tbaa != 0 && m.has_tbaa()
+        let is_const_tbaa = has_tbaa && m.tbaa_is_const(loc.tbaa)
+        let no = ro.wr_other.len()
+        let ok_other = for wi in 0..no {
+            if aa_inst_may_clobber(ai, m, f, ro.wr_other[wi], loc) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok_other && no > 0 && is_const_tbaa {
+            used_tbaa = true
+        }
+        if !ok_other {
+            false
+        } else {
+            let nl = ro.wr_locs.len()
+            for wi in 0..nl {
+                let wl = ro.wr_locs[wi]
+                match cse_locs_proof(m, ai, wl, loc) {
+                    .NoAlias => continue,
+                    .NoAliasTbaa => {
+                        used_tbaa = true
+                        continue
+                    }
+                    .MayAlias | .MustAlias => {
+                        if is_const_tbaa {
+                            used_tbaa = true
+                            continue
+                        }
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+        }
+    }
+    let kind: CseRoKind = if !ok { .Mutable } else if used_tbaa { .TbaaOnly } else { .Exact }
+    if ro.entries.len() >= ro.buckets.len() {
+        cse_ro_grow(mut ro)
+    }
+    let s = h.to_u64() & ro.mask
+    let idx = ro.entries.len().to_u32()
+    let prev = ro.buckets[s]
+    ro.entries.push(CseRoEntry { loc, hash: h, prev, kind })
+    ro.buckets[s] = idx
+    kind
+}
+
+@overflow(wrap)
+priv fn cse_row_alloc(mut arena: CseMemArena, cap_hint: u64) -> u32 {
+    let reuse: u32 = if arena.free.try_pop() is .Some(rid) {
+        rid
+    } else if arena.used < arena.rows.len() {
+        let rid = arena.used.to_u32()
+        arena.used += 1
+        rid
+    } else {
+        backend.ir.NONE
+    }
+    if reuse != backend.ir.NONE {
+        let ri = reuse.to_u64()
+        arena.rows[ri].entries.clear()
+        arena.rows[ri].meta = cse_row_meta_empty()
+        arena.rows[ri].refs = 1
+        arena.rows[ri].cursor = 0
+        arena.rows[ri].scan_hits = 0
+        arena.rows[ri].idx_valid = false
+        return reuse
+    }
+    let entries: Vec<CseMemEntry> = if cap_hint > 0 { Vec.with_capacity<CseMemEntry>(cap_hint) } else { [] }
+    let rid = arena.rows.len().to_u32()
+    arena.used += 1
+    arena.rows.push(CseMemRow {
+        entries: move entries,
+        idx_buckets: [],
+        meta: cse_row_meta_empty(),
+        refs: 1,
+        cursor: 0,
+        scan_hits: 0,
+        idx_valid: false,
+    })
+    rid
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cse_row_retain(mut arena: CseMemArena, rid: u32) {
+    if rid != backend.ir.NONE {
+        arena.rows[rid.to_u64()].refs += 1
+    }
+}
+
+@overflow(wrap)
+priv fn cse_row_release(mut arena: CseMemArena, rid: u32) {
+    if rid == backend.ir.NONE { return }
+    let ri = rid.to_u64()
+    let r = arena.rows[ri].refs
+    if r > 1 {
+        arena.rows[ri].refs = r - 1
+        return
+    }
+    arena.rows[ri].refs = 0
+    arena.rows[ri].entries.clear()
+    arena.rows[ri].idx_valid = false
+    arena.free.push(rid)
+}
+
+@overflow(wrap)
+priv fn cse_row_clone_detach(mut arena: CseMemArena, rid: u32) -> u32 {
+    let ri = rid.to_u64()
+    let n = arena.rows[ri].entries.len()
+    let meta = arena.rows[ri].meta
+    let cur = arena.rows[ri].cursor
+    let cap = if n < CSE_MEM_CAP { n + 1 } else { CSE_MEM_CAP }
+    let nrid = cse_row_alloc(mut arena, cap)
+    let nri = nrid.to_u64()
+    let dst = std.mem.replace(mut arena.rows[nri].entries, [])
+    dst.reserve(n)
+    {
+        let src = arena.rows[ri].entries.view_of()
+        for k in 0..n { dst.push(src[k]) }
+    }
+    arena.rows[nri].entries = move dst
+    arena.rows[nri].meta = meta
+    arena.rows[nri].cursor = cur
+    cse_row_release(mut arena, rid)
+    nrid
+}
+
+@inline(always)
+priv fn cse_ty_wide_bits(ty: backend.ir.Ty) -> u16 {
+    match ty {
+        .I16 => 16,
+        .I32 => 32,
+        .I64 => 64,
+        .I128 | .I8x16 | .I16x8 | .I32x4 | .I64x2 | .F32x4 | .F64x2 => 128,
+        .I8x32 | .I16x16 | .I32x8 | .I64x4 | .F32x8 | .F64x4 => 256,
+        _ => 0,
+    }
+}
+
+@inline(always)
+priv fn cse_row_meta_empty() -> CseRowMeta {
+    CseRowMeta {
+        bloom0: 0, bloom1: 0, slot_mask: 0, wide_bloom: 0,
+        kept_count: 0, max_wide_bits: 0, mut_kinds: 0, wide_kinds: 0,
+        fill_count: 0, has_imm: false, has_inv: false, has_const_tbaa: false,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cse_meta_note(mut meta: CseRowMeta, flags: u8, hash: u32, base: AliasBase, ty: backend.ir.Ty) {
+    meta.bloom0 = meta.bloom0 | cse_bloom_bit0(hash)
+    meta.bloom1 = meta.bloom1 | cse_bloom_bit1(hash)
+    if base is .Slot(s) {
+        meta.slot_mask = meta.slot_mask | cse_slot_bit(s.id)
+    }
+    let bk = cse_base_kind_bit(base)
+    if (flags & CSE_ENT_KEPT) != 0 {
+        meta.kept_count += 1
+    } else {
+        if (flags & CSE_ENT_IMM) != 0 {
+            meta.has_imm = true
+        } else {
+            meta.mut_kinds = meta.mut_kinds | bk
+        }
+        if (flags & CSE_ENT_INV) != 0 {
+            meta.has_inv = true
+        }
+    }
+    if (flags & CSE_ENT_TBAA_CONST) != 0 {
+        meta.has_const_tbaa = true
+    }
+    if (flags & CSE_ENT_FILL) != 0 {
+        meta.fill_count += 1
+        meta.wide_kinds = meta.wide_kinds | bk
+        meta.wide_bloom = meta.wide_bloom | cse_base_bloom_bit(base)
+    } else {
+        let wb = cse_ty_wide_bits(ty)
+        if wb != 0 {
+            meta.wide_kinds = meta.wide_kinds | bk
+            meta.wide_bloom = meta.wide_bloom | cse_base_bloom_bit(base)
+            if wb > meta.max_wide_bits {
+                meta.max_wide_bits = wb
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn cse_row_note_meta(mut arena: CseMemArena, ri: u64, ent: CseMemEntry) {
+    cse_meta_note(mut arena.rows[ri].meta, ent.flags, ent.hash, ent.loc.base, ent.ty)
+}
+
+@inline(always)
+priv fn cse_row_bloom_may_have(arena: CseMemArena, ri: u64, h: u32) -> bool {
+    (arena.rows[ri].meta.bloom0 & cse_bloom_bit0(h)) != 0 &&
+        (arena.rows[ri].meta.bloom1 & cse_bloom_bit1(h)) != 0
+}
+
+// Builds the derived 128-bucket index without detaching COW rows (pure cache of `entries`).
+@overflow(wrap)
+priv fn cse_row_ensure_index(mut arena: CseMemArena, rid: u32) {
+    let ri = rid.to_u64()
+    if arena.rows[ri].idx_valid { return }
+    let ib_vec = std.mem.replace(mut arena.rows[ri].idx_buckets, [])
+    let ent_vec = std.mem.replace(mut arena.rows[ri].entries, [])
+    if ib_vec.len() < CSE_IDX_BUCKETS {
+        ib_vec = Vec.filled<u8>(CSE_IDX_BUCKETS, CSE_IDX_NONE)
+    } else {
+        let ib: [u8] = ib_vec.slice_mut(0, CSE_IDX_BUCKETS)
+        for i in 0..CSE_IDX_BUCKETS { ib[i] = CSE_IDX_NONE }
+    }
+    let n = ent_vec.len()
+    if n > 0 {
+        let ib: [u8] = ib_vec.slice_mut(0, CSE_IDX_BUCKETS)
+        let es: [CseMemEntry] = ent_vec.slice_mut(0, n)
+        for i in 0..n {
+            let e = es[i]
+            let s = (e.hash & CSE_IDX_MASK).to_u64()
+            e.next = ib[s]
+            es[i] = e
+            ib[s] = i.to_u8()
+        }
+    }
+    arena.rows[ri].idx_buckets = move ib_vec
+    arena.rows[ri].entries = move ent_vec
+    arena.rows[ri].idx_valid = true
+    arena.rows[ri].scan_hits = 0
+}
+
+// Newest-first cursor (len <= CSE_MEM_CAP = 64 < 256): linear 0..=len, indexed 0x100 | idx (CSE_IDX_NONE = 255 >= len).
+priv const CSE_CUR_INDEXED: u64 = 0x100
+@derive(Copy)
+priv struct CseRowCursor {
+    state: u64,
+}
+
+@inline(always)
+priv fn cse_row_cursor(arena: CseMemArena, ri: u64, n: u64, hash: u32) -> CseRowCursor {
+    let state = if arena.rows[ri].idx_valid { CSE_CUR_INDEXED | arena.rows[ri].idx_buckets[(hash & CSE_IDX_MASK).to_u64()].to_u64() } else { n }
+    CseRowCursor { state }
+}
+
+// Returns the next matching index in `ents`, or `ents.len()` when exhausted.
+@inline(always)
+@overflow(wrap)
+priv fn cse_row_next(mut it: CseRowCursor, ents: [CseMemEntry], hash: u32) -> u64 {
+    let len = ents.len()
+    let cur = it.state
+    if cur <= len {
+        while cur > 0 {
+            cur -= 1
+            if ents[cur].hash == hash {
+                it.state = cur
+                return cur
+            }
+        }
+    } else {
+        cur = cur & 0xFF
+        while cur < len {
+            if ents[cur].hash == hash {
+                it.state = CSE_CUR_INDEXED | ents[cur].next.to_u64()
+                return cur
+            }
+            cur = ents[cur].next.to_u64()
+        }
+    }
+    it.state = 0
+    len
+}
+
+// O(1) ring-cursor insertion: probes up to 8 slots to keep readonly entries
+// sticky without letting them starve recent stores.
+@overflow(wrap)
+priv fn cse_row_push(mut arena: CseMemArena, mut rid: u32, ent_in: CseMemEntry) {
+    if rid == backend.ir.NONE {
+        rid = cse_row_alloc(mut arena, 8)
+    } else if arena.rows[rid.to_u64()].refs > 1 {
+        rid = cse_row_clone_detach(mut arena, rid)
+    }
+    let ri = rid.to_u64()
+    let n = arena.rows[ri].entries.len()
+    let ent = ent_in
+    if n < CSE_MEM_CAP {
+        if arena.rows[ri].idx_valid {
+            let s = (ent.hash & CSE_IDX_MASK).to_u64()
+            ent.next = arena.rows[ri].idx_buckets[s]
+            arena.rows[ri].idx_buckets[s] = n.to_u8()
+        }
+        arena.rows[ri].entries.push(ent)
+        cse_row_note_meta(mut arena, ri, ent)
+        return
+    }
+    let start = arena.rows[ri].cursor.to_u64() % n
+    let ev = start
+    let tries: u64 = if n < 8 { n } else { 8 }
+    for t in 0..tries {
+        let cand = (start + t) % n
+        if (arena.rows[ri].entries[cand].flags & CSE_ENT_KEPT) == 0 {
+            ev = cand
+            break
+        }
+    }
+    let ev_flags = arena.rows[ri].entries[ev].flags
+    if (ev_flags & CSE_ENT_KEPT) != 0 {
+        arena.rows[ri].meta.kept_count -= 1
+    }
+    if (ev_flags & CSE_ENT_FILL) != 0 {
+        arena.rows[ri].meta.fill_count -= 1
+    }
+    ent.next = CSE_IDX_NONE
+    arena.rows[ri].entries[ev] = ent
+    cse_row_note_meta(mut arena, ri, ent)
+    arena.rows[ri].cursor = ((ev + 1) % n).to_u16()
+    arena.rows[ri].idx_valid = false
+    arena.rows[ri].scan_hits = 0
+}
+
+// Applies a survival bitmask (and optional TBAA-filtered bitmask) over
+// `0..entries.len()` (at most 64 entries), avoiding writes and COW clones when
+// nothing changes.
+@overflow(wrap)
+priv fn cse_row_apply_mask(mut arena: CseMemArena, mut rid: u32, keep_mask: u64, tbaa_mask: u64) {
+    let ri = rid.to_u64()
+    let nm = arena.rows[ri].entries.len()
+    let one: u64 = 1
+    let all_mask: u64 = if nm >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (one << nm) - 1 }
+    if keep_mask == all_mask {
+        if tbaa_mask == 0 { return }
+        if arena.rows[ri].refs > 1 {
+            rid = cse_row_clone_detach(mut arena, rid)
+        }
+        if nm > 0 {
+            let nri = rid.to_u64()
+            let ents = std.mem.replace(mut arena.rows[nri].entries, [])
+            {
+                let es: [CseMemEntry] = ents.slice_mut(0, nm)
+                for k in 0..nm {
+                    if (tbaa_mask & (one << k)) != 0 {
+                        let e = es[k]
+                        e.flags = e.flags | CSE_ENT_TBAA_FILTERED
+                        es[k] = e
+                    }
+                }
+            }
+            arena.rows[nri].entries = move ents
+        }
+        return
+    }
+    if keep_mask == 0 {
+        cse_row_release(mut arena, rid)
+        rid = backend.ir.NONE
+        return
+    }
+    let meta = cse_row_meta_empty()
+    let in_place = arena.rows[ri].refs == 1
+    let dst_ri = ri
+    let ents: Vec<CseMemEntry> = []
+    if in_place {
+        ents = std.mem.replace(mut arena.rows[ri].entries, [])
+        let wpos: u64 = 0
+        {
+            let es: [CseMemEntry] = ents.slice_mut(0, nm)
+            for k in 0..nm {
+                let bit = one << k
+                if (keep_mask & bit) == 0 { continue }
+                let mark_tf = (tbaa_mask & bit) != 0
+                if wpos != k || mark_tf {
+                    let ent = es[k]
+                    if mark_tf { ent.flags = ent.flags | CSE_ENT_TBAA_FILTERED }
+                    es[wpos] = ent
+                }
+                wpos += 1
+            }
+        }
+        ents.truncate(wpos)
+    } else {
+        let old_cur = arena.rows[ri].cursor
+        let nrid = cse_row_alloc(mut arena, nm - 1)
+        dst_ri = nrid.to_u64()
+        ents = std.mem.replace(mut arena.rows[dst_ri].entries, [])
+        {
+            let src = arena.rows[ri].entries.view_of()
+            for k in 0..nm {
+                let bit = one << k
+                if (keep_mask & bit) == 0 { continue }
+                let ent = src[k]
+                if (tbaa_mask & bit) != 0 { ent.flags = ent.flags | CSE_ENT_TBAA_FILTERED }
+                ents.push(ent)
+            }
+        }
+        arena.rows[dst_ri].cursor = old_cur
+        cse_row_release(mut arena, rid)
+        rid = nrid
+    }
+    {
+        let ev = ents.view_of()
+        for k in 0..ev.len() {
+            cse_meta_note(mut meta, ev[k].flags, ev[k].hash, ev[k].loc.base, ev[k].ty)
+        }
+    }
+    arena.rows[dst_ri].entries = move ents
+    arena.rows[dst_ri].meta = meta
+    arena.rows[dst_ri].idx_valid = false
+    arena.rows[dst_ri].scan_hits = 0
+}
+
+@derive(Copy, Eq)
+priv enum CseSrcTbaa {
+    Cleared,
+    Lost,
+}
+
+priv fn cse_row_clear_entry_tbaa(
+    mut arena: CseMemArena,
+    mut rid: u32,
+    pos: u64,
+    src: CseSrcTbaa,
+) {
+    if rid == backend.ir.NONE { return }
+    let ri = rid.to_u64()
+    if pos >= arena.rows[ri].entries.len() { return }
+    let cur = arena.rows[ri].entries[pos]
+    let fl = cur.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD | CSE_ENT_TBAA_FILTERED)
+    let lost = src == .Lost && fl == CSE_ENT_FROM_LOAD
+    if cur.loc.tbaa == 0 && cur.src_tbaa_lost == lost &&
+        (cur.flags & CSE_ENT_TBAA_CONST) == 0 {
+        return
+    }
+    if arena.rows[ri].refs > 1 {
+        rid = cse_row_clone_detach(mut arena, rid)
+    }
+    let nri = rid.to_u64()
+    let all: u8 = 0xFF
+    arena.rows[nri].entries[pos].loc.tbaa = 0
+    arena.rows[nri].entries[pos].src_tbaa_lost = lost
+    arena.rows[nri].entries[pos].flags =
+        arena.rows[nri].entries[pos].flags & (all ^ CSE_ENT_TBAA_CONST)
+}
+
+// Clears TBAA and `CSE_ENT_TBAA_CONST` on every non-fill `FROM_LOAD` entry in
+// `rid` whose resolved value equals `vid` (across all locations, since `memcpy`
+// forwarding relocates tagged `FROM_LOAD` entries to disjoint destinations).
+// When `src` is `.Lost`, unfiltered entries set `src_tbaa_lost = true` because
+// another source load may still be tagged; filtered entries keep
+// `src_tbaa_lost = false` and `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`.
+// Plain-store entries keep their own per-access tag. Cold path only.
+priv fn cse_row_clear_val_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    vid: u32,
+    src: CseSrcTbaa,
+) {
+    if rid == backend.ir.NONE || vid == backend.ir.NONE { return }
+    let n = arena.rows[rid.to_u64()].entries.len()
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if (o.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { continue }
+        if cse_res_id(f, o.val.id) == vid {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, src)
+        }
+    }
+}
+
+// Checks whether a tagged non-fill `FROM_LOAD` entry's TBAA is stale against
+// its current definition in `f`. Shared and saved rows are not rewritten in
+// place when a later hit clears TBAA (or PRE redirects a load), so direct
+// loads are checked against `f.tbaa_of` and indirect values fail closed with
+// `.Lost` once `tbaa_cleared` is set or `ent.val` was redirected.
+@inline
+priv fn cse_entry_stale_tbaa(
+    f: backend.ir.Func,
+    ent: CseMemEntry,
+    res_id: u32,
+    tbaa_cleared: bool,
+) -> Option<CseSrcTbaa> {
+    if (ent.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { return .None }
+    if ent.loc.tbaa == 0 && (ent.flags & CSE_ENT_TBAA_CONST) == 0 { return .None }
+    if !tbaa_cleared && res_id == ent.val.id { return .None }
+    match cse_direct_load_id(f, res_id) {
+        .Some(di) => {
+            let cur = f.tbaa_of(di)
+            if cur != 0 && cur == ent.loc.tbaa { return .None }
+            if cur == 0 { .Some(.Cleared) } else { .Some(.Lost) }
+        }
+        .None => .Some(.Lost),
+    }
+}
+
+// Returns `ent`'s effective `(tbaa, src_tbaa_lost)` against the current `f`.
+@inline
+priv fn cse_entry_effective_tbaa(
+    f: backend.ir.Func,
+    ent: CseMemEntry,
+    res_id: u32,
+    tbaa_cleared: bool,
+) -> (u32, bool) {
+    match cse_entry_stale_tbaa(f, ent, res_id, tbaa_cleared) {
+        .None => (ent.loc.tbaa, ent.src_tbaa_lost),
+        .Some(src) => (0, src == .Lost && (ent.flags & CSE_ENT_TBAA_FILTERED) == 0),
+    }
+}
+
+// Re-validates every tagged non-fill `FROM_LOAD` entry in `rid` against `f`,
+// detaching only when an entry is stale. Filtered entries keep
+// `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`; unfiltered `.Lost` entries set
+// `src_tbaa_lost = true`.
+priv fn cse_row_sync_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    tbaa_cleared: bool,
+) {
+    if !tbaa_cleared || rid == backend.ir.NONE { return }
+    let n = arena.rows[rid.to_u64()].entries.len()
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if (o.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { continue }
+        if o.loc.tbaa == 0 && (o.flags & CSE_ENT_TBAA_CONST) == 0 { continue }
+        if cse_entry_stale_tbaa(f, o, cse_res_id(f, o.val.id), true) is .Some(src) {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, src)
+        }
+    }
+}
+
+// Clears TBAA and `CSE_ENT_TBAA_CONST` on every non-fill entry in `rid`
+// matching `(c.loc, c.ty, val_id)` after a join-load hit clears source-load
+// tags. Filtered entries retain `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`, which
+// both `cse_forward_load_match` and `cse_tbaa_meet` reject.
+priv fn cse_row_clear_join_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    c: CseJoinCand,
+    val_id: u32,
+) {
+    if rid == backend.ir.NONE || val_id == backend.ir.NONE { return }
+    let ri = rid.to_u64()
+    let n = arena.rows[ri].entries.len()
+    if n == 0 || !cse_row_bloom_may_have(arena, ri, c.hash) { return }
+    let vid = cse_res_id(f, val_id)
+    if vid == backend.ir.NONE { return }
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if o.hash == c.hash && (o.flags & CSE_ENT_FILL) == 0 && o.ty == c.ty &&
+            cse_must_alias(o.loc, c.loc) && cse_res_id(f, o.val.id) == vid {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, .Cleared)
+        }
+    }
+}
+
+@inline(always)
+priv fn cse_direct_load_id(f: backend.ir.Func, val_id: u32) -> Option<backend.ir.InstId> {
+    if val_id == backend.ir.NONE { return .None }
+    let .Some(di) = f.def_inst(backend.ir.Val { id: val_id }) else { return .None }
+    if di.idx() < f.insts.len() && f.insts[di.idx()].op == .Load { .Some(di) } else { .None }
+}
+
+// Clears TBAA on a `CSE_ENT_FROM_LOAD` value's direct `.Load` definition; fails
+// closed without mutating `f` if it no longer resolves to a `.Load` (for
+// example, after PRE redirects it to a block param).
+priv fn cse_clear_load_tbaa(mut f: backend.ir.Func, val_id: u32) -> bool {
+    let vid = cse_res_id(f, val_id)
+    let .Some(di) = cse_direct_load_id(f, vid) else { return false }
+    f.set_tbaa(di, 0)
+    true
+}
+
+// Atomically resolves and clears TBAA on `CSE_ENT_FROM_LOAD` arms selected by
+// `fl_mask` (never plain store arms); returns `false` without mutating `f` if
+// any selected arm does not resolve to a direct `.Load`.
+priv fn cse_clear_join_load_tbaa(mut f: backend.ir.Func, vals: Vec<backend.ir.Val>, vs: u64, nup: u64, fl_mask: u8, skip_id: u32) -> bool {
+    let one: u64 = 1
+    let direct: [u32; 8] = [backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE]
+    let nd: u64 = 0
+    for pi in 0..nup {
+        if (fl_mask & (one << pi).to_u8()) == 0 { continue }
+        let vid = cse_res_id(f, vals[vs + pi].id)
+        if vid == skip_id && skip_id != backend.ir.NONE { continue }
+        let .Some(di) = cse_direct_load_id(f, vid) else { return false }
+        direct[nd] = di.id
+        nd += 1
+    }
+    for i in 0..nd { f.set_tbaa(backend.ir.InstId { id: direct[i] }, 0) }
+    true
+}
+
+@inline(always)
+priv fn cse_can_clear_load_droppable(f: backend.ir.Func, val_id: u32) -> bool {
+    cse_direct_load_id(f, cse_res_id(f, val_id)) is .Some(_)
+}
+
+// Returns true when every `CSE_ENT_FROM_LOAD` arm selected by `fl_mask` (other
+// than `skip_id` when non-NONE) resolves to a direct `.Load` whose
+// `MEM_DROPPABLE` flag can be cleared.
+priv fn cse_join_can_clear_droppable(f: backend.ir.Func, vals: Vec<backend.ir.Val>, vs: u64, nup: u64, fl_mask: u8, skip_id: u32) -> bool {
+    let one: u64 = 1
+    for pi in 0..nup {
+        if (fl_mask & (one << pi).to_u8()) == 0 { continue }
+        let vid = cse_res_id(f, vals[vs + pi].id)
+        if vid == skip_id && skip_id != backend.ir.NONE { continue }
+        if cse_direct_load_id(f, vid).is_none() { return false }
+    }
+    true
+}
+
+priv fn cse_clear_load_droppable(mut f: backend.ir.Func, val_id: u32) {
+    let .Some(def_iid) = cse_direct_load_id(f, val_id) else { return }
+    let di = def_iid.idx()
+    let fl = f.insts[di].flags
+    if (fl & backend.ir.MEM_DROPPABLE) != 0 {
+        f.insts[di].flags = fl & (0xFF ^ backend.ir.MEM_DROPPABLE)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CseTbaaMeet {
+    Empty,
+    Same(u32),
+    Filtered(u32),
+    Mixed,
+}
+
+// Meets one `(tbaa, filtered)` entry into `cur`, rejecting filtered mixed or zero tags.
+@inline
+priv fn cse_tbaa_meet(mut cur: CseTbaaMeet, tbaa: u32, filtered: bool) -> bool {
+    if filtered && tbaa == 0 { return false }
+    let prev = cur
+    match prev {
+        .Empty => {
+            if filtered { cur = .Filtered(tbaa) } else { cur = .Same(tbaa) }
+            true
+        }
+        .Same(tag) => {
+            if tbaa != tag {
+                if filtered { return false }
+                cur = .Mixed
+            } else if filtered {
+                cur = .Filtered(tag)
+            }
+            true
+        }
+        .Filtered(tag) => tag != 0 && tbaa == tag,
+        .Mixed => !filtered,
+    }
+}
+
+// Caller guarantees `o.hash == ent.hash`.
+@inline(always)
+priv fn cse_entry_matches_join(
+    f: backend.ir.Func,
+    o: CseMemEntry,
+    ent: CseMemEntry,
+    b_id: u32,
+    tbaa_cleared: bool,
+) -> CseRowMatch {
+    if !cse_must_alias(o.loc, ent.loc) { return .Miss }
+    if (ent.flags & CSE_ENT_FILL) != 0 {
+        if (o.flags & CSE_ENT_FILL) != 0 && o.fill_byte == ent.fill_byte {
+            return .Hit { tbaa: 0, tbaa_filtered: false, from_load: false, src_tbaa_lost: false }
+        }
+        return .Miss
+    }
+    if (o.flags & CSE_ENT_FILL) == 0 && o.ty == ent.ty && cse_res_id(f, o.val.id) == b_id {
+        let (tbaa, lost) = cse_entry_effective_tbaa(f, o, b_id, tbaa_cleared)
+        return .Hit {
+            tbaa,
+            tbaa_filtered: (o.flags & CSE_ENT_TBAA_FILTERED) != 0,
+            from_load: (o.flags & CSE_ENT_FROM_LOAD) != 0,
+            src_tbaa_lost: lost,
+        }
+    }
+    .Miss
+}
+
+priv fn cse_row_match_join(
+    f: backend.ir.Func,
+    arena: CseMemArena,
+    rid: u32,
+    ent: CseMemEntry,
+    b_id: u32,
+    tbaa_cleared: bool = false,
+) -> CseRowMatch {
+    if rid == backend.ir.NONE { return .Miss }
+    let ri = rid.to_u64()
+    let n = arena.rows[ri].entries.len()
+    if n == 0 || !cse_row_bloom_may_have(arena, ri, ent.hash) { return .Miss }
+    let it = cse_row_cursor(arena, ri, n, ent.hash)
+    let ents = arena.rows[ri].entries.view_of()
+    loop {
+        let pos = cse_row_next(mut it, ents, ent.hash)
+        if pos >= ents.len() { break }
+        let rm = cse_entry_matches_join(f, ents[pos], ent, b_id, tbaa_cleared)
+        if rm != .Miss { return rm }
+    }
+    .Miss
+}
+
+priv fn cse_flush_inserts(mut f: backend.ir.Func, blk: backend.ir.BlockId, pending_pos: Vec<u64>, pending_iid: Vec<backend.ir.InstId>) {
+    let np = pending_pos.len()
+    if np == 0 { return }
+    let bi = blk.idx()
+    let empty: Vec<backend.ir.InstId> = []
+    let old = std.mem.replace(mut f.blocks[bi].insts, move empty)
+    let n = old.len()
+    let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(n + np)
+    let pi: u64 = 0
+    for k in 0..n {
+        while pi < np && pending_pos[pi] == k {
+            let pid = pending_iid[pi]
+            if f.insts[pid.idx()].op != .Nop {
+                out.push(pid)
+            }
+            pi += 1
+        }
+        out.push(old[k])
+    }
+    while pi < np {
+        let pid = pending_iid[pi]
+        if f.insts[pid.idx()].op != .Nop {
+            out.push(pid)
+        }
+        pi += 1
+    }
+    f.blocks[bi].insts = move out
+}

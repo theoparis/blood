@@ -1,0 +1,474 @@
+namespace backend.x64
+
+// TPDE addressing-mode builder, memory, atomic, fence, va_start, and dyn_alloca emission.
+
+// Return `(frame_reg, disp)` when `cv` rematerializes to a stack slot or byval incoming arg.
+@inline(always)
+priv fn tp_remat_frame_base(ctx: X64TpdeState, cv: u32) -> Option<(u8, i64)> {
+    let ci = cv.to_u64()
+    let rk = ctx.plan.remat_kind[ci]
+    if rk == .Stack {
+        return .Some((ctx.func.frame_base, ctx.plan.remat_imm[ci].to_i64()))
+    }
+    if rk == .ByVal {
+        return .Some((RBP, ctx.plan.remat_imm[ci].to_i64()))
+    }
+    .None
+}
+
+// Walk up to 6 constant-offset `PtrAdd` steps from `start_cv` to avoid reloading an
+// uncached derived pointer when its root is a frame/byval address, a currently cached
+// GPR, or (when `allow_rip` is true) a non-GOT local/hidden global symbol.
+// Does NOT modify `rem_uses`; the caller still decrements its original operand(s).
+@overflow(wrap)
+priv fn tp_fold_base_chain(
+    mut ctx: X64TpdeState,
+    mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    start_cv: u32,
+    disp_in: i64,
+    allow_rip: bool,
+) -> Option<Mem> {
+    let cur = start_cv
+    let acc = disp_in
+    for _ in 0..6 {
+        if tp_remat_frame_base(ctx, cur) is .Some(fp) {
+            let (fbr, fd) = fp
+            let sd = fd + acc
+            if fits_i32(sd) {
+                return .Some(Mem.base(fbr, sd.to_i32()))
+            }
+            return .None
+        }
+        let ci = cur.to_u64()
+        let r = ctx.cache.val_reg[ci]
+        if r != TP_NO_REG && ctx.cache.gpr.val[r.to_u64()] == cur {
+            if fits_i32(acc) {
+                tp_pin_gpr(mut ctx, r)
+                return .Some(Mem.base(r, acc.to_i32()))
+            }
+            return .None
+        }
+        let vd = f.val_def[ci]
+        if vd.kind != .Inst { return .None }
+        let di = f.insts[vd.owner.to_u64()]
+        if di.op == .GlobalAddr && allow_rip {
+            let sym = mctx.global_syms[di.a.to_u64()]
+            let si = sym.idx()
+            let bind = mctx.img.symbols[si].bind
+            let vis = mctx.img.symbols[si].vis
+            let kind = mctx.img.symbols[si].kind
+            if (bind == .Local || vis == .Hidden) && kind == .Data {
+                let total = acc + di.b.to_i32().to_i64()
+                if total >= -0x4000_0000 && total <= 0x4000_0000 {
+                    return .Some(Mem.rip_sym(sym, total))
+                }
+            }
+            return .None
+        }
+        if di.op != .PtrAdd { return .None }
+        let step = di.c.to_i32().to_i64()
+        if di.b != backend.ir.NONE {
+            let sicv = tp_canon_of(ctx, backend.ir.Val { id: di.b })
+            let .Some(k) = tp_as_iconst(ctx, sicv, .I64) else { return .None }
+            let ki = k.to_i64()
+            if ki < -0x1_0000_0000 || ki > 0x1_0000_0000 { return .None }
+            step += ki
+        }
+        let next_acc = acc + step
+        if next_acc < -0x2_0000_0000 || next_acc > 0x2_0000_0000 { return .None }
+        acc = next_acc
+        cur = tp_canon_of(ctx, backend.ir.Val { id: di.a })
+    }
+    .None
+}
+
+// Resolve a `PtrAdd` index into `(reg, scale)`, folding an uncached `Shl(x, 1|2|3)`
+// when `x` is already live in a GPR. Never returns `RSP` or `R11`.
+priv fn tp_resolve_index_reg(
+    mut ctx: X64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    icv: u32,
+) -> (u8, u8) fails { backend.codegen.Error } {
+    let ii = icv.to_u64()
+    let cur = ctx.cache.lookup_pin(.Int, icv)
+    if cur != TP_NO_REG { return (cur, 1) }
+    let vd = f.val_def[ii]
+    if vd.kind == .Inst {
+        let di = f.insts[vd.owner.to_u64()]
+        if di.op == .Shl && di.ty == .I64 {
+            let scv = tp_canon_of(ctx, backend.ir.Val { id: di.b })
+            if tp_as_iconst(ctx, scv, .I64) is .Some(raw) {
+                let k = raw & 63
+                if k >= 1 && k <= 3 {
+                    let xcv = tp_canon_of(ctx, backend.ir.Val { id: di.a })
+                    let xr = ctx.cache.val_reg[xcv.to_u64()]
+                    if xr != TP_NO_REG && ctx.cache.gpr.val[xr.to_u64()] == xcv {
+                        tp_pin_gpr(mut ctx, xr)
+                        let one: u8 = 1
+                        return (xr, one << k.to_u8())
+                    }
+                }
+            }
+        }
+    }
+    let ir_ = tp_get_gpr(mut ctx, mut mctx, f, icv)?
+    (ir_, 1)
+}
+
+// Build a `Mem` operand for `Load`/`Store`, folding frame/byval remats, fused `PtrAdd`,
+// constant-offset `PtrAdd` chains (to frame, cached GPR, or local/hidden global), and
+// cached scaled-shift indexes.
+// Returns `(mem, used_cv0, used_cv1)` where `used_cv*` should be decremented after the op.
+// Never uses `R11` as base/index so `x64_em_store_mem` for `I1` stays safe.
+@overflow(wrap)
+priv fn tp_build_mem(
+    mut ctx: X64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    raw_ptr: backend.ir.Val,
+    extra_off: i32,
+) -> (Mem, u32, u32) fails { backend.codegen.Error } {
+    let pcv = tp_canon_of(ctx, raw_ptr)
+    // Stack/ByVal values are never fused_inst (finalize requires .Plain; ByVal tags entry params).
+    if tp_remat_frame_base(ctx, pcv) is .Some(fp) {
+        let (fbr, fd) = fp
+        let sd = fd + extra_off.to_i64()
+        if fits_i32(sd) {
+            return (Mem.base(fbr, sd.to_i32()), pcv, TP_NONE)
+        }
+    }
+    let pi = pcv.to_u64()
+    let vd = f.val_def[pi]
+    if vd.kind == .Inst && ctx.plan.fused_inst[vd.owner.to_u64()] {
+        let pa = f.insts[vd.owner.to_u64()]
+        if pa.op == .PtrAdd {
+            let bcv = tp_canon_of(ctx, backend.ir.Val { id: pa.a })
+            let icv = if pa.b == backend.ir.NONE { TP_NONE } else { tp_canon_of(ctx, backend.ir.Val { id: pa.b }) }
+            let d = pa.c.to_i32().to_i64() + extra_off.to_i64()
+            if icv != TP_NONE {
+                if tp_as_iconst(ctx, icv, .I64) is .Some(k) {
+                    let ki = k.to_i64()
+                    if ki >= -0x1_0000_0000 && ki <= 0x1_0000_0000 {
+                        let d2 = d + ki
+                        if tp_fold_base_chain(mut ctx, mctx, f, bcv, d2, true) is .Some(m) {
+                            return (m, bcv, icv)
+                        }
+                        if fits_i32(d2) {
+                            let br = tp_get_gpr(mut ctx, mut mctx, f, bcv)?
+                            return (Mem.base(br, d2.to_i32()), bcv, icv)
+                        }
+                    }
+                }
+            }
+            if icv == TP_NONE {
+                if tp_fold_base_chain(mut ctx, mctx, f, bcv, d, true) is .Some(m) {
+                    return (m, bcv, TP_NONE)
+                }
+                let br = tp_get_gpr(mut ctx, mut mctx, f, bcv)?
+                return (Mem.base(br, d.to_i32()), bcv, TP_NONE)
+            }
+            let (br, bd) = if tp_fold_base_chain(mut ctx, mctx, f, bcv, d, false) is .Some(m) {
+                match m {
+                    .Base { base, disp } => (base, disp),
+                    _ => (tp_get_gpr(mut ctx, mut mctx, f, bcv)?, d.to_i32()),
+                }
+            } else {
+                (tp_get_gpr(mut ctx, mut mctx, f, bcv)?, d.to_i32())
+            }
+            let (ir_, scale) = tp_resolve_index_reg(mut ctx, mut mctx, f, icv)?
+            return (Mem.index(br, ir_, scale, bd), bcv, icv)
+        }
+    }
+    if tp_fold_base_chain(mut ctx, mctx, f, pcv, extra_off.to_i64(), true) is .Some(m) {
+        return (m, pcv, TP_NONE)
+    }
+    let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+    (Mem.base(pr, extra_off), pcv, TP_NONE)
+}
+
+priv fn tp_resolve_small_mem_base(
+    mut ctx: X64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    cv: u32,
+    len: u64,
+) -> (u8, i32) fails { backend.codegen.Error } {
+    if tp_remat_frame_base(ctx, cv) is .Some(fp) {
+        let (fbr, fd) = fp
+        if fits_i32(fd) && fits_i32(fd + len.to_i64()) {
+            return (fbr, fd.to_i32())
+        }
+    }
+    let r = tp_get_gpr(mut ctx, mut mctx, f, cv)?
+    (r, 0)
+}
+
+@overflow(wrap)
+priv fn tp_emit_mem_inst(
+    mut ctx: X64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    fn_abi: AbiSig,
+    inst: backend.ir.Inst,
+    rcv: u32,
+) fails { backend.codegen.Error } {
+    let ty = inst.ty
+    let fb = ctx.func.frame_base
+    match inst.op {
+        .Load => {
+            let (mem, u0, u1) = tp_build_mem(mut ctx, mut mctx, f, backend.ir.Val { id: inst.a }, inst.b.to_i32())?
+            if tp_is_float_ty(ty) {
+                let d = tp_alloc_xmm(mut ctx, f)?
+                x64_em_load_mem(mut ctx.asm, ty, d, mem)
+                tp_finish_xmm(mut ctx, f, u0, u1, rcv, d)
+            } else {
+                let d = tp_alloc_gpr(mut ctx, f)?
+                x64_em_load_mem(mut ctx.asm, ty, d, mem)
+                tp_finish_gpr(mut ctx, f, u0, u1, rcv, d)
+            }
+        }
+
+        .Store => {
+            let vcv = tp_canon_of(ctx, backend.ir.Val { id: inst.b })
+            let (mem, u0, u1) = tp_build_mem(mut ctx, mut mctx, f, backend.ir.Val { id: inst.a }, inst.c.to_i32())?
+            if tp_is_float_ty(ty) {
+                let vr = tp_get_xmm(mut ctx, mut mctx, f, vcv)?
+                x64_em_store_mem(mut ctx.asm, ty, mem, vr)
+            } else if tp_as_imm32(ctx, vcv, ty) is .Some(imm) {
+                if ty == .I1 {
+                    ctx.asm.mov_mi(.B8, mem, imm & 1)
+                } else {
+                    ctx.asm.mov_mi(ty_size(ty), mem, imm)
+                }
+            } else {
+                let vr = tp_get_gpr(mut ctx, mut mctx, f, vcv)?
+                x64_em_store_mem(mut ctx.asm, ty, mem, vr)
+            }
+            tp_dec_use2(mut ctx, f, u0, u1)
+            tp_dec_use(mut ctx, f, vcv)
+        }
+
+        .Memcpy | .Memmove | .Memset => {
+            let a0 = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let a1 = tp_canon_of(ctx, backend.ir.Val { id: inst.b })
+            let a2 = tp_canon_of(ctx, backend.ir.Val { id: inst.c })
+            let is_vol = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+            if !is_vol {
+                if tp_as_iconst(ctx, a2, .I64) is .Some(len) {
+                    if len == 0 {
+                        tp_dec_use2(mut ctx, f, a0, a1)
+                        tp_dec_use(mut ctx, f, a2)
+                        return
+                    }
+                    if inst.op == .Memcpy && len <= 32 {
+                        let (dr, doff) = tp_resolve_small_mem_base(mut ctx, mut mctx, f, a0, len)?
+                        let (sr, soff) = tp_resolve_small_mem_base(mut ctx, mut mctx, f, a1, len)?
+                        // Avoid splitting 32-byte copies into two 16-byte XMM15 ops when ctx.func.uses_ymm already emits vzeroupper.
+                        if len >= 16 { tp_note_xmm15(mut ctx) }
+                        x64_em_copy_bytes_ext(mut ctx.asm, dr, doff, sr, soff, len.to_u32(), ctx.func.uses_ymm)
+                        tp_dec_use2(mut ctx, f, a0, a1)
+                        tp_dec_use(mut ctx, f, a2)
+                        return
+                    }
+                    if inst.op == .Memset && len <= 32 {
+                        if tp_as_iconst(ctx, a1, .I8) is .Some(bv) {
+                            let b8 = bv & 0xFF
+                            let pat64 = b8 * 0x0101_0101_0101_0101
+                            let (dr, doff) = tp_resolve_small_mem_base(mut ctx, mut mctx, f, a0, len)?
+                            let cur: u64 = 0
+                            if len >= 8 {
+                                tp_emit_iconst(mut ctx.asm, R11, pat64)
+                                while cur + 8 <= len {
+                                    ctx.asm.mov_mr(.Q64, Mem.base(dr, doff + cur.to_i32()), R11)
+                                    cur += 8
+                                }
+                            }
+                            let pat32 = (pat64 & 0xFFFF_FFFF).to_u32().to_i32()
+                            if cur + 4 <= len {
+                                ctx.asm.mov_mi(.D32, Mem.base(dr, doff + cur.to_i32()), pat32)
+                                cur += 4
+                            }
+                            if cur + 2 <= len {
+                                ctx.asm.mov_mi(.W16, Mem.base(dr, doff + cur.to_i32()), (pat64 & 0xFFFF).to_u32().to_i32())
+                                cur += 2
+                            }
+                            if cur + 1 <= len {
+                                ctx.asm.mov_mi(.B8, Mem.base(dr, doff + cur.to_i32()), b8.to_u32().to_i32())
+                            }
+                            tp_dec_use2(mut ctx, f, a0, a1)
+                            tp_dec_use(mut ctx, f, a2)
+                            return
+                        }
+                    }
+                }
+            }
+            let nm = match inst.op {
+                .Memcpy => "memcpy",
+                .Memmove => "memmove",
+                _ => "memset",
+            }
+            tp_emit_libcall3(mut ctx, mut mctx, f, nm, a0, a1, a2, inst.op == .Memset)?
+        }
+
+        .VaStart => {
+            if !fn_abi.variadic {
+                fail .Internal { item: "x64.tpde", what: "x64: va_start in non-variadic function" }
+            }
+            if ctx.spec.os == .WindowsMsvc {
+                fail .Unsupported { item: "x64.tpde", what: "x64 tpde: Win64 va_start is not yet supported" }
+            }
+            let acv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let ap = tp_get_gpr(mut ctx, mut mctx, f, acv)?
+            let gp_off = (fn_abi.num_gp_args.to_u32() * 8).to_i32()
+            let fp_off = (48 + fn_abi.num_xmm_args.to_u32() * 16).to_i32()
+            ctx.asm.mov_mi(.D32, Mem.base(ap, 0), gp_off)
+            ctx.asm.mov_mi(.D32, Mem.base(ap, 4), fp_off)
+            let ovf_d = 16 + fn_abi.stack_arg_bytes.to_i64()
+            if !fits_i32(ovf_d) {
+                fail .Unsupported { item: "x64.tpde", what: "tpde: incoming arg offset overflows i32" }
+            }
+            ctx.asm.lea(.Q64, R11, Mem.base(RBP, ovf_d.to_i32()))
+            ctx.asm.mov_mr(.Q64, Mem.base(ap, 8), R11)
+            ctx.asm.lea(.Q64, R11, tp_slot_mem(fb, ctx.func.va_rsa_off))
+            ctx.asm.mov_mr(.Q64, Mem.base(ap, 16), R11)
+            tp_dec_use(mut ctx, f, acv)
+        }
+
+        .DynAlloca => {
+            let acv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let sr = tp_get_gpr(mut ctx, mut mctx, f, acv)?
+            let d = tp_alloc_gpr(mut ctx, f)?
+            let out_bytes = backend.codegen.align_up_u64(ctx.func.max_out_arg_bytes.to_u64(), 16)
+            x64_em_dyn_alloca(mut ctx.asm, d, sr, inst.extra, out_bytes)?
+            tp_finish1_gpr(mut ctx, f, acv, rcv, d)
+        }
+
+        _ => {
+            let nm = inst.op.name()
+            fail .Unsupported { item: "x64.tpde", what: "tpde: unsupported op $nm" }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tp_emit_atomic_inst(
+    mut ctx: X64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    rcv: u32,
+    r2cv: u32,
+) fails { backend.codegen.Error } {
+    let ty = inst.ty
+    match inst.op {
+        .AtomicLoad => {
+            let pcv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+            if tp_is_float_ty(ty) {
+                let d = tp_alloc_xmm(mut ctx, f)?
+                x64_em_load_mem(mut ctx.asm, ty, d, Mem.base(pr, 0))
+                tp_finish1_xmm(mut ctx, f, pcv, rcv, d)
+            } else {
+                let d = tp_alloc_gpr(mut ctx, f)?
+                x64_em_load_mem(mut ctx.asm, ty, d, Mem.base(pr, 0))
+                tp_finish1_gpr(mut ctx, f, pcv, rcv, d)
+            }
+        }
+
+        .AtomicStore => {
+            let pcv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let vcv = tp_canon_of(ctx, backend.ir.Val { id: inst.b })
+            let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+            if tp_is_float_ty(ty) {
+                let vr = tp_get_xmm(mut ctx, mut mctx, f, vcv)?
+                x64_em_store_mem(mut ctx.asm, ty, Mem.base(pr, 0), vr)
+            } else {
+                let vr = tp_get_gpr(mut ctx, mut mctx, f, vcv)?
+                x64_em_store_mem(mut ctx.asm, ty, Mem.base(pr, 0), vr)
+            }
+            let .Some(ord) = backend.ir.AtomicOrd.decode(inst.flags) else {
+                fail .Internal { item: "x64.tpde", what: "tpde: invalid atomic ordering" }
+            }
+            if ord == .SeqCst {
+                ctx.asm.lock_or_rsp0()
+            }
+            tp_dec_use2(mut ctx, f, pcv, vcv)
+        }
+
+        .AtomicRmw => {
+            let .Some(rop) = backend.ir.RmwOp.decode(inst.extra) else {
+                fail .Internal { item: "x64.tpde", what: "tpde: invalid atomic rmw op" }
+            }
+            let sz = ty_size(ty)
+            let msz: Size = if sz == .Q64 { .Q64 } else { .D32 }
+            let pcv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let vcv = tp_canon_of(ctx, backend.ir.Val { id: inst.b })
+            if rop == .Xchg || rop == .Add || rop == .Sub {
+                let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+                let vr = tp_get_gpr(mut ctx, mut mctx, f, vcv)?
+                let d = tp_alloc_gpr(mut ctx, f)?
+                ctx.asm.mov_rr(msz, d, vr)
+                if rop == .Xchg {
+                    ctx.asm.xchg_mr(sz, Mem.base(pr, 0), d)
+                } else {
+                    if rop == .Sub { ctx.asm.neg_r(sz, d) }
+                    ctx.asm.lock_xadd_mr(sz, Mem.base(pr, 0), d)
+                }
+                tp_finish_gpr(mut ctx, f, pcv, vcv, rcv, d)
+            } else {
+                // CAS loop using RAX; keep ptr and val out of RAX.
+                tp_evict_gpr(mut ctx, f, RAX)?
+                tp_pin_gpr(mut ctx, RAX)
+                let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+                let vr = tp_get_gpr(mut ctx, mut mctx, f, vcv)?
+                x64_em_load_mem(mut ctx.asm, ty, RAX, Mem.base(pr, 0))
+                x64_em_atomic_rmw_cas(mut ctx.asm, sz, rop, pr, vr, R11)?
+                tp_finish_gpr(mut ctx, f, pcv, vcv, rcv, RAX)
+            }
+        }
+
+        .AtomicCas => {
+            let sz = ty_size(ty)
+            let pcv = tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            let ecv = tp_canon_of(ctx, backend.ir.Val { id: inst.b })
+            let dcv = tp_canon_of(ctx, backend.ir.Val { id: inst.c })
+            tp_evict_gpr(mut ctx, f, RAX)?
+            tp_pin_gpr(mut ctx, RAX)
+            let pr = tp_get_gpr(mut ctx, mut mctx, f, pcv)?
+            let dr = tp_get_gpr(mut ctx, mut mctx, f, dcv)?
+            let er = ctx.cache.val_reg[ecv.to_u64()]
+            if er != TP_NO_REG {
+                ctx.asm.mov_rr(.Q64, RAX, er)
+            } else {
+                tp_materialize_into(mut ctx, mut mctx, f, ecv, RAX)?
+            }
+            let ok = tp_alloc_gpr(mut ctx, f)?
+            ctx.asm.lock_cmpxchg_mr(sz, Mem.base(pr, 0), dr)
+            ctx.asm.setcc(.E, ok)
+            ctx.asm.movzx_rr(.D32, .B8, ok, ok)
+            tp_dec_use(mut ctx, f, pcv)
+            tp_finish_gpr(mut ctx, f, ecv, dcv, rcv, RAX)
+            tp_bind_gpr(mut ctx, r2cv, ok)
+        }
+
+        .Fence => {
+            let .Some(ord) = backend.ir.AtomicOrd.decode(inst.flags) else {
+                fail .Internal { item: "x64.tpde", what: "tpde: invalid atomic ordering" }
+            }
+            if ord == .SeqCst {
+                ctx.asm.lock_or_rsp0()
+            }
+        }
+
+        .Pause => {
+            ctx.asm.pause()
+        }
+
+        _ => {
+            let nm = inst.op.name()
+            fail .Unsupported { item: "x64.tpde", what: "tpde: unsupported op $nm" }
+        }
+    }
+}

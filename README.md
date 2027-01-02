@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
-> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). For cryptography and TLS, see [Cryptography and TLS](#cryptography-and-tls).
+> For cryptography and TLS, see [Cryptography and TLS](#cryptography-and-tls).
 
 Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
@@ -53,14 +53,14 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 | Platform | Needs |
 |---|---|
-| macOS 15+ on Apple Silicon | Xcode Command Line Tools |
+| macOS 15+ on Apple Silicon | Xcode Command Line Tools (Apple Clang 17+ or Clang 18+) |
 | Linux x86-64 | glibc 2.27+, Clang 16+, an Intel Haswell or AMD Zen CPU or newer |
-| Linux arm64 | glibc 2.27+, Clang 16+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer |
+| Linux arm64 | glibc 2.27+, Clang 18+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer |
 | Windows 10/11 x86-64 | Experimental, see the [Windows guide](docs/windows-bootstrap.md) |
 
 To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`. See [`docs/targets.md`](docs/targets.md) for all `--target` values.
 
-On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. To migrate a project across releases on macOS or Linux, run `blood rewrite --to X.Y.Z` (preview; add `--apply` to write); see `blood guide upgrading`. Blood sends no usage data and never checks for updates by itself.
+On macOS and Linux, `blood update` installs the latest release, and Blood can download a missing compiler version a project pins (prompting interactively, or automatically with `BLOOD_TOOLCHAIN_AUTO=1`). Pins older than the compiler's minimum allowed checkout pin are refused unless you raise the pin or set `BLOOD_TOOLCHAIN=X.Y.Z` (or `BLOOD_TOOLCHAIN=local`) for a trusted checkout. On Windows, run the installer again. To migrate a project across releases on macOS or Linux, run `blood rewrite --to X.Y.Z` (preview; add `--apply` to write); see `blood guide upgrading`. Blood sends no usage data and never checks for updates by itself.
 
 Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
 
@@ -199,7 +199,7 @@ layer Users.Live: Users {
 }
 
 test "get a user" {
-    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, http.Loopback.Memory, Users.Http.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }

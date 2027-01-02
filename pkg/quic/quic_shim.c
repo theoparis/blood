@@ -66,6 +66,7 @@
 #define BQ_ERR_DROP_CONN         -17
 #define BQ_ERR_INTERNAL          -18
 #define BQ_ERR_DISCARD           -19
+#define BQ_ERR_STREAM_RESET      -20
 
 /* Event tags matching `pkg/quic/ffi.blood` */
 #define BQ_EV_HANDSHAKE_COMPLETED 1u
@@ -1144,7 +1145,7 @@ static int bq_recv_stream_data_cb(
         if (datalen > 0) {
             ngtcp2_conn_extend_max_offset(conn, datalen);
         }
-        if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
+        if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) && !s->peer_reset) {
             s->rx_fin = 1;
             s->rx_fin_delivered = 1;
         }
@@ -1275,8 +1276,11 @@ static int bq_stream_reset_cb(
         }
         s->peer_reset = 1;
         s->peer_reset_code = app_error_code;
-        s->rx_fin = 1;
-        s->rx_fin_delivered = 1;
+        s->rx_discarded = 1;
+        s->rx_fin = 0;
+        s->rx_fin_delivered = 0;
+        s->readable_notified = 0;
+        s->rx_partial_read = 0;
     }
     bq_push_event(c, BQ_EV_STREAM_RESET, stream_id, app_error_code, 0);
     return 0;
@@ -2553,6 +2557,7 @@ int32_t blood_quic_stream_readable(
     *fin_out = 0;
     bq_stream *s = bq_stream_find(c, stream_id);
     if (!s) return BQ_ERR_STREAM_NOT_FOUND;
+    if (s->peer_reset) return BQ_ERR_STREAM_RESET;
     *avail_out = s->rx_bytes;
     if (s->rx_bytes == 0) {
         s->readable_notified = 0;
@@ -2580,6 +2585,7 @@ int32_t blood_quic_stream_read(
 
     bq_stream *s = bq_stream_find(c, stream_id);
     if (!s) return BQ_ERR_STREAM_NOT_FOUND;
+    if (s->peer_reset) return BQ_ERR_STREAM_RESET;
 
     size_t copied = 0;
     while (copied < max_bytes && s->rx_head) {
@@ -2602,7 +2608,7 @@ int32_t blood_quic_stream_read(
 
     if (copied > 0) {
         ngtcp2_conn_extend_max_offset(c->conn, copied);
-        if (!s->rx_fin && !s->peer_reset && !s->closed) {
+        if (!s->rx_fin && !s->closed) {
             (void)ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, copied);
         }
     }
@@ -2649,8 +2655,10 @@ int32_t blood_quic_stream_stop_sending(void *ptr, int64_t stream_id, uint64_t ap
                 ngtcp2_conn_extend_max_offset(c->conn, discarded);
             }
             s->rx_discarded = 1;
-            s->rx_fin = 1;
-            s->rx_fin_delivered = 1;
+            if (!s->peer_reset) {
+                s->rx_fin = 1;
+                s->rx_fin_delivered = 1;
+            }
             if (s->closed) {
                 bq_stream_retire_closed(c, s);
             }

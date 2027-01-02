@@ -27,8 +27,9 @@ From a checkout with `blood` and `blood-dev` on `PATH` (outside the root `worksp
 ```sh
 cd examples/llm-gateway
 blood-dev build-example llm-gateway
-./run.sh --streams 64 --duration-ms 3000 --interval-ms 500   # smoke test, about 3 seconds
-./run.sh                                                     # full test, about 65 seconds
+ulimit -n 8192
+./llm-gateway --streams 64 --duration-ms 3000 --interval-ms 500  # smoke test, about 3 seconds
+./llm-gateway                                                    # full test, about 65 seconds
 ```
 
 The self-test needs no network or API key. It runs three parts in one process: an upstream that sends one `data: tok-<k>` event every 5 seconds, the gateway, and a client that opens every stream. A passing run ends with a line like this:
@@ -41,7 +42,7 @@ PASS streams=1024 peak=1024 workers=4 elapsed_ms=65120 chunks_each=13
 
 Exit codes: `0` passed, `1` failed, `2` could not start (bad flags, or a limit that is too low).
 
-**Open files:** the self-test uses four sockets per stream, about 4,100 in total, because it holds both ends of every connection. `--serve` uses two per stream, a little over 2,048. `run.sh` tries to raise the limit. If you start the binary yourself, use `ulimit -n 8192` or higher. The program checks for room first and says so if there isn't enough.
+**Open files:** the self-test uses four sockets per stream, about 4,100 in total, because it holds both ends of every connection. `--serve` uses two per stream, a little over 2,048. Run `ulimit -n 8192` or higher before starting the binary. The program checks for room first and says so if there isn't enough.
 
 ## Options
 
@@ -56,7 +57,8 @@ Exit codes: `0` passed, `1` failed, `2` could not start (bad flags, or a limit t
 ## Proxy to a real upstream
 
 ```sh
-./run.sh --serve --upstream http://127.0.0.1:9000 --port 8080
+ulimit -n 8192
+./llm-gateway --serve --upstream http://127.0.0.1:9000 --port 8080
 curl -N http://127.0.0.1:8080/v1/chat/completions -d '{"stream":true}'
 ```
 

@@ -1,4 +1,4 @@
-/* Headless Objective-C tests for `pkg/ui_desktop/mac/desktop_mac.m` using fake
+/* Headless Objective-C tests for `pkg/ui/desktop/mac/desktop_mac.m` using fake
  * `UNUserNotificationCenter`, `NSPasteboard`, and URL opener hooks. Never invokes real
  * system notifications, the real pasteboard, dialogs, or external URL handlers.
  */
@@ -19,7 +19,7 @@
 #import <unistd.h>
 
 #if !__has_feature(objc_arc)
-#error "pkg/ui_desktop/mac/desktop_mac_tests.m must be compiled with -fobjc-arc"
+#error "pkg/ui/desktop/mac/desktop_mac_tests.m must be compiled with -fobjc-arc"
 #endif
 
 #define CHECK(cond, msg)                                                                           \

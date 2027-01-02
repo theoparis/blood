@@ -1,0 +1,1427 @@
+namespace linker.macho
+
+// Clean-room Mach-O 64-bit arm64 relocation target classification (single
+// source of truth for scan, branch-island planning, fixup collection, and
+// application), GOT/stub/import allocation, `__TEXT,__init_offsets` eligibility,
+// and relocation application.
+
+/// One retained, deduplicated dependent dylib (1-based ordinal = index + 1).
+@derive(Copy, Eq, Show)
+priv struct MachDylib {
+    priv soname: linker.core.NameId,
+    priv current_version: u32,
+    priv compat_version: u32,
+    priv weak_dylib: bool,
+    priv reexport: bool,
+}
+
+/// Retained dylib list and `DsoId -> 1-based ordinal` lookup (`0` = unretained).
+priv struct MachDylibMap {
+    priv dylibs: Vec<MachDylib>,
+    priv dso_ord: Vec<u32>,
+}
+
+/// Classified relocation target (shared by scan, layout, fixups, and apply).
+@derive(Copy, Eq, Show)
+priv enum MachTarget {
+    Local { atom: linker.core.AtomId, off: u64 },
+    Synth { gid: linker.core.GlobalId },
+    Abs { value: u64 },
+    TlvDesc { atom: linker.core.AtomId, off: u64 },
+    TlvTemplate { atom: linker.core.AtomId, off: u64 },
+    WeakCoalesce { gid: linker.core.GlobalId, atom: linker.core.AtomId, off: u64, is_tls: bool },
+    Shared { gid: linker.core.GlobalId, lib_ordinal: u32, weak_import: bool, is_tls: bool, is_weak_def: bool },
+    FlatUndef { gid: linker.core.GlobalId, weak_import: bool, is_tls: bool },
+}
+
+/// Deduplication key for a `__DATA_CONST,__got` slot.
+@derive(Copy, Eq, Show)
+priv enum MachGotKey {
+    Local { atom: linker.core.AtomId, off: u64 },
+    Synth { gid: linker.core.GlobalId },
+    Abs { value: u64 },
+    Bind { gid: linker.core.GlobalId },
+}
+
+/// One allocated 8-byte slot in `__DATA_CONST,__got`.
+@derive(Copy, Eq, Show)
+priv struct MachGotEntry {
+    priv key: MachGotKey,
+    priv import_idx: u32,
+}
+
+/// One allocated 12-byte stub in `__TEXT,__stubs`.
+@derive(Copy, Eq, Show)
+priv struct MachStubEntry {
+    priv gid: linker.core.GlobalId,
+    priv got_idx: u32,
+}
+
+/// One converted `__TEXT,__init_offsets` entry (in deterministic atom/slot order).
+@derive(Copy, Eq, Show)
+priv struct MachInitEntry {
+    priv target: MachTarget,
+    priv addend: i64,
+}
+
+/// Output of `mr_scan_relocs`.
+priv struct MachScan {
+    priv got: Vec<MachGotEntry>,
+    priv got_slots: Vec<u32>,
+    priv hseed: u64,
+    priv stubs: Vec<MachStubEntry>,
+    priv stub_by_global: Vec<u32>,
+    priv imports: Vec<ImportSym>,
+    priv import_by_global: Vec<u32>,
+    priv personality_got: Vec<u32>,
+    priv use_init_offsets: bool,
+    priv init_entries: Vec<MachInitEntry>,
+    priv binds_to_weak: bool,
+    priv has_flat_undef: bool,
+}
+
+/// Counts returned by `mr_apply_relocs`.
+@derive(Copy, Eq, Show)
+priv struct MachApplyStats {
+    priv applied: u64,
+    priv relaxed: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct MrSpan {
+    start: u64,
+    end: u64,
+}
+
+@inline
+priv fn mr_is_live_atom(a: linker.core.Atom) -> bool {
+    (a.flags & linker.core.ATOM_LIVE) != 0 && (a.flags & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) == 0
+}
+
+priv fn mr_atom_label(g: linker.core.Graph, a: linker.core.Atom) -> str {
+    if a.file.is_nil() || a.file.idx() >= g.files.len() {
+        "<synthetic>"
+    } else {
+        g.files[a.file.idx()].label.clone()
+    }
+}
+
+priv fn mr_sym_label(g: linker.core.Graph, sid: linker.core.SymId) -> str {
+    if sid.is_nil() || sid.idx() >= g.symbols.len() {
+        return "<symbol>"
+    }
+    let sy = g.symbols[sid.idx()]
+    if !sy.name.is_empty() {
+        return g.names.display(sy.name)
+    }
+    if !sy.file.is_nil() && sy.file.idx() < g.files.len() {
+        return g.files[sy.file.idx()].label.clone()
+    }
+    "<symbol>"
+}
+
+/// Build the retained, `soname`-deduplicated dylib table (capped at 253).
+priv fn mr_build_dylib_map(g: linker.core.Graph, ctx: MachContext) -> MachDylibMap fails { linker.core.Error } {
+    let dylibs: Vec<MachDylib> = []
+    let dso_ord: Vec<u32> = Vec.filled(g.dsos.len(), 0)
+    for di in 0..g.dsos.len() {
+        if !g.dsos[di].needed {
+            continue
+        }
+        let sn = g.dsos[di].soname
+        let sn_bytes = g.names.bytes_of(sn)
+        if sn_bytes.is_empty() || sn_bytes.len() > 4096 || std.bytes.find_byte_opt(sn_bytes, 0) is .Some(_) {
+            fail linker.core.Error.of(.MalformedDso, g.names.display(sn), "invalid dylib install name")
+        }
+        let meta = if di < ctx.dylibs.len() {
+            ctx.dylibs[di]
+        } else {
+            DylibMeta { current_version: DEFAULT_DYLIB_VERSION, compat_version: DEFAULT_DYLIB_VERSION, weak_dylib: false, saw_weak: false, reexport: false, canon_dso: linker.core.NIL }
+        }
+        let has_canon = meta.canon_dso != linker.core.NIL
+            && meta.canon_dso.to_u64() < ctx.dylibs.len()
+            && meta.canon_dso.to_u64() < g.dsos.len()
+            && g.dsos[meta.canon_dso.to_u64()].soname == sn
+        let eff_weak = if meta.weak_dylib && has_canon {
+            ctx.dylibs[meta.canon_dso.to_u64()].weak_dylib
+        } else {
+            meta.weak_dylib
+        }
+        let eff_saw_weak = meta.saw_weak || (has_canon && ctx.dylibs[meta.canon_dso.to_u64()].saw_weak)
+        let eff_reexport = meta.reexport || (has_canon && ctx.dylibs[meta.canon_dso.to_u64()].reexport)
+        if ((meta.weak_dylib || meta.saw_weak) && meta.reexport) || ((eff_weak || eff_saw_weak) && eff_reexport) {
+            fail linker.core.Error.of(.BadOptions, g.names.display(sn), "cannot combine weak and re-export on the same dylib")
+        }
+        let found: u64 = dylibs.len()
+        for k in 0..dylibs.len() {
+            if dylibs[k].soname == sn {
+                found = k
+                break
+            }
+        }
+        if found < dylibs.len() {
+            let prev = dylibs[found]
+            if (prev.weak_dylib && eff_reexport) || (prev.reexport && eff_weak) {
+                fail linker.core.Error.of(.BadOptions, g.names.display(sn), "cannot combine weak and re-export on the same dylib")
+            }
+            let cv = if meta.current_version > prev.current_version { meta.current_version } else { prev.current_version }
+            let cp = if meta.compat_version > prev.compat_version { meta.compat_version } else { prev.compat_version }
+            let reex = prev.reexport || eff_reexport
+            dylibs[found] = MachDylib {
+                soname: sn,
+                current_version: cv,
+                compat_version: cp,
+                weak_dylib: if reex { false } else { prev.weak_dylib && eff_weak },
+                reexport: reex,
+            }
+            dso_ord[di] = (found + 1).to_u32()
+        } else {
+            if dylibs.len() >= MAX_LIBRARY_ORDINAL.to_u64() {
+                fail linker.core.Error.limit("macho", "retained dylib count exceeds 253 (MAX_LIBRARY_ORDINAL)")
+            }
+            dylibs.push(MachDylib {
+                soname: sn,
+                current_version: meta.current_version,
+                compat_version: meta.compat_version,
+                weak_dylib: if eff_reexport { false } else { eff_weak },
+                reexport: eff_reexport,
+            })
+            dso_ord[di] = dylibs.len().to_u32()
+        }
+    }
+    MachDylibMap { dylibs, dso_ord }
+}
+
+/// Resolve an atom-placed symbol (translating `ATOM_MERGED_OUT` via `mt`).
+priv fn mr_resolve_atom_sym(
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    sy: linker.core.Symbol,
+    addend: i64,
+    is_sec_abs: bool,
+    sid: linker.core.SymId,
+) -> (linker.core.AtomId, u64, i64) fails { linker.core.Error } {
+    if sy.atom.is_nil() || sy.atom.idx() >= g.atoms.len() {
+        fail linker.core.Error.of(.MalformedObject, mr_sym_label(g, sid), "symbol atom index out of bounds")
+    }
+    let ta = g.atoms[sy.atom.idx()]
+    if (ta.flags & linker.core.ATOM_DISCARDED) != 0 {
+        fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "relocation references discarded atom")
+    }
+    if (ta.flags & linker.core.ATOM_MERGED_OUT) != 0 {
+        if sy.kind == .Section {
+            if !is_sec_abs || addend < 0 {
+                fail linker.core.Error.of(.MalformedObject, mr_sym_label(g, sid), "invalid section relocation into merged atom")
+            }
+            let .Some(in_off) = linker.core.checked_add(sy.value, addend.to_u64()) else {
+                fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, sid), "merged section offset overflow")
+            }
+            let .Some((ca, co)) = mt.translate(sy.atom, in_off) else {
+                fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "relocation references dropped merged piece")
+            }
+            if ca.is_nil() || ca.idx() >= g.atoms.len() || !mr_is_live_atom(g.atoms[ca.idx()]) {
+                fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "merged canonical atom is not live")
+            }
+            return (ca, co, 0)
+        }
+        let .Some((ca, co)) = mt.translate(sy.atom, sy.value) else {
+            fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "symbol lies in dropped merged piece")
+        }
+        if ca.is_nil() || ca.idx() >= g.atoms.len() || !mr_is_live_atom(g.atoms[ca.idx()]) {
+            fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "merged canonical atom is not live")
+        }
+        return (ca, co, addend)
+    }
+    if (ta.flags & linker.core.ATOM_LIVE) == 0 {
+        fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "relocation references dead atom")
+    }
+    (sy.atom, sy.value, addend)
+}
+
+/// Output image kind for Mach-O relocation classification (`MH_EXECUTE` vs `MH_DYLIB`).
+@derive(Copy, Eq)
+priv enum ImageKind {
+    Exec,
+    Shared,
+}
+
+/// Classify `sid` and return `(target, remaining_addend)`.
+priv fn mr_classify_sym(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    dmap: MachDylibMap,
+    image: ImageKind,
+    sid: linker.core.SymId,
+    addend: i64,
+    is_sec_abs: bool,
+) -> (MachTarget, i64) fails { linker.core.Error } {
+    if sid.is_nil() || sid.idx() >= g.symbols.len() {
+        fail linker.core.Error.of(.MalformedObject, "macho", "relocation symbol index out of bounds")
+    }
+    let sy = g.symbols[sid.idx()]
+    if sy.bind == .Local || sy.global.is_nil() {
+        match sy.place {
+            .Atom => {
+                let (aid, off, rem) = mr_resolve_atom_sym(g, mt, sy, addend, is_sec_abs, sid)?
+                let ta = g.atoms[aid.idx()]
+                if is_tlv_vars_atom(g, ta) {
+                    return (.TlvDesc { atom: aid, off }, rem)
+                }
+                if is_tlv_template_atom(g, ta) {
+                    return (.TlvTemplate { atom: aid, off }, rem)
+                }
+                if sy.kind == .Tls {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, sid), "TLS symbol outside TLV section")
+                }
+                return (.Local { atom: aid, off }, rem)
+            }
+            .Abs => return (.Abs { value: sy.value }, addend),
+            .Discarded => fail linker.core.Error.of(.DiscardedSectionRef, mr_sym_label(g, sid), "relocation references discarded symbol"),
+            _ => fail linker.core.Error.of(.MalformedObject, mr_sym_label(g, sid), "local relocation symbol is not defined"),
+        }
+    }
+    let gid = sy.global
+    if gid.idx() >= g.globals.len() {
+        fail linker.core.Error.of(.MalformedObject, mr_sym_label(g, sid), "global symbol index out of bounds")
+    }
+    let gl = g.globals[gid.idx()]
+    match gl.state {
+        .DefGlobal | .DefWeak | .Common => {
+            if gl.def.is_nil() || gl.def.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "defined global missing defining symbol")
+            }
+            let ds = g.symbols[gl.def.idx()]
+            if gl.is_abs || ds.place == .Abs {
+                return (.Abs { value: ds.value }, addend)
+            }
+            if ds.place == .Discarded {
+                fail linker.core.Error.of(.DiscardedSectionRef, g.names.display(gl.name), "global definition is discarded")
+            }
+            if ds.place != .Atom {
+                fail linker.core.Error.of(.MalformedObject, g.names.display(gl.name), "global definition is not placed in an atom")
+            }
+            let (aid, off, rem) = mr_resolve_atom_sym(g, mt, ds, addend, is_sec_abs, gl.def)?
+            let ta = g.atoms[aid.idx()]
+            if is_tlv_template_atom(g, ta) {
+                return (.TlvTemplate { atom: aid, off }, rem)
+            }
+            let is_tlv = is_tlv_vars_atom(g, ta)
+            if !is_tlv && (gl.kind == .Tls || ds.kind == .Tls) {
+                fail linker.core.Error.of(.TlsTypeMismatch, g.names.display(gl.name), "TLS global outside TLV section")
+            }
+            let exported_weak = gl.state == .DefWeak && gl.vis == .Default && (image == .Exec || gl.export_dyn)
+            if exported_weak {
+                return (.WeakCoalesce { gid, atom: aid, off, is_tls: is_tlv }, rem)
+            }
+            if is_tlv {
+                return (.TlvDesc { atom: aid, off }, rem)
+            }
+            (.Local { atom: aid, off }, rem)
+        }
+        .Synth => (.Synth { gid }, addend),
+        .Shared => {
+            let .Some(did) = gl.dso else {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "shared symbol has invalid dylib ID")
+            }
+            if did.idx() >= dmap.dso_ord.len() {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "shared symbol has invalid dylib ID")
+            }
+            let ord = dmap.dso_ord[did.idx()]
+            if ord == 0 {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "shared symbol belongs to unretained dylib")
+            }
+            let dylib_weak = dmap.dylibs[(ord - 1).to_u64()].weak_dylib
+            let weak_import = (!gl.live_strong_ref && gl.live_weak_ref) || dylib_weak
+            let is_tls = gl.kind == .Tls
+            let is_weak_def = is_shared_weak_def(ctx, gid)
+            (.Shared { gid, lib_ordinal: ord, weak_import, is_tls, is_weak_def }, addend)
+        }
+        .Undef | .UndefWeak | .Lazy => {
+            let weak_import = !gl.live_strong_ref && gl.live_weak_ref
+            let is_tls = gl.kind == .Tls
+            (.FlatUndef { gid, weak_import, is_tls }, addend)
+        }
+    }
+}
+
+@inline
+priv fn mr_target_is_tlv(t: MachTarget) -> bool {
+    match t {
+        .TlvDesc | .TlvTemplate => true,
+        .WeakCoalesce { is_tls, .. } | .Shared { is_tls, .. } | .FlatUndef { is_tls, .. } => is_tls,
+        .Local | .Synth | .Abs => false,
+    }
+}
+
+@inline
+priv fn mr_target_is_image_rel(t: MachTarget) -> bool {
+    match t {
+        .Local | .Synth => true,
+        .WeakCoalesce { is_tls, .. } => !is_tls,
+        _ => false,
+    }
+}
+
+@inline
+priv fn mr_got_key_hash(k: MachGotKey, seed: u64) -> u64 {
+    match k {
+        .Local { atom, off } => std.hash.mix64(seed ^ 1 ^ (atom.raw.to_u64() << 32) ^ std.hash.mix64(off)),
+        .Synth { gid } => std.hash.mix64(seed ^ 2 ^ (gid.raw.to_u64() << 16)),
+        .Abs { value } => std.hash.mix64(seed ^ 3 ^ std.hash.mix64(value)),
+        .Bind { gid } => std.hash.mix64(seed ^ 4 ^ (gid.raw.to_u64() << 16)),
+    }
+}
+
+priv fn mr_got_key_of(t: MachTarget) -> Option<MachGotKey> {
+    match t {
+        .Local { atom, off } | .TlvDesc { atom, off } => .Some(.Local { atom, off }),
+        .Synth { gid } => .Some(.Synth { gid }),
+        .Abs { value } => .Some(.Abs { value }),
+        .WeakCoalesce { gid, .. } | .Shared { gid, .. } | .FlatUndef { gid, .. } => .Some(.Bind { gid }),
+        .TlvTemplate => .None,
+    }
+}
+
+priv fn mr_got_grow(mut scan: MachScan) {
+    let ncap = if scan.got_slots.is_empty() { 32 } else { scan.got_slots.len() * 2 }
+    let mask = ncap - 1
+    let fresh: Vec<u32> = Vec.filled(ncap, linker.core.NIL)
+    for i in 0..scan.got.len() {
+        let pos = mr_got_key_hash(scan.got[i].key, scan.hseed) & mask
+        while fresh[pos] != linker.core.NIL {
+            pos = (pos + 1) & mask
+        }
+        fresh[pos] = i.to_u32()
+    }
+    scan.got_slots = move fresh
+}
+
+priv fn mr_got_find(scan: MachScan, key: MachGotKey) -> u32 {
+    if scan.got_slots.is_empty() {
+        return linker.core.NIL
+    }
+    let mask = scan.got_slots.len() - 1
+    let pos = mr_got_key_hash(key, scan.hseed) & mask
+    while scan.got_slots[pos] != linker.core.NIL {
+        let idx = scan.got_slots[pos]
+        if scan.got[idx.to_u64()].key == key {
+            return idx
+        }
+        pos = (pos + 1) & mask
+    }
+    linker.core.NIL
+}
+
+priv fn mr_intern_import(mut scan: MachScan, g: linker.core.Graph, t: MachTarget) -> u32 fails { linker.core.Error } {
+    let (gid, ord, weak_imp): (linker.core.GlobalId, i32, bool) = match t {
+        .WeakCoalesce { gid, .. } => {
+            scan.binds_to_weak = true
+            (gid, BIND_SPECIAL_DYLIB_WEAK_LOOKUP, false)
+        }
+        .Shared { gid, lib_ordinal, weak_import, is_weak_def, .. } => {
+            if is_weak_def {
+                scan.binds_to_weak = true
+                (gid, BIND_SPECIAL_DYLIB_WEAK_LOOKUP, weak_import)
+            } else {
+                (gid, lib_ordinal.to_i32(), weak_import)
+            }
+        }
+        .FlatUndef { gid, weak_import, .. } => {
+            scan.has_flat_undef = true
+            (gid, BIND_SPECIAL_DYLIB_FLAT_LOOKUP, weak_import)
+        }
+        _ => fail linker.core.Error.of(.Internal, "macho", "attempted to import non-bind target"),
+    }
+    let prev = scan.import_by_global[gid.idx()]
+    if prev != linker.core.NIL {
+        return prev
+    }
+    if scan.imports.len() >= 0x00FF_FFFF {
+        fail linker.core.Error.limit("macho", "chained-fixup import count exceeds 24-bit limit")
+    }
+    let nm = g.names.bytes_of(g.globals[gid.idx()].name)
+    if nm.is_empty() || std.bytes.find_byte_opt(nm, 0) is .Some(_) {
+        fail linker.core.Error.of(.MalformedObject, "macho", "imported symbol name is empty or contains NUL")
+    }
+    let idx = scan.imports.len().to_u32()
+    scan.imports.push(ImportSym { name: copy_bytes(nm), lib_ordinal: ord, weak_import: weak_imp })
+    scan.import_by_global[gid.idx()] = idx
+    idx
+}
+
+priv fn mr_intern_got(mut scan: MachScan, g: linker.core.Graph, t: MachTarget) -> u32 fails { linker.core.Error } {
+    let .Some(key) = mr_got_key_of(t) else {
+        fail linker.core.Error.of(.TlsTypeMismatch, "macho", "TLV template symbol cannot have a GOT slot")
+    }
+    let existing = mr_got_find(scan, key)
+    if existing != linker.core.NIL {
+        return existing
+    }
+    let imp_idx: u32 = match key {
+        .Bind => mr_intern_import(mut scan, g, t)?,
+        _ => linker.core.NIL,
+    }
+    if scan.got.len() >= 16_000_000 {
+        fail linker.core.Error.limit("macho", "GOT slot count exceeds limit")
+    }
+    if (scan.got.len() + 1) * 2 > scan.got_slots.len() {
+        mr_got_grow(mut scan)
+    }
+    let idx = scan.got.len().to_u32()
+    scan.got.push(MachGotEntry { key, import_idx: imp_idx })
+    let mask = scan.got_slots.len() - 1
+    let pos = mr_got_key_hash(key, scan.hseed) & mask
+    while scan.got_slots[pos] != linker.core.NIL {
+        pos = (pos + 1) & mask
+    }
+    scan.got_slots[pos] = idx
+    idx
+}
+
+priv fn mr_intern_stub(mut scan: MachScan, g: linker.core.Graph, t: MachTarget) -> u32 fails { linker.core.Error } {
+    let gid = match t {
+        .WeakCoalesce { gid, .. } | .Shared { gid, .. } | .FlatUndef { gid, .. } => gid,
+        _ => fail linker.core.Error.of(.Internal, "macho", "attempted to allocate stub for non-bind target"),
+    }
+    let prev = scan.stub_by_global[gid.idx()]
+    if prev != linker.core.NIL {
+        return prev
+    }
+    let got_idx = mr_intern_got(mut scan, g, t)?
+    let idx = scan.stubs.len().to_u32()
+    scan.stubs.push(MachStubEntry { gid, got_idx })
+    scan.stub_by_global[gid.idx()] = idx
+    idx
+}
+
+/// Decode the unsigned-immediate scale shift (0..=4) for `ARM64_RELOC_PAGEOFF12`.
+@inline
+priv fn mr_pageoff12_shift(insn: u32) -> Option<u32> {
+    linker.core.arm64_pageoff12_shift(insn)
+}
+
+@inline
+priv fn mr_is_insn_reloc(code: u32) -> bool {
+    code == MR_BRANCH26
+        || code == MR_PAGE21
+        || code == MR_PAGEOFF12
+        || code == MR_GOT_LOAD_PAGE21
+        || code == MR_GOT_LOAD_PAGEOFF12
+        || code == MR_TLVP_LOAD_PAGE21
+        || code == MR_TLVP_LOAD_PAGEOFF12
+}
+
+/// Reject overlapping non-zero relocation write spans within one live atom.
+/// Uses a zero-allocation fast path for strictly ascending or descending spans.
+priv fn mr_check_disjoint_relocs(g: linker.core.Graph, a: linker.core.Atom, rs: u64, rl: u64) -> () fails { linker.core.Error } {
+    if rl <= 1 { return }
+    let have_prev = false
+    let prev_s: u64 = 0
+    let prev_e: u64 = 0
+    let asc_ok = true
+    let desc_ok = true
+    let count: u64 = 0
+    for ri in rs..rs + rl {
+        let r = g.relocs[ri]
+        if r.code == 0 { continue }
+        let s = r.offset
+        let e = s + mr_width(r.code)
+        if have_prev {
+            if s < prev_e { asc_ok = false }
+            if e > prev_s { desc_ok = false }
+        }
+        prev_s = s
+        prev_e = e
+        have_prev = true
+        count += 1
+    }
+    if count <= 1 || asc_ok || desc_ok { return }
+    let spans: Vec<MrSpan> = Vec.with_capacity(count)
+    for ri in rs..rs + rl {
+        let r = g.relocs[ri]
+        if r.code == 0 { continue }
+        spans.push(MrSpan { start: r.offset, end: r.offset + mr_width(r.code) })
+    }
+    spans.sort()
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1].end {
+            fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "overlapping relocation write spans in atom")
+        }
+    }
+}
+
+/// Encode an `ADRP` 4 KiB page delta into `insn`.
+priv fn mr_encode_adrp(insn: u32, s_va: u64, addend: i64, p_va: u64, g: linker.core.Graph, sid: linker.core.SymId, fallback: str) -> u32 fails { linker.core.Error } {
+    if linker.core.arm64_encode_adrp(insn, s_va, addend, p_va) is .Some(enc) {
+        return enc
+    }
+    let sa = linker.core.WideDelta.eval(s_va, addend, 0)
+    if sa.hi != 0 {
+        if sid.is_nil() { fail linker.core.Error.of(.RelocOverflow, fallback, "ADRP target address out of 64-bit range") }
+        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, sid), "ADRP target address out of 64-bit range")
+    }
+    let d = linker.core.WideDelta.eval(sa.lo >> 12, 0, p_va >> 12)
+    if !d.fits_signed(21) {
+        if sid.is_nil() { fail linker.core.Error.of(.RelocOverflow, fallback, "ADRP page delta exceeds +/-4 GiB") }
+        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, sid), "ADRP page delta exceeds +/-4 GiB")
+    }
+    if sid.is_nil() { fail linker.core.Error.of(.MalformedObject, fallback, "invalid or misaligned ADRP instruction") }
+    fail linker.core.Error.of(.MalformedObject, mr_sym_label(g, sid), "invalid or misaligned ADRP instruction")
+}
+
+/// Match `<kind>$start$` or `<kind>$end$` (without `$` inside byte-string literals).
+/// Returns `.Some((is_end, rest_offset))` on match.
+priv fn mr_match_bound_prefix(nm: [u8], kind: [u8]) -> Option<(bool, u64)> {
+    let kl = kind.len()
+    if nm.len() < kl + 5 || !std.bytes.eq(nm[0..kl], kind) || nm[kl] != '$' {
+        return .None
+    }
+    if nm.len() >= kl + 7 && std.bytes.eq(nm[kl + 1..kl + 6], b"start") && nm[kl + 6] == '$' {
+        return .Some((false, kl + 7))
+    }
+    if std.bytes.eq(nm[kl + 1..kl + 4], b"end") && nm[kl + 4] == '$' {
+        return .Some((true, kl + 5))
+    }
+    .None
+}
+
+/// True iff `gl` is a `section$start/end` referencing `__mod_init_func`.
+priv fn mr_synth_refs_mod_init(g: linker.core.Graph, gl: linker.core.Global) -> bool {
+    if gl.state != .Synth {
+        return false
+    }
+    if (gl.synth == .SectionStart || gl.synth == .SectionStop) && !gl.synth_sec.is_nil() {
+        let sb = g.names.bytes_of(gl.synth_sec)
+        if std.bytes.eq(sb, b"__DATA_CONST,__mod_init_func")
+            || std.bytes.eq(sb, b"__DATA,__mod_init_func")
+            || std.bytes.eq(sb, b"__DATA_DIRTY,__mod_init_func") {
+            return true
+        }
+    }
+    let nm = g.names.bytes_of(gl.name)
+    if mr_match_bound_prefix(nm, b"section") is .Some((_is_end, pos)) {
+        let rest = nm[pos..nm.len()]
+        let d = std.bytes.find_byte(rest, 0, rest.len(), '$')
+        if d > 0 && d + 1 < rest.len() {
+            let seg = rest[0..d]
+            let sect = rest[d + 1..rest.len()]
+            return std.bytes.eq(sect, b"__mod_init_func") && is_data_like_seg(seg)
+        }
+    }
+    false
+}
+
+/// Check whether all live `InitArray` atoms can be converted to `__TEXT,__init_offsets`.
+priv fn mr_check_init_offsets(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    dmap: MachDylibMap,
+    image: ImageKind,
+    minos: u32,
+    init_atoms: [linker.core.AtomId],
+    init_referenced: bool,
+) -> (bool, Vec<MachInitEntry>) fails { linker.core.Error } {
+    if init_atoms.is_empty() || minos < MIN_INIT_OFFSETS_MACOS || init_referenced {
+        return (false, [])
+    }
+    for gl in g.globals.view_of() {
+        if mr_synth_refs_mod_init(g, gl) {
+            return (false, [])
+        }
+    }
+    for sy in g.symbols.view_of() {
+        if sy.place == .Atom && !sy.atom.is_nil() && sy.atom.idx() < g.atoms.len() {
+            if sy.bind == .Local && sy.kind == .Section { continue }
+            let a = g.atoms[sy.atom.idx()]
+            if a.kind == .InitArray && mr_is_live_atom(a) {
+                // Ignore unreferenced assembler-temp locals (e.g. `ltmp*`);
+                // `init_referenced` already catches any relocation into them,
+                // and `emit.blood` omits `l*`/`L*` locals from `LC_SYMTAB`.
+                if sy.bind == .Local {
+                    let nm = g.names.bytes_of(sy.name)
+                    if nm.is_empty() || nm[0] == 'l' || nm[0] == 'L' {
+                        continue
+                    }
+                }
+                return (false, [])
+            }
+        }
+    }
+    let entries: Vec<MachInitEntry> = []
+    for aid in init_atoms {
+        let a = g.atoms[aid.idx()]
+        if (a.flags & linker.core.ATOM_NOBITS) != 0 || (a.size % 8) != 0 {
+            return (false, [])
+        }
+        let n_slots = a.size / 8
+        let slot_rel: Vec<u32> = Vec.filled(n_slots, linker.core.NIL)
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        let count: u64 = 0
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if r.code == 0 {
+                continue
+            }
+            if r.code != MR_UNSIGNED_64 || !r.sub.is_nil() || (r.offset % 8) != 0 {
+                return (false, [])
+            }
+            let k = r.offset / 8
+            if k >= n_slots || slot_rel[k] != linker.core.NIL {
+                return (false, [])
+            }
+            slot_rel[k] = ri.to_u32()
+            count += 1
+        }
+        if count != n_slots {
+            return (false, [])
+        }
+        for k in 0..n_slots {
+            let r = g.relocs[slot_rel[k].to_u64()]
+            let (tgt, rem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sym, r.addend, true)?
+            match tgt {
+                .Local { atom, .. } => {
+                    if g.atoms[atom.idx()].kind.is_writable_segment() {
+                        return (false, [])
+                    }
+                }
+                _ => return (false, []),
+            }
+            entries.push(MachInitEntry { target: tgt, addend: rem })
+        }
+    }
+    if entries.is_empty() {
+        return (false, [])
+    }
+    (true, entries)
+}
+
+/// Validate all live atoms and relocations, and allocate GOT slots, stubs, and imports.
+priv fn mr_scan_relocs(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    dmap: MachDylibMap,
+    options: linker.core.Options,
+    minos: u32,
+) -> MachScan fails { linker.core.Error } {
+    let image: ImageKind = if options.kind == .SharedLib { .Shared } else { .Exec }
+    let relax_got = options.relax == .Got
+    let hseed = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let scan = MachScan {
+        got: [],
+        got_slots: [],
+        hseed,
+        stubs: [],
+        stub_by_global: Vec.filled(g.globals.len(), linker.core.NIL),
+        imports: [],
+        import_by_global: Vec.filled(g.globals.len(), linker.core.NIL),
+        personality_got: [],
+        use_init_offsets: false,
+        init_entries: [],
+        binds_to_weak: false,
+        has_flat_undef: false,
+    }
+    let init_atoms: Vec<linker.core.AtomId> = []
+    let init_referenced = false
+
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if !mr_is_live_atom(a) {
+            continue
+        }
+        if linker.core.norm_align(a.align, MACHO_PAGE_SIZE) is .None {
+            fail linker.core.Error.of(.BadAlignment, mr_atom_label(g, a), "atom alignment must be a power of two <= 16384")
+        }
+        if (a.flags & linker.core.ATOM_WRITE) != 0 && (a.flags & linker.core.ATOM_EXEC) != 0 {
+            fail linker.core.Error.of(.WxSectionRefused, mr_atom_label(g, a), "writable and executable section refused")
+        }
+        let is_nobits = (a.flags & linker.core.ATOM_NOBITS) != 0
+        if is_nobits {
+            if a.rel_len != 0 {
+                fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "zerofill atom carries relocations")
+            }
+            continue
+        }
+        if a.size > 0 {
+            if !g.blob_valid(a.blob) || !linker.core.range_ok(g.blob_bytes(a.blob).len(), a.data_off, a.size) {
+                fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "atom payload bounds invalid")
+            }
+        }
+        let is_tlv_vars = is_tlv_vars_atom(g, a)
+        if is_tlv_vars && (a.size % TLV_DESC_SIZE) != 0 {
+            fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "__thread_vars size is not a multiple of 24")
+        }
+        if a.kind == .InitArray {
+            init_atoms.push(linker.core.AtomId { raw: ai.to_u32() })
+        }
+        let rs = a.rel_start.to_u64()
+        let rl = a.rel_len.to_u64()
+        if !linker.core.range_ok(g.relocs.len(), rs, rl) {
+            fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "atom relocation range out of bounds")
+        }
+        let raw = g.atom_bytes(linker.core.AtomId { raw: ai.to_u32() })
+        for ri in rs..rs + rl {
+            let r = g.relocs[ri]
+            if r.code == 0 {
+                continue
+            }
+            let w = mr_width(r.code)
+            if w == 0 {
+                fail linker.core.Error.of(.Unsupported, mr_atom_label(g, a), "unsupported Mach-O relocation code ${r.code}")
+            }
+            if !linker.core.range_ok(a.size, r.offset, w) {
+                fail linker.core.Error.of(.RelocOutOfBounds, mr_atom_label(g, a), "relocation offset out of atom bounds")
+            }
+            let is_sub = r.code == MR_SUB_32 || r.code == MR_SUB_64
+            if is_sub != !r.sub.is_nil() {
+                fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "subtractor relocation pairing mismatch")
+            }
+            let (tgt, _rem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sym, r.addend, macho_is_abs_reloc(r.code))?
+            match tgt {
+                .Local { atom, .. } | .WeakCoalesce { atom, .. } => {
+                    if g.atoms[atom.idx()].kind == .InitArray {
+                        init_referenced = true
+                    }
+                }
+                _ => {}
+            }
+            if r.code == MR_GOT_LOAD_PAGE21 || r.code == MR_GOT_LOAD_PAGEOFF12 {
+                if (r.offset & 3) != 0 || r.addend != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "GOT_LOAD relocation requires 4-byte alignment and zero addend")
+                }
+                let insn = std.bytes.load_u32_le(raw, r.offset)
+                let ok = if r.code == MR_GOT_LOAD_PAGE21 { (insn & 0x9F00_0000) == 0x9000_0000 } else { (insn & 0xFFFF_FC00) == 0xF940_0000 }
+                if !ok {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "GOT_LOAD relocation on unexpected arm64 instruction")
+                }
+                if mr_target_is_tlv(tgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "GOT_LOAD relocation targets TLV symbol")
+                }
+                let can_relax = relax_got && (tgt is .Local || tgt is .Synth)
+                if can_relax {
+                    if r.code == MR_GOT_LOAD_PAGEOFF12 && (insn & 0x1F) == 31 {
+                        fail linker.core.Error.of(.Unsupported, mr_atom_label(g, a), "cannot relax GOT/TLVP load targeting xzr (Rt=31)")
+                    }
+                } else {
+                    let _ = mr_intern_got(mut scan, g, tgt)?
+                }
+            } else if r.code == MR_TLVP_LOAD_PAGE21 || r.code == MR_TLVP_LOAD_PAGEOFF12 {
+                if (r.offset & 3) != 0 || r.addend != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "TLVP_LOAD relocation requires 4-byte alignment and zero addend")
+                }
+                let insn = std.bytes.load_u32_le(raw, r.offset)
+                let ok = if r.code == MR_TLVP_LOAD_PAGE21 { (insn & 0x9F00_0000) == 0x9000_0000 } else { (insn & 0xFFFF_FC00) == 0xF940_0000 }
+                if !ok {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "TLVP_LOAD relocation on unexpected arm64 instruction")
+                }
+                let is_tlv_ok = match tgt {
+                    .TlvDesc => true,
+                    .WeakCoalesce { is_tls, .. } | .Shared { is_tls, .. } | .FlatUndef { is_tls, .. } => is_tls,
+                    _ => false,
+                }
+                if !is_tlv_ok {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "TLVP_LOAD relocation requires TLV descriptor symbol")
+                }
+                let can_relax = relax_got && (tgt is .TlvDesc)
+                if can_relax {
+                    if r.code == MR_TLVP_LOAD_PAGEOFF12 && (insn & 0x1F) == 31 {
+                        fail linker.core.Error.of(.Unsupported, mr_atom_label(g, a), "cannot relax GOT/TLVP load targeting xzr (Rt=31)")
+                    }
+                } else {
+                    let _ = mr_intern_got(mut scan, g, tgt)?
+                }
+            } else if r.code == MR_POINTER_TO_GOT_PC32 || r.code == MR_POINTER_TO_GOT_64 {
+                if r.addend != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "POINTER_TO_GOT relocation requires zero addend")
+                }
+                if mr_target_is_tlv(tgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "POINTER_TO_GOT relocation targets TLV symbol")
+                }
+                if r.code == MR_POINTER_TO_GOT_64 && !a.kind.is_writable_segment() {
+                    fail linker.core.Error.of(.TextReloc, mr_atom_label(g, a), "64-bit POINTER_TO_GOT in read-only segment")
+                }
+                let _ = mr_intern_got(mut scan, g, tgt)?
+            } else if r.code == MR_BRANCH26 {
+                if (r.offset & 3) != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "BRANCH26 relocation is not 4-byte aligned")
+                }
+                let insn = std.bytes.load_u32_le(raw, r.offset)
+                if (insn & 0x7C00_0000) != 0x1400_0000 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "BRANCH26 relocation on non-B/BL instruction")
+                }
+                if mr_target_is_tlv(tgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "BRANCH26 relocation targets TLV symbol")
+                }
+                match tgt {
+                    .Abs => fail linker.core.Error.of(.PieIncompatibleReloc, mr_sym_label(g, r.sym), "BRANCH26 cannot target absolute symbol in PIE"),
+                    .Shared | .WeakCoalesce | .FlatUndef => {
+                        if r.addend != 0 {
+                            fail linker.core.Error.of(.Unsupported, mr_sym_label(g, r.sym), "BRANCH26 to external or weak symbol requires zero addend")
+                        }
+                        let _ = mr_intern_stub(mut scan, g, tgt)?
+                    }
+                    _ => {}
+                }
+            } else if r.code == MR_PAGE21 {
+                if (r.offset & 3) != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "PAGE21 relocation is not 4-byte aligned")
+                }
+                let insn = std.bytes.load_u32_le(raw, r.offset)
+                if (insn & 0x9F00_0000) != 0x9000_0000 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "PAGE21 relocation on non-ADRP instruction")
+                }
+                if mr_target_is_tlv(tgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "PAGE21 relocation targets TLV symbol")
+                }
+                if !mr_target_is_image_rel(tgt) {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, mr_sym_label(g, r.sym), "PAGE21 requires image-relative target")
+                }
+            } else if r.code == MR_PAGEOFF12 {
+                if (r.offset & 3) != 0 {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "PAGEOFF12 relocation is not 4-byte aligned")
+                }
+                let insn = std.bytes.load_u32_le(raw, r.offset)
+                if mr_pageoff12_shift(insn) is .None {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "PAGEOFF12 relocation on unsupported arm64 instruction")
+                }
+                if mr_target_is_tlv(tgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "PAGEOFF12 relocation targets TLV symbol")
+                }
+                if !mr_target_is_image_rel(tgt) {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, mr_sym_label(g, r.sym), "PAGEOFF12 requires image-relative target")
+                }
+            } else if r.code == MR_SUB_32 || r.code == MR_SUB_64 {
+                let (stgt, _srem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sub, 0, false)?
+                match stgt {
+                    .Local { atom, .. } | .WeakCoalesce { atom, .. } => {
+                        if g.atoms[atom.idx()].kind == .InitArray {
+                            init_referenced = true
+                        }
+                    }
+                    _ => {}
+                }
+                if mr_target_is_tlv(tgt) || mr_target_is_tlv(stgt) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "SUBTRACTOR relocation cannot reference TLV symbol")
+                }
+                let both_rel = mr_target_is_image_rel(tgt) && mr_target_is_image_rel(stgt)
+                let both_abs = (tgt is .Abs) && (stgt is .Abs)
+                if !both_rel && !both_abs {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, mr_sym_label(g, r.sym), "SUBTRACTOR operands must both be image-relative or both absolute")
+                }
+            } else if r.code == MR_UNSIGNED_64 {
+                if is_tlv_vars {
+                    let slot_off = r.offset % TLV_DESC_SIZE
+                    if slot_off == 16 {
+                        if !(tgt is .TlvTemplate) {
+                            fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "__thread_vars offset field must target TLV template")
+                        }
+                    } else if slot_off == 0 {
+                        if mr_target_is_tlv(tgt) {
+                            fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "__thread_vars thunk field cannot target TLV symbol")
+                        }
+                        match tgt {
+                            .Shared | .WeakCoalesce | .FlatUndef => {
+                                let _ = mr_intern_import(mut scan, g, tgt)?
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "invalid relocation offset inside __thread_vars descriptor")
+                    }
+                } else {
+                    if mr_target_is_tlv(tgt) {
+                        fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, r.sym), "UNSIGNED_64 relocation targets TLV symbol")
+                    }
+                    match tgt {
+                        .Abs => {}
+                        .Local | .Synth => {
+                            if !a.kind.is_writable_segment() {
+                                fail linker.core.Error.of(.TextReloc, mr_atom_label(g, a), "absolute pointer relocation in read-only segment")
+                            }
+                        }
+                        .Shared | .WeakCoalesce | .FlatUndef => {
+                            if !a.kind.is_writable_segment() {
+                                fail linker.core.Error.of(.TextReloc, mr_atom_label(g, a), "external pointer relocation in read-only segment")
+                            }
+                            let _ = mr_intern_import(mut scan, g, tgt)?
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        mr_check_disjoint_relocs(g, a, rs, rl)?
+    }
+
+    // Allocate GOT slots for unwind personality routines (compact unwind and __eh_frame CIEs).
+    let personalities = unwind_personalities(g, ctx)?
+    for psid in personalities.view_of() {
+        let (ptgt, _prem) = mr_classify_sym(g, ctx, mt, dmap, image, psid, 0, false)?
+        if mr_target_is_tlv(ptgt) {
+            fail linker.core.Error.of(.TlsTypeMismatch, mr_sym_label(g, psid), "unwind personality cannot be a TLV symbol")
+        }
+        let gi = mr_intern_got(mut scan, g, ptgt)?
+        scan.personality_got.push(gi)
+    }
+
+    if !init_referenced && !init_atoms.is_empty() {
+        for rec in ctx.unwind_recs.view_of() {
+            if !rec.owner.is_nil() && rec.owner.idx() < g.atoms.len() && mr_is_live_atom(g.atoms[rec.owner.idx()]) {
+                if !rec.lsda_sym.is_nil() {
+                    if rec.lsda_sym.idx() >= g.symbols.len() {
+                        fail linker.core.Error.of(.MalformedObject, "macho", "compact unwind LSDA symbol out of range")
+                    }
+                    let (lt, _lr) = mr_classify_sym(g, ctx, mt, dmap, image, rec.lsda_sym, rec.lsda_addend, true)?
+                    if lt is .Local { atom, .. } { if g.atoms[atom.idx()].kind == .InitArray { init_referenced = true } }
+                }
+                if !rec.personality.is_nil() {
+                    if rec.personality.idx() >= g.symbols.len() {
+                        fail linker.core.Error.of(.MalformedObject, "macho", "compact unwind personality symbol out of range")
+                    }
+                    let (pt, _pr) = mr_classify_sym(g, ctx, mt, dmap, image, rec.personality, 0, false)?
+                    if pt is .Local { atom, .. } { if g.atoms[atom.idx()].kind == .InitArray { init_referenced = true } }
+                }
+            }
+        }
+    }
+    let (use_io, io_entries) = mr_check_init_offsets(g, ctx, mt, dmap, image, minos, init_atoms.view_of(), init_referenced)?
+    scan.use_init_offsets = use_io
+    scan.init_entries = move io_entries
+    scan
+}
+
+/// Resolve the virtual address of a local/synth/local-weak/TLV target.
+priv fn mr_target_va(lay: MachLayout, t: MachTarget, g: linker.core.Graph, sid: linker.core.SymId, fallback: str) -> u64 fails { linker.core.Error } {
+    match t {
+        .Local { atom, off } | .TlvDesc { atom, off } | .TlvTemplate { atom, off } | .WeakCoalesce { atom, off, .. } => {
+            let base = lay.atom_vaddr[atom.idx()]
+            let .Some(va) = linker.core.checked_add(base, off) else {
+                if sid.is_nil() { fail linker.core.Error.of(.RelocOverflow, fallback, "symbol virtual address overflow") }
+                fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, sid), "symbol virtual address overflow")
+            }
+            va
+        }
+        .Synth { gid } => lay.synth_vaddr[gid.idx()],
+        .Abs { value } => value,
+        _ => {
+            if sid.is_nil() { fail linker.core.Error.of(.Internal, fallback, "cannot take direct VA of external symbol") }
+            fail linker.core.Error.of(.Internal, mr_sym_label(g, sid), "cannot take direct VA of external symbol")
+        }
+    }
+}
+
+priv fn mr_rebase_off(s_va: u64, addend: i64, text_vmaddr: u64, g: linker.core.Graph, sid: linker.core.SymId, fallback: str) -> u64 fails { linker.core.Error } {
+    let d = linker.core.WideDelta.eval(s_va, addend, text_vmaddr)
+    if d.hi != 0 || d.lo >= (1u64 << 36) {
+        if sid.is_nil() { fail linker.core.Error.of(.RelocOverflow, fallback, "chained rebase target outside 36-bit image offset") }
+        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, sid), "chained rebase target outside 36-bit image offset")
+    }
+    d.lo
+}
+
+/// Collect all chained-fixup sites (GOT slots + writable-segment pointer relocations).
+priv fn mr_collect_fixups(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    dmap: MachDylibMap,
+    scan: MachScan,
+    lay: MachLayout,
+    is_shared: bool,
+) -> Vec<FixupSite> fails { linker.core.Error } {
+    let image: ImageKind = if is_shared { .Shared } else { .Exec }
+    let sites: Vec<FixupSite> = Vec.with_capacity(scan.got.len())
+    let text_vm = lay.text_vmaddr
+
+    // 1. GOT slots in `__DATA_CONST,__got`.
+    if !scan.got.is_empty() {
+        let got_seg_off = lay.got_vaddr - lay.segs[lay.dc_seg_idx.to_u64()].vmaddr
+        for gi in 0..scan.got.len() {
+            let ge = scan.got[gi]
+            let soff = got_seg_off + gi * 8
+            match ge.key {
+                .Local { atom, off } => {
+                    let .Some(va) = linker.core.checked_add(lay.atom_vaddr[atom.idx()], off) else {
+                        fail linker.core.Error.of(.RelocOverflow, "macho", "GOT local target address overflow")
+                    }
+                    let toff = mr_rebase_off(va, 0, text_vm, g, linker.core.SymId.nil(), "__got")?
+                    sites.push(FixupSite { seg_idx: lay.dc_seg_idx, seg_off: soff, is_bind: false, target_off: toff, import_sym: 0, addend: 0 })
+                }
+                .Synth { gid } => {
+                    let toff = mr_rebase_off(lay.synth_vaddr[gid.idx()], 0, text_vm, g, linker.core.SymId.nil(), "__got")?
+                    sites.push(FixupSite { seg_idx: lay.dc_seg_idx, seg_off: soff, is_bind: false, target_off: toff, import_sym: 0, addend: 0 })
+                }
+                .Abs => {}
+                .Bind => {
+                    sites.push(FixupSite { seg_idx: lay.dc_seg_idx, seg_off: soff, is_bind: true, target_off: 0, import_sym: ge.import_idx, addend: 0 })
+                }
+            }
+        }
+    }
+
+    // 2. Writable-segment `MR_UNSIGNED_64` and `MR_POINTER_TO_GOT_64` sites.
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if !mr_is_live_atom(a) || (a.flags & linker.core.ATOM_NOBITS) != 0 {
+            continue
+        }
+        if scan.use_init_offsets && a.kind == .InitArray {
+            continue
+        }
+        if a.rel_len == 0 {
+            continue
+        }
+        let is_tlv_vars = is_tlv_vars_atom(g, a)
+        let seg_idx = lay.atom_seg[ai]
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if r.code != MR_UNSIGNED_64 && r.code != MR_POINTER_TO_GOT_64 {
+                continue
+            }
+            if r.code == MR_UNSIGNED_64 && is_tlv_vars && (r.offset % TLV_DESC_SIZE) == 16 {
+                continue
+            }
+            let (tgt, rem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sym, r.addend, macho_is_abs_reloc(r.code))?
+            if r.code == MR_UNSIGNED_64 && (tgt is .Abs) {
+                continue
+            }
+            if seg_idx == linker.core.NIL {
+                fail linker.core.Error.of(.Internal, mr_atom_label(g, a), "fixup atom has no assigned segment")
+            }
+            let soff = (lay.atom_vaddr[ai] - lay.segs[seg_idx.to_u64()].vmaddr) + r.offset
+            if (soff & 3) != 0 || (soff % MACHO_PAGE_SIZE) + 8 > MACHO_PAGE_SIZE {
+                fail linker.core.Error.of(.BadAlignment, mr_atom_label(g, a), "chained fixup site must be 4-byte aligned and not cross a 16 KiB page")
+            }
+            if r.code == MR_POINTER_TO_GOT_64 {
+                let .Some(key) = mr_got_key_of(tgt) else {
+                    fail linker.core.Error.of(.Internal, mr_atom_label(g, a), "missing GOT key")
+                }
+                let gi = mr_got_find(scan, key)
+                if gi == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, mr_atom_label(g, a), "missing GOT slot for POINTER_TO_GOT_64")
+                }
+                let gva = lay.got_vaddr + gi.to_u64() * 8
+                let toff = mr_rebase_off(gva, 0, text_vm, g, r.sym, "__got")?
+                sites.push(FixupSite { seg_idx, seg_off: soff, is_bind: false, target_off: toff, import_sym: 0, addend: 0 })
+            } else {
+                match tgt {
+                    .Local | .Synth => {
+                        let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                        let toff = mr_rebase_off(sva, rem, text_vm, g, r.sym, "<symbol>")?
+                        sites.push(FixupSite { seg_idx, seg_off: soff, is_bind: false, target_off: toff, import_sym: 0, addend: 0 })
+                    }
+                    .Shared { gid, .. } | .WeakCoalesce { gid, .. } | .FlatUndef { gid, .. } => {
+                        let imp = scan.import_by_global[gid.idx()]
+                        if imp == linker.core.NIL {
+                            fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing import entry for bind relocation")
+                        }
+                        sites.push(FixupSite { seg_idx, seg_off: soff, is_bind: true, target_off: 0, import_sym: imp, addend: rem })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// Write `__TEXT,__stubs`, range-extension veneers, `__TEXT,__init_offsets`,
+/// absolute GOT slots, and all static relocations into `out`.
+priv fn mr_apply_relocs(
+    mut out: Vec<u8>,
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    dmap: MachDylibMap,
+    scan: MachScan,
+    lay: MachLayout,
+    options: linker.core.Options,
+) -> MachApplyStats fails { linker.core.Error } {
+    let image: ImageKind = if options.kind == .SharedLib { .Shared } else { .Exec }
+    let relax_got = options.relax == .Got
+    let applied: u64 = 0
+    let relaxed: u64 = 0
+
+    // 1. Absolute GOT slots (non-fixup).
+    for gi in 0..scan.got.len() {
+        match scan.got[gi].key {
+            .Abs { value } => put_u64_le(mut out, lay.got_off + gi * 8, value),
+            _ => {}
+        }
+    }
+
+    // 2. `__TEXT,__stubs`: adrp x16, got@PAGE; ldr x16, [x16, got@PAGEOFF]; br x16.
+    for si in 0..scan.stubs.len() {
+        let st = scan.stubs[si]
+        let foff = lay.stubs_off + si * STUB_SIZE
+        let pva = lay.stubs_vaddr + si * STUB_SIZE
+        let gva = lay.got_vaddr + st.got_idx.to_u64() * 8
+        let adrp = mr_encode_adrp(0x9000_0010, gva, 0, pva, g, linker.core.SymId.nil(), "__stubs")?
+        let ldr = 0xF940_0210 | ((((gva & 0xFFF) >> 3).to_u32()) << 10)
+        put_u32_le(mut out, foff, adrp)
+        put_u32_le(mut out, foff + 4, ldr)
+        put_u32_le(mut out, foff + 8, 0xD61F_0200)
+    }
+
+    // 3. Range-extension veneers: adrp x16, t@PAGE; add x16, x16, #(t & 0xFFF); br x16.
+    for vi in 0..lay.veneers.len() {
+        let vn = lay.veneers[vi]
+        let tva: u64 = match vn.key {
+            .Atom { atom, off, addend } => {
+                let .Some(base) = linker.core.checked_add(lay.atom_vaddr[atom.idx()], off) else {
+                    fail linker.core.Error.of(.RelocOverflow, "__text", "veneer target overflow")
+                }
+                let sa = linker.core.WideDelta.eval(base, addend, 0)
+                if sa.hi != 0 {
+                    fail linker.core.Error.of(.RelocOverflow, "__text", "veneer target out of range")
+                }
+                sa.lo
+            }
+            .Synth { gid, addend } => {
+                let sa = linker.core.WideDelta.eval(lay.synth_vaddr[gid.idx()], addend, 0)
+                if sa.hi != 0 {
+                    fail linker.core.Error.of(.RelocOverflow, "__text", "veneer synth target out of range")
+                }
+                sa.lo
+            }
+            .Stub { stub_idx } => lay.stubs_vaddr + stub_idx.to_u64() * STUB_SIZE,
+        }
+        let adrp = mr_encode_adrp(0x9000_0010, tva, 0, vn.vaddr, g, linker.core.SymId.nil(), "__text")?
+        let add = 0x9100_0210 | (((tva & 0xFFF).to_u32()) << 10)
+        put_u32_le(mut out, vn.file_off, adrp)
+        put_u32_le(mut out, vn.file_off + 4, add)
+        put_u32_le(mut out, vn.file_off + 8, 0xD61F_0200)
+    }
+
+    // 4. `__TEXT,__init_offsets` (when converted).
+    if scan.use_init_offsets && !scan.init_entries.is_empty() {
+        for ii in 0..scan.init_entries.len() {
+            let ie = scan.init_entries[ii]
+            let sva = mr_target_va(lay, ie.target, g, linker.core.SymId.nil(), "__init_offsets")?
+            let d = linker.core.WideDelta.eval(sva, ie.addend, lay.text_vmaddr)
+            let .Some(off32) = d.to_u32() else {
+                fail linker.core.Error.of(.RelocOverflow, "__init_offsets", "initializer offset does not fit in u32")
+            }
+            if off32 == 0 || off32.to_u64() >= lay.text_filesize {
+                fail linker.core.Error.of(.RelocOverflow, "__init_offsets", "initializer target must lie inside __TEXT")
+            }
+            put_u32_le(mut out, lay.init_offs_off + ii * 4, off32)
+            applied += 1
+        }
+    }
+
+    // 5. Atom relocations.
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if !mr_is_live_atom(a) || (a.flags & linker.core.ATOM_NOBITS) != 0 {
+            continue
+        }
+        if scan.use_init_offsets && a.kind == .InitArray {
+            continue
+        }
+        if a.rel_len == 0 {
+            continue
+        }
+        let is_tlv_vars = is_tlv_vars_atom(g, a)
+        let a_off = lay.atom_off[ai]
+        let a_va = lay.atom_vaddr[ai]
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if r.code == 0 {
+                continue
+            }
+            let foff = a_off + r.offset
+            let pva = a_va + r.offset
+            if mr_is_insn_reloc(r.code) && (pva & 3) != 0 {
+                fail linker.core.Error.of(.BadAlignment, mr_atom_label(g, a), "arm64 instruction relocation site is not 4-byte aligned")
+            }
+            let (tgt, rem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sym, r.addend, macho_is_abs_reloc(r.code))?
+            if r.code == MR_GOT_LOAD_PAGE21 || r.code == MR_GOT_LOAD_PAGEOFF12 {
+                let insn = std.bytes.load_u32_le(out.view_of(), foff)
+                let can_relax = relax_got && (tgt is .Local || tgt is .Synth)
+                if can_relax {
+                    let tva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                    let patched = if r.code == MR_GOT_LOAD_PAGE21 {
+                        mr_encode_adrp(insn, tva, 0, pva, g, r.sym, "<symbol>")?
+                    } else {
+                        if (insn & 0x1F) == 31 {
+                            fail linker.core.Error.of(.Unsupported, mr_atom_label(g, a), "cannot relax GOT/TLVP load targeting xzr (Rt=31)")
+                        }
+                        0x9100_0000 | (insn & 0x3FF) | (((tva & 0xFFF).to_u32()) << 10)
+                    }
+                    put_u32_le(mut out, foff, patched)
+                    relaxed += 1
+                } else {
+                    let .Some(key) = mr_got_key_of(tgt) else {
+                        fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing GOT key")
+                    }
+                    let gi = mr_got_find(scan, key)
+                    if gi == linker.core.NIL {
+                        fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing GOT slot")
+                    }
+                    let gva = lay.got_vaddr + gi.to_u64() * 8
+                    let patched = if r.code == MR_GOT_LOAD_PAGE21 {
+                        mr_encode_adrp(insn, gva, 0, pva, g, r.sym, "<symbol>")?
+                    } else {
+                        (insn & 0xFFC0_03FF) | ((((gva & 0xFFF) >> 3).to_u32()) << 10)
+                    }
+                    put_u32_le(mut out, foff, patched)
+                }
+                applied += 1
+            } else if r.code == MR_TLVP_LOAD_PAGE21 || r.code == MR_TLVP_LOAD_PAGEOFF12 {
+                let insn = std.bytes.load_u32_le(out.view_of(), foff)
+                let can_relax = relax_got && (tgt is .TlvDesc)
+                if can_relax {
+                    let tva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                    let patched = if r.code == MR_TLVP_LOAD_PAGE21 {
+                        mr_encode_adrp(insn, tva, 0, pva, g, r.sym, "<symbol>")?
+                    } else {
+                        if (insn & 0x1F) == 31 {
+                            fail linker.core.Error.of(.Unsupported, mr_atom_label(g, a), "cannot relax GOT/TLVP load targeting xzr (Rt=31)")
+                        }
+                        0x9100_0000 | (insn & 0x3FF) | (((tva & 0xFFF).to_u32()) << 10)
+                    }
+                    put_u32_le(mut out, foff, patched)
+                    relaxed += 1
+                } else {
+                    let .Some(key) = mr_got_key_of(tgt) else {
+                        fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing TLV GOT key")
+                    }
+                    let gi = mr_got_find(scan, key)
+                    if gi == linker.core.NIL {
+                        fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing GOT slot")
+                    }
+                    let gva = lay.got_vaddr + gi.to_u64() * 8
+                    let patched = if r.code == MR_TLVP_LOAD_PAGE21 {
+                        mr_encode_adrp(insn, gva, 0, pva, g, r.sym, "<symbol>")?
+                    } else {
+                        (insn & 0xFFC0_03FF) | ((((gva & 0xFFF) >> 3).to_u32()) << 10)
+                    }
+                    put_u32_le(mut out, foff, patched)
+                }
+                applied += 1
+            } else if r.code == MR_POINTER_TO_GOT_PC32 {
+                let .Some(key) = mr_got_key_of(tgt) else {
+                    fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing GOT key")
+                }
+                let gi = mr_got_find(scan, key)
+                if gi == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, mr_sym_label(g, r.sym), "missing GOT slot")
+                }
+                let gva = lay.got_vaddr + gi.to_u64() * 8
+                let d = linker.core.WideDelta.eval(gva, 0, pva)
+                let .Some(bits) = d.to_i32_bits() else {
+                    fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "POINTER_TO_GOT_PC32 overflow")
+                }
+                put_u32_le(mut out, foff, bits)
+                applied += 1
+            } else if r.code == MR_POINTER_TO_GOT_64 {
+                // Written via `BuiltFixups.patches`.
+                applied += 1
+            } else if r.code == MR_BRANCH26 {
+                let insn = std.bytes.load_u32_le(out.view_of(), foff)
+                let tva: u64 = match tgt {
+                    .Shared { gid, .. } | .WeakCoalesce { gid, .. } | .FlatUndef { gid, .. } => {
+                        let si = scan.stub_by_global[gid.idx()]
+                        lay.stubs_vaddr + si.to_u64() * STUB_SIZE
+                    }
+                    _ => {
+                        let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                        let sa = linker.core.WideDelta.eval(sva, rem, 0)
+                        if sa.hi != 0 {
+                            fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "BRANCH26 target out of range")
+                        }
+                        sa.lo
+                    }
+                }
+                if (tva & 3) != 0 {
+                    fail linker.core.Error.of(.BadAlignment, mr_sym_label(g, r.sym), "BRANCH26 target is not 4-byte aligned")
+                }
+                let d = linker.core.WideDelta.eval(tva, 0, pva)
+                if !d.fits_signed(28) {
+                    if ri >= lay.rel_veneer.len() || lay.rel_veneer[ri] == linker.core.NIL {
+                        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "BRANCH26 delta exceeds +/-128 MiB")
+                    }
+                    let vva = lay.veneers[lay.rel_veneer[ri].to_u64()].vaddr
+                    d = linker.core.WideDelta.eval(vva, 0, pva)
+                    if !d.fits_signed(28) {
+                        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "BRANCH26 veneer delta exceeds +/-128 MiB")
+                    }
+                }
+                let imm26 = ((d.lo >> 2) & 0x03FF_FFFF).to_u32()
+                put_u32_le(mut out, foff, (insn & 0xFC00_0000) | imm26)
+                applied += 1
+            } else if r.code == MR_PAGE21 {
+                let insn = std.bytes.load_u32_le(out.view_of(), foff)
+                let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                let patched = mr_encode_adrp(insn, sva, rem, pva, g, r.sym, "<symbol>")?
+                put_u32_le(mut out, foff, patched)
+                applied += 1
+            } else if r.code == MR_PAGEOFF12 {
+                let insn = std.bytes.load_u32_le(out.view_of(), foff)
+                let .Some(shift) = mr_pageoff12_shift(insn) else {
+                    fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "PAGEOFF12 instruction mismatch")
+                }
+                let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                let sa = linker.core.WideDelta.eval(sva, rem, 0)
+                if sa.hi != 0 {
+                    fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "PAGEOFF12 target out of range")
+                }
+                let poff = sa.lo & 0xFFF
+                let mask = (1u64 << shift.to_u64()) - 1
+                if (poff & mask) != 0 {
+                    fail linker.core.Error.of(.BadAlignment, mr_sym_label(g, r.sym), "PAGEOFF12 target misaligned for load/store width")
+                }
+                let imm12 = (poff >> shift.to_u64()).to_u32()
+                put_u32_le(mut out, foff, (insn & 0xFFC0_03FF) | (imm12 << 10))
+                applied += 1
+            } else if r.code == MR_SUB_32 || r.code == MR_SUB_64 {
+                let (stgt, _srem) = mr_classify_sym(g, ctx, mt, dmap, image, r.sub, 0, false)?
+                let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                let bva = mr_target_va(lay, stgt, g, r.sub, "<symbol>")?
+                let d = linker.core.WideDelta.eval(sva, rem, bva)
+                if r.code == MR_SUB_32 {
+                    let .Some(bits) = d.to_i32_bits() else {
+                        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "SUBTRACTOR 32-bit overflow")
+                    }
+                    put_u32_le(mut out, foff, bits)
+                } else {
+                    let .Some(iv) = d.to_i64() else {
+                        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "SUBTRACTOR 64-bit overflow")
+                    }
+                    put_u64_le(mut out, foff, linker.core.i64_to_bits(iv))
+                }
+                applied += 1
+            } else if r.code == MR_UNSIGNED_64 {
+                if is_tlv_vars && (r.offset % TLV_DESC_SIZE) == 16 {
+                    let sva = mr_target_va(lay, tgt, g, r.sym, "<symbol>")?
+                    let d = linker.core.WideDelta.eval(sva, rem, lay.tlv_template_start)
+                    if d.hi != 0 || d.lo > lay.tlv_template_size {
+                        fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "TLV template offset out of range")
+                    }
+                    put_u64_le(mut out, foff, d.lo)
+                } else {
+                    match tgt {
+                        .Abs { value } => {
+                            let .Some(word) = linker.core.WideDelta.eval(value, rem, 0).to_word64() else {
+                                fail linker.core.Error.of(.RelocOverflow, mr_sym_label(g, r.sym), "absolute UNSIGNED_64 overflow")
+                            }
+                            put_u64_le(mut out, foff, word)
+                        }
+                        _ => {} // Written via `BuiltFixups.patches`.
+                    }
+                }
+                applied += 1
+            }
+        }
+    }
+
+    MachApplyStats { applied, relaxed }
+}

@@ -1,0 +1,1841 @@
+namespace backend.opt
+
+// Late pure-instruction and post-increment sinking pass.
+//
+// Runs right after the final `cfg_simplify` and before `layout`:
+//   1. Cross-block sinking: moves pure, non-trapping, single-result
+//      instructions down to the dominator-tree LCA of their reachable uses
+//      when doing so exits a loop, enters a cold block, or crosses a branch
+//      without entering a deeper or sibling loop.
+//   2. Loop-exit edge-arg sinking: splits `BrIf` edges leaving a loop into a
+//      multi-predecessor exit block when one or more pure instructions with
+//      at most one non-constant operand feed only that edge's arguments.
+//   3. Intra-block post-increment sinking: moves single-non-constant-operand
+//      scalar updates (such as `ptradd p, 1` or `iadd i, 1`) immediately
+//      after the last use of their dying operand in the same block so the
+//      register allocator can coalesce input and output.
+
+priv const SK_MAX_EXIT_SPLITS: u64 = 64
+priv const SK_MAX_INTRA_INSTS: u64 = 2048
+priv const SK_MAX_LOAD_HOPS: u64 = 2
+priv const SK_MAX_LOAD_PASS_INSTS: u64 = 32
+priv const SK_LDP_WINDOW: u64 = 12
+priv const SK_SKIP: u32 = 0xFFFF_FFFE
+
+@derive(Copy, Eq)
+priv enum SinkPairPolicy { Plain, PreserveLoadPairs }
+
+@derive(Copy)
+priv struct SinkUseNode {
+    priv iid: u32,
+    priv next: u32,
+}
+
+priv struct SinkUses {
+    priv inst_blk: Vec<u32>,
+    priv use_head: Vec<u32>,
+    priv use_nodes: Vec<SinkUseNode>,
+    priv total_uses: Vec<u32>,
+    priv pinned: Vec<bool>,
+    priv has_sinkable: bool,
+    priv any_cold: bool,
+}
+
+priv struct SinkExitScratch {
+    priv edge_cnt: Vec<u32>,
+    priv touched: Vec<u32>,
+    priv collected: Vec<backend.ir.InstId>,
+    priv in_col: Vec<bool>,
+}
+
+// Per-value packed intra-block use span: 0 = unused, else
+// ((last_use + 1) << 16) | (first_use + 1) (valid for n <= SK_MAX_INTRA_INSTS).
+priv struct SinkIntra {
+    priv span: Vec<u32>,
+    priv touched: Vec<u32>,
+    priv is_moved: Vec<bool>,
+    priv after_head: Vec<u32>,
+    priv after_next: Vec<u32>,
+}
+
+@inline(always)
+priv fn sk_new_u32(n: u64, val: u32) -> Vec<u32> {
+    if n == 0 { [] } else { Vec.filled<u32>(n, val) }
+}
+
+@inline(always)
+priv fn sk_new_bool(n: u64, val: bool) -> Vec<bool> {
+    if n == 0 { [] } else { Vec.filled<bool>(n, val) }
+}
+
+@inline(always)
+priv fn sk_is_sinkable_op(op: backend.ir.Op) -> bool {
+    if !op.is_pure_notrap() { return false }
+    if op.is_terminator() || op.is_div_rem() || op.is_ovf() { return false }
+    match op {
+        .Nop | .Copy | .Iconst | .Fconst | .I128Const | .Vconst |
+        .StackAddr | .TlsAddr | .FrameAddr |
+        .Assume | .LifetimeStart | .LifetimeEnd | .TrapIf => false,
+        _ => true,
+    }
+}
+
+@inline(always)
+priv fn sk_is_sinkable_inst(inst: backend.ir.Inst) -> bool {
+    inst.op == .Iconst || sk_is_sinkable_op(inst.op)
+}
+
+// Non-volatile, non-atomic loads carrying MEM_DROPPABLE (or MEM_NOTRAP).
+// Plain trapping loads (flags == 0) stay put so traps remain observable.
+@inline(always)
+priv fn sk_is_sinkable_load(inst: backend.ir.Inst) -> bool {
+    inst.op == .Load && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && inst.is_mem_droppable()
+}
+
+// Conservative barrier for sinking a non-volatile droppable load past `inst`.
+// Only `Load` checks MEM_VOLATILE directly; other FK_MEM ops set may_write_mem.
+@inline(always)
+priv fn sk_blocks_load_sink(inst: backend.ir.Inst) -> bool {
+    let op = inst.op
+    if op.may_write_mem() || inst.is_atomic_sync() { return true }
+    match op {
+        .Load => (inst.flags & backend.ir.MEM_VOLATILE) != 0,
+        .LifetimeStart | .LifetimeEnd | .Fence | .CompilerBarrier |
+        .VaStart | .DynAlloca | .Call | .CallIndirect |
+        .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCas => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn sk_is_postinc_opcode(op: backend.ir.Op) -> bool {
+    match op {
+        .PtrAdd | .IAdd | .ISub | .Shl | .LShr | .AShr | .And | .Or | .Xor => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn sk_is_postinc_op(inst: backend.ir.Inst) -> bool {
+    inst.res != backend.ir.NONE && inst.res2 == backend.ir.NONE && !inst.ty.is_vec() && sk_is_postinc_opcode(inst.op)
+}
+
+priv fn sk_is_const_val(f: backend.ir.Func, vid: u32) -> bool {
+    if vid == backend.ir.NONE { return true }
+    let vi = vid.to_u64()
+    if vi >= f.val_def.len() { return false }
+    let d = f.val_def[vi]
+    if d.kind != .Inst { return false }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() { return false }
+    match f.insts[oi].op {
+        .Iconst | .Fconst | .I128Const | .Vconst => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv struct SinkFixedOps {
+    priv vals: [u32; 3],
+    priv len: u64,
+}
+
+// Zero-allocation accessor for fixed-arity value operands (Nullary through Ternary).
+@inline(always)
+priv fn sk_fixed_ops(inst: backend.ir.Inst) -> Option<SinkFixedOps> {
+    let len: u64 = match inst.op.use_shape() {
+        .Nullary => 0,
+        .Unary => 1,
+        .PtrAdd => if inst.b != backend.ir.NONE { 2 } else { 1 },
+        .Binary => 2,
+        .Ternary => 3,
+        _ => { return .None }
+    }
+    .Some(SinkFixedOps { vals: [inst.a, inst.b, inst.c], len })
+}
+
+// Returns `(distinct_nonconst_count, first_nonconst_val_id)`.
+priv fn sk_count_nonconst(f: backend.ir.Func, inst: backend.ir.Inst) -> (u32, u32) {
+    let .Some(ops) = sk_fixed_ops(inst) else { return (3, backend.ir.NONE) }
+    let cnt: u32 = 0
+    let first: u32 = backend.ir.NONE
+    let second: u32 = backend.ir.NONE
+    for i in 0..ops.len {
+        let vid = ops.vals[i]
+        if sk_is_const_val(f, vid) || vid == first || vid == second { continue }
+        if cnt == 0 {
+            first = vid
+        } else if cnt == 1 {
+            second = vid
+        }
+        cnt += 1
+    }
+    (cnt, first)
+}
+
+priv fn sk_exit_operand_ok(f: backend.ir.Func, li: backend.ir.LoopInfo, uses: SinkUses, p_blk: backend.ir.BlockId, p_loop: u32, vid: u32) -> bool {
+    if sk_is_const_val(f, vid) { return true }
+    let vi = vid.to_u64()
+    if vi >= f.val_def.len() { return false }
+    let d = f.val_def[vi]
+    let def_blk: u32 = match d.kind {
+        .Param => d.owner,
+        .Inst => {
+            let oi = d.owner.to_u64()
+            if oi < uses.inst_blk.len() { uses.inst_blk[oi] } else { backend.ir.NONE }
+        }
+        _ => backend.ir.NONE,
+    }
+    if def_blk == backend.ir.NONE { return false }
+    if def_blk == p_blk.id { return true }
+    let db = backend.ir.BlockId { id: def_blk }
+    let def_loop = sk_loop_of(li, db)
+    if p_loop == backend.ir.NONE && li.has_irreducible && li.in_irreducible(p_blk) {
+        return def_loop == backend.ir.NONE && !li.in_irreducible(db)
+    }
+    !sk_loop_ancestor_or_eq(li, def_loop, p_loop)
+}
+
+priv fn sk_exit_ops_ok(f: backend.ir.Func, li: backend.ir.LoopInfo, uses: SinkUses, p_blk: backend.ir.BlockId, p_loop: u32, inst: backend.ir.Inst) -> bool {
+    let .Some(ops) = sk_fixed_ops(inst) else { return false }
+    if ops.len == 0 { return false }
+    for i in 0..ops.len {
+        if !sk_exit_operand_ok(f, li, uses, p_blk, p_loop, ops.vals[i]) { break false }
+    } else {
+        true
+    }
+}
+
+priv fn sk_loop_of(li: backend.ir.LoopInfo, b: backend.ir.BlockId) -> u32 {
+    let bi = b.idx()
+    if bi >= li.block_loop.len() { return backend.ir.NONE }
+    li.block_loop[bi]
+}
+
+priv fn sk_loop_ancestor_or_eq(li: backend.ir.LoopInfo, def_loop: u32, tgt_loop: u32) -> bool {
+    if tgt_loop == backend.ir.NONE { return true }
+    let nl = li.loops.len()
+    let cur = def_loop
+    let steps: u64 = 0
+    let limit = nl + 1
+    while cur != backend.ir.NONE && steps < limit {
+        if cur == tgt_loop { return true }
+        let ci = cur.to_u64()
+        if ci >= nl { return false }
+        cur = li.loops[ci].parent
+        steps += 1
+    }
+    false
+}
+
+priv fn sk_record_use_link(
+    inst_blk: [u32], mut use_head: Vec<u32>, mut use_nodes: Vec<SinkUseNode>,
+    val_def: [backend.ir.ValDef], vi: u64, head: u32, iid: u32, pinned_blk: u32,
+) {
+    // A non-sinkable user in the same block as a sinkable def can never move,
+    // so the def's use LCA is forced to stay in `pinned_blk`; retire it early.
+    if pinned_blk != backend.ir.NONE {
+        let d = val_def[vi]
+        if d.kind == .Inst {
+            let oi = d.owner.to_u64()
+            if oi < inst_blk.len() && inst_blk[oi] == pinned_blk {
+                use_head[vi] = SK_SKIP
+                return
+            }
+        }
+    }
+    if head != backend.ir.NONE && use_nodes[head.to_u64()].iid == iid { return }
+    let node = use_nodes.len().to_u32()
+    use_nodes.push(SinkUseNode { iid, next: head })
+    use_head[vi] = node
+}
+
+@derive(Copy, Eq)
+priv enum SinkUseMode {
+    Record { iid: u32, pinned_blk: u32 },
+    Pin,
+    Count,
+    Intra { p32: u32 },
+}
+
+// Side buffers for `sk_visit_inst_uses`; `slots` carries the hot per-value
+// `u32` slice (`total_uses` for Record/Pin/Count, packed `span` for Intra).
+priv struct SinkUseState {
+    priv use_head: Vec<u32>,
+    priv use_nodes: Vec<SinkUseNode>,
+    priv pinned: Vec<bool>,
+    priv touched: Vec<u32>,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_visit_use(
+    f: backend.ir.Func, mode: SinkUseMode, raw: u32,
+    inst_blk: [u32], mut slots: [u32], mut st: SinkUseState,
+) {
+    let vi = raw.to_u64()
+    if vi >= slots.len() { return }
+    match mode {
+        .Record { iid, pinned_blk } => {
+            slots[vi] = slots[vi] + 1
+            let head = st.use_head[vi]
+            if head == SK_SKIP { return }
+            sk_record_use_link(inst_blk, mut st.use_head, mut st.use_nodes, f.val_def.view_of(), vi, head, iid, pinned_blk)
+        }
+        .Pin => {
+            slots[vi] = slots[vi] + 1
+            st.pinned[vi] = true
+        }
+        .Count => { slots[vi] = slots[vi] + 1 }
+        .Intra { p32 } => {
+            let p1 = p32 + 1
+            let cur = slots[vi]
+            if cur == 0 {
+                st.touched.push(raw)
+                slots[vi] = (p1 << 16) | p1
+            } else {
+                slots[vi] = (p1 << 16) | (cur & 0xFFFF)
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_visit_pool_uses(
+    f: backend.ir.Func, mode: SinkUseMode, start: u64, len: u32,
+    inst_blk: [u32], mut slots: [u32], mut st: SinkUseState,
+) {
+    if len == 0 { return }
+    let pool = f.pool.view_of()
+    let end = start + len.to_u64()
+    for i in start..end {
+        sk_visit_use(f, mode, pool[i], inst_blk, mut slots, mut st)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_visit_inst_uses(
+    f: backend.ir.Func, inst: backend.ir.Inst, mode: SinkUseMode,
+    inst_blk: [u32], mut slots: [u32], mut st: SinkUseState,
+) {
+    if sk_fixed_ops(inst) is .Some(ops) {
+        for i in 0..ops.len {
+            sk_visit_use(f, mode, ops.vals[i], inst_blk, mut slots, mut st)
+        }
+        return
+    }
+    match inst.op.use_shape() {
+        .Nullary | .Unary | .PtrAdd | .Binary | .Ternary => {}
+        .Call => sk_visit_pool_uses(f, mode, inst.b.to_u64(), inst.c, inst_blk, mut slots, mut st),
+        .CallIndirect => {
+            sk_visit_use(f, mode, inst.a, inst_blk, mut slots, mut st)
+            sk_visit_pool_uses(f, mode, inst.b.to_u64() + 1, inst.c, inst_blk, mut slots, mut st)
+        }
+        .Ret => sk_visit_pool_uses(f, mode, inst.a.to_u64(), inst.b, inst_blk, mut slots, mut st),
+        .Jump => {
+            let e = f.edges[inst.a.to_u64()]
+            sk_visit_pool_uses(f, mode, e.args_start.to_u64(), e.args_len, inst_blk, mut slots, mut st)
+        }
+        .BrIf => {
+            sk_visit_use(f, mode, inst.a, inst_blk, mut slots, mut st)
+            let e0 = f.edges[inst.b.to_u64()]
+            sk_visit_pool_uses(f, mode, e0.args_start.to_u64(), e0.args_len, inst_blk, mut slots, mut st)
+            let e1 = f.edges[inst.c.to_u64()]
+            sk_visit_pool_uses(f, mode, e1.args_start.to_u64(), e1.args_len, inst_blk, mut slots, mut st)
+        }
+        .Switch => {
+            sk_visit_use(f, mode, inst.a, inst_blk, mut slots, mut st)
+            let sw_idx = inst.b.to_u64()
+            let cases = f.switches[sw_idx].cases.view_of()
+            let def_eid = f.switches[sw_idx].default_edge
+            let edges = f.edges.view_of()
+            for ci in 0..cases.len() {
+                let e = edges[cases[ci].edge.idx()]
+                sk_visit_pool_uses(f, mode, e.args_start.to_u64(), e.args_len, inst_blk, mut slots, mut st)
+            }
+            let de = edges[def_eid.idx()]
+            sk_visit_pool_uses(f, mode, de.args_start.to_u64(), de.args_len, inst_blk, mut slots, mut st)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SinkScope {
+    priv has_loops: bool,
+    priv any_cold: bool,
+}
+
+@inline(always)
+priv fn sk_can_sink_from(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    scope: SinkScope,
+    b: backend.ir.BlockId,
+) -> bool {
+    let bi = b.idx()
+    if f.blocks[bi].insts.len() <= 1 { return false }
+    if dt.children(b).is_empty() { return false }
+    let ns = flow.succs(b).len()
+    if ns == 0 { return false }
+    if ns >= 2 { return true }
+    if scope.has_loops && li.cycle_depth(b) > 0 { return true }
+    !f.blocks[bi].cold && (scope.any_cold || (backend.ir.pgo_is_real(f.attrs) && f.blocks[bi].weight.or_zero() >= 64))
+}
+
+@overflow(wrap)
+priv fn sk_build_uses(f: backend.ir.Func, flow: backend.ir.FlowGraph, dt: backend.ir.DomTree, li: backend.ir.LoopInfo, has_loops: bool) -> SinkUses {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    let nv = f.val_ty.len()
+    let nrpo = flow.rpo.len()
+    let any_cold = for ri in 0..nrpo {
+        if f.blocks[flow.rpo[ri].idx()].cold { break true }
+    } else {
+        false
+    }
+    let pinned: Vec<bool> = []
+    if nrpo < nb {
+        pinned = sk_new_bool(nv, false)
+    }
+    // Only sinkable defs in blocks that can sink out need linked use lists;
+    // RPO visits every dominating def before all of its reachable uses.
+    let node_cap: u64 = if ni > 64 { ni >> 3 } else { 0 }
+    let inst_blk = sk_new_u32(ni, backend.ir.NONE)
+    let total_uses = sk_new_u32(nv, 0)
+    let st = SinkUseState {
+        use_head: sk_new_u32(nv, SK_SKIP),
+        use_nodes: Vec.with_capacity<SinkUseNode>(node_cap),
+        pinned: move pinned,
+        touched: [],
+    }
+    let has_sinkable = false
+    let allow_load = !f.has_returns_twice
+    let insts = f.insts.view_of()
+    if ni > 0 {
+        let ib_s: [u32] = inst_blk.slice_mut(0, ni)
+        let tu_s: [u32] = total_uses.slice_mut(0, nv)
+        let rpo = flow.rpo.view_of()
+        let scope = SinkScope { has_loops, any_cold }
+        for ri in 0..nrpo {
+            let b = rpo[ri]
+            let can_sink = sk_can_sink_from(f, flow, dt, li, scope, b)
+            let binsts = f.blocks[b.idx()].insts.view_of()
+            let bni = binsts.len()
+            for ii in 0..bni {
+                let iid = binsts[ii]
+                let iidx = iid.idx()
+                if iidx >= ni { continue }
+                let op = insts[iidx].op
+                if op == .Nop { continue }
+                if op == .Iconst {
+                    if can_sink {
+                        let r0 = insts[iidx].res
+                        if r0.to_u64() < nv && insts[iidx].res2 == backend.ir.NONE {
+                            ib_s[iidx] = b.id
+                            st.use_head[r0.to_u64()] = backend.ir.NONE
+                            has_sinkable = true
+                        }
+                    }
+                    continue
+                }
+                ib_s[iidx] = b.id
+                let pinned_blk: u32 = backend.ir.NONE
+                if can_sink {
+                    if sk_is_sinkable_op(op) || (allow_load && sk_is_sinkable_load(insts[iidx])) {
+                        let r0 = insts[iidx].res
+                        if r0.to_u64() < nv && insts[iidx].res2 == backend.ir.NONE {
+                            st.use_head[r0.to_u64()] = backend.ir.NONE
+                            has_sinkable = true
+                        } else {
+                            pinned_blk = b.id
+                        }
+                    } else {
+                        pinned_blk = b.id
+                    }
+                }
+                if op.use_shape() == .Nullary { continue }
+                let mode: SinkUseMode = .Record { iid: iid.id, pinned_blk }
+                sk_visit_inst_uses(f, insts[iidx], mode, ib_s, mut tu_s, mut st)
+            }
+        }
+        if nrpo < nb {
+            for bi in 0..nb {
+                if flow.is_reachable(backend.ir.BlockId.from_idx(bi)) { continue }
+                let binsts = f.blocks[bi].insts.view_of()
+                let bni = binsts.len()
+                for ii in 0..bni {
+                    let iid = binsts[ii]
+                    let iidx = iid.idx()
+                    if iid.is_none() || iidx >= ni { continue }
+                    sk_visit_inst_uses(f, insts[iidx], .Pin, ib_s, mut tu_s, mut st)
+                }
+            }
+        }
+    }
+    SinkUses {
+        inst_blk: move inst_blk,
+        use_head: std.mem.replace(mut st.use_head, []),
+        use_nodes: std.mem.replace(mut st.use_nodes, []),
+        total_uses: move total_uses,
+        pinned: std.mem.replace(mut st.pinned, []),
+        has_sinkable,
+        any_cold,
+    }
+}
+
+@overflow(wrap)
+priv fn sk_count_single_block_uses(f: backend.ir.Func, nv: u64) -> Vec<u32> {
+    let total_uses = sk_new_u32(nv, 0)
+    if nv == 0 { return total_uses }
+    let insts = f.insts.view_of()
+    let binsts = f.blocks[0].insts.view_of()
+    let ni = insts.len()
+    let bni = binsts.len()
+    let no_ib: [u32] = []
+    let st = SinkUseState { use_head: [], use_nodes: [], pinned: [], touched: [] }
+    {
+        let tu_s: [u32] = total_uses.slice_mut(0, nv)
+        for ii in 0..bni {
+            let iid = binsts[ii]
+            let iidx = iid.idx()
+            if iid.is_none() || iidx >= ni { continue }
+            sk_visit_inst_uses(f, insts[iidx], .Count, no_ib, mut tu_s, mut st)
+        }
+    }
+    total_uses
+}
+
+@inline(always)
+priv fn sk_merge_lca(dt: backend.ir.DomTree, flow: backend.ir.FlowGraph, lca: backend.ir.BlockId, ub: backend.ir.BlockId) -> backend.ir.BlockId {
+    if lca.is_none() { return ub }
+    if lca.id == ub.id || dt.dominates(lca, ub) { return lca }
+    if dt.dominates(ub, lca) { return ub }
+    dt.lca(flow, lca, ub)
+}
+
+priv fn sk_compute_use_lca(
+    uses: SinkUses, dt: backend.ir.DomTree, flow: backend.ir.FlowGraph, res: u32, def_b: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let u = uses.use_head[res.to_u64()]
+    if u >= SK_SKIP { return backend.ir.BlockId.none() }
+    let lca = backend.ir.BlockId.none()
+    while u != backend.ir.NONE {
+        let nd = uses.use_nodes[u.to_u64()]
+        let ub_id = uses.inst_blk[nd.iid.to_u64()]
+        if ub_id == backend.ir.NONE { return backend.ir.BlockId.none() }
+        if ub_id == def_b.id { return def_b }
+        lca = sk_merge_lca(dt, flow, lca, backend.ir.BlockId { id: ub_id })
+        if lca.is_none() || lca.id == def_b.id { return lca }
+        u = nd.next
+    }
+    lca
+}
+
+@inline(always)
+priv fn sk_is_foldable_zero_use(uinst: backend.ir.Inst, res: u32) -> bool {
+    if uinst.ty.is_vec() { return false }
+    uinst.op == .ICmp || (uinst.op == .Store && uinst.a != res && uinst.b == res)
+}
+
+// For an `Iconst 0` pinned in `def_b` by foldable uses (scalar `ICmp` or scalar
+// `Store` value operand, folded during lowering), return the LCA of its
+// non-foldable uses when at least one exists and all lie outside `def_b`.
+priv fn sk_iconst_zero_remote_lca(
+    f: backend.ir.Func, uses: SinkUses, dt: backend.ir.DomTree, flow: backend.ir.FlowGraph, res: u32, def_b: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let u = uses.use_head[res.to_u64()]
+    if u >= SK_SKIP { return backend.ir.BlockId.none() }
+    let lca = backend.ir.BlockId.none()
+    let has_real = false
+    while u != backend.ir.NONE {
+        let nd = uses.use_nodes[u.to_u64()]
+        let ui = nd.iid.to_u64()
+        let ub_id = uses.inst_blk[ui]
+        if ub_id == backend.ir.NONE { return backend.ir.BlockId.none() }
+        if !sk_is_foldable_zero_use(f.insts[ui], res) {
+            if ub_id == def_b.id { return backend.ir.BlockId.none() }
+            has_real = true
+            lca = sk_merge_lca(dt, flow, lca, backend.ir.BlockId { id: ub_id })
+            if lca.is_none() || lca.id == def_b.id { return backend.ir.BlockId.none() }
+        }
+        u = nd.next
+    }
+    if has_real { lca } else { backend.ir.BlockId.none() }
+}
+
+// Leave a fresh `Iconst 0` clone in `def_b` at `pos` for all foldable users
+// (scalar `ICmp` and scalar `Store` value operands) so the original `iid` can
+// sink to the non-foldable LCA without materializing a zero register in `def_b`.
+priv fn sk_clone_local_iconst_zero(
+    mut f: backend.ir.Func, mut uses: SinkUses, def_b: backend.ir.BlockId, pos: u64, iid: backend.ir.InstId, inst: backend.ir.Inst,
+) {
+    let (cid, cv) = backend.ir.make1(mut f, .Iconst, inst.ty, 0, 0, 0, 0, 0)
+    if f.has_debug_locs() {
+        let loc = f.loc_of(iid)
+        f.set_loc(cid, loc)
+    }
+    f.blocks[def_b.idx()].insts[pos] = cid
+    let res = inst.res
+    let r_idx = res.to_u64()
+    let local_cnt: u32 = 0
+    let u = uses.use_head[r_idx]
+    while u != backend.ir.NONE {
+        let nd = uses.use_nodes[u.to_u64()]
+        let ui = nd.iid.to_u64()
+        if sk_is_foldable_zero_use(f.insts[ui], res) {
+            if f.insts[ui].a == res {
+                f.insts[ui].a = cv.id
+                local_cnt += 1
+            }
+            if f.insts[ui].b == res {
+                f.insts[ui].b = cv.id
+                local_cnt += 1
+            }
+        }
+        u = nd.next
+    }
+    uses.inst_blk.push(def_b.id)
+    uses.total_uses.push(local_cnt)
+    if !uses.pinned.is_empty() { uses.pinned.push(false) }
+    uses.total_uses[r_idx] -= local_cnt
+}
+
+priv fn sk_is_load_fold_ext(f: backend.ir.Func, uses: SinkUses, inst: backend.ir.Inst, def_b: backend.ir.BlockId) -> bool {
+    match inst.op {
+        .ZExt | .SExt | .Bswap => {}
+        _ => { return false }
+    }
+    let aid = inst.a
+    if aid == backend.ir.NONE { return false }
+    let ai = aid.to_u64()
+    if ai >= uses.total_uses.len() || uses.total_uses[ai] != 1 { return false }
+    let d = f.val_def[ai]
+    if d.kind != .Inst { return false }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() || oi >= uses.inst_blk.len() { return false }
+    f.insts[oi].op == .Load && uses.inst_blk[oi] == def_b.id
+}
+
+@inline(always)
+priv fn sk_pgo_cold_target(f: backend.ir.Func, def_b: backend.ir.BlockId, tgt: backend.ir.BlockId) -> bool {
+    if !backend.ir.pgo_is_real(f.attrs) { return false }
+    let .Some(def32) = f.blocks[def_b.idx()].weight.get() else { return false }
+    let .Some(tgt32) = f.blocks[tgt.idx()].weight.get() else { return false }
+    let def_w = def32.to_u64()
+    let tgt_w = tgt32.to_u64()
+    def_w >= 64 && tgt_w <= def_w / 4
+}
+
+priv fn sk_should_sink(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    li: backend.ir.LoopInfo,
+    has_loops: bool,
+    uses: SinkUses,
+    inst: backend.ir.Inst,
+    def_b: backend.ir.BlockId,
+    lca: backend.ir.BlockId,
+) -> bool {
+    let pgo_cold = sk_pgo_cold_target(f, def_b, lca)
+    let def_depth: u32 = 0
+    let tgt_depth: u32 = 0
+    if has_loops {
+        let def_loop = sk_loop_of(li, def_b)
+        let tgt_loop = sk_loop_of(li, lca)
+        if !sk_loop_ancestor_or_eq(li, def_loop, tgt_loop) { return false }
+        def_depth = li.cycle_depth(def_b)
+        tgt_depth = li.cycle_depth(lca)
+        if li.has_irreducible {
+            let def_irr = li.in_irreducible(def_b)
+            let tgt_irr = li.in_irreducible(lca)
+            if !def_irr && tgt_irr { return false }
+            if def_irr && !tgt_irr {
+                if tgt_depth >= def_depth { return false }
+            } else if def_irr && tgt_irr {
+                if def_loop != tgt_loop || tgt_depth > def_depth { return false }
+                // An immediate single-predecessor successor cannot execute more
+                // often than `def_b`, even inside an arbitrary irreducible SCC.
+                let ps = flow.preds(lca)
+                let single_succ = ps.len() == 1 && ps[0].pred.id == def_b.id
+                let into_cold = (f.blocks[lca.idx()].cold && !f.blocks[def_b.idx()].cold) || pgo_cold
+                if !single_succ && !into_cold { return false }
+            }
+        }
+        if tgt_depth > def_depth { return false }
+    }
+    if tgt_depth < def_depth { return true }
+    let tgt_cold = f.blocks[lca.idx()].cold || pgo_cold
+    let def_cold = f.blocks[def_b.idx()].cold
+    if tgt_cold && !def_cold { return true }
+    if flow.succs(def_b).len() < 2 { return false }
+    if !tgt_cold && sk_is_load_fold_ext(f, uses, inst, def_b) { return false }
+    if !tgt_cold && flow.preds(lca).len() >= 2 {
+        let (nc, _) = sk_count_nonconst(f, inst)
+        if nc > 1 { return false }
+    }
+    true
+}
+
+// Walk `lca` up the dominator tree toward `def_b` until it leaves any deeper,
+// sibling, or newly-entered irreducible loop, returning `none` if it hits `def_b`.
+priv fn sk_lift_out_of_inner_loop(
+    dt: backend.ir.DomTree, li: backend.ir.LoopInfo, def_b: backend.ir.BlockId, lca: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let def_loop = sk_loop_of(li, def_b)
+    let def_depth = li.cycle_depth(def_b)
+    let def_irr = li.has_irreducible && li.in_irreducible(def_b)
+    let limit = dt.idom.len()
+    let cur = lca
+    let steps: u64 = 0
+    while cur.is_some() && cur.id != def_b.id && steps < limit {
+        let cur_loop = sk_loop_of(li, cur)
+        let irr_ok = !li.has_irreducible || def_irr || !li.in_irreducible(cur)
+        if irr_ok && li.cycle_depth(cur) <= def_depth && sk_loop_ancestor_or_eq(li, def_loop, cur_loop) {
+            return cur
+        }
+        let ci = cur.idx()
+        if ci >= limit { return backend.ir.BlockId.none() }
+        let parent = dt.idom[ci]
+        if parent.id == cur.id { return backend.ir.BlockId.none() }
+        cur = parent
+        steps += 1
+    }
+    backend.ir.BlockId.none()
+}
+
+priv fn sk_single_pred_dom_succ(
+    flow: backend.ir.FlowGraph, dt: backend.ir.DomTree, cur: backend.ir.BlockId, lca: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let succs = flow.succs(cur)
+    for i in 0..succs.len() {
+        let s = succs[i]
+        if s.is_none() || !dt.strictly_dominates(cur, s) || !dt.dominates(s, lca) { continue }
+        let ps = flow.preds(s)
+        if ps.len() == 1 && ps[0].pred.id == cur.id { return s }
+    }
+    backend.ir.BlockId.none()
+}
+
+priv fn sk_block_is_load_clean(f: backend.ir.Func, b: backend.ir.BlockId) -> bool {
+    let binsts = f.blocks[b.idx()].insts.view_of()
+    let bni = binsts.len()
+    if bni <= 1 { return true }
+    let end = bni - 1
+    if end > SK_MAX_LOAD_PASS_INSTS { return false }
+    let ni = f.insts.len()
+    for ii in 0..end {
+        let iidx = binsts[ii].idx()
+        if iidx < ni && sk_blocks_load_sink(f.insts[iidx]) { return false }
+    }
+    true
+}
+
+// Step a droppable load along single-predecessor successors dominating `lca`.
+// Because `sk_phase1_cross_block` runs in reverse RPO, take up to
+// `SK_MAX_LOAD_HOPS` hops across barrier-free intermediate blocks in one pass.
+// Edge arguments are recorded as uses in their predecessor's terminator, so an
+// edge-arg use in the defining block `def_b`'s terminator keeps `lca == def_b`
+// and blocks sinking (no edge splitting for loads). Uses inside a
+// strictly-dominated single-predecessor successor `t`, including `t`'s own
+// outgoing edge arguments (such as `b1: jump b3(x)`), are valid and
+// intentionally allowed because the sunk load is prepended to `t` and dominates
+// `t`'s terminator with no intervening memory barrier.
+priv fn sk_load_sink_target(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    has_loops: bool,
+    uses: SinkUses,
+    inst: backend.ir.Inst,
+    def_b: backend.ir.BlockId,
+    lca: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let cur = def_b
+    let best = backend.ir.BlockId.none()
+    for hop in 0..SK_MAX_LOAD_HOPS {
+        if cur.id == lca.id { break }
+        if hop > 0 && !sk_block_is_load_clean(f, cur) { break }
+        let next = sk_single_pred_dom_succ(flow, dt, cur, lca)
+        if next.is_none() { break }
+        if !sk_should_sink(f, flow, li, has_loops, uses, inst, cur, next) { break }
+        best = next
+        cur = next
+    }
+    best
+}
+
+// AArch64 ldp/fldp class: +bytes for GPR, -bytes for FP/vec, 0 = unpairable.
+priv fn sk_ldp_class(ty: backend.ir.Ty) -> i64 {
+    match ty {
+        .I32 => 4, .I64 | .Ptr => 8, .F32 => -4, .F64 => -8,
+        .I8x16 | .I16x8 | .I32x4 | .I64x2 | .F32x4 | .F64x2 => -16, _ => 0,
+    }
+}
+
+// True when `inst` at `pos` has a nearby pairable load in `def_b` not also sinking to `tgt`.
+priv fn sk_has_staying_ldp_buddy(
+    f: backend.ir.Func, flow: backend.ir.FlowGraph, dt: backend.ir.DomTree, li: backend.ir.LoopInfo, has_loops: bool,
+    uses: SinkUses, def_b: backend.ir.BlockId, pos: u64, inst: backend.ir.Inst, tgt: backend.ir.BlockId,
+) -> bool {
+    let cls = sk_ldp_class(inst.ty)
+    if cls == 0 { return false }
+    let sz = if cls < 0 { -cls } else { cls }
+    let a1 = slp_walk_addr(f, backend.ir.Val { id: inst.a }, inst.b.to_i32(), .StrictConst)
+    if a1.kind == .Unknown { return false }
+    let binsts = f.blocks[def_b.idx()].insts.view_of()
+    for dir in 0..2 {
+        let j = pos
+        let seen: u64 = 0
+        while seen < SK_LDP_WINDOW {
+            if (dir == 0 && j == 0) || (dir == 1 && j + 1 >= binsts.len() - 1) { break }
+            j = if dir == 0 { j - 1 } else { j + 1 }
+            let jidx = binsts[j].idx()
+            if jidx >= f.insts.len() || uses.inst_blk[jidx] != def_b.id || f.insts[jidx].op == .Nop { continue }
+            let ji = f.insts[jidx]
+            if sk_blocks_load_sink(ji) || ji.op == .TrapIf || ji.op.is_div_rem() { break }
+            seen += 1
+            if ji.op != .Load || sk_ldp_class(ji.ty) != cls { continue }
+            let a2 = slp_walk_addr(f, backend.ir.Val { id: ji.a }, ji.b.to_i32(), .StrictConst)
+            if a2.kind != a1.kind || a2.id != a1.id { continue }
+            let (lo, hi) = if a1.off < a2.off { (a1.off, a2.off) } else { (a2.off, a1.off) }
+            if lo < -64 * sz || lo > 63 * sz || (lo % sz) != 0 || hi != lo + sz { continue }
+            if dir == 1 || !sk_is_sinkable_load(ji) || ji.res2 != backend.ir.NONE { return true }
+            let jr = ji.res.to_u64()
+            if jr >= uses.use_head.len() || uses.use_head[jr] >= SK_SKIP || (!uses.pinned.is_empty() && uses.pinned[jr]) { return true }
+            let jlca = sk_compute_use_lca(uses, dt, flow, ji.res, def_b)
+            if jlca.is_none() || jlca.id == def_b.id || !dt.strictly_dominates(def_b, jlca) { return true }
+            if sk_load_sink_target(f, flow, dt, li, has_loops, uses, ji, def_b, jlca).id != tgt.id { return true }
+        }
+    }
+    false
+}
+
+// Value of scalar `i1` `cond` implied when `BrIf(bc, ...)` takes the `truth` arm.
+priv fn sk_brif_implies(f: backend.ir.Func, bc: backend.ir.Val, truth: bool, cond: backend.ir.Val) -> Option<bool> {
+    if cond.id == bc.id { return .Some(truth) }
+    let .Some(cid) = f.def_inst(cond) else { return .None }
+    let .Some(bid) = f.def_inst(bc) else { return .None }
+    let (ci, bi) = (f.insts[cid.idx()], f.insts[bid.idx()])
+    let want_eq = ci.flags == backend.ir.ICond.to_u8(.Eq)
+    if ci.op != .ICmp || ci.ty != .I1 || bi.op != .ICmp || bi.ty != .I1 || (!want_eq && ci.flags != backend.ir.ICond.to_u8(.Ne)) { return .None }
+    let .Some(braw) = backend.ir.ICond.decode(bi.flags) else { return .None }
+    let y = f.resolve(backend.ir.Val { id: if f.as_iconst(backend.ir.Val { id: ci.b }) == .Some(0) { ci.a } else if f.as_iconst(backend.ir.Val { id: ci.a }) == .Some(0) { ci.b } else { return .None } })
+    let yty = f.val_ty[y.idx()]
+    if !yty.is_int64_or_less() && yty != .Ptr { return .None }
+    let (ba, bb, bcond) = (f.resolve(backend.ir.Val { id: bi.a }), f.resolve(backend.ir.Val { id: bi.b }), if truth { braw } else { braw.invert() })
+    let (pred, other) = if ba.id == y.id { (bcond, bb) } else if bb.id == y.id { (bcond.swap(), ba) } else { return .None }
+    if pred == .Ugt { return .Some(!want_eq) }
+    let .Some(k) = f.as_iconst(other) else { return .None }
+    if pred == .Eq { .Some((k == 0) == want_eq) } else if (pred == .Ne && k == 0) || (pred == .Uge && k >= 1) || (pred == .Sgt && yty.sext64(k) >= 0) || (pred == .Slt && yty.sext64(k) <= 0) { .Some(!want_eq) } else { .None }
+}
+
+// Fold a newly sunk scalar `Select` or `ICmp` along up to 2 single-pred `BrIf` edges.
+priv fn sk_fold_sunk(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, dst: backend.ir.BlockId, iid: backend.ir.InstId, mut uses: SinkUses) -> bool {
+    let (inst, cur) = (f.insts[iid.idx()], dst)
+    if (inst.op != .Select && inst.op != .ICmp) || inst.ty.is_vec() || inst.res2 != backend.ir.NONE { return false }
+    let cond = f.resolve(backend.ir.Val { id: if inst.op == .Select { inst.a } else { inst.res } })
+    if cond.is_none() || f.val_ty[cond.idx()] != .I1 { return false }
+    let known: Option<bool> = if f.as_iconst(cond) is .Some(k) { .Some(k != 0) } else { .None }
+    for _ in 0..2 {
+        let ps = flow.preds(cur)
+        if known.is_some() || cur.id == f.entry.id || ps.len() != 1 || ps[0].pred.id == cur.id { break }
+        let .Some(tid) = f.block_term(ps[0].pred) else { break }
+        let term = f.insts[tid.idx()]
+        if term.op != .BrIf || term.b == backend.ir.NONE || term.c == backend.ir.NONE { break }
+        let (tb, fb) = (f.edges[term.b.to_u64()].target.id, f.edges[term.c.to_u64()].target.id)
+        if tb != fb && (tb == cur.id || fb == cur.id) { known = sk_brif_implies(f, f.resolve(backend.ir.Val { id: term.a }), tb == cur.id, cond) }
+        cur = ps[0].pred
+    }
+    let .Some(val) = known else { return false }
+    let (ra, rb) = (f.resolve(backend.ir.Val { id: inst.a }), f.resolve(backend.ir.Val { id: inst.b }))
+    uses.total_uses[ra.idx()] -= 1
+    uses.total_uses[rb.idx()] -= 1
+    if inst.op == .ICmp {
+        f.insts[iid.idx()] = backend.ir.Inst { op: .Iconst, ty: .I1, flags: 0, extra: 0, a: if val { 1 } else { 0 }, b: 0, c: 0, res: inst.res, res2: backend.ir.NONE }
+        f.clear_fact(iid)
+        return true
+    }
+    let (rc, ri, ru) = (f.resolve(backend.ir.Val { id: inst.c }), inst.res.to_u64(), uses.total_uses[inst.res.to_u64()])
+    uses.total_uses[rc.idx()] -= 1
+    let chosen = if val { rb } else { rc }
+    uses.total_uses[chosen.idx()] += ru
+    uses.total_uses[ri] = 0
+    uses.inst_blk[iid.idx()] = backend.ir.NONE
+    f.replace_val(backend.ir.Val { id: inst.res }, chosen)
+    f.kill_inst(iid)
+    true
+}
+
+priv fn sk_phase1_cross_block(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    has_loops: bool,
+    pair_policy: SinkPairPolicy,
+    mut uses: SinkUses,
+) -> (bool, bool) {
+    if !uses.has_sinkable { return (false, false) }
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    let nv = f.val_ty.len()
+    let any_cold = uses.any_cold
+    let allow_load = !f.has_returns_twice
+    let pend_head: Vec<u32> = []
+    let pend_next: Vec<u32> = []
+    let pend_iid: Vec<u32> = []
+    let moved: Vec<bool> = []
+    let has_removed: Vec<bool> = []
+    let (any, has_fold_cand, folded) = (false, false, false)
+
+    // Reverse RPO and reverse instruction order: pushing each sunk instruction
+    // onto the head of `pend_head[lca]` leaves producers strictly before their
+    // consumers when walking from `pend_head[lca]` forward.
+    let scope = SinkScope { has_loops, any_cold }
+    let r = flow.rpo.len()
+    while r > 0 {
+        r -= 1
+        let def_b = flow.rpo[r]
+        if !sk_can_sink_from(f, flow, dt, li, scope, def_b) { continue }
+        let bi = def_b.idx()
+        let bni = f.blocks[bi].insts.len()
+        let mem_blocked = !allow_load
+        let k = bni - 1
+        while k > 0 {
+            k -= 1
+            let iid = f.blocks[bi].insts[k]
+            let iidx = iid.idx()
+            if iidx >= ni { continue }
+            let inst = f.insts[iidx]
+            if !mem_blocked && sk_blocks_load_sink(inst) {
+                mem_blocked = true
+            }
+            let res = inst.res
+            let r_idx = res.to_u64()
+            if r_idx >= nv || uses.use_head[r_idx] >= SK_SKIP { continue }
+            if inst.res2 != backend.ir.NONE { continue }
+            let is_load = inst.op == .Load
+            if is_load {
+                if mem_blocked || !sk_is_sinkable_load(inst) { continue }
+            } else if !sk_is_sinkable_inst(inst) {
+                continue
+            }
+            if !uses.pinned.is_empty() && uses.pinned[r_idx] { continue }
+            let lca = sk_compute_use_lca(uses, dt, flow, res, def_b)
+            let split_zero = false
+            if lca.id == def_b.id && inst.op == .Iconst && inst.a == 0 && inst.b == 0 && inst.flags == 0 && inst.extra == 0 {
+                lca = sk_iconst_zero_remote_lca(f, uses, dt, flow, res, def_b)
+                split_zero = true
+            }
+            if lca.is_none() || lca.id == def_b.id { continue }
+            if !dt.strictly_dominates(def_b, lca) { continue }
+            if is_load {
+                lca = sk_load_sink_target(f, flow, dt, li, has_loops, uses, inst, def_b, lca)
+                if lca.is_none() || (pair_policy == .PreserveLoadPairs && sk_has_staying_ldp_buddy(f, flow, dt, li, has_loops, uses, def_b, k, inst, lca)) { continue }
+            } else {
+                if has_loops && inst.op == .GlobalAddr {
+                    lca = sk_lift_out_of_inner_loop(dt, li, def_b, lca)
+                    if lca.is_none() { continue }
+                }
+                if !sk_should_sink(f, flow, li, has_loops, uses, inst, def_b, lca) { continue }
+            }
+            if !any {
+                pend_head = sk_new_u32(nb, backend.ir.NONE)
+                moved = sk_new_bool(ni, false)
+                has_removed = sk_new_bool(nb, false)
+                any = true
+            }
+            if inst.op == .Select || inst.op == .ICmp { has_fold_cand = true }
+            let li_idx = lca.idx()
+            let node = pend_iid.len().to_u32()
+            pend_iid.push(iid.id)
+            pend_next.push(pend_head[li_idx])
+            pend_head[li_idx] = node
+            if split_zero {
+                sk_clone_local_iconst_zero(mut f, mut uses, def_b, k, iid, inst)
+            } else {
+                moved[iidx] = true
+                has_removed[bi] = true
+            }
+            uses.inst_blk[iidx] = lca.id
+        }
+    }
+
+    if !any { return (false, false) }
+
+    for bi in 0..nb {
+        let p = pend_head[bi]
+        if !has_removed[bi] && p == backend.ir.NONE { continue }
+        let old_len = f.blocks[bi].insts.len()
+        if p == backend.ir.NONE {
+            let w: u64 = 0
+            for ii in 0..old_len {
+                let iid = f.blocks[bi].insts[ii]
+                if iid.is_some() && iid.idx() < ni && moved[iid.idx()] { continue }
+                f.blocks[bi].insts[w] = iid
+                w += 1
+            }
+            f.blocks[bi].insts.truncate(w)
+            continue
+        }
+        let new_insts: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(old_len + 4)
+        while p != backend.ir.NONE {
+            let pi = p.to_u64()
+            let iid = backend.ir.InstId { id: pend_iid[pi] }
+            let keep = true
+            if has_fold_cand {
+                let op = f.insts[iid.idx()].op
+                if (op == .Select || op == .ICmp) && sk_fold_sunk(mut f, flow, backend.ir.BlockId.from_idx(bi), iid, mut uses) {
+                    folded = true
+                    keep = f.insts[iid.idx()].op != .Nop
+                }
+            }
+            if keep { new_insts.push(iid) }
+            p = pend_next[pi]
+        }
+        for ii in 0..old_len {
+            let iid = f.blocks[bi].insts[ii]
+            if iid.is_some() && iid.idx() < ni && moved[iid.idx()] { continue }
+            new_insts.push(iid)
+        }
+        f.blocks[bi].insts = move new_insts
+    }
+    if folded { f.resolve_all() }
+    (true, folded)
+}
+
+priv fn sk_exit_bump_use(mut sc: SinkExitScratch, vid: u32, nv: u64) {
+    if vid == backend.ir.NONE { return }
+    let vi = vid.to_u64()
+    if vi >= nv { return }
+    if sc.edge_cnt[vi] == 0 {
+        sc.touched.push(vid)
+    }
+    sc.edge_cnt[vi] += 1
+}
+
+priv fn sk_exit_clear_counts(mut sc: SinkExitScratch) {
+    let nt = sc.touched.len()
+    for i in 0..nt {
+        sc.edge_cnt[sc.touched[i].to_u64()] = 0
+    }
+    sc.touched.clear()
+}
+
+// Weight a split exit block from the `p_blk -> s` edge flow rather than
+// copying the full multi-predecessor exit weight. Matches `jt_update_profile`
+// and `lay_resolve_pgo_weights`: `PGO_WEIGHT_ZERO` (1) is reserved for
+// measured zero-count blocks (never a rounded-down `BrIf`), positive flows
+// clamp to `2..=min(s.weight, PGO_WEIGHT_CAP)`, and unknown flow stays unset.
+priv fn sk_split_exit_weight(f: backend.ir.Func, p_blk: backend.ir.BlockId, tid: backend.ir.InstId, eid: u32, s: backend.ir.BlockId) -> backend.ir.Freq {
+    let sw = f.blocks[s.idx()].weight.or_zero()
+    if sw == 0 { return backend.ir.Freq.unset() }
+    let pw = f.blocks[p_blk.idx()].weight.or_zero()
+    if pw == backend.ir.PGO_WEIGHT_ZERO || sw == backend.ir.PGO_WEIGHT_ZERO {
+        return backend.ir.Freq.from_u32(backend.ir.PGO_WEIGHT_ZERO)
+    }
+    let .Some(fv) = pgo_edge_flow(f, p_blk, tid, backend.ir.EdgeId { id: eid }) else {
+        return backend.ir.Freq.unset()
+    }
+    let sw64 = sw.to_u64()
+    let cap = if sw64 < backend.ir.PGO_WEIGHT_CAP { sw64 } else { backend.ir.PGO_WEIGHT_CAP }
+    backend.ir.Freq.from_u32(pgo_clamp_pos_weight(fv, cap).to_u32())
+}
+
+priv fn sk_split_exit_edge(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    li: backend.ir.LoopInfo,
+    mut uses: SinkUses,
+    p_blk: backend.ir.BlockId,
+    tid: backend.ir.InstId,
+    eid: u32,
+    orig_nb: u64,
+    orig_ni: u64,
+    mut sc: SinkExitScratch,
+) -> bool {
+    if eid == backend.ir.NONE || eid.to_u64() >= f.edges.len() { return false }
+    let edge = f.edges[eid.to_u64()]
+    let s = edge.target
+    if s.is_none() || s.id == p_blk.id || s.idx() >= orig_nb { return false }
+    if edge.args_len == 0 { return false }
+    if flow.preds(s).len() < 2 { return false }
+    let p_depth = li.cycle_depth(p_blk)
+    let s_depth = li.cycle_depth(s)
+    if s_depth >= p_depth { return false }
+    let p_loop = sk_loop_of(li, p_blk)
+    let s_loop = sk_loop_of(li, s)
+    if !sk_loop_ancestor_or_eq(li, p_loop, s_loop) { return false }
+    if li.has_irreducible {
+        if li.in_irreducible(s) { return false }
+        if !li.in_irreducible(p_blk) && s_loop == p_loop { return false }
+    } else if s_loop == p_loop {
+        return false
+    }
+
+    let pi = p_blk.idx()
+    let bni = f.blocks[pi].insts.len()
+    if bni <= 1 { return false }
+    let nv = uses.total_uses.len()
+    let a_start = edge.args_start.to_u64()
+    let a_end = a_start + edge.args_len.to_u64()
+    let any_local = for ai in a_start..a_end {
+        let raw = f.pool[ai]
+        if raw != backend.ir.NONE && raw.to_u64() < f.val_def.len() {
+            let d = f.val_def[raw.to_u64()]
+            if d.kind == .Inst {
+                let oi = d.owner.to_u64()
+                if oi < orig_ni && uses.inst_blk[oi] == p_blk.id && f.insts[oi].op != .Iconst { break true }
+            }
+        }
+    } else {
+        false
+    }
+    if !any_local { return false }
+    if sc.edge_cnt.is_empty() {
+        sc.edge_cnt = sk_new_u32(nv, 0)
+    }
+    for ai in a_start..a_end {
+        sk_exit_bump_use(mut sc, f.pool[ai], nv)
+    }
+
+    sc.collected.clear()
+    if bni > 1 {
+        let k = bni - 1
+        while k > 0 {
+            k -= 1
+            let iid = f.blocks[pi].insts[k]
+            let iidx = iid.idx()
+            if iid.is_none() || iidx >= orig_ni { continue }
+            if !sk_is_sinkable_op(f.insts[iidx].op) { continue }
+            let inst = f.insts[iidx]
+            if inst.res == backend.ir.NONE || inst.res2 != backend.ir.NONE { continue }
+            let ri = inst.res.to_u64()
+            if ri >= nv || (!uses.pinned.is_empty() && uses.pinned[ri]) { continue }
+            let ec = sc.edge_cnt[ri]
+            if ec == 0 || ec != uses.total_uses[ri] { continue }
+            let (nc, _) = sk_count_nonconst(f, inst)
+            if nc > 2 { continue }
+            if nc == 2 && !sk_exit_ops_ok(f, li, uses, p_blk, p_loop, inst) { continue }
+            if sc.in_col.is_empty() {
+                sc.in_col = sk_new_bool(orig_ni, false)
+            }
+            sc.collected.push(iid)
+            sc.in_col[iidx] = true
+            // `sk_count_nonconst` returns 3 for shapes outside Nullary/Unary/PtrAdd/Binary/Ternary.
+            if sk_fixed_ops(inst) is .Some(ops) {
+                for oi in 0..ops.len {
+                    sk_exit_bump_use(mut sc, ops.vals[oi], nv)
+                }
+            }
+        }
+    }
+    sk_exit_clear_counts(mut sc)
+
+    let ncol = sc.collected.len()
+    if ncol == 0 { return false }
+
+    // `Func.add_block` appends `mid` to `f.emit_order` and bumps `cfg_epoch`.
+    let mid_w = sk_split_exit_weight(f, p_blk, tid, eid, s)
+    let mid = f.add_block()
+    let mi = mid.idx()
+    let si = s.idx()
+    f.blocks[mi].cold = f.blocks[si].cold
+    f.blocks[mi].weight = mid_w
+
+    let c = ncol
+    while c > 0 {
+        c -= 1
+        let iid = sc.collected[c]
+        f.blocks[mi].insts.push(iid)
+        uses.inst_blk[iid.idx()] = mid.id
+    }
+
+    let w: u64 = 0
+    for ii in 0..bni {
+        let iid = f.blocks[pi].insts[ii]
+        if iid.is_some() && iid.idx() < orig_ni && sc.in_col[iid.idx()] { continue }
+        f.blocks[pi].insts[w] = iid
+        w += 1
+    }
+    f.blocks[pi].insts.truncate(w)
+
+    for ci in 0..ncol {
+        sc.in_col[sc.collected[ci].idx()] = false
+    }
+    sc.collected.clear()
+
+    let e_out = backend.ir.EdgeId.from_idx(f.edges.len())
+    f.edges.push(backend.ir.Edge { target: s, args_start: edge.args_start, args_len: edge.args_len })
+    let jid = backend.ir.emit0(mut f, mid, .Jump, .Void, 0, 0, e_out.id, backend.ir.NONE, backend.ir.NONE)
+    uses.inst_blk.push(mid.id)
+    if f.has_debug_locs() {
+        let loc = f.loc_of(tid)
+        f.set_loc(jid, loc)
+    }
+    f.edges[eid.to_u64()] = backend.ir.Edge { target: mid, args_start: 0, args_len: 0 }
+    f.bump_flow()
+    true
+}
+
+priv fn sk_phase2_exit_edges(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    li: backend.ir.LoopInfo,
+    mut uses: SinkUses,
+    orig_nb: u64,
+) -> bool {
+    let orig_ni = f.insts.len()
+    let sc = SinkExitScratch {
+        edge_cnt: [],
+        touched: [],
+        collected: [],
+        in_col: [],
+    }
+    let splits: u64 = 0
+    let nrpo = flow.rpo.len()
+    for ri in 0..nrpo {
+        if splits >= SK_MAX_EXIT_SPLITS { break }
+        let p_blk = flow.rpo[ri]
+        if li.cycle_depth(p_blk) == 0 { continue }
+        let .Some(tid) = f.block_term(p_blk) else { continue }
+        let term = f.insts[tid.idx()]
+        if term.op != .BrIf { continue }
+        let e0 = term.b
+        let e1 = term.c
+        if e0 == backend.ir.NONE || e1 == backend.ir.NONE || e0 == e1 { continue }
+        if sk_split_exit_edge(mut f, flow, li, mut uses, p_blk, tid, e0, orig_nb, orig_ni, mut sc) {
+            splits += 1
+        }
+        if splits < SK_MAX_EXIT_SPLITS {
+            if sk_split_exit_edge(mut f, flow, li, mut uses, p_blk, tid, e1, orig_nb, orig_ni, mut sc) {
+                splits += 1
+            }
+        }
+    }
+    splits > 0
+}
+
+priv fn sk_new_intra(nv: u64) -> SinkIntra {
+    SinkIntra {
+        span: if nv > 0 { sk_new_u32(nv, 0) } else { [] },
+        touched: [],
+        is_moved: [],
+        after_head: [],
+        after_next: [],
+    }
+}
+
+priv const SK_MAX_ADDR_EXTEND: u32 = 32
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_intra_extend_last(mut span: [u32], raw: u32, p32: u32, nv: u64) {
+    let vi = raw.to_u64()
+    if vi >= nv { return }
+    let cur = span[vi]
+    if cur == 0 { return }
+    let prev_lu = (cur >> 16) - 1
+    if p32 > prev_lu && p32 - prev_lu <= SK_MAX_ADDR_EXTEND {
+        span[vi] = ((p32 + 1) << 16) | (cur & 0xFFFF)
+    }
+}
+
+// Extend `last_use` (never `first_use`) through up to `max_depth` same-block,
+// address-mode-foldable ops feeding a `Load`/`Store` pointer so post-increment
+// updates sink past the memory op that ISel folds the address chain into.
+@overflow(wrap)
+priv fn sk_intra_peel_addr(
+    f: backend.ir.Func, inst_blk: [u32], total_uses: [u32],
+    bid: u32, start: u32, p32: u32, max_depth: u32,
+    mut span: [u32],
+) {
+    let nv = total_uses.len()
+    let ni = f.insts.len()
+    let nb_map = inst_blk.len()
+    let cur = start
+    let depth = max_depth
+    while depth > 0 {
+        let vi = cur.to_u64()
+        if vi >= nv { return }
+        let uses = total_uses[vi]
+        if uses == 0 || uses > 2 { return }
+        let d = f.val_def[vi]
+        if d.kind != .Inst { return }
+        let oi = d.owner.to_u64()
+        if oi >= ni { return }
+        if nb_map > 0 && (oi >= nb_map || inst_blk[oi] != bid) { return }
+        let mi = f.insts[oi]
+        depth -= 1
+        match mi.op {
+            .PtrAdd => {
+                sk_intra_extend_last(mut span, mi.a, p32, nv)
+                if mi.b != backend.ir.NONE {
+                    sk_intra_extend_last(mut span, mi.b, p32, nv)
+                    if depth > 0 {
+                        sk_intra_peel_addr(f, inst_blk, total_uses, bid, mi.a, p32, depth, mut span)
+                    }
+                    cur = mi.b
+                } else {
+                    cur = mi.a
+                }
+            }
+            .Shl => {
+                if uses != 1 { return }
+                let .Some(sh) = f.as_iconst(backend.ir.Val { id: mi.b }) else { return }
+                if sh < 1 || sh > 4 { return }
+                sk_intra_extend_last(mut span, mi.a, p32, nv)
+                cur = mi.a
+            }
+            .ZExt | .SExt => {
+                if uses != 1 || mi.ty != .I64 { return }
+                let ai = mi.a.to_u64()
+                if ai >= f.val_ty.len() || f.val_ty[ai] != .I32 { return }
+                sk_intra_extend_last(mut span, mi.a, p32, nv)
+                cur = mi.a
+            }
+            .IAdd => {
+                if uses != 1 { return }
+                let next: u32 = if sk_is_const_val(f, mi.b) {
+                    mi.a
+                } else if sk_is_const_val(f, mi.a) {
+                    mi.b
+                } else {
+                    return
+                }
+                sk_intra_extend_last(mut span, next, p32, nv)
+                cur = next
+            }
+            _ => { return }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_intra_note_addr(
+    f: backend.ir.Func, inst_blk: [u32], total_uses: [u32],
+    bid: u32, ptr: u32, p32: u32, mut span: [u32],
+) {
+    let vi = ptr.to_u64()
+    if vi >= total_uses.len() || total_uses[vi] > 2 { return }
+    let d = f.val_def[vi]
+    if d.kind != .Inst { return }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() || f.insts[oi].op != .PtrAdd { return }
+    sk_intra_peel_addr(f, inst_blk, total_uses, bid, ptr, p32, 3, mut span)
+}
+
+@inline(always)
+priv fn sk_intra_same_blk_single(f: backend.ir.Func, inst_blk: [u32], total_uses: [u32], bid: u32, raw: u32) -> u64 {
+    let ni = f.insts.len()
+    if raw.to_u64() >= total_uses.len() || total_uses[raw.to_u64()] != 1 { return ni }
+    let d = f.val_def[raw.to_u64()]
+    let oi = d.owner.to_u64()
+    if d.kind != .Inst || oi >= ni || (inst_blk.len() > 0 && (oi >= inst_blk.len() || inst_blk[oi] != bid)) { ni } else { oi }
+}
+
+// Extend `last_use` of a single-use, same-block, non-volatile `Load`'s address
+// in the same epoch (`span[load.res]` low 16 bits hold `def_pos + 1`).
+priv fn sk_intra_note_folded_load(
+    f: backend.ir.Func, inst_blk: [u32], total_uses: [u32],
+    bid: u32, raw: u32, p32: u32, fold_epoch: u32, mut span: [u32],
+) {
+    let oi = sk_intra_same_blk_single(f, inst_blk, total_uses, bid, raw)
+    if oi < f.insts.len() && (f.insts[oi].op == .ZExt || f.insts[oi].op == .Trunc) {
+        oi = sk_intra_same_blk_single(f, inst_blk, total_uses, bid, f.insts[oi].a)
+    }
+    if oi >= f.insts.len() { return }
+    let mi = f.insts[oi]
+    if mi.op != .Load || (mi.flags & backend.ir.MEM_VOLATILE) != 0 || mi.res.to_u64() >= total_uses.len() || (span[mi.res.to_u64()] & 0xFFFF) <= fold_epoch { return }
+    sk_intra_extend_last(mut span, mi.a, p32, total_uses.len())
+    sk_intra_note_addr(f, inst_blk, total_uses, bid, mi.a, p32, mut span)
+}
+
+@overflow(wrap)
+priv fn sk_intra_scan_block(
+    f: backend.ir.Func, bi: u64, n: u64,
+    inst_blk: [u32], total_uses: [u32],
+    mut span: Vec<u32>, mut touched: Vec<u32>,
+) {
+    let nv = total_uses.len()
+    if nv == 0 { return }
+    let ni = f.insts.len()
+    let bid = bi.to_u32()
+    let sp: [u32] = span.slice_mut(0, nv)
+    let insts = f.insts.view_of()
+    let binsts = f.blocks[bi].insts.view_of()
+    let fold_epoch: u32 = backend.ir.NONE
+    let term_cond: u32 = if n > 0 && binsts[n - 1].idx() < ni && insts[binsts[n - 1].idx()].op == .BrIf { insts[binsts[n - 1].idx()].a } else { backend.ir.NONE }
+    let st = SinkUseState {
+        use_head: [],
+        use_nodes: [],
+        pinned: [],
+        touched: std.mem.replace(mut touched, []),
+    }
+    for pos in 0..n {
+        let iid = binsts[pos]
+        let iidx = iid.idx()
+        if iidx >= ni { continue }
+        let op = insts[iidx].op
+        if op == .Nop || op == .Iconst { continue }
+        if op.use_shape() == .Nullary {
+            if fold_epoch != backend.ir.NONE && insts[iidx].is_load_fold_barrier() { fold_epoch = backend.ir.NONE }
+            continue
+        }
+        let inst = insts[iidx]
+        let p32 = pos.to_u32()
+        let mode: SinkUseMode = .Intra { p32 }
+        sk_visit_inst_uses(f, inst, mode, inst_blk, mut sp, mut st)
+        if op == .Load || op == .Store {
+            sk_intra_note_addr(f, inst_blk, total_uses, bid, inst.a, p32, mut sp)
+            if inst.is_load_fold_barrier() { fold_epoch = backend.ir.NONE }
+            else if pos + 2 < n && inst.res.to_u64() < nv && total_uses[inst.res.to_u64()] == 1 {
+                sk_visit_use(f, mode, inst.res, inst_blk, mut sp, mut st)
+                if fold_epoch == backend.ir.NONE { fold_epoch = p32 }
+            }
+        } else if fold_epoch != backend.ir.NONE && pos + 1 < n {
+            let ci: u64 = if op == .ICmp && inst.res != term_cond { iidx }
+                else if op == .Select { sk_intra_same_blk_single(f, inst_blk, total_uses, bid, inst.a) } else { ni }
+            if ci < ni && insts[ci].op == .ICmp {
+                sk_intra_note_folded_load(f, inst_blk, total_uses, bid, insts[ci].a, p32, fold_epoch, mut sp)
+                sk_intra_note_folded_load(f, inst_blk, total_uses, bid, insts[ci].b, p32, fold_epoch, mut sp)
+            } else if op == .ZExt || op == .SExt || op == .Trunc {
+                sk_intra_note_folded_load(f, inst_blk, total_uses, bid, inst.a, p32, fold_epoch, mut sp)
+            } else if inst.is_load_fold_barrier() {
+                fold_epoch = backend.ir.NONE
+            }
+        }
+    }
+    touched = std.mem.replace(mut st.touched, [])
+}
+
+priv fn sk_intra_clear_uses(mut span: Vec<u32>, mut touched: Vec<u32>) {
+    let nt = touched.len()
+    if nt == 0 { return }
+    {
+        let sp: [u32] = span.slice_mut(0, span.len())
+        let tv = touched.view_of()
+        for i in 0..nt {
+            sp[tv[i].to_u64()] = 0
+        }
+    }
+    touched.clear()
+}
+
+priv fn sk_intra_target(
+    f: backend.ir.Func,
+    bi: u64,
+    pos: u64,
+    n: u64,
+    total_uses: Vec<u32>,
+    st: SinkIntra,
+    has_moved: bool,
+) -> u32 {
+    let ni = f.insts.len()
+    let nv = total_uses.len()
+    let iid = f.blocks[bi].insts[pos]
+    let iidx = iid.idx()
+    if iid.is_none() || iidx >= ni { return backend.ir.NONE }
+    if !sk_is_postinc_opcode(f.insts[iidx].op) { return backend.ir.NONE }
+    let inst = f.insts[iidx]
+    if !sk_is_postinc_op(inst) { return backend.ir.NONE }
+    let ri = inst.res.to_u64()
+    if ri >= nv || total_uses[ri] == 0 { return backend.ir.NONE }
+    let (nc, v) = sk_count_nonconst(f, inst)
+    if nc != 1 || v == backend.ir.NONE { return backend.ir.NONE }
+    let vi = v.to_u64()
+    if vi >= nv { return backend.ir.NONE }
+    let vsp = st.span[vi]
+    if vsp == 0 { return backend.ir.NONE }
+    let lu = ((vsp >> 16) - 1).to_u64()
+    if lu <= pos || lu >= n - 1 { return backend.ir.NONE }
+    if has_moved && st.is_moved[lu] { return backend.ir.NONE }
+    let rsp = st.span[ri]
+    let fu: u64 = if rsp != 0 { ((rsp & 0xFFFF) - 1).to_u64() } else { n - 1 }
+    if fu <= lu { return backend.ir.NONE }
+    let lu_iid = f.blocks[bi].insts[lu]
+    if lu_iid.is_some() && lu_iid.idx() < ni {
+        let lu_inst = f.insts[lu_iid.idx()]
+        let lu_op = lu_inst.op
+        if lu_op == .Call || lu_op == .CallIndirect { return backend.ir.NONE }
+        // Do not sink past a sibling post-inc of `v` (avoids swap cycles).
+        if sk_is_postinc_op(lu_inst) {
+            let (lnc, lv) = sk_count_nonconst(f, lu_inst)
+            if lnc == 1 && lv == v { return backend.ir.NONE }
+        }
+        if lu_op == .ICmp || lu_op == .FCmp {
+            let lres = f.insts[lu_iid.idx()].res
+            if lres != backend.ir.NONE {
+                let lri = lres.to_u64()
+                if lri < nv {
+                    let lsp = st.span[lri]
+                    if lsp != 0 && ((lsp >> 16) - 1).to_u64() == n - 1 {
+                        return backend.ir.NONE
+                    }
+                }
+            }
+        }
+    }
+    lu.to_u32()
+}
+
+priv fn sk_block_has_postinc(f: backend.ir.Func, bi: u64) -> bool {
+    let binsts = f.blocks[bi].insts.view_of()
+    let n = binsts.len()
+    if n < 3 || n > SK_MAX_INTRA_INSTS { return false }
+    let insts = f.insts.view_of()
+    let ni = insts.len()
+    let term_iid = binsts[n - 1]
+    if term_iid.is_none() || term_iid.idx() >= ni { return false }
+    if !insts[term_iid.idx()].op.is_terminator() { return false }
+    for pos in 0..(n - 2) {
+        let iid = binsts[pos]
+        let iidx = iid.idx()
+        if iid.is_some() && iidx < ni && sk_is_postinc_opcode(insts[iidx].op) && sk_is_postinc_op(insts[iidx]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sk_phase3_block(
+    mut f: backend.ir.Func,
+    bi: u64,
+    inst_blk: [u32],
+    total_uses: Vec<u32>,
+    mut st: SinkIntra,
+) -> bool {
+    let n = f.blocks[bi].insts.len()
+    sk_intra_scan_block(f, bi, n, inst_blk, total_uses.view_of(), mut st.span, mut st.touched)
+
+    // Scan in reverse so `is_moved[lu]` is already finalized for every `lu > pos`
+    // and prepending to `after_head[lu]` preserves original forward order.
+    // Position n - 2 cannot satisfy pos < lu < n - 1, so start at n - 2.
+    let any = false
+    let k = n - 2
+    while k > 0 {
+        k -= 1
+        let tgt = sk_intra_target(f, bi, k, n, total_uses, st, any)
+        if tgt == backend.ir.NONE { continue }
+        if !any {
+            backend.ir.fill_prefix_bool(mut st.is_moved, n, false)
+            backend.ir.fill_prefix_u32(mut st.after_head, n, backend.ir.NONE)
+            backend.ir.fill_prefix_u32(mut st.after_next, n, backend.ir.NONE)
+            any = true
+        }
+        let ti = tgt.to_u64()
+        st.is_moved[k] = true
+        st.after_next[k] = st.after_head[ti]
+        st.after_head[ti] = k.to_u32()
+    }
+
+    sk_intra_clear_uses(mut st.span, mut st.touched)
+    if !any { return false }
+
+    let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(n)
+    for pos in 0..n {
+        if st.is_moved[pos] { continue }
+        out.push(f.blocks[bi].insts[pos])
+        let cur = st.after_head[pos]
+        while cur != backend.ir.NONE {
+            let ci = cur.to_u64()
+            out.push(f.blocks[bi].insts[ci])
+            cur = st.after_next[ci]
+        }
+    }
+    f.blocks[bi].insts = move out
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sk_pool_count(pool: [u32], start: u64, len: u32, vid: u32) -> u32 {
+    let cnt: u32 = 0
+    for i in start..(start + len.to_u64()) {
+        if pool[i] == vid { cnt += 1 }
+    }
+    cnt
+}
+
+@overflow(wrap)
+priv fn sk_inst_use_count(pool: [u32], inst: backend.ir.Inst, vid: u32) -> u32 {
+    let cnt: u32 = 0
+    if sk_fixed_ops(inst) is .Some(ops) {
+        for i in 0..ops.len {
+            if ops.vals[i] == vid { cnt += 1 }
+        }
+        return cnt
+    }
+    let sh = inst.op.use_shape()
+    if sh == .Call { return sk_pool_count(pool, inst.b.to_u64(), inst.c, vid) }
+    if sh == .CallIndirect {
+        if inst.a == vid { cnt = 1 }
+        return cnt + sk_pool_count(pool, inst.b.to_u64() + 1, inst.c, vid)
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn sk_match_postinc_k2(f: backend.ir.Func, inst: backend.ir.Inst, x: u32, ty: backend.ir.Ty, k: u64) -> Option<u64> {
+    if (inst.op != .IAdd && inst.op != .ISub) || inst.ty != ty || inst.res == backend.ir.NONE || inst.res2 != backend.ir.NONE { return .None }
+    let c_raw: u32 = if inst.a == x { inst.b } else if inst.op == .IAdd && inst.b == x { inst.a } else { return .None }
+    let .Some(cv) = f.as_iconst(backend.ir.Val { id: c_raw }) else { return .None }
+    let cs = ty.sext64(cv)
+    if cv == 0 || cs < -4095 || cs > 4095 { return .None }
+    let k2 = (if inst.op == .IAdd { k + cv } else { k - cv }) & ty.mask64()
+    if k2 <= 4095 { return .Some(k2) }
+    let s = ty.sext64(k2)
+    if k > 4095 && s >= -2147483648 && s <= 2147483647 { .Some(k2) } else { .None }
+}
+
+@inline(always)
+priv fn sk_edge_has_add_of(f: backend.ir.Func, e: backend.ir.Edge, x: u32) -> bool {
+    if e.args_len == 0 { return false }
+    let s = e.args_start.to_u64()
+    let ni = f.insts.len()
+    let nv = f.val_def.len()
+    for i in s..(s + e.args_len.to_u64()) {
+        let ri = f.pool[i].to_u64()
+        if ri >= nv { continue }
+        let d = f.val_def[ri]
+        if d.kind != .Inst { continue }
+        let oi = d.owner.to_u64()
+        if oi >= ni { continue }
+        let op = f.insts[oi].op
+        if (op == .IAdd || op == .ISub) && (f.insts[oi].a == x || f.insts[oi].b == x) { break true }
+    } else {
+        false
+    }
+}
+
+// Rewrite `icmp eq/ne x, K` feeding `b`'s `BrIf` to `icmp eq/ne v_next, K +/- C`
+// (exact mod 2^w) when `v_next = iadd/isub x, C` is in `b` and `x` dies at `v_next`.
+@overflow(wrap)
+priv fn sk_rewrite_postinc_icmp(
+    mut f: backend.ir.Func, b: backend.ir.BlockId, li: backend.ir.LoopInfo, has_loops: bool,
+    inst_blk: Vec<u32>, mut total_uses: Vec<u32>,
+) -> bool {
+    let bi = b.idx()
+    let n = f.blocks[bi].insts.len()
+    if n < 3 || n > SK_MAX_INTRA_INSTS { return false }
+    let ni = f.insts.len()
+    let tid = f.blocks[bi].insts[n - 1]
+    let tidx = tid.idx()
+    if tidx >= ni || f.insts[tidx].op != .BrIf { return false }
+    let term = f.insts[tidx]
+    let e0 = f.edges[term.b.to_u64()]
+    let e1 = f.edges[term.c.to_u64()]
+    if e0.args_len == 0 && e1.args_len == 0 && f.blocks[bi].params.is_empty() { return false }
+    let nv = total_uses.len()
+    if term.a.to_u64() >= nv { return false }
+    let cd = f.val_def[term.a.to_u64()]
+    let c_iidx = cd.owner.to_u64()
+    if cd.kind != .Inst || c_iidx >= ni || (c_iidx < inst_blk.len() && inst_blk[c_iidx] != b.id) { return false }
+    if f.insts[c_iidx].op != .ICmp { return false }
+    let ci = f.insts[c_iidx]
+    if ci.ty != .I1 || (ci.flags != backend.ir.ICond.to_u8(.Eq) && ci.flags != backend.ir.ICond.to_u8(.Ne)) { return false }
+    let x = ci.a
+    let k_vid = ci.b
+    let k_val: u64 = 0
+    if f.as_iconst(backend.ir.Val { id: ci.b }) is .Some(kb) {
+        k_val = kb
+    } else if f.as_iconst(backend.ir.Val { id: ci.a }) is .Some(ka) {
+        x = ci.b
+        k_vid = ci.a
+        k_val = ka
+    } else { return false }
+    let xi = x.to_u64()
+    let ki = k_vid.to_u64()
+    if xi >= nv || ki >= nv || sk_is_const_val(f, x) { return false }
+    let x_uses = total_uses[xi]
+    let ty = f.val_ty[xi]
+    if x_uses < 2 || x_uses > 8 || (ty != .I8 && ty != .I16 && ty != .I32 && ty != .I64) { return false }
+    let xd = f.val_def[xi]
+    let x_is_param = xd.kind == .Param && xd.owner == b.id
+    if !x_is_param && !sk_edge_has_add_of(f, e0, x) && !sk_edge_has_add_of(f, e1, x) { return false }
+    let def_blk: u32 = match xd.kind {
+        .Param => xd.owner,
+        .Inst => if xd.owner.to_u64() < inst_blk.len() { inst_blk[xd.owner.to_u64()] } else { backend.ir.NONE },
+        _ => backend.ir.NONE,
+    }
+    if def_blk != b.id && (def_blk == backend.ir.NONE || (has_loops &&
+        ((li.has_irreducible && li.in_irreducible(b)) || sk_loop_of(li, backend.ir.BlockId { id: def_blk }) != sk_loop_of(li, b)))) {
+        return false
+    }
+    let pos_c = n
+    let pos_v = n
+    let v_next: u32 = backend.ir.NONE
+    let k2: u64 = 0
+    let seen_x: u32 = 0
+    let c_single = total_uses[term.a.to_u64()] == 1
+    {
+        let binsts = f.blocks[bi].insts.view_of()
+        let insts = f.insts.view_of()
+        let pool = f.pool.view_of()
+        let k = n - 1
+        while k > 0 {
+            k -= 1
+            let iidx = binsts[k].idx()
+            if iidx >= ni { continue }
+            if iidx == c_iidx {
+                pos_c = k
+                if pos_v != n { break }
+                continue
+            }
+            if pos_v == n && (pos_c != n || c_single) {
+                let op = insts[iidx].op
+                if (op == .IAdd || op == .ISub) && (insts[iidx].a == x || insts[iidx].b == x) {
+                    if sk_match_postinc_k2(f, insts[iidx], x, ty, k_val) is .Some(cand_k2) {
+                        let r = insts[iidx].res
+                        let ri = r.to_u64()
+                        if ri < nv && total_uses[ri] >= 1 && (x_is_param ||
+                            sk_pool_count(pool, e0.args_start.to_u64(), e0.args_len, r) > 0 ||
+                            sk_pool_count(pool, e1.args_start.to_u64(), e1.args_len, r) > 0) {
+                            pos_v = k
+                            v_next = r
+                            k2 = cand_k2
+                            if pos_c != n { break }
+                        }
+                    }
+                }
+            }
+        }
+        if pos_c != n && pos_v != n && x_uses > 2 {
+            for pos in 0..pos_v {
+                if pos == pos_c { continue }
+                let iidx = binsts[pos].idx()
+                if iidx < ni { seen_x += sk_inst_use_count(pool, insts[iidx], x) }
+            }
+        }
+    }
+    if pos_c == n || pos_v == n || (x_uses > 2 && seen_x + 2 != x_uses) { return false }
+    let c_iid = backend.ir.InstId { id: cd.owner }
+    let new_pos_c = pos_c
+    if pos_c < pos_v {
+        for i in pos_c..pos_v {
+            let nxt = f.blocks[bi].insts[i + 1]
+            f.blocks[bi].insts[i] = nxt
+        }
+        f.blocks[bi].insts[pos_v] = c_iid
+        new_pos_c = pos_v
+    }
+    let new_k = k_vid
+    let k_iidx = f.val_def[ki].owner.to_u64()
+    if total_uses[ki] == 1 && f.insts[k_iidx].flags == 0 && f.insts[k_iidx].extra == 0 &&
+        (k_iidx >= f.inst_fact.len() || f.inst_fact[k_iidx] == 0) {
+        f.insts[k_iidx].a = backend.ir.u64_lo(k2)
+        f.insts[k_iidx].b = backend.ir.u64_hi(k2)
+    } else {
+        let (kid, kv) = backend.ir.make1(mut f, .Iconst, ty, 0, 0, backend.ir.u64_lo(k2), backend.ir.u64_hi(k2), 0)
+        if f.has_debug_locs() {
+            let loc = f.loc_of(c_iid)
+            f.set_loc(kid, loc)
+        }
+        let _ = f.blocks[bi].insts.insert(new_pos_c, kid) ?? ()
+        total_uses[ki] -= 1
+        total_uses.push(1)
+        new_k = kv.id
+    }
+    f.insts[c_iidx].a = v_next
+    f.insts[c_iidx].b = new_k
+    total_uses[xi] -= 1
+    total_uses[v_next.to_u64()] += 1
+    true
+}
+
+priv fn sk_phase3_all(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    li: backend.ir.LoopInfo,
+    has_loops: bool,
+    inst_blk: Vec<u32>,
+    mut total_uses: Vec<u32>,
+    mut reuse_span: Vec<u32>,
+) -> bool {
+    let nrpo = flow.rpo.len()
+    let st = sk_new_intra(0)
+    let st_ready = false
+    let changed = false
+    for ri in 0..nrpo {
+        let b = flow.rpo[ri]
+        let bi = b.idx()
+        if sk_rewrite_postinc_icmp(mut f, b, li, has_loops, inst_blk, mut total_uses) {
+            changed = true
+        }
+        if !sk_block_has_postinc(f, bi) { continue }
+        let nv = total_uses.len()
+        if !st_ready {
+            st.span = std.mem.replace(mut reuse_span, [])
+            backend.ir.fill_prefix_u32(mut st.span, nv, 0)
+            st_ready = true
+        } else if st.span.len() < nv {
+            let old = st.span.len()
+            st.span.reserve(nv - old)
+            while st.span.len() < nv { st.span.push(0) }
+        }
+        if sk_phase3_block(mut f, bi, inst_blk.view_of(), total_uses, mut st) {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn run_sink_cached(mut f: backend.ir.Func, opt_size: bool, mut ac: AnalysisCache) -> bool {
+    run_sink_policy(mut f, opt_size, .Plain, mut ac)
+}
+
+priv fn run_sink_policy(mut f: backend.ir.Func, opt_size: bool, pair_policy: SinkPairPolicy, mut ac: AnalysisCache) -> bool {
+    let nb = f.blocks.len()
+    if f.entry.is_none() || nb == 0 { return false }
+    if f.has_pending_alias {
+        f.resolve_all()
+    }
+    let nv = f.val_ty.len()
+    if nv == 0 { return false }
+
+    if nb == 1 {
+        if !sk_block_has_postinc(f, 0) { return false }
+        let total_uses = sk_count_single_block_uses(f, nv)
+        let no_blk: Vec<u32> = []
+        let st = sk_new_intra(nv)
+        let ch = sk_phase3_block(mut f, 0, no_blk.view_of(), total_uses, mut st)
+        if ch {
+            f.bump()
+            ac.invalidate_values()
+        }
+        return ch
+    }
+
+    ac.ensure_dt(f)
+    let has_loops = ac.flow.has_backedge
+    if has_loops {
+        ac.ensure_li(f)
+    }
+    let uses = sk_build_uses(f, ac.flow, ac.dt, ac.li, has_loops)
+    let (ch1, folded) = sk_phase1_cross_block(mut f, ac.flow, ac.dt, ac.li, has_loops, pair_policy, mut uses)
+    let for_size = opt_size || (f.attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE)) != 0
+    let ch2 = false
+    if has_loops && !for_size {
+        ch2 = sk_phase2_exit_edges(mut f, ac.flow, ac.li, mut uses, nb)
+    }
+    let span_buf = std.mem.replace(mut uses.use_head, [])
+    let total_uses = std.mem.replace(mut uses.total_uses, [])
+    let ch3 = sk_phase3_all(mut f, ac.flow, ac.li, has_loops, uses.inst_blk, mut total_uses, mut span_buf)
+    let changed = ch1 || ch2 || ch3
+    if changed {
+        f.bump()
+        if ch2 {
+            ac.invalidate_all()
+        } else {
+            ac.invalidate_values()
+            if folded { ac.invalidate_ai_base() }
+        }
+    }
+    changed
+}

@@ -1,0 +1,498 @@
+namespace blood.query;
+
+/// Authenticates the `std.front` v4 trailer `[chunk_table][u64_le data_len]`, with chunk size
+/// pinned to `STD_PROOF_CHUNK_LEN` (`CHUNK_AUTH_MAX_BYTES`, 8 KiB).
+priv const SUMMARY_DOMAIN: str = "blood.query.std-front.v4"
+priv const STD_FRONT_MIN_FILE: u64 = 8u64 + 32u64 + 8u64
+
+/// Non-linear, trailer-authenticated descriptor carried from `seed_std` to `run_wave_seeded` so
+/// `Cache` holds no live `ReadMap` or raw pointer and `run_wave_seeded` owns the mapping lifetime.
+priv struct StdFrontSpec {
+    priv path: str
+    priv st: std.sys.Stat
+    priv data_len: u64
+    priv digests: Vec<u8>
+    priv behaviors: Vec<(u64, Vec<u8>)>
+    priv at: blood_core.SnapshotId
+}
+
+priv enum StdFrontPrepared {
+    Owned(Vec<u8>)
+    Lazy(StdFrontSpec)
+}
+
+/// Wave-scoped lazily verified `std.front` mapping shared across pure worker threads via
+/// `Shared<Mutex<StdFrontState>>` (`std.ReadMap` is `Portable` and needs no `Fs`/`Libc` cap,
+/// while `std.rt.ReadView` is `Pinned`). `ChunkAuth.verify_slice` authenticates 8 KiB
+/// (`STD_PROOF_CHUNK_LEN`) chunks in place on the mapped slice, and the header count and slot
+/// offsets are read directly from it, assuming an immutable `.TrustedInstall` backing image; row
+/// payloads are copied out afterward before releasing the mutex for downstream facet-digest
+/// hashing and decoding.
+priv linear struct StdFrontState {
+    priv map: std.ReadMap
+    priv data_len: u64
+    priv count: u64
+    priv auth: blood.ingest.ChunkAuth
+    priv behaviors: Map<u64, Vec<u8>>
+    priv masked: Set<u64>
+    priv at: blood_core.SnapshotId
+}
+
+priv fn std_front_state_close(move s: StdFrontState) {
+    match move s {
+        StdFrontState { map, .. } => { std.ReadMap.close(move map) ?? () }
+    }
+}
+
+priv fn std_front_release(move held: Option<std.sync.Shared<std.sync.Mutex<StdFrontState>>>) {
+    match move held {
+        .Some(sh) => std.sync.Shared.release_mutex_with<StdFrontState>(
+            move sh, { move s: StdFrontState => std_front_state_close(move s) },
+        )
+        .None => ()
+    }
+}
+
+/// Encode `std.front` v4 as `[data][chunk_table][u64_le data_len]` (8 KiB chunks,
+/// `STD_PROOF_CHUNK_LEN`) and return `(file_bytes, trailer_digest)`.
+priv fn std_front_frame(move data: Vec<u8>) -> (Vec<u8>, blood_core.ContentDigest)
+    fails { CacheFault }
+{
+    let data_len = data.len()
+    if data_len < 8u64 || data_len > blood.codec.DERIVED_FRAME_MAX { fail CacheFault.Invariant }
+    let trailer = blood.ingest.ChunkAuth.table(
+        blood.STD_PROOF_CHUNK_DOMAIN, data.view_of(), STD_PROOF_CHUNK_LEN,
+    ) ?? fail CacheFault.Invariant
+    let len_buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut len_buf, 0u64, data_len)
+    trailer.push_bytes(len_buf)
+    let digest = blood_core.digest(SUMMARY_DOMAIN, trailer.view_of())
+    data.push_bytes(trailer.view_of())
+    (move data, digest)
+}
+
+priv fn std_front_layout(file_len: u64, data_len: u64) -> Option<u64> {
+    if data_len < 8u64 || data_len > blood.codec.DERIVED_FRAME_MAX ||
+        file_len < 8u64 || data_len > file_len - 8u64
+    {
+        return .None
+    }
+    let chunks = (data_len - 1u64) / STD_PROOF_CHUNK_LEN + 1u64
+    let table_len = chunks * 32u64
+    if file_len - data_len - 8u64 != table_len { return .None }
+    .Some(table_len)
+}
+
+priv fn std_front_behaviors_in_bounds(
+    count: u64,
+    data_len: u64,
+    behaviors: [(u64, Vec<u8>)],
+) -> bool {
+    if data_len < 8u64 || count > (data_len - 8u64) / (FRONT_COLUMNS * 8u64) { return false }
+    for i in 0u64..behaviors.len() {
+        let lo = behaviors[i].0
+        if lo == 0u64 || lo > count { return false }
+    }
+    true
+}
+
+priv fn std_front_append_behaviors(mut summaries: Vec<u8>, behaviors: [(u64, Vec<u8>)]) -> bool {
+    if summaries.len() < 8u64 { return false }
+    let count = std.bytes.load_u64_le(summaries, 0u64)
+    if !std_front_behaviors_in_bounds(count, summaries.len(), behaviors) { return false }
+    for i in 0u64..behaviors.len() {
+        let lo = behaviors[i].0
+        let slot = std_front_slot_off(lo, FRONT_COL_BEHAVIOR)
+        let at = summaries.len()
+        let raw = behaviors[i].1.view_of()
+        if at > std.u32.MAX.to_u64() || raw.len() > std.u32.MAX.to_u64() { return false }
+        summaries.push_bytes(raw)
+        std.bytes.store_u32_le(mut summaries.items, slot, at.to_u32())
+        std.bytes.store_u32_le(mut summaries.items, slot + 4u64, raw.len().to_u32())
+    }
+    true
+}
+
+priv fn std_front_read_owned(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    data_len: u64,
+    digests: [u8],
+    behaviors: [(u64, Vec<u8>)],
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = std_proof_read_at(fd, 0u64, data_len)?
+    let post = (try std.sys.Fs.stat_fd(fd)).ok()?
+    if !blood.store_v2.same_stat_stamp(st, post) || raw.len() != data_len { return .None }
+    if !blood.ingest.ChunkAuth.verify_all(
+        blood.STD_PROOF_CHUNK_DOMAIN, raw.view_of(), STD_PROOF_CHUNK_LEN, digests,
+    ) {
+        return .None
+    }
+    if !std_front_append_behaviors(mut raw, behaviors) { return .None }
+    .Some(move raw)
+}
+
+
+priv fn std_front_open_prepared(
+    path: str,
+    expected: blood_core.ContentDigest,
+    expected_size: u64,
+    mode: StdMapMode,
+    at: blood_core.SnapshotId,
+    move behaviors: Vec<(u64, Vec<u8>)>,
+) -> Option<StdFrontPrepared> needs { std.sys.Fs } {
+    if expected.is_zero() { return .None }
+    let max_table = ((blood.codec.DERIVED_FRAME_MAX - 1u64) / STD_PROOF_CHUNK_LEN + 1u64) * 32u64
+    let max_file = blood.codec.DERIVED_FRAME_MAX + max_table + 8u64
+    if expected_size < STD_FRONT_MIN_FILE || expected_size > max_file { return .None }
+    let st = (try std.sys.Fs.lstat(path)).ok()?
+    if !(st.kind is .File) || st.len != expected_size { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let before = (try std.sys.Fs.stat_fd(fd)).ok()?
+    if !blood.store_v2.same_stat_stamp(st, before) { return .None }
+    let len_raw = std_proof_read_at(fd, st.len - 8u64, 8u64)?
+    if len_raw.len() != 8u64 { return .None }
+    let data_len = std.bytes.load_u64_le(len_raw, 0u64)
+    let table_len = std_front_layout(st.len, data_len)?
+    let trailer = std_proof_read_at(fd, data_len, table_len + 8u64)?
+    if trailer.len() != table_len + 8u64 ||
+        std.bytes.load_u64_le(trailer, table_len) != data_len ||
+        blood_core.digest(SUMMARY_DOMAIN, trailer.view_of()) != expected
+    {
+        return .None
+    }
+    trailer.truncate(table_len)
+    if std_can_lazy_map(fd, st, mode) {
+        let post = (try std.sys.Fs.stat_fd(fd)).ok()?
+        if !std_stat_still_mappable(st, post) { return .None }
+        return .Some(.Lazy(StdFrontSpec {
+            path: path.clone(), st, data_len, digests: move trailer,
+            behaviors: move behaviors, at,
+        }))
+    }
+    let raw = std_front_read_owned(fd, st, data_len, trailer.view_of(), behaviors.view_of())?
+    .Some(.Owned(move raw))
+}
+
+priv linear enum StdFrontMounted {
+    Mapped(std.sync.Shared<std.sync.Mutex<StdFrontState>>)
+    Owned(Vec<u8>)
+}
+
+priv fn std_front_open_mounted(move spec: StdFrontSpec, mode: StdMapMode) -> StdFrontMounted
+    needs { std.sys.Fs } fails { CacheFault }
+{
+    let fd = std.sys.Fs.open(spec.path, .ReadNonBlockNoFollow) ?? fail CacheFault.Damaged
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
+    if !std_stat_still_mappable(spec.st, before) { fail CacheFault.Damaged }
+    let mapped: Option<std.ReadMap> = if std_can_lazy_map(fd, spec.st, mode) {
+        std_try_map_ro_fd(fd, spec.st)?
+    } else { .None }
+    match move mapped {
+        .Some(map) => {
+            let .Some(auth) = blood.ingest.ChunkAuth.new(
+                blood.STD_PROOF_CHUNK_DOMAIN, 0u64, spec.data_len,
+                STD_PROOF_CHUNK_LEN, std.bytes.Bytes.from_vec(move spec.digests),
+            ) else {
+                std.ReadMap.close(move map) ?? ()
+                fail CacheFault.Damaged
+            }
+            let (hdr_ok, count) = {
+                let view = map.view_of()
+                if auth.verify_slice(view, 0u64, 8u64) {
+                    (true, std.bytes.load_u64_le(view, 0u64))
+                } else {
+                    (false, 0u64)
+                }
+            }
+            if !hdr_ok ||
+                !std_front_behaviors_in_bounds(count, spec.data_len, spec.behaviors.view_of())
+            {
+                std.ReadMap.close(move map) ?? ()
+                fail CacheFault.Damaged
+            }
+            let beh_map = Map.new<u64, Vec<u8>>()
+            for (lo, bytes) in move spec.behaviors { beh_map.insert(lo, move bytes) }
+            let state = StdFrontState {
+                map: move map, data_len: spec.data_len, count, auth: move auth,
+                behaviors: move beh_map, masked: Set.new<u64>(), at: spec.at,
+            }
+            .Mapped(std.sync.Shared.new_mutex<StdFrontState>(move state))
+        }
+        .None => {
+            let raw = std_front_read_owned(
+                fd, spec.st, spec.data_len, spec.digests.view_of(), spec.behaviors.view_of(),
+            ) ?? fail CacheFault.Damaged
+            .Owned(move raw)
+        }
+    }
+}
+
+/// Mount a trailer-authenticated [[StdFrontSpec]] for one `run_wave_seeded` call. Falls back to
+/// an eagerly verified `owner.swap_table` when `mmap_ro_fd` is unsupported, and fails `.Damaged`
+/// if the file changed since `seed_std` or its header chunk fails authentication.
+priv fn std_front_mount(
+    mut owner: blood.store_v2.Session,
+    move spec: StdFrontSpec,
+) -> Option<std.sync.Shared<std.sync.Mutex<StdFrontState>>>
+    needs { std.sys.Fs } fails { CacheFault }
+{
+    if !owner.allows_genesis_table_at(spec.at) {
+        return .None
+    }
+    // `StdFrontSpec` is only produced when `std_map_mode` already resolved `.TrustedInstall`.
+    match std_front_open_mounted(move spec, .TrustedInstall)? {
+        .Mapped(sh) => .Some(move sh)
+        .Owned(raw) => {
+            let _ = owner.swap_table(move raw)
+            .None
+        }
+    }
+}
+priv const FRONT_COL_SIGNATURE: u64 = 0
+priv const FRONT_COL_EFFECTS: u64 = 1
+priv const FRONT_COL_ABI: u64 = 2
+priv const FRONT_COL_LOAN: u64 = 3
+priv const FRONT_COL_BAKE: u64 = 4
+priv const FRONT_COL_EMIT_BEHAVIOR: u64 = 5
+priv const FRONT_COL_BEHAVIOR: u64 = 6
+priv const FRONT_COL_FIELDS: u64 = 7
+priv const FRONT_COLUMNS: u64 = 8
+
+priv fn front_column(phase: blood_core.Phase, facet: blood_core.Facet) -> Option<u64> {
+    match (phase, facet) {
+        (.Contract, .Signature) => .Some(FRONT_COL_SIGNATURE)
+        (.Contract, .Effects) => .Some(FRONT_COL_EFFECTS)
+        (.Contract, .Abi) => .Some(FRONT_COL_ABI)
+        (.Access, .ControlFlowLoan) => .Some(FRONT_COL_LOAN)
+        (.Bake, .BakedValue) => .Some(FRONT_COL_BAKE)
+        (.Emit, .Behavior) => .Some(FRONT_COL_EMIT_BEHAVIOR)
+        (.Behavior, .Behavior) => .Some(FRONT_COL_BEHAVIOR)
+        (.Contract, .Fields) => .Some(FRONT_COL_FIELDS)
+        _ => .None
+    }
+}
+
+/// Workers cannot open files or mutate the coordinator's memo graph. An
+/// authenticated dense projection of the common small queries is sufficient
+/// for checking a caller, and needs neither peer traversal nor a pool retry.
+priv fn summary_table(wave: Wave, members: u64) -> Vec<u8> {
+    let table = Vec.filled(8 + members * FRONT_COLUMNS * 8, 0u8)
+    std.bytes.store_u64_le(mut table.items, 0, members)
+    let pick = Vec.filled<u64>(FRONT_COLUMNS, 0)
+    for lo in 1..members + 1 {
+        let id = blood_core.DefId { hi: LIBRARY_WRITER, lo }
+        let base = 8 + (lo - 1) * FRONT_COLUMNS * 8
+        for phase in TASK_PHASES {
+            if phase is .Behavior { continue }
+            let .Some(outs) = wave.computed.get_view(member_product(id, phase)) else {
+                continue
+            }
+            for j in 0..outs.len() {
+                let col = front_column(phase, outs[j].facet) ?? continue
+                if outs[j].answer is .Ready { pick[col] = j + 1 }
+            }
+            for col in 0..FRONT_COLUMNS {
+                let chosen = pick[col]
+                if chosen == 0 { continue }
+                pick[col] = 0
+                let .Ready(raw) = outs[chosen - 1].answer else { continue }
+                let slot = base + col * 8
+                let at = table.len()
+                table.push_bytes(raw.view_of())
+                std.bytes.store_u32_le(mut table.items, slot, at.to_u32())
+                std.bytes.store_u32_le(mut table.items, slot + 4, raw.len().to_u32())
+            }
+        }
+    }
+    table
+}
+
+priv fn clear_front_slot(mut table: Vec<u8>, base: u64, col: u64) {
+    let slot = base + col * 8
+    std.bytes.store_u32_le(mut table.items, slot, 0u32)
+    std.bytes.store_u32_le(mut table.items, slot + 4, 0u32)
+}
+
+priv fn front_phase_mask(phase: blood_core.Phase) -> u8 {
+    match phase {
+        .Contract => ((1u64 << FRONT_COL_SIGNATURE) | (1u64 << FRONT_COL_EFFECTS)
+            | (1u64 << FRONT_COL_ABI) | (1u64 << FRONT_COL_FIELDS)).to_u8()
+        .Access => (1u64 << FRONT_COL_LOAN).to_u8()
+        .Bake => (1u64 << FRONT_COL_BAKE).to_u8()
+        .Emit => (1u64 << FRONT_COL_EMIT_BEHAVIOR).to_u8()
+        .Behavior => (1u64 << FRONT_COL_BEHAVIOR).to_u8()
+        _ => 0u8
+    }
+}
+
+priv fn std_front_affected_slots(affected: Set<blood_core.Product>, count: u64) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for p in affected.items_view() {
+        let .Member(id) = p.subject else { continue }
+        if p.specialization is .Some(_) || id.hi != LIBRARY_WRITER ||
+            id.lo == 0u64 || id.lo > count
+        {
+            continue
+        }
+        let bits = front_phase_mask(p.phase)
+        if bits == 0u8 { continue }
+        let base = (id.lo - 1u64) * FRONT_COLUMNS
+        for col in 0u64..FRONT_COLUMNS {
+            if (bits & (1u64 << col).to_u8()) != 0u8 { slots.push(base + col) }
+        }
+    }
+    slots
+}
+
+/// Clear every `std.front` slot whose provider is in `affected` (keeping columns in lockstep with
+/// `front_column`). Called after `mark_target_readers` on a seeded wave whose `CloseTarget` differs
+/// from the certified proof, so every `std_summary` caller misses and recomputes instead of serving
+/// a memo whose transitive `.Instance` dependency is stale or about to be retired.
+priv fn mask_std_front(mut table: Vec<u8>, affected: Set<blood_core.Product>) {
+    if table.len() < 8 { return }
+    let count = std.bytes.load_u64_le(table, 0)
+    if count > (table.len() - 8) / (FRONT_COLUMNS * 8) { return }
+    for idx in std_front_affected_slots(affected, count) {
+        clear_front_slot(mut table, 8u64, idx)
+    }
+}
+
+priv fn std_front_mask(raw: u64, affected: Set<blood_core.Product>) {
+    if raw == 0u64 { return }
+    std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, ()>(
+        raw,
+        { m: std.sync.Mutex<StdFrontState> =>
+            std.sync.Mutex.with<StdFrontState, ()>(m, { mut s: StdFrontState =>
+                for idx in std_front_affected_slots(affected, s.count) {
+                    let _ = s.masked.insert(idx)
+                }
+            })
+        },
+    )
+}
+
+priv fn std_front_is_corrupt(raw: u64) -> bool {
+    if raw == 0u64 { return false }
+    std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, bool>(
+        raw,
+        { (m: std.sync.Mutex<StdFrontState>) -> bool =>
+            std.sync.Mutex.with<StdFrontState, bool>(
+                m, { (mut s: StdFrontState) -> bool => s.auth.is_corrupt() },
+            )
+        },
+    )
+}
+
+priv fn std_front_key_slot(key: blood_core.OutputKey, count: u64) -> Option<(u64, u64)> {
+    let .Member(id) = key.provider.subject else { return .None }
+    if id.hi != LIBRARY_WRITER || key.provider.specialization is .Some(_) ||
+        id.lo == 0u64 || id.lo > count
+    {
+        return .None
+    }
+    let col = front_column(key.provider.phase, key.facet)?
+    .Some((id.lo, col))
+}
+
+priv fn std_front_slot_off(lo: u64, col: u64) -> u64 {
+    8u64 + ((lo - 1u64) * FRONT_COLUMNS + col) * 8u64
+}
+
+priv fn std_front_decode_span(data: [u8], slot: u64) -> Option<(u64, u64)> {
+    if slot > data.len() || 8u64 > data.len() - slot { return .None }
+    let pos = std.bytes.load_u32_le(data, slot).to_u64()
+    let len = std.bytes.load_u32_le(data, slot + 4u64).to_u64()
+    if pos < 8u64 || pos > data.len() || len > data.len() - pos { return .None }
+    .Some((pos, pos + len))
+}
+
+priv fn std_front_state_span(s: StdFrontState, lo: u64, col: u64) -> Option<(u64, u64)> {
+    let slot = std_front_slot_off(lo, col)
+    let view = s.map.view_of()
+    if !s.auth.verify_slice(view, slot, 8u64) { return .None }
+    std_front_decode_span(view[0u64..s.data_len], slot)
+}
+
+priv fn std_front_slot_live(
+    s: StdFrontState,
+    at: blood_core.SnapshotId,
+    lo: u64,
+    col: u64,
+) -> bool {
+    s.at == at && !s.auth.is_corrupt() && lo <= s.count &&
+        !s.masked.contains((lo - 1u64) * FRONT_COLUMNS + col)
+}
+
+priv fn std_front_copy_row(
+    raw: u64,
+    at: blood_core.SnapshotId,
+    key: blood_core.OutputKey,
+) -> Option<Vec<u8>> {
+    let (lo, col) = std_front_key_slot(key, std.u64.MAX)?
+    std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, Option<Vec<u8>>>(
+        raw,
+        { (m: std.sync.Mutex<StdFrontState>) -> Option<Vec<u8>> =>
+            std.sync.Mutex.with<StdFrontState, Option<Vec<u8>>>(
+                m,
+                { (mut s: StdFrontState) -> Option<Vec<u8>> =>
+                    if !std_front_slot_live(s, at, lo, col) { return .None }
+                    if col == FRONT_COL_BEHAVIOR { return s.behaviors.get_cloned(lo) }
+                    let (pos, end) = std_front_state_span(s, lo, col)?
+                    let view = s.map.view_of()
+                    if !s.auth.verify_slice(view, pos, end - pos) { return .None }
+                    .Some(view[pos..end].to_vec())
+                },
+            )
+        },
+    )
+}
+
+priv fn std_front_has(
+    raw: u64,
+    table: [u8],
+    at: blood_core.SnapshotId,
+    key: blood_core.OutputKey,
+) -> bool {
+    if raw == 0u64 { return std_summary_span(table, key) is .Some(_) }
+    let .Some((lo, col)) = std_front_key_slot(key, std.u64.MAX) else { return false }
+    std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, bool>(
+        raw,
+        { (m: std.sync.Mutex<StdFrontState>) -> bool =>
+            std.sync.Mutex.with<StdFrontState, bool>(
+                m,
+                { (mut s: StdFrontState) -> bool =>
+                    if !std_front_slot_live(s, at, lo, col) { return false }
+                    if col == FRONT_COL_BEHAVIOR { return s.behaviors.contains(lo) }
+                    std_front_state_span(s, lo, col) is .Some(_)
+                },
+            )
+        },
+    )
+}
+
+priv fn std_summary_ready(facet: blood_core.Facet, move bytes: Vec<u8>) -> SettledRead {
+    let out = blood_core.Output { facet, answer: .Ready(move bytes) }
+    let seen = blood_core.Presence.Present(blood_core.projection(out).digest)
+    SettledRead { seen, answer: .Some(move out.answer) }
+}
+
+priv fn std_summary(table: [u8], key: blood_core.OutputKey) -> Option<SettledRead> {
+    let (pos, end) = std_summary_span(table, key)?
+    .Some(std_summary_ready(key.facet, table[pos..end].to_vec()))
+}
+
+priv fn std_front_summary(
+    raw: u64,
+    table: [u8],
+    at: blood_core.SnapshotId,
+    key: blood_core.OutputKey,
+) -> Option<SettledRead> {
+    if raw != 0u64 {
+        let bytes = std_front_copy_row(raw, at, key)?
+        return .Some(std_summary_ready(key.facet, move bytes))
+    }
+    std_summary(table, key)
+}

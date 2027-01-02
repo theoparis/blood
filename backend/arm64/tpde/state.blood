@@ -1,0 +1,448 @@
+namespace backend.arm64
+
+// AArch64 TPDE single-pass compiler state, frame/slot layout, and rematerialization helpers.
+
+// Experiment E10b: TPDE-style single-pass -O0 AArch64 compiler (Linux ELF64 & Darwin Mach-O64).
+// Compiles directly from `ir.Func` into `arm64.Enc` in one O(N) layout/refcount
+// scan plus one linear machine-code emission pass, skipping MInst, RaFunc,
+// `codegen.allocate`, and `emit_func`.
+//
+// Register convention (AAPCS64 / Apple ARM64):
+// - Allocatable GPRs (16 caller-saved, 0 callee-saved saves): X0..X15.
+// - Reserved scratch GPRs: IP0 (X16, parallel-move & op scratch), IP1 (X17, addr/imm scratch).
+// - Platform register: X18 (NEVER touched).
+// - Frame pointer: FP (X29, always). Link register: LR (X30, saved in prologue).
+// - If max stack-slot align > 16, X19 is saved at [FP - 16] and used as aligned `frame_base`.
+// - Allocatable FPRs/NEON (22 caller-saved, 0 callee-saved saves): V0..V7, V16..V29.
+//   (V8..V15 are intentionally unused so calls never need callee-save or upper-64-bit spills.)
+// - Reserved scratch FPRs: V30 (op scratch), V31 (parallel-move & op scratch).
+// - Fixed slots and lazy spill slots live at [frame_base - off] (off >= 1).
+// - Incoming stack args live at [FP + 16 + arg_off].
+// - Outgoing stack args live at [SP + arg_off].
+
+priv const A64_TP_NONE: u32 = backend.codegen.TPDE_NONE
+priv const A64_TP_NO_REG: u8 = backend.codegen.TPDE_NO_REG
+
+// Allocatable caller-saved register ranges (half-open hardware indices).
+// GPRs: X0..X15. FPRs: V0..V7 and V16..V29 (skipping callee-saved V8..V15 and scratch V30..V31).
+priv const A64_TP_GPR_END: u8 = 16
+priv const A64_TP_FPR_LO_END: u8 = 8
+priv const A64_TP_FPR_HI_START: u8 = 16
+priv const A64_TP_FPR_HI_END: u8 = 30
+priv const A64_TP_FPR_HW_LEN: u64 = 32
+
+@inline(always)
+priv fn a64_tp_is_alloc_gpr(r: u8) -> bool {
+    r < A64_TP_GPR_END
+}
+
+@inline(always)
+priv fn a64_tp_is_alloc_fpr(r: u8) -> bool {
+    r < A64_TP_FPR_LO_END || (r >= A64_TP_FPR_HI_START && r < A64_TP_FPR_HI_END)
+}
+
+/// Result of compiling one `ir.Func` through the AArch64 TPDE single-pass backend.
+priv struct TpdeResult {
+    priv emitted: EmittedFunc,
+    priv spills: u32,
+    priv reloads: u32,
+    priv moves: u32,
+    priv remats: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TpTramp {
+    priv label: Label,
+    priv edge: backend.ir.EdgeId,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TpSwitchCase {
+    priv val: u64,
+    priv label: Label,
+}
+
+priv struct TpPendingJt {
+    priv label: Label,
+    priv entries: Vec<Label>,
+}
+
+priv struct A64TpdeState {
+    priv enc: Enc,
+    priv spec: backend.codegen.TargetSpec,
+    // Shared pass-0 layout, liveness, remat, and fusion tables
+    priv plan: backend.codegen.TpdePlan,
+    priv blk_labels: Vec<Label>,
+    priv cur_ord: u32,
+    // Per-Val incoming stack-arg offsets (indexed by Val.id)
+    priv val_in_arg: Vec<u32>,
+    // Frame & shared recycled home-slot allocator
+    priv slots: backend.codegen.TpdeSlots,
+    priv frame_base: u8,
+    priv has_dyn_alloca: bool,
+    priv slot_offs: Vec<u64>,
+    priv max_out_arg_bytes: u32,
+    priv va_gr_top_neg: u64,
+    priv va_vr_top_neg: u64,
+    // Module-level ABI cache (fixed-arity) + per-function variadic call ABIs
+    priv sig_abi_idx: Vec<u32>,
+    priv sig_abis: Vec<AbiSig>,
+    priv var_call_abis: Vec<AbiSig>,
+    priv var_call_cursor: u64,
+    // Precomputed bitmask immediates (32-bit)
+    priv bit0_imm13: u32,
+    priv mask7_imm13: u32,
+    priv mask15_imm13: u32,
+    // Branch-range safety flag for very large functions (b.cond/adr are +-1 MiB)
+    priv long_br: bool,
+    // Shared two-bank register cache (GPR 0..15, FPR 0..31)
+    priv cache: backend.codegen.TpdeRegCache,
+    // Deferred edge trampolines and PIC inline jump tables
+    priv tramps: Vec<TpTramp>,
+    priv jts: Vec<TpPendingJt>,
+    // Reusable per-instruction scratch buffers
+    priv moves_scratch: Vec<backend.codegen.ParMove>,
+    priv edits_scratch: Vec<backend.codegen.Edit>,
+    priv move_ws: backend.codegen.MoveWorkspace,
+    priv arg_cvs_scratch: Vec<u32>,
+    priv arg_tys_scratch: Vec<backend.ir.Ty>,
+    priv cases_scratch: Vec<TpSwitchCase>,
+    priv sw_norm_scratch: Vec<backend.ir.MaskedSwitchCase>,
+    priv sw_pos_scratch: Vec<u32>,
+    // Unwind (CFI) and DWARF line info
+    priv cfi: A64CfiState,
+    priv lines: Vec<backend.obj.LineRow>,
+    priv track_lines: bool,
+    // Stats
+    priv spills: u32,
+    priv reloads: u32,
+    priv moves: u32,
+    priv remats: u32,
+}
+
+@derive(Copy)
+priv struct TpFrameLayout {
+    priv max_align: u64,
+    priv fixed_bytes: u64,
+    priv va_gr_top_neg: u64,
+    priv va_vr_top_neg: u64,
+    priv frame_base: u8,
+    priv va_ng: u8,
+    priv va_nv: u8,
+    priv realign: bool,
+    priv va_linux: bool,
+}
+
+/// Reusable per-module AArch64 TPDE state keeping all arenas warm across functions.
+priv struct A64TpdeScratch {
+    priv state: A64TpdeState,
+}
+
+priv fn a64_tp_state_new(spec: backend.codegen.TargetSpec) -> A64TpdeState fails { backend.codegen.Error } {
+    let bit0_imm13 = encode_bitmask_imm_checked(.W32, 1)?
+    let mask7_imm13 = encode_bitmask_imm_checked(.W32, 7)?
+    let mask15_imm13 = encode_bitmask_imm_checked(.W32, 15)?
+    let gpr_end = A64_TP_GPR_END.to_u64()
+    let gpr_order: Vec<u8> = Vec.with_capacity<u8>(gpr_end)
+    for r in 0..gpr_end {
+        gpr_order.push(r.to_u8())
+    }
+    let fpr_lo_end = A64_TP_FPR_LO_END.to_u64()
+    let fpr_hi_start = A64_TP_FPR_HI_START.to_u64()
+    let fpr_hi_end = A64_TP_FPR_HI_END.to_u64()
+    let fpr_order: Vec<u8> = Vec.with_capacity<u8>(fpr_lo_end + (fpr_hi_end - fpr_hi_start))
+    for r in 0..fpr_lo_end {
+        fpr_order.push(r.to_u8())
+    }
+    for r in fpr_hi_start..fpr_hi_end {
+        fpr_order.push(r.to_u8())
+    }
+    let gpr = backend.codegen.TpdeRegBank.new(move gpr_order, gpr_end)
+    let fpr = backend.codegen.TpdeRegBank.new(move fpr_order, A64_TP_FPR_HW_LEN)
+    A64TpdeState {
+        enc: Enc.new(),
+        spec,
+        plan: backend.codegen.TpdePlan.new(),
+        blk_labels: [],
+        cur_ord: A64_TP_NONE,
+        val_in_arg: [],
+        slots: backend.codegen.TpdeSlots.new(),
+        frame_base: FP,
+        has_dyn_alloca: false,
+        slot_offs: [],
+        max_out_arg_bytes: 0,
+        va_gr_top_neg: 0,
+        va_vr_top_neg: 0,
+        sig_abi_idx: [],
+        sig_abis: [],
+        var_call_abis: [],
+        var_call_cursor: 0,
+        bit0_imm13,
+        mask7_imm13,
+        mask15_imm13,
+        long_br: false,
+        cache: backend.codegen.TpdeRegCache.new(move gpr, move fpr),
+        tramps: [],
+        jts: [],
+        moves_scratch: [],
+        edits_scratch: [],
+        move_ws: backend.codegen.MoveWorkspace.new(),
+        arg_cvs_scratch: [],
+        arg_tys_scratch: [],
+        cases_scratch: [],
+        sw_norm_scratch: [],
+        sw_pos_scratch: [],
+        cfi: a64_cfi_new(false),
+        lines: [],
+        track_lines: false,
+        spills: 0,
+        reloads: 0,
+        moves: 0,
+        remats: 0,
+    }
+}
+
+priv fn a64_tp_scratch_new() -> A64TpdeScratch fails { backend.codegen.Error } {
+    // Placeholder spec; `a64_tp_reset_state` overwrites it before every function.
+    let spec = backend.codegen.TargetSpec {
+        isa: .Arm64V8,
+        os: .LinuxGnu,
+        ra: .Fast,
+        verify_ra: false,
+        fp_mode: .All,
+        eh_frame: .Off,
+        emit_debug_line: false,
+        func_sections: false,
+        pic: true,
+        tls_model: .TlsDesc,
+        size_goal: .Speed,
+        loop_align: 0,
+        use_tpde: true,
+    }
+    let state = a64_tp_state_new(spec)?
+    A64TpdeScratch { state: move state }
+}
+
+priv fn a64_tp_ensure_sig_abi(
+    mut sig_abi_idx: Vec<u32>,
+    mut sig_abis: Vec<AbiSig>,
+    m: backend.ir.Module,
+    sig_id: backend.ir.SigId,
+    os: backend.codegen.OsAbi,
+) -> u32 fails { backend.codegen.Error } {
+    let si = sig_id.idx()
+    let old = sig_abi_idx.len()
+    if si >= old {
+        let need = m.sigs.len()
+        let target = if need > si + 1 { need } else { si + 1 }
+        backend.ir.grow_u32(mut sig_abi_idx, target, A64_TP_NONE)
+    }
+    let cur = sig_abi_idx[si]
+    if cur != A64_TP_NONE { return cur }
+    let abi = classify_sig(m.sigs[si], os)?
+    let idx = sig_abis.len().to_u32()
+    sig_abis.push(move abi)
+    sig_abi_idx[si] = idx
+    idx
+}
+
+// Reset per-function state in place, keeping allocated buffers, the module-level
+// ABI cache (`sig_abi_idx`/`sig_abis`), and caller-populated `slot_offs`.
+priv fn a64_tp_reset_state(
+    mut ctx: A64TpdeState,
+    move enc: Enc,
+    spec: backend.codegen.TargetSpec,
+    f: backend.ir.Func,
+    frame: TpFrameLayout,
+    long_br: bool,
+) {
+    let nb = f.blocks.len()
+    let n_ord = ctx.plan.order.len()
+    let nv = f.val_ty.len()
+    let ni_all = f.insts.len()
+    ctx.enc = move enc
+    ctx.spec = spec
+    ctx.blk_labels.clear()
+    ctx.blk_labels.reserve(nb)
+    for _ in 0..nb {
+        let lbl = ctx.enc.new_label()
+        ctx.blk_labels.push(lbl)
+    }
+    ctx.plan.reset(n_ord, nv, ni_all)
+    ctx.cur_ord = A64_TP_NONE
+    ctx.cache.reset(nv)
+    backend.ir.fill_prefix_u32(mut ctx.val_in_arg, nv, A64_TP_NONE)
+    ctx.slots.reset(n_ord, nv, frame.fixed_bytes, frame.realign)
+    ctx.frame_base = frame.frame_base
+    ctx.has_dyn_alloca = false
+    ctx.max_out_arg_bytes = 0
+    ctx.va_gr_top_neg = frame.va_gr_top_neg
+    ctx.va_vr_top_neg = frame.va_vr_top_neg
+    ctx.var_call_abis.clear()
+    ctx.var_call_cursor = 0
+    ctx.long_br = long_br
+    ctx.tramps.clear()
+    ctx.jts.clear()
+    ctx.moves_scratch.clear()
+    ctx.edits_scratch.clear()
+    ctx.arg_cvs_scratch.clear()
+    ctx.arg_tys_scratch.clear()
+    ctx.cases_scratch.clear()
+    ctx.sw_norm_scratch.clear()
+    ctx.sw_pos_scratch.clear()
+    ctx.cfi = a64_cfi_new(spec.wants_eh_frame(f.attrs))
+    ctx.lines = []
+    ctx.track_lines = spec.emit_debug_line && f.has_debug_locs()
+    ctx.spills = 0
+    ctx.reloads = 0
+    ctx.moves = 0
+    ctx.remats = 0
+}
+
+priv fn a64_tp_is_float_ty(ty: backend.ir.Ty) -> bool {
+    ty.is_float() || ty.is_vec()
+}
+
+priv fn a64_tp_check_ty(ty: backend.ir.Ty) fails { backend.codegen.Error } {
+    if ty == .I128 {
+        fail .Unsupported { item: "arm64 tpde", what: "i128 is not supported" }
+    }
+    if ty.is_vec() && ty.bytes() > 16 {
+        fail .Unsupported { item: "arm64 tpde", what: "256-bit vector unsupported (use 128-bit NEON)" }
+    }
+}
+
+priv fn a64_tp_canon_of(ctx: A64TpdeState, v: backend.ir.Val) -> u32 {
+    if v.is_none() { return A64_TP_NONE }
+    ctx.plan.canon[v.idx()]
+}
+
+priv fn a64_tp_b_cond(mut e: Enc, long_br: bool, cond: Cond, lbl: Label) {
+    if !long_br {
+        e.b_cond(cond, lbl)
+    } else {
+        let skip = e.new_label()
+        e.b_cond(cond.invert(), skip)
+        e.b(lbl)
+        e.bind(skip)
+    }
+}
+
+priv fn a64_tp_trap_if_cond(mut e: Enc, cond: Cond) {
+    let ok = e.new_label()
+    e.b_cond(cond.invert(), ok)
+    e.brk(1)
+    e.bind(ok)
+}
+
+priv fn a64_tp_trap_if_zero(mut e: Enc, sf: bool, r: u8) {
+    let ok = e.new_label()
+    e.cbnz(ae_int_width(sf), r, ok)
+    e.brk(1)
+    e.bind(ok)
+}
+
+@inline(always)
+priv fn a64_tp_ensure_slot(mut ctx: A64TpdeState, f: backend.ir.Func, cv: u32) -> u32 fails { backend.codegen.Error } {
+    let cur = ctx.slots.val_slot[cv.to_u64()]
+    if cur != 0 { return cur }
+    ctx.slots.ensure(ctx.plan, f, cv, ctx.cur_ord, A64_TP_NONE)?
+}
+
+// Store/load a home slot using ONLY IP1 (X17) as scratch for large offsets.
+// Never clobbers IP0 (X16), V30, V31, or NZCV.
+priv fn a64_tp_store_slot(mut ctx: A64TpdeState, ty: backend.ir.Ty, off: u32, r: u8) {
+    let fb = ctx.frame_base
+    let disp: i64 = 0 - off.to_i64()
+    if a64_tp_is_float_ty(ty) {
+        if ty.is_vec() {
+            a64_em_fstr_off(mut ctx.enc, 4, r, fb, disp)
+        } else if ty == .F64 {
+            a64_em_fstr_off(mut ctx.enc, 3, r, fb, disp)
+        } else {
+            a64_em_fstr_off(mut ctx.enc, 2, r, fb, disp)
+        }
+    } else {
+        a64_em_str_off(mut ctx.enc, 3, r, fb, disp)
+    }
+}
+
+priv fn a64_tp_load_slot(mut ctx: A64TpdeState, ty: backend.ir.Ty, off: u32, r: u8) {
+    let fb = ctx.frame_base
+    let disp: i64 = 0 - off.to_i64()
+    if a64_tp_is_float_ty(ty) {
+        if ty.is_vec() {
+            a64_em_fldr_off(mut ctx.enc, 4, r, fb, disp)
+        } else if ty == .F64 {
+            a64_em_fldr_off(mut ctx.enc, 3, r, fb, disp)
+        } else {
+            a64_em_fldr_off(mut ctx.enc, 2, r, fb, disp)
+        }
+    } else {
+        a64_em_ldr_off(mut ctx.enc, 3, r, fb, disp)
+    }
+}
+
+// Materialize canonical value `cv` into hardware register `r`.
+// Only uses IP1 (X17) as scratch; NEVER clobbers IP0 (X16), V31, or NZCV.
+priv fn a64_tp_materialize_into(mut ctx: A64TpdeState, f: backend.ir.Func, cv: u32, r: u8) fails { backend.codegen.Error } {
+    let i = cv.to_u64()
+    let rk = ctx.plan.remat_kind[i]
+    let imm = ctx.plan.remat_imm[i]
+    if rk == .IConst {
+        ctx.enc.mov_imm64(r, imm)
+        ctx.remats += 1
+        return
+    }
+    if rk == .FConst {
+        let is_f64 = f.val_ty[i] == .F64
+        a64_em_load_fconst(mut ctx.enc, is_f64, r, imm)
+        ctx.remats += 1
+        return
+    }
+    if rk == .Stack {
+        let fb = ctx.frame_base
+        a64_em_add_i64(mut ctx.enc, r, fb, imm.to_i64())
+        ctx.remats += 1
+        return
+    }
+    if rk == .ByVal {
+        a64_em_add_i64(mut ctx.enc, r, FP, imm.to_i64())
+        ctx.remats += 1
+        return
+    }
+    let off = ctx.slots.val_slot[i]
+    if off != 0 {
+        let ty = f.val_ty[i]
+        a64_tp_load_slot(mut ctx, ty, off, r)
+        ctx.reloads += 1
+        return
+    }
+    let ia = ctx.val_in_arg[i]
+    if ia != A64_TP_NONE {
+        let disp = a64_in_arg_disp(ia, "arm64 tpde")?
+        let ty = f.val_ty[i]
+        a64_em_load_ty_off(mut ctx.enc, ty, r, FP, disp)
+        ctx.reloads += 1
+        return
+    }
+    if !ctx.plan.is_local[i] && ctx.plan.def_blk[i] != A64_TP_NONE {
+        let loff = a64_tp_ensure_slot(mut ctx, f, cv)?
+        let ty = f.val_ty[i]
+        a64_tp_load_slot(mut ctx, ty, loff, r)
+        ctx.reloads += 1
+        return
+    }
+    fail .Internal { item: "arm64 tpde", what: "value has no register, slot, or remat source" }
+}
+
+priv fn a64_tp_as_iconst(ctx: A64TpdeState, cv: u32, ty: backend.ir.Ty) -> Option<u64> {
+    ctx.plan.as_iconst(cv, ty)
+}
+
+priv fn a64_tp_as_add_imm(ctx: A64TpdeState, cv: u32, ty: backend.ir.Ty) -> Option<AddImm> {
+    if a64_tp_as_iconst(ctx, cv, ty) is .Some(raw) {
+        return match_add_imm(ty.sext64(raw))
+    }
+    .None
+}

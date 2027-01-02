@@ -1,0 +1,1419 @@
+namespace backend.opt
+
+/// Return true when a function is not address-taken and has exactly one direct call site.
+@inline(always)
+priv fn ipo_is_single_caller(addr_taken: bool, call_sites: u64) -> bool {
+    !addr_taken && call_sites == 1
+}
+
+/// Return true for an external declaration marked `FATTR_HIDDEN`.
+@inline(always)
+priv fn ipo_is_hidden_ext(link: backend.ir.Linkage, attrs: u64) -> bool {
+    link == .External && (attrs & backend.ir.FATTR_HIDDEN) != 0
+}
+
+/// Call-site flags that unconditionally block inlining.
+@inline(always)
+priv fn inline_block_call_flags() -> u8 {
+    backend.ir.CALL_NOINLINE | backend.ir.CALL_RETURNS_TWICE | backend.ir.CALL_NORETURN
+}
+
+/// Function attributes that unconditionally block inlining and body import.
+@inline(always)
+priv fn inline_block_fattrs() -> u64 {
+    backend.ir.FATTR_NOINLINE | ipo_special_block_fattrs()
+}
+
+/// Return combined `decl | body` attrs when `m.funcs[fi]` has a non-empty,
+/// non-variadic, non-interposable-weak body allowed by `inline_block_fattrs() | extra_bad`.
+@inline(always)
+priv fn inline_callee_attrs(m: backend.ir.Module, fi: u64, extra_bad: u64) -> Option<u64> {
+    let l = m.funcs[fi].linkage
+    if l.is_interposable_weak() { return .None }
+    let sid = m.funcs[fi].sig.idx()
+    if sid >= m.sigs.len() || m.sigs[sid].variadic || m.sigs[sid].cc == .PtxKernel { return .None }
+    let .Some(fb) = m.funcs[fi].body else { return .None }
+    if fb.blocks.is_empty() || fb.has_returns_twice { return .None }
+    let attrs = m.funcs[fi].attrs | fb.attrs
+    if (attrs & (inline_block_fattrs() | extra_bad)) != 0 { return .None }
+    .Some(attrs)
+}
+
+/// Return true when `attrs` mark a real-PGO-hot callee eligible to override `FATTR_COLD`.
+@inline(always)
+priv fn inline_is_real_pgo_hot_callee(attrs: u64) -> bool {
+    let bad = backend.ir.FATTR_NOINLINE | backend.ir.FATTR_NORETURN | backend.ir.FATTR_OPT_NONE | backend.ir.FATTR_RETURNS_TWICE
+    backend.ir.pgo_is_real(attrs) && (attrs & backend.ir.FATTR_PGO_HOT) != 0 && (attrs & bad) == 0
+}
+
+priv const INL_MAX_TOTAL_STACK: u64 = 65536
+priv const INL_ALWAYS_SMALL_LIVE: u64 = 32
+priv const INL_ALWAYS_CALLER_MAX_LIVE: u64 = 30000
+priv const INL_NVPTX_MAX_TOTAL_STACK: u64 = 524288
+priv const INL_NVPTX_MAX_CALLER_LIVE: u64 = 200000
+
+@inline(always)
+priv fn inl_stack_cap_exceeded(caller_stack: u64, callee_stack: u64) -> bool {
+    callee_stack > 0 && opt_sat_add_u64(caller_stack, callee_stack) > INL_MAX_TOTAL_STACK
+}
+
+@inline(always)
+priv fn inl_always_live_fits(caller_live: u64, callee_live: u64) -> bool {
+    callee_live <= INL_ALWAYS_SMALL_LIVE ||
+        (caller_live <= INL_ALWAYS_CALLER_MAX_LIVE && inl_sum_le(caller_live, callee_live, INL_CALLER_HARD_CAP))
+}
+
+priv fn inl_stack_bytes(f: backend.ir.Func) -> u64 {
+    let total: u64 = 0
+    let slots = f.slots.view_of()
+    let ns = slots.len()
+    for i in 0..ns {
+        if !slots[i].dead {
+            total += slots[i].size.to_u64()
+        }
+    }
+    total
+}
+
+@derive(Copy, Eq)
+priv struct InlDispPair {
+    caller: u32,
+    callee: u32,
+    count: u32,
+}
+
+// Per-function SCC eligibility vectors shared read-only by dispatcher and
+// tiny-guard marking (owned by `InlWork.elig` for disjoint borrows).
+priv struct InlSccElig {
+    priv call_sites: Vec<u64>,
+    priv self_rec: Vec<bool>,
+    priv body_blocks_inline: Vec<bool>,
+    priv costs: Vec<u64>,
+    priv lives: Vec<u64>,
+    priv call_counts: Vec<u32>,
+}
+
+priv struct InlScc {
+    has_loop: Vec<bool>,
+    is_disp: Vec<bool>,
+    is_tiny: Vec<bool>,
+    disp_used: Vec<bool>,
+    absorbed: Vec<bool>,
+    host: Vec<bool>,
+    disp_done: Vec<InlDispPair>,
+}
+
+priv fn inl_disp_count(pairs: Vec<InlDispPair>, caller: u32, callee: u32) -> u32 {
+    let np = pairs.len()
+    for i in 0..np {
+        let p = pairs[i]
+        if p.caller == caller && p.callee == callee {
+            return p.count
+        }
+    }
+    0
+}
+
+priv fn inl_disp_bump(mut pairs: Vec<InlDispPair>, caller: u32, callee: u32) {
+    let np = pairs.len()
+    for i in 0..np {
+        let p = pairs[i]
+        if p.caller == caller && p.callee == callee {
+            pairs[i] = InlDispPair { caller: caller, callee: callee, count: p.count + 1 }
+            return
+        }
+    }
+    pairs.push(InlDispPair { caller: caller, callee: callee, count: 1 })
+}
+
+priv fn inl_has_loop_cached(f: backend.ir.Func, fi: u64, mut lc: InlLoopCache) -> bool {
+    if fi < lc.loop_state.len() {
+        let st = lc.loop_state[fi]
+        if st != 0 {
+            return st == 2
+        }
+    }
+    let hl = inl_has_loop(f, mut lc.loop_flow)
+    if fi < lc.loop_state.len() {
+        lc.loop_state[fi] = if hl { 2 } else { 1 }
+    }
+    hl
+}
+
+priv fn inl_ensure_caller_loops(caller: backend.ir.Func, ci: u64, mut lc: InlLoopCache) -> bool {
+    if ci < lc.loop_state.len() && lc.loop_state[ci] == 1 {
+        return false
+    }
+    if lc.valid && lc.ci == ci && flow_stamp_matches(lc.stamp, caller) {
+        return lc.has_li
+    }
+    if opt_all_edges_forward(caller) {
+        inl_loop_cache_invalidate(mut lc, ci, false)
+        if ci < lc.loop_state.len() {
+            lc.loop_state[ci] = 1
+        }
+        return false
+    }
+    lc.flow.compute_into(caller)
+    let has_li = lc.flow.has_backedge
+    if ci < lc.loop_state.len() {
+        lc.loop_state[ci] = if has_li { 2 } else { 1 }
+    }
+    if has_li {
+        lc.dt.compute_into(caller, lc.flow)
+        lc.li.compute_into(caller, lc.flow, lc.dt)
+    } else {
+        lc.li.clear()
+    }
+    lc.valid = true
+    lc.has_li = has_li
+    lc.ci = ci
+    lc.stamp = flow_stamp_of(caller)
+    has_li
+}
+
+priv fn inl_scc_acyclic_ok(m: backend.ir.Module, fi: u64, max_stack: u64, mut scc: InlScc, mut lc: InlLoopCache) -> bool {
+    if inline_callee_attrs(m, fi, backend.ir.FATTR_COLD | backend.ir.FATTR_OPT_NONE) is .None { return false }
+    let .Some(fb) = m.funcs[fi].body else { return false }
+    if inl_stack_bytes(fb) > max_stack { return false }
+    if inl_has_loop_cached(fb, fi, mut lc) {
+        scc.has_loop[fi] = true
+        return false
+    }
+    true
+}
+
+priv const INL_TINY_GUARD_MAX_COST: u64 = 24
+priv const INL_TINY_GUARD_MAX_LIVE: u64 = 48
+priv const INL_TINY_GUARD_MAX_STACK: u64 = 64
+priv const INL_DISPATCHER_MIN_SITES: u64 = 2
+priv const INL_DISPATCHER_MAX_SITES: u64 = 6
+priv const INL_DISPATCHER_MAX_COST: u64 = 48
+priv const INL_DISPATCHER_MAX_LIVE: u64 = 64
+priv const INL_DISPATCHER_MAX_TOTAL_LIVE: u64 = 800
+priv const INL_DISPATCHER_MAX_TOTAL_STACK: u64 = 2048
+
+@inline(always)
+priv fn inl_tiny_guard_fits(body_cost: u64, live: u64, call_count: u32, stack: u64) -> bool {
+    body_cost <= INL_TINY_GUARD_MAX_COST && live <= INL_TINY_GUARD_MAX_LIVE &&
+        call_count <= 1 && stack <= INL_TINY_GUARD_MAX_STACK
+}
+
+@inline(always)
+priv fn inl_dispatcher_fits(body_cost: u64, callee_live: u64, live_now: u64) -> bool {
+    body_cost <= INL_DISPATCHER_MAX_COST && callee_live <= INL_DISPATCHER_MAX_LIVE &&
+        live_now <= INL_DISPATCHER_MAX_TOTAL_LIVE && callee_live <= INL_DISPATCHER_MAX_TOTAL_LIVE - live_now
+}
+
+@inline(always)
+priv fn inl_dispatcher_stack_fits(caller_stack: u64, callee_stack: u64) -> bool {
+    opt_sat_add_u64(caller_stack, callee_stack) <= INL_DISPATCHER_MAX_TOTAL_STACK
+}
+
+@derive(Copy, Eq)
+priv struct InlDispCand {
+    sites: u64,
+    body_cost: u64,
+    live: u64,
+    self_rec: bool,
+    body_blocks_inline: bool,
+}
+
+@inline(always)
+priv fn inl_dispatcher_cand_ok(c: InlDispCand) -> bool {
+    !c.self_rec && !c.body_blocks_inline &&
+        c.sites >= INL_DISPATCHER_MIN_SITES && c.sites <= INL_DISPATCHER_MAX_SITES &&
+        inl_dispatcher_fits(c.body_cost, c.live, 0)
+}
+
+// Identify bounded, loop-free dispatchers inside a non-trivial SCC that are
+// called by at least one looping member of the same SCC. Computes loop state
+// lazily only for eligible candidates and SCC peers that actually call them.
+priv fn inl_mark_scc_dispatchers(m: backend.ir.Module, members: Vec<Vec<u32>>, cidx: u64, graph: Vec<Vec<u32>>, elig: InlSccElig, mut scc: InlScc, mut lc: InlLoopCache) -> bool {
+    let mems = members[cidx].view_of()
+    let nm = mems.len()
+    let any_disp = false
+    for mi in 0..nm {
+        let fu = mems[mi]
+        let fi = fu.to_u64()
+        if scc.has_loop[fi] || !inl_dispatcher_cand_ok(InlDispCand { sites: elig.call_sites[fi], body_cost: elig.costs[fi], live: elig.lives[fi], self_rec: elig.self_rec[fi], body_blocks_inline: elig.body_blocks_inline[fi] }) {
+            continue
+        }
+        if !inl_scc_acyclic_ok(m, fi, 1536, mut scc, mut lc) {
+            continue
+        }
+        let called_by_loop = for uj in 0..nm {
+            let ui = mems[uj].to_u64()
+            if ui == fi {
+                continue
+            }
+            let row = graph[ui].view_of()
+            let na = row.len()
+            let calls_fi = for ai in 0..na {
+                if row[ai] == fu { break true }
+            } else {
+                false
+            }
+            if !calls_fi {
+                continue
+            }
+            if !scc.has_loop[ui] {
+                if m.funcs[ui].body is .Some(ub) {
+                    if inl_has_loop_cached(ub, ui, mut lc) {
+                        scc.has_loop[ui] = true
+                    }
+                }
+            }
+            if scc.has_loop[ui] {
+                break true
+            }
+        } else {
+            false
+        }
+        if called_by_loop {
+            scc.is_disp[fi] = true
+            any_disp = true
+        }
+    }
+    any_disp
+}
+
+@derive(Copy, Eq)
+priv enum InlSccMode {
+    CrossOnly,
+    SameScc,
+    DispOnly,
+    PgoScc,
+}
+
+// Identify tiny, acyclic, non-self-recursive wrappers/guards inside a
+// non-trivial SCC (e.g. refcount fast paths) that are safe to inline across
+// multiple call sites and into large callers with bounded transitive depth.
+priv fn inl_mark_scc_tiny(m: backend.ir.Module, members: Vec<Vec<u32>>, cidx: u64, elig: InlSccElig, mut scc: InlScc, mut lc: InlLoopCache) -> bool {
+    let nm = members[cidx].len()
+    let any_tiny = false
+    for mi in 0..nm {
+        let fi = members[cidx][mi].to_u64()
+        if elig.self_rec[fi] || elig.body_blocks_inline[fi] || scc.has_loop[fi] {
+            continue
+        }
+        if !inl_tiny_guard_fits(elig.costs[fi], elig.lives[fi], elig.call_counts[fi], 0) {
+            continue
+        }
+        if inl_scc_acyclic_ok(m, fi, INL_TINY_GUARD_MAX_STACK, mut scc, mut lc) {
+            scc.is_tiny[fi] = true
+            any_tiny = true
+        }
+    }
+    any_tiny
+}
+
+priv fn inl_is_noinline_target(m: backend.ir.Module, fi: u64) -> bool {
+    if fi >= m.funcs.len() { return true }
+    let link = m.funcs[fi].linkage
+    if link.is_interposable_weak() { return true }
+    let sid = m.funcs[fi].sig.idx()
+    if sid >= m.sigs.len() || m.sigs[sid].cc == .PtxKernel { return true }
+    let .Some(fb) = m.funcs[fi].body else { return true }
+    fb.has_returns_twice || ((m.funcs[fi].attrs | fb.attrs) & inline_block_fattrs()) != 0
+}
+
+@derive(Copy, Eq)
+priv enum InlSccKind {
+    Reject,
+    Cross,
+    Peer,
+    PgoPeer,
+    Dispatcher,
+    TinyGuard,
+}
+
+@derive(Copy, Eq)
+priv enum InlSccPeerGate {
+    Ordinary,
+    PgoEligible,
+}
+
+@derive(Copy)
+priv struct InlCallerBudget {
+    attrs: u64,
+    level: Level,
+    always_only: bool,
+    gpu_force: bool = false,
+    live_now: u64,
+    stack: u64,
+}
+
+@derive(Copy)
+priv struct InlCalleeStats {
+    decl_attrs: u64,
+    call_count: u32,
+    link: backend.ir.Linkage,
+    scc_kind: InlSccKind,
+    addr_taken: bool,
+    leaf: bool,
+    hot_leaf: bool,
+    self_rec: bool,
+    has_loop: bool,
+    warm_single: bool,
+    body_cost: u64,
+    live: u64,
+    sites: u64,
+    absorbed_non_ai: bool = false,
+    has_short_nocall_return: bool = false,
+}
+
+/// Return true for a local, non-self-recursive callee with one direct call site and no address taken.
+@inline(always)
+priv fn inl_is_single_local(cs: InlCalleeStats) -> bool {
+    cs.link.is_local() && !cs.self_rec && ipo_is_single_caller(cs.addr_taken, cs.sites)
+}
+
+@derive(Copy, Eq)
+priv struct InlAiGuard {
+    live: u64,
+    absorbed_non_ai: bool,
+}
+
+@inline(always)
+priv fn inl_ai_bypass_guarded(ai_guard: InlAiGuard, site_cold: bool) -> bool {
+    ai_guard.absorbed_non_ai && site_cold && ai_guard.live > INL_ALWAYS_SMALL_LIVE
+}
+
+@inline(always)
+priv fn inl_cand_prefilter(ci: u64, callee_i: u64, mode: InlSccMode, comp: [u32], body_blocks_inline: [bool], noinline_target: [bool], is_disp: [bool]) -> bool {
+    if callee_i >= noinline_target.len() || callee_i == ci || noinline_target[callee_i] || body_blocks_inline[callee_i] {
+        return false
+    }
+    if mode == .CrossOnly {
+        if comp[callee_i] == comp[ci] { return false }
+    } else if mode == .DispOnly {
+        if comp[callee_i] != comp[ci] || !is_disp[callee_i] { return false }
+    } else if mode == .PgoScc {
+        if comp[callee_i] != comp[ci] { return false }
+    }
+    true
+}
+
+priv fn inl_fill_prefix_u8(mut v: Vec<u8>, n: u64, val: u8) {
+    let old = v.len()
+    if old >= n {
+        for i in 0..n { v[i] = val }
+    } else {
+        for i in 0..old { v[i] = val }
+        v.reserve(n - old)
+        for _ in old..n { v.push(val) }
+    }
+}
+
+@inline(always)
+priv fn inl_mark_edge_state(mut state: Vec<u8>, nb: u64, tgt: backend.ir.BlockId, unlikely: bool) {
+    if tgt.is_none() || tgt.idx() >= nb {
+        return
+    }
+    let ti = tgt.idx()
+    if unlikely {
+        if state[ti] == 0 {
+            state[ti] = 1
+        }
+    } else {
+        state[ti] = 2
+    }
+}
+
+// Apply explicit `BrIf.extra` probabilities (1..=255 out of 256) to collected
+// candidates: non-entry blocks reached only by <= 8/256 (~3%) edges become cold
+// (unless already marked hot by `Block.weight`), and blocks reached by a
+// >= 240/256 (~94%) edge from a profile-hot predecessor inherit `InlHeat.Hot`.
+priv fn inl_apply_brif_prof(caller: backend.ir.Func, entry_w: u64, real_pgo: bool, mut state: Vec<u8>, mut hot_from_br: Vec<bool>, mut cands: Vec<InlCand>) {
+    let nb = caller.blocks.len()
+    let insts = caller.insts.view_of()
+    let edges = caller.edges.view_of()
+    let ne = edges.len()
+    inl_fill_prefix_u8(mut state, nb, 0)
+    backend.ir.fill_prefix_bool(mut hot_from_br, nb, false)
+    if !caller.entry.is_none() && caller.entry.idx() < nb {
+        state[caller.entry.idx()] = 2
+    }
+    for bi in 0..nb {
+        let binsts = caller.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        if ni == 0 { continue }
+        let tidx = binsts[ni - 1].idx()
+        let top = insts[tidx].op
+        if top == .BrIf {
+            let te = insts[tidx].b.to_u64()
+            let ee = insts[tidx].c.to_u64()
+            if te >= ne || ee >= ne { continue }
+            let tb = edges[te].target
+            let eb = edges[ee].target
+            let extra = insts[tidx].extra
+            if extra != 0 && tb.id != eb.id {
+                let tp = extra.to_u32()
+                let ep: u32 = 256 - tp
+                inl_mark_edge_state(mut state, nb, tb, tp <= 8)
+                inl_mark_edge_state(mut state, nb, eb, ep <= 8)
+                let pred_hot = !caller.blocks[bi].cold && inl_block_heat(caller.blocks[bi].weight.or_default(), entry_w, real_pgo) != .Normal
+                if pred_hot {
+                    if tp >= 240 && !tb.is_none() && tb.idx() < nb {
+                        hot_from_br[tb.idx()] = true
+                    }
+                    if ep >= 240 && !eb.is_none() && eb.idx() < nb {
+                        hot_from_br[eb.idx()] = true
+                    }
+                }
+            } else {
+                inl_mark_edge_state(mut state, nb, tb, false)
+                inl_mark_edge_state(mut state, nb, eb, false)
+            }
+        } else if top == .Jump {
+            let je = insts[tidx].a.to_u64()
+            if je < ne {
+                inl_mark_edge_state(mut state, nb, edges[je].target, false)
+            }
+        } else if top == .Switch {
+            let si = insts[tidx].b.to_u64()
+            if si < caller.switches.len() {
+                let de = caller.switches[si].default_edge.idx()
+                if de < ne {
+                    inl_mark_edge_state(mut state, nb, edges[de].target, false)
+                }
+                let cases = caller.switches[si].cases.view_of()
+                let ncases = cases.len()
+                for ci in 0..ncases {
+                    let ce = cases[ci].edge.idx()
+                    if ce < ne {
+                        inl_mark_edge_state(mut state, nb, edges[ce].target, false)
+                    }
+                }
+            }
+        }
+    }
+    let nc = cands.len()
+    for j in 0..nc {
+        let cj = cands[j]
+        let bi = cj.blk.to_u64()
+        if bi >= nb { continue }
+        let already_hot = cj.heat != .Normal
+        if state[bi] == 1 && !already_hot {
+            if !cj.cold {
+                cands[j].loop_depth = 0
+                cands[j].heat = .Normal
+                cands[j].cold = true
+            }
+        } else if !cj.cold && !already_hot && hot_from_br[bi] {
+            cands[j].heat = .Hot
+        }
+    }
+}
+
+// Single-pass candidate collection with inline block-coldness and profile-heat detection.
+// Defers `inst_block` and `FlowGraph`/`DomTree`/`LoopInfo` until a candidate
+// actually needs them.
+priv fn inl_collect_cands(m: backend.ir.Module, caller: backend.ir.Func, ci: u64, mode: InlSccMode, comp: Vec<u32>, body_blocks_inline: Vec<bool>, noinline_target: Vec<bool>, scc: InlScc, mut sc: InlScratch) -> bool {
+    sc.scan.cands.clear()
+    let entry_w = inl_entry_weight(caller)
+    let caller_attrs = m.funcs[ci].attrs | caller.attrs
+    let caller_pgo_zero = (caller_attrs & backend.ir.FATTR_PGO_ZERO) != 0
+    let caller_real_pgo = backend.ir.pgo_is_real(caller_attrs)
+    let has_prof_br = false
+    let insts = caller.insts.view_of()
+    let comp_v = comp.view_of()
+    let va_v = body_blocks_inline.view_of()
+    let noinl_v = noinline_target.view_of()
+    let disp_v = scc.is_disp.view_of()
+    let nb0 = caller.blocks.len()
+    for bi in 0..nb0 {
+        let binsts = caller.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        if ni == 0 { continue }
+        let term_idx = binsts[ni - 1].idx()
+        let term_op = insts[term_idx].op
+        if term_op == .BrIf && insts[term_idx].extra != 0 {
+            has_prof_br = true
+        }
+        let bw = caller.blocks[bi].weight.or_default()
+        let blk_cold = caller_pgo_zero || inl_block_head_is_cold(caller, bi, bw, entry_w, caller_real_pgo) || inl_term_is_cold(term_op)
+        let blk_heat: InlHeat = if blk_cold { .Normal } else { inl_block_heat(bw, entry_w, caller_real_pgo) }
+        let cstart = sc.scan.cands.len()
+        let bid = bi.to_u32()
+        for ii in 0..ni {
+            let iid = binsts[ii]
+            let iidx = iid.idx()
+            let op = insts[iidx].op
+            if op == .Call {
+                let inst = insts[iidx]
+                if !blk_cold && inl_call_is_noret(m, inst) {
+                    blk_cold = true
+                    blk_heat = .Normal
+                }
+                let callee_i = inst.a.to_u64()
+                if inl_cand_prefilter(ci, callee_i, mode, comp_v, va_v, noinl_v, disp_v) {
+                    let sret_slot = inl_func_has_sret(m, callee_i)
+                    let heat: InlHeat = if blk_cold { .Normal } else { blk_heat }
+                    sc.scan.cands.push(InlCand { iid, callee: inst.a, blk: bid, loop_depth: 0, devirt_depth: 0, heat, sret_slot, cold: blk_cold })
+                }
+            } else if op == .CallIndirect && !blk_cold {
+                if (insts[iidx].flags & backend.ir.CALL_NORETURN) != 0 {
+                    blk_cold = true
+                    blk_heat = .Normal
+                }
+            }
+        }
+        if blk_cold && sc.scan.cands.len() > cstart {
+            let cend = sc.scan.cands.len()
+            for j in cstart..cend {
+                if !sc.scan.cands[j].cold {
+                    sc.scan.cands[j].heat = .Normal
+                    sc.scan.cands[j].cold = true
+                }
+            }
+        }
+    }
+    if has_prof_br && !sc.scan.cands.is_empty() {
+        inl_apply_brif_prof(caller, entry_w, caller_real_pgo, mut sc.scan.br_state, mut sc.scan.br_hot, mut sc.scan.cands)
+    }
+    if mode == .PgoScc {
+        let has_hot = for i in 0..sc.scan.cands.len() {
+            if !sc.scan.cands[i].cold && sc.scan.cands[i].heat != .Normal {
+                break true
+            }
+        } else {
+            false
+        }
+        return has_hot
+    }
+    !sc.scan.cands.is_empty()
+}
+
+@derive(Copy, Eq)
+priv struct InlCandKey {
+    cost: u64,
+    weight: u32,
+    blk: u32,
+    iid: u32,
+    idx: u32,
+}
+
+// Strict max-heap order: descending Block.weight, then ascending
+// (body_cost, blk, iid) for deterministic tie-breaking.
+@inline(always)
+priv fn inl_cand_key_better(a: InlCandKey, b: InlCandKey) -> bool {
+    if a.weight != b.weight { return a.weight > b.weight }
+    if a.cost != b.cost { return a.cost < b.cost }
+    if a.blk != b.blk { return a.blk < b.blk }
+    if a.iid != b.iid { return a.iid < b.iid }
+    a.idx < b.idx
+}
+
+priv fn inl_heap_push_range(caller: backend.ir.Func, cands: Vec<InlCand>, costs: Vec<u64>, start: u64, mut heap: Vec<InlCandKey>) {
+    let nc = cands.len()
+    if start >= nc { return }
+    let nb = caller.blocks.len()
+    let ncosts = costs.len()
+    heap.reserve(nc - start)
+    for i in start..nc {
+        let c = cands[i]
+        let bi = c.blk.to_u64()
+        let ci = c.callee.to_u64()
+        let weight: u32 = if bi < nb { caller.blocks[bi].weight.or_default() } else { 0 }
+        let cost: u64 = if ci < ncosts { costs[ci] } else { 0xFFFF_FFFF_FFFF_FFFF }
+        let pos = heap.len()
+        heap.push(InlCandKey { cost, weight, blk: c.blk, iid: c.iid.id, idx: i.to_u32() })
+        while pos > 0 {
+            let parent = (pos - 1) / 2
+            if !inl_cand_key_better(heap[pos], heap[parent]) { break }
+            heap.swap(pos, parent)
+            pos = parent
+        }
+    }
+}
+
+priv fn inl_heap_pop(mut heap: Vec<InlCandKey>) -> Option<InlCandKey> {
+    let .Some(last) = heap.try_pop() else { return .None }
+    if heap.is_empty() { return .Some(last) }
+    let top = heap[0]
+    heap[0] = last
+    let n = heap.len()
+    let pos: u64 = 0
+    loop {
+        let left = pos * 2 + 1
+        if left >= n { break }
+        let right = left + 1
+        let best = if right < n && inl_cand_key_better(heap[right], heap[left]) { right } else { left }
+        if !inl_cand_key_better(heap[best], heap[pos]) { break }
+        heap.swap(pos, best)
+        pos = best
+    }
+    .Some(top)
+}
+
+priv fn inl_fill_cand_loops(caller: backend.ir.Func, ci: u64, start_k: u64, mut sc: InlScratch) {
+    if !inl_ensure_caller_loops(caller, ci, mut sc.loops) {
+        return
+    }
+    let nc = sc.scan.cands.len()
+    for j in start_k..nc {
+        let cj = sc.scan.cands[j]
+        if cj.devirt_depth == 0 {
+            let d = sc.loops.li.cycle_depth(backend.ir.BlockId { id: cj.blk })
+            if d != 0 {
+                sc.scan.cands[j].loop_depth = d
+            }
+        }
+    }
+}
+
+priv fn inl_activate_inst_block(caller: backend.ir.Func, start_k: u64, mut sc: InlScratch) {
+    let ni_all = caller.insts.len()
+    // Only remaining candidate InstIds (and newly enqueued ones in inl_devirt_cloned)
+    // are ever read from `inst_block`, so avoid clearing all `ni_all` slots.
+    backend.ir.grow_u32(mut sc.scan.inst_block, ni_all, backend.ir.NONE)
+    let ib_len = sc.scan.inst_block.len()
+    let nc = sc.scan.cands.len()
+    for j in start_k..nc {
+        let cj = sc.scan.cands[j]
+        let idx = cj.iid.idx()
+        if idx < ni_all {
+            sc.scan.inst_block[idx] = cj.blk
+        } else if idx < ib_len {
+            sc.scan.inst_block[idx] = backend.ir.NONE
+        }
+    }
+    sc.scan.inst_block_active = true
+}
+
+priv fn inl_classify_scc(ci: u64, callee_i: u64, mode: InlSccMode, comp: Vec<u32>, call_sites: Vec<u64>, addr_taken: Vec<bool>, self_rec: Vec<bool>, callee_local: bool, scc: InlScc) -> InlSccKind {
+    if ci == callee_i {
+        return .Reject
+    }
+    let same_scc = comp[ci] == comp[callee_i]
+    if !same_scc {
+        if mode == .DispOnly || mode == .PgoScc { return .Reject }
+        return .Cross
+    }
+    if mode == .CrossOnly {
+        return .Reject
+    }
+    // Do not absorb looping peers into a loop-free dispatcher, and once a
+    // dispatcher is copied into a peer, keep it from absorbing any SCC peer.
+    if scc.disp_used[ci] || (scc.is_disp[ci] && scc.has_loop[callee_i]) {
+        return .Reject
+    }
+    if scc.is_disp[callee_i] && scc.has_loop[ci] {
+        // Only copy general dispatchers during Phase 0 (disp_only) so Phase 2
+        // cannot re-inline a dispatcher after Phase 1 or double-expand it.
+        // Tiny 1-call guards skipped by Phase 0's caller-size/count cap may
+        // still inline in Phase 2 as TinyGuard.
+        if mode != .DispOnly {
+            if mode == .SameScc && scc.is_tiny[callee_i] && !self_rec[callee_i] && !scc.absorbed[ci] && !scc.absorbed[callee_i] {
+                return .TinyGuard
+            }
+            return .Reject
+        }
+        if scc.absorbed[ci] || scc.host[callee_i] {
+            return .Reject
+        }
+        if inl_disp_count(scc.disp_done, ci.to_u32(), callee_i.to_u32()) >= 1 {
+            return .Reject
+        }
+        return .Dispatcher
+    }
+    if mode == .DispOnly {
+        return .Reject
+    }
+    if self_rec[callee_i] || scc.absorbed[ci] || scc.absorbed[callee_i] {
+        return .Reject
+    }
+    if mode == .PgoScc && scc.is_tiny[ci] {
+        return .Reject
+    }
+    if callee_local && ipo_is_single_caller(addr_taken[callee_i], call_sites[callee_i]) && (mode == .PgoScc || !scc.host[callee_i]) {
+        return .Peer
+    }
+    if scc.is_tiny[callee_i] {
+        return if mode == .SameScc { .TinyGuard } else { .Reject }
+    }
+    if mode == .PgoScc && !scc.host[callee_i] && inl_disp_count(scc.disp_done, ci.to_u32(), callee_i.to_u32()) == 0 {
+        return .PgoPeer
+    }
+    .Reject
+}
+
+@inline(always)
+priv fn inl_pgo_peer_caller_ok(attrs: u64, level: Level, caller_tiny: bool) -> bool {
+    !caller_tiny && inl_budget_for_level(level).speed &&
+        backend.ir.pgo_is_real_live(attrs) && (attrs & backend.ir.FATTR_OPT_NONE) == 0
+}
+
+@inline(always)
+priv fn inl_pgo_peer_site_ok(attrs: u64, level: Level, gate: InlSccPeerGate, blk_cold: bool, call_flags: u8, heat: InlHeat) -> bool {
+    gate == .PgoEligible && !blk_cold && (call_flags & backend.ir.CALL_COLD) == 0 &&
+        heat != .Normal && inl_pgo_peer_caller_ok(attrs, level, false)
+}
+
+@inline(always)
+priv fn inl_pgo_scc_shared_cap(heat: InlHeat) -> u64 {
+    if heat == .VeryHot { INL_PGO_SCC_SHARED_VHOT_COST } else if heat == .Hot { INL_PGO_SCC_SHARED_HOT_COST } else { 0 }
+}
+
+priv const INL_LOOP_STACK_MAX: u64 = 4096
+
+@inline(always)
+priv fn inl_sum_le(a: u64, b: u64, lim: u64) -> bool {
+    a <= lim && b <= lim - a
+}
+
+@inline(always)
+priv fn inl_self_rec_cost_ok(cs: InlCalleeStats) -> bool {
+    !cs.self_rec || cs.body_cost <= INL_SELF_REC_MAX_COST
+}
+
+@derive(Copy, Eq)
+priv enum InlSingleKind {
+    Shared,
+    Standard,
+    Pgo,
+}
+
+@derive(Copy, Eq)
+priv enum InlSiteTemp {
+    Cold,
+    Warm,
+    RealHot,
+}
+
+@inline(always)
+priv fn inl_single_kind(cs: InlCalleeStats, live_now: u64, temp: InlSiteTemp, eff_heat: InlHeat, base_lim: u64) -> InlSingleKind {
+    if !cs.link.is_local() || cs.addr_taken || cs.self_rec || cs.scc_kind != .Cross || temp == .Cold {
+        return .Shared
+    }
+    if cs.sites == 1 && inl_sum_le(live_now, cs.live, base_lim) { return .Standard }
+    if temp == .RealHot && (cs.sites == 1 || (cs.warm_single && eff_heat == .VeryHot)) && inl_sum_le(live_now, cs.live, INL_PGO_BIG_CALLER_LIMIT) {
+        return .Pgo
+    }
+    .Shared
+}
+
+priv const INL_SCC_MAX_COST: u64 = 400
+
+@inline(always)
+priv fn inl_scc_peer_fits(real_hot: bool, body_cost: u64, callee_live: u64, live_now: u64) -> bool {
+    body_cost <= 64 || (real_hot && body_cost <= INL_PGO_SCC_PEER_MAX_COST &&
+        callee_live <= INL_PGO_SCC_PEER_MAX_LIVE &&
+        inl_sum_le(live_now, callee_live, INL_PGO_SCC_CALLER_MAX_LIVE))
+}
+
+@inline(always)
+priv fn inl_scc_shared_fits(heat: InlHeat, body_cost: u64, callee_live: u64, live_now: u64) -> bool {
+    let cap = inl_pgo_scc_shared_cap(heat)
+    cap > 0 && body_cost <= cap && callee_live <= INL_PGO_SCC_SHARED_MAX_LIVE &&
+        inl_sum_le(live_now, callee_live, INL_PGO_SCC_CALLER_MAX_LIVE)
+}
+
+@derive(Copy, Eq)
+priv struct InlSccSite {
+    cost_v: u64,
+    callee_stack: u64,
+    heat: InlHeat,
+    always: bool,
+    peer_hot: bool,
+}
+
+@inline(always)
+priv fn inl_scc_site_ok(cs: InlCalleeStats, live_now: u64, site: InlSccSite) -> bool {
+    match cs.scc_kind {
+        .Peer => (site.cost_v <= INL_SCC_MAX_COST || site.peer_hot) &&
+            ((site.always && site.cost_v <= INL_SCC_MAX_COST) || inl_scc_peer_fits(site.peer_hot, cs.body_cost, cs.live, live_now)),
+        .PgoPeer => site.peer_hot && !cs.self_rec && inl_scc_shared_fits(site.heat, cs.body_cost, cs.live, live_now),
+        .Dispatcher => site.cost_v <= INL_SCC_MAX_COST && inl_dispatcher_fits(cs.body_cost, cs.live, live_now),
+        .TinyGuard => site.cost_v <= INL_SCC_MAX_COST && !cs.has_loop && !cs.self_rec &&
+            inl_tiny_guard_fits(cs.body_cost, cs.live, cs.call_count, site.callee_stack),
+        _ => true,
+    }
+}
+
+@inline(always)
+priv fn inl_pgo_ignore_cold(caller_attrs: u64, c_attrs: u64, call_flags: u8, blk_cold: bool, heat: InlHeat) -> bool {
+    !blk_cold && heat != .Normal && backend.ir.pgo_is_real(caller_attrs) &&
+        inline_is_real_pgo_hot_callee(c_attrs) && (call_flags & inline_block_call_flags()) == 0
+}
+
+@derive(Copy, Eq)
+priv struct InlSiteFacts {
+    raw_always: bool,
+    ignore_cold: bool,
+    site_cold: bool,
+    always: bool,
+}
+
+@inline(always)
+priv fn inl_site_facts(caller_attrs: u64, c_attrs: u64, call_flags: u8, call_extra: u8, blk_cold: bool, heat: InlHeat, ai_guard: InlAiGuard) -> InlSiteFacts {
+    let raw_always = (c_attrs & backend.ir.FATTR_ALWAYS_INLINE) != 0 || (call_extra & backend.ir.CALL_EX_ALWAYS_INLINE) != 0
+    let ignore_cold = inl_pgo_ignore_cold(caller_attrs, c_attrs, call_flags, blk_cold, heat)
+    let site_cold = blk_cold || (!ignore_cold && (call_flags & backend.ir.CALL_COLD) != 0)
+    let always = raw_always && !inl_ai_bypass_guarded(ai_guard, site_cold)
+    InlSiteFacts { raw_always, ignore_cold, site_cold, always }
+}
+
+@inline(always)
+priv fn inl_cold_site_cap(caller_attrs: u64) -> u64 {
+    if (caller_attrs & backend.ir.FATTR_PGO_ZERO) != 0 { 4 } else { 10 }
+}
+
+@inline(always)
+priv fn inl_heuristic_cold_reject(c_attrs: u64, facts: InlSiteFacts, body_cost: u64, caller_attrs: u64) -> bool {
+    (c_attrs & backend.ir.FATTR_OPT_NONE) != 0 ||
+        (!facts.ignore_cold && (c_attrs & backend.ir.FATTR_COLD) != 0) ||
+        (facts.site_cold && body_cost > inl_cold_site_cap(caller_attrs))
+}
+
+// Keep O3's extra budget from pushing an unprofiled shared wrapper past the
+// big-caller cap before large callers visit it bottom-up.
+@inline(always)
+priv fn inl_site_level(level: Level, caller_real_pgo: bool, caller_sites: u64, caller_cost: u64, body_cost: u64) -> Level {
+    if level == .O3 && !caller_real_pgo && caller_sites >= 2 &&
+        caller_cost <= INL_BIG_CALLER_BASE_CAP &&
+        opt_sat_add_u64(caller_cost, body_cost) > INL_BIG_CALLER_BASE_CAP {
+        .O2
+    } else {
+        level
+    }
+}
+
+@derive(Copy, Eq)
+priv enum InlRetBonus {
+    Plain,
+    NoCallRet,
+}
+
+@inline(always)
+priv fn inl_cached_ret_bonus(cs: InlCalleeStats) -> InlRetBonus {
+    if cs.has_short_nocall_return { .NoCallRet } else { .Plain }
+}
+
+@derive(Copy)
+priv struct InlSiteQuery {
+    priv cost_v: u64,
+    priv const_args: u64,
+    priv callee_stack: u64,
+    priv c_attrs: u64,
+    priv loop_depth: u32,
+    priv call_flags: u8,
+    priv loop_kind: InlLoopKind,
+    priv blk_cold: bool,
+    priv heat: InlHeat,
+    priv ret_bonus: InlRetBonus,
+}
+
+priv fn inl_heuristic_allow(q: InlSiteQuery, budget: InlCallerBudget, cs: InlCalleeStats) -> bool {
+    if budget.level == .O0 { return false }
+    let facts = inl_site_facts(budget.attrs, q.c_attrs, q.call_flags, 0, q.blk_cold, q.heat, InlAiGuard { live: cs.live, absorbed_non_ai: cs.absorbed_non_ai })
+    if inl_heuristic_cold_reject(q.c_attrs, facts, cs.body_cost, budget.attrs) || !inl_self_rec_cost_ok(cs) {
+        return false
+    }
+    let eff_cs = cs
+    eff_cs.has_short_nocall_return = q.ret_bonus == .NoCallRet
+    let site_cold = facts.site_cold
+    let non_rec = !cs.self_rec && cs.scc_kind == .Cross
+    let hint = (q.c_attrs & backend.ir.FATTR_INLINE_HINT) != 0
+    let eff_heat: InlHeat = if site_cold { .Normal } else { q.heat }
+    let hc = inl_heat_caps(budget.level, budget.live_now, eff_heat, budget.attrs)
+    let real_hot = hc.real_hot
+    let o2_depth0 = budget.level == .O2 && eff_heat == .Normal && q.loop_depth == 0
+    let base_lim: u64 = if o2_depth0 { INL_O2_D0_SINGLE_CALLER_MAX_LIVE } else { inl_single_caller_max_live(budget.level) }
+    let site_temp: InlSiteTemp = if site_cold { .Cold } else if real_hot { .RealHot } else { .Warm }
+    let single_kind = inl_single_kind(cs, budget.live_now, site_temp, eff_heat, base_lim)
+    let base_single_internal = single_kind == .Standard
+    let single_internal = single_kind != .Shared
+    if q.callee_stack > INL_HEUR_CALLEE_STACK_FREE {
+        let total_le_4096 = inl_sum_le(budget.stack, q.callee_stack, INL_LOOP_STACK_MAX)
+        let total_le_8192 = inl_sum_le(budget.stack, q.callee_stack, INL_HEUR_TOTAL_STACK_MAX)
+        let loop_stack_ok = q.loop_depth == 0 || q.callee_stack <= INL_LOOP_STACK_MAX
+        // Keep the standard 20 KiB exception restricted to base_single_internal;
+        // expanded real-PGO callers obtain stack relaxation only via pgo_hot_ok.
+        let single_ok = base_single_internal && loop_stack_ok && (total_le_8192 || (budget.stack <= INL_SINGLE_CALLER_STACK_MAX && q.callee_stack <= INL_SINGLE_CALLEE_STACK_MAX))
+        // Callees with DynAlloca are rejected via body_blocks_inline; cloned slots are fixed frame slots.
+        let pgo_stack_kind_ok = !cs.self_rec && (cs.scc_kind == .Cross || cs.scc_kind == .Peer)
+        let pgo_hot_ok = real_hot && pgo_stack_kind_ok && q.callee_stack <= INL_PGO_HOT_CALLEE_STACK_MAX &&
+            inl_sum_le(budget.stack, q.callee_stack, INL_PGO_HOT_TOTAL_STACK_MAX)
+        if !single_ok && !pgo_hot_ok {
+            if q.callee_stack > INL_HEUR_CALLEE_STACK_MAX && (!base_single_internal || !loop_stack_ok || !total_le_4096) { return false }
+            if !total_le_8192 { return false }
+        }
+    }
+    let big_lim: u64 = if real_hot { hc.big_gate } else if o2_depth0 { INL_BIG_CALLER_LIVE } else { inl_big_caller_limit(budget.level) }
+    let deep_const_ok = hc.speed && q.loop_depth >= 2 && q.const_args > 0 && q.loop_kind != .Dynamic && non_rec && !site_cold && budget.live_now <= hc.big_gate
+    if budget.live_now > big_lim && !deep_const_ok {
+        let big_cost_cap = inl_big_caller_cost_cap(budget, eff_cs, q.loop_depth, big_lim)
+        if hc.prof_hot {
+            let scaled = if eff_heat == .VeryHot { big_cost_cap * 2 } else { big_cost_cap + big_cost_cap / 2 }
+            let floor: u64 = if eff_heat == .VeryHot {
+                if q.loop_depth >= 1 { 64 } else { 48 }
+            } else if q.loop_depth >= 1 { 48 } else { INL_BIG_CALLER_BASE_CAP }
+            big_cost_cap = if scaled < floor { floor } else { scaled }
+        }
+        if (hc.prof_hot || budget.live_now > hc.big_gate) && big_cost_cap > hc.big_cost_cap {
+            big_cost_cap = hc.big_cost_cap
+        }
+        if q.cost_v > big_cost_cap && !(single_internal && q.cost_v <= 80) { return false }
+    }
+    if cs.scc_kind == .Dispatcher { return !site_cold }
+    if real_hot && cs.scc_kind == .Peer { return q.cost_v <= INL_PGO_SCC_PEER_MAX_COST }
+    // Reject cold-discounted callees whose raw live instruction count would
+    // still bloat caller CFG/RA work at O2 depth 0 outside profile-hot sites.
+    if o2_depth0 && !single_internal {
+        let live_cap: u64 = if budget.live_now > big_lim {
+            INL_O2_D0_LIVE_CAP_BIG
+        } else if budget.live_now > INL_LARGE_CAP_CALLER_LIVE {
+            INL_O2_D0_LIVE_CAP_LARGE
+        } else if budget.live_now > INL_MED_CALLER_LIVE {
+            INL_O2_D0_LIVE_CAP_MED
+        } else {
+            INL_O2_D0_LIVE_CAP_SMALL
+        }
+        if cs.live > live_cap { return false }
+    }
+    if single_internal {
+        if real_hot && q.cost_v <= INL_PGO_SINGLE_MAX_COST { return true }
+        if q.cost_v <= inl_single_caller_cap(budget.level, q.loop_depth, budget.live_now, cs, eff_heat) { return true }
+        // Under the O2 Normal depth-0 diet, fall through to inl_threshold
+        // (at most 254, below the depth >= 1 floor of 380) so inlinehint sites
+        // stay allowed and depth monotonicity holds when single_internal flips.
+        if !o2_depth0 && !real_hot { return false }
+    }
+    let thr = inl_threshold(budget, eff_cs, q.loop_kind, hint, q.loop_depth, q.const_args, eff_heat)
+    q.cost_v <= thr
+}
+
+priv fn inl_should_inline(caller: backend.ir.Func, callee_body: backend.ir.Func, call_inst: backend.ir.Inst, callee_byval: Vec<backend.ir.Param>, budget: InlCallerBudget, cs: InlCalleeStats, cand: InlCand, blk_cold: bool, peer_gate: InlSccPeerGate) -> (bool, bool, u64) {
+    let loop_depth = cand.loop_depth
+    let has_sret = cand.sret_slot
+    let heat = cand.heat
+    let c_attrs = cs.decl_attrs | callee_body.attrs
+    if (call_inst.extra & backend.ir.CALL_EX_INLINE_HINT) != 0 {
+        c_attrs = c_attrs | backend.ir.FATTR_INLINE_HINT
+    }
+    let facts = inl_site_facts(budget.attrs, c_attrs, call_inst.flags, call_inst.extra, blk_cold, heat, InlAiGuard { live: cs.live, absorbed_non_ai: cs.absorbed_non_ai })
+    let always = facts.always
+    if callee_body.has_returns_twice || (c_attrs & inline_block_fattrs()) != 0 ||
+       (call_inst.flags & inline_block_call_flags()) != 0 ||
+       (!always && (budget.always_only || (budget.attrs & backend.ir.FATTR_OPT_NONE) != 0)) ||
+       (!budget.gpu_force && always && (((c_attrs & backend.ir.FATTR_COLD) != 0 && !facts.ignore_cold) || !inl_always_live_fits(budget.live_now, cs.live))) {
+        return (false, always, 0)
+    }
+    let allow = always
+    let const_args = inl_count_const_args(caller, call_inst)
+    let sret_sub = if has_sret { inl_sret_discount(budget.level, caller, call_inst) } else { 0 }
+    let sub = const_args * inl_const_arg_discount(budget.level) + sret_sub
+    let cost_v = if sub >= cs.body_cost { 0 } else { cs.body_cost - sub }
+    let peer_hot = inl_pgo_peer_site_ok(budget.attrs, budget.level, peer_gate, blk_cold, call_inst.flags, heat)
+    let byval_stack = inl_byval_bytes(callee_byval)
+    let callee_stack = opt_sat_add_u64(inl_stack_bytes(callee_body), byval_stack)
+    if budget.gpu_force {
+        let fits = budget.live_now <= INL_NVPTX_MAX_CALLER_LIVE &&
+            opt_sat_add_u64(budget.stack, callee_stack) <= INL_NVPTX_MAX_TOTAL_STACK
+        return (fits, true, callee_stack)
+    }
+    let ok = !inl_stack_cap_exceeded(budget.stack, callee_stack) &&
+        inl_scc_site_ok(cs, budget.live_now, InlSccSite { cost_v, callee_stack, heat, always, peer_hot }) &&
+        (cs.scc_kind != .Dispatcher || inl_dispatcher_stack_fits(budget.stack, callee_stack)) &&
+        (cs.scc_kind != .PgoPeer || (callee_stack <= INL_PGO_SCC_SHARED_STACK_MAX && inl_sum_le(budget.stack, callee_stack, INL_HEUR_TOTAL_STACK_MAX)))
+    if ok && !always {
+        let loop_kind: InlLoopKind = if !cs.has_loop {
+            .Acyclic
+        } else if const_args > 0 && cs.body_cost > 25 &&
+            (cs.sites >= 3 || cs.link == .AvailableExternally || (budget.live_now > 700 && cs.body_cost > 80) || (loop_depth >= 2 && budget.live_now > inl_big_caller_limit(budget.level))) &&
+            inl_const_arg_folds_loop(caller, callee_body, call_inst) {
+            .ConstBounded
+        } else {
+            .Dynamic
+        }
+        let q = InlSiteQuery {
+            cost_v, const_args, callee_stack, c_attrs, loop_depth,
+            call_flags: call_inst.flags, loop_kind, blk_cold, heat,
+            ret_bonus: inl_cached_ret_bonus(cs),
+        }
+        allow = inl_heuristic_allow(q, budget, cs)
+        if !allow && q.ret_bonus == .Plain && inl_budget_for_level(budget.level).speed && inl_has_short_nocall_return(callee_body, cs) {
+            q.ret_bonus = .NoCallRet
+            allow = inl_heuristic_allow(q, budget, cs)
+        }
+        if !allow && !blk_cold && (call_inst.flags & backend.ir.CALL_COLD) == 0 {
+            let vcap = inl_vec_leaf_cap(c_attrs, callee_stack, budget, cs, cand)
+            if vcap > 0 && cost_v <= vcap && inl_is_vec_heavy(callee_body, cs.body_cost) {
+                allow = true
+            }
+        }
+    }
+    (ok && allow, always, callee_stack)
+}
+
+priv fn inl_record_inline(caller: backend.ir.Func, cloned_calls: Vec<InlClonedCall>, ci: u64, callee_i: u64, cs: InlCalleeStats, mut call_sites: Vec<u64>, mut self_rec: Vec<bool>, mut scc: InlScc) {
+    if call_sites[callee_i] > 0 {
+        call_sites[callee_i] -= 1
+    }
+    let callee_dead = cs.link.is_local() && !cs.addr_taken && !cs.self_rec && call_sites[callee_i] == 0
+    if !cs.leaf {
+        let ncc = cloned_calls.len()
+        let ncs = call_sites.len()
+        for k in 0..ncc {
+            let cinst = caller.insts[cloned_calls[k].iid.idx()]
+            if cinst.op == .Call {
+                let tgt = cinst.a.to_u64()
+                if tgt < ncs {
+                    if !callee_dead {
+                        call_sites[tgt] += 1
+                    }
+                    if tgt == ci {
+                        self_rec[ci] = true
+                    }
+                }
+            }
+        }
+    }
+    if cs.scc_kind == .Dispatcher {
+        scc.disp_used[callee_i] = true
+        scc.host[ci] = true
+        inl_disp_bump(mut scc.disp_done, ci.to_u32(), callee_i.to_u32())
+    } else if cs.scc_kind == .Peer {
+        if cs.link.is_local() {
+            scc.absorbed[callee_i] = true
+        } else {
+            inl_disp_bump(mut scc.disp_done, ci.to_u32(), callee_i.to_u32())
+        }
+        scc.host[ci] = true
+    } else if cs.scc_kind == .PgoPeer {
+        scc.host[ci] = true
+        inl_disp_bump(mut scc.disp_done, ci.to_u32(), callee_i.to_u32())
+    }
+}
+
+priv fn inl_is_always_inline(m: backend.ir.Module, fi: u64, call_extra: u8) -> bool {
+    let .Some(attrs) = inl_func_attrs(m, fi) else { return false }
+    let ai = (attrs & backend.ir.FATTR_ALWAYS_INLINE) != 0 || (call_extra & backend.ir.CALL_EX_ALWAYS_INLINE) != 0
+    ai && (attrs & (backend.ir.FATTR_NOINLINE | backend.ir.FATTR_SYNTH_INTRINSIC)) == 0
+}
+
+// Resolve `CallIndirect(Load.ptr(...))` targets in `callee` before `inl_do_inline`
+// splits `call_blk` or inserts `byval` copies. Pushes hints in the exact block
+// and instruction order visited by `inl_alloc_callee_body`.
+priv fn inl_collect_devirt_hints(m: backend.ir.Module, caller: backend.ir.Func, call_blk: backend.ir.BlockId, call_iid: backend.ir.InstId, callee: backend.ir.Func, callee_attrs: u64, mut hints: Vec<InlDevirtHint>) {
+    if (callee_attrs & backend.ir.FATTR_RETURNS_TWICE) != 0 || callee.has_returns_twice { return }
+    if call_iid.is_none() || call_iid.idx() >= caller.insts.len() { return }
+    let cinst = caller.insts[call_iid.idx()]
+    let sid = callee.sig.idx()
+    if cinst.op != .Call || sid >= m.sigs.len() { return }
+    let args_start = cinst.b.to_u64()
+    let args_len = cinst.c.to_u64()
+    let cplen = caller.pool.len()
+    if args_start > cplen || args_len > cplen - args_start { return }
+    let params = m.sigs[sid].params.view_of()
+    let c_insts = callee.insts.view_of()
+    for bi in 0..callee.blocks.len() {
+        let binsts = callee.blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let old_iid = binsts[ii]
+            let oinst = c_insts[old_iid.idx()]
+            if oinst.op != .CallIndirect { continue }
+            let tgt: Option<backend.ir.FuncId> = .None
+            match ipo_icall_load_base(callee, oinst) {
+                .Global(gid, goff) => { tgt = opt_find_global_func_addr(m, gid, goff) }
+                .Param(pk_u32, rel_off) => {
+                    let pk = pk_u32.to_u64()
+                    if pk >= params.len() || pk >= args_len { continue }
+                    if !ipo_param_ro_ptr_at(m, callee, pk, params[pk], rel_off) { continue }
+                    let arg = backend.ir.Val { id: caller.pool[args_start + pk] }
+                    match opt_walk_const_ptr_base(caller, arg) {
+                        .Slot(slot, base_off) => {
+                            if rel_off <= 0xFFFF_FFFF_FFFF_FFFF - base_off {
+                                tgt = opt_find_slot_func_addr(m, caller, call_blk, call_iid, slot, base_off + rel_off)
+                            }
+                        }
+                        .Global(gid, base_off) => {
+                            if rel_off <= 0xFFFF_FFFF_FFFF_FFFF - base_off {
+                                tgt = opt_find_global_func_addr(m, gid, base_off + rel_off)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if tgt is .Some(fid) {
+                hints.push(InlDevirtHint { old_iid: old_iid.id, fid: fid.id })
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct InlDevirtSite {
+    ci: u64,
+    callee_i: u64,
+    cand: InlCand,
+    mode: InlSccMode,
+}
+
+// Devirtualize any `CallIndirect(FuncAddr)` (or by-pointer forwarded `FuncAddr`)
+// exposed by substituting caller arguments into the newly cloned callee blocks,
+// and enqueue both those and any remaining cross-SCC `always_inline` direct calls
+// (e.g. from a callee reached through an indirect-call cycle before its own SCC ran).
+priv fn inl_devirt_cloned(m: backend.ir.Module, mut caller: backend.ir.Func, site: InlDevirtSite, comp: Vec<u32>, is_tiny: Vec<bool>, mut elig: InlSccElig, mut sc: InlScratch) {
+    let ci = site.ci
+    let callee_i = site.callee_i
+    let cand = site.cand
+    let mode = site.mode
+    let ncc = sc.splice.calls.len()
+    let nh = sc.splice.devirt_hints.len()
+    let hint_pos: u64 = 0
+    let enqueued_any = false
+    let new_depth = cand.loop_depth
+    let caller_real_pgo = false
+    let entry_w: u64 = backend.ir.BLOCK_WEIGHT_DEFAULT.to_u64()
+    let last_cold_blk: u32 = backend.ir.NONE
+    let last_cold_val = false
+    for ck in 0..ncc {
+        let cc = sc.splice.calls[ck]
+        let niid = cc.iid
+        let op = caller.insts[niid.idx()].op
+        let enqueue_tgt: u32 = backend.ir.NONE
+        if op == .CallIndirect {
+            let hint_fid: u32 = backend.ir.NONE
+            if hint_pos < nh && niid.idx() >= sc.splice.first_iid {
+                let rel = niid.idx() - sc.splice.first_iid
+                if rel < sc.splice.iids.len() && sc.splice.devirt_hints[hint_pos].old_iid == sc.splice.iids[rel].id {
+                    hint_fid = sc.splice.devirt_hints[hint_pos].fid
+                    hint_pos += 1
+                }
+            }
+            let devirted = opt_try_devirt_call(m, mut caller, niid)
+            if !devirted && hint_fid != backend.ir.NONE {
+                devirted = opt_try_devirt_call_to(m, mut caller, niid, backend.ir.FuncId { id: hint_fid })
+            }
+            if devirted {
+                let dtgt = caller.insts[niid.idx()].a
+                let dtgt_i = dtgt.to_u64()
+                if dtgt_i < elig.call_sites.len() {
+                    elig.call_sites[dtgt_i] += 1
+                    if dtgt_i == ci {
+                        elig.self_rec[ci] = true
+                    }
+                }
+                let dextra = caller.insts[niid.idx()].extra
+                let is_ai = inl_is_always_inline(m, dtgt_i, dextra)
+                let max_d: u32 = if is_ai { 16 } else { 4 }
+                let cross_scc = dtgt_i < comp.len() && ci < comp.len() && comp[dtgt_i] != comp[ci]
+                let mode_ok = mode != .DispOnly && (mode != .PgoScc || is_ai || cross_scc)
+                if mode_ok && cand.devirt_depth < max_d && dtgt_i != ci {
+                    enqueue_tgt = dtgt
+                }
+            }
+        } else if op == .Call && mode != .DispOnly && mode != .PgoScc && cand.devirt_depth < 16 {
+            let cinst = caller.insts[niid.idx()]
+            let dtgt = cinst.a
+            let dtgt_i = dtgt.to_u64()
+            if dtgt_i < comp.len() && dtgt_i != ci && dtgt_i != callee_i {
+                if comp[dtgt_i] != comp[ci] && comp[dtgt_i] != comp[callee_i] {
+                    if inl_is_always_inline(m, dtgt_i, cinst.extra) {
+                        enqueue_tgt = dtgt
+                    }
+                } else if mode == .SameScc && cand.devirt_depth < 2 && comp[dtgt_i] == comp[ci] && is_tiny[dtgt_i] && !elig.self_rec[dtgt_i] {
+                    // Cap transitive intra-SCC tiny-guard expansion at depth 3
+                    // per original call site (e.g. helper -> wrapper -> guard -> slowpath).
+                    enqueue_tgt = dtgt
+                }
+            }
+        }
+        if enqueue_tgt != backend.ir.NONE {
+            if !enqueued_any {
+                enqueued_any = true
+                caller_real_pgo = backend.ir.pgo_is_real(m.funcs[ci].attrs | caller.attrs)
+                entry_w = inl_entry_weight(caller)
+                if new_depth == 0 {
+                    if m.funcs[callee_i].body is .Some(cb) {
+                        if inl_has_loop_cached(cb, callee_i, mut sc.loops) {
+                            new_depth = 1
+                        }
+                    }
+                }
+                if sc.scan.inst_block_active {
+                    backend.ir.grow_u32(mut sc.scan.inst_block, caller.insts.len(), backend.ir.NONE)
+                }
+            }
+            let new_cold = if cand.cold {
+                true
+            } else {
+                if last_cold_blk != cc.blk {
+                    last_cold_blk = cc.blk
+                    last_cold_val = inl_block_is_cold(m, caller, cc.blk.to_u64(), caller_real_pgo)
+                }
+                last_cold_val
+            }
+            if sc.scan.inst_block_active {
+                sc.scan.inst_block[niid.idx()] = cc.blk
+            }
+            let new_sret = inl_func_has_sret(m, enqueue_tgt.to_u64())
+            let new_heat: InlHeat = if new_cold {
+                .Normal
+            } else {
+                inl_block_heat(caller.blocks[cc.blk.to_u64()].weight.or_default(), entry_w, caller_real_pgo)
+            }
+            sc.scan.cands.push(InlCand { iid: niid, callee: enqueue_tgt, blk: cc.blk, loop_depth: new_depth, devirt_depth: cand.devirt_depth + 1, heat: new_heat, sret_slot: new_sret, cold: new_cold })
+        }
+    }
+}
+
+@inline(always)
+priv fn inl_max_arg_discounted_cost(max_cost_cap: u64, nparams: u64, level: Level) -> u64 {
+    max_cost_cap + nparams * inl_const_arg_discount(level)
+}
+
+@inline(always)
+priv fn inl_max_discounted_cost(max_cost_cap: u64, nparams: u64, level: Level) -> u64 {
+    inl_max_arg_discounted_cost(max_cost_cap, nparams, level) + INL_SRET_MAX_DISCOUNT
+}
+
+priv fn inl_quick_reject(c_attrs: u64, callee_body: backend.ir.Func, call_inst: backend.ir.Inst, budget: InlCallerBudget, body_cost: u64, blk_cold: bool, heat: InlHeat, max_cap: u64) -> bool {
+    if callee_body.has_returns_twice || (c_attrs & inline_block_fattrs()) != 0 || (call_inst.flags & inline_block_call_flags()) != 0 {
+        return true
+    }
+    let facts = inl_site_facts(budget.attrs, c_attrs, call_inst.flags, call_inst.extra, blk_cold, heat, InlAiGuard { live: 0, absorbed_non_ai: false })
+    if facts.raw_always {
+        return !facts.ignore_cold && (c_attrs & backend.ir.FATTR_COLD) != 0
+    }
+    if budget.always_only || budget.level == .O0 || (budget.attrs & backend.ir.FATTR_OPT_NONE) != 0 {
+        return true
+    }
+    if inl_heuristic_cold_reject(c_attrs, facts, body_cost, budget.attrs) { return true }
+    body_cost > inl_max_discounted_cost(max_cap, call_inst.c.to_u64(), budget.level)
+}
+
+@derive(Copy)
+priv struct InlSiteCaps {
+    level: Level,
+    orig_insts: u64,
+    site_cap: u64,
+    max_single_cap: u64,
+    peer_gate: InlSccPeerGate,
+    blk_cold: bool,
+}
+
+@derive(Copy, Eq)
+priv enum InlProbeMode {
+    Ready,
+    Probe,
+    ProbeFinalLeaf,
+}
+
+@derive(Copy)
+priv struct InlProbe {
+    ci: u64,
+    cand_idx: u64,
+    fill_start: u64,
+    mode: InlProbeMode,
+}
+
+@derive(Copy)
+priv struct InlEval {
+    callee_stack: u64,
+    allow: bool,
+    always: bool,
+    loops_filled: bool,
+}
+
+@inline(always)
+priv fn inl_fits_site_cap(caps: InlSiteCaps, cs: InlCalleeStats, loop_depth: u32, heat: InlHeat, live_now: u64) -> bool {
+    live_now + cs.live <= caps.site_cap || inl_over_cap_fits(caps.level, cs, loop_depth, heat, caps.blk_cold, caps.orig_insts, live_now)
+}
+
+// Cheap non-always_inline gate sharing `inl_single_kind` and `inl_heat_caps`
+// with `inl_heuristic_allow` before computing caller stack bytes, byval copies,
+// or callee loop info (`cs.has_loop == false`). Callers check `inl_scc_site_ok` first.
+@inline(always)
+priv fn inl_heuristic_prefilter(budget: InlCallerBudget, cs: InlCalleeStats, cand: InlCand, caps: InlSiteCaps, facts: InlSiteFacts, nargs: u64) -> bool {
+    if !inl_self_rec_cost_ok(cs) || !inl_fits_site_cap(caps, cs, 2, cand.heat, budget.live_now) { return false }
+    let eff_heat: InlHeat = if facts.site_cold { .Normal } else { cand.heat }
+    let hc = inl_heat_caps(caps.level, budget.live_now, eff_heat, budget.attrs)
+    let site_temp: InlSiteTemp = if facts.site_cold { .Cold } else if hc.real_hot { .RealHot } else { .Warm }
+    let single_int = inl_single_kind(cs, budget.live_now, site_temp, eff_heat, inl_single_caller_max_live(caps.level)) != .Shared
+    let cand_cap = inl_max_heuristic_cost(caps.level, budget.live_now, eff_heat, single_int, cs.scc_kind, caps.max_single_cap, budget.attrs)
+    let base = inl_max_arg_discounted_cost(cand_cap, nargs, caps.level)
+    let limit = if cand.sret_slot { base + INL_SRET_MAX_DISCOUNT } else { base }
+    cs.body_cost <= limit
+}
+
+// At O1/O2/O3, `inl_should_inline` and `inl_over_cap_fits` are monotonic in
+// `loop_depth` (saturating at 2) whenever `callee_stack <= INL_LOOP_STACK_MAX`.
+// Probe depth 2 (and depth 0 for a final leaf) to skip building caller loop info.
+priv fn inl_eval_cand(caller: backend.ir.Func, callee_body: backend.ir.Func, callee_byval: Vec<backend.ir.Param>, budget: InlCallerBudget, cs: InlCalleeStats, caps: InlSiteCaps, probe: InlProbe, mut sc: InlScratch) -> InlEval {
+    let cand = sc.scan.cands[probe.cand_idx]
+    let call_inst = caller.insts[cand.iid.idx()]
+    if budget.gpu_force {
+        let (allow, always, callee_stack) = inl_should_inline(caller, callee_body, call_inst, callee_byval, budget, cs, cand, caps.blk_cold, caps.peer_gate)
+        return InlEval { callee_stack, allow, always, loops_filled: false }
+    }
+    let loops_filled = false
+    if probe.mode != .Ready {
+        let known_acyclic = probe.ci < sc.loops.loop_state.len() && sc.loops.loop_state[probe.ci] == 1
+        let mono_level = caps.level == .O1 || caps.level == .O2 || caps.level == .O3
+        if !known_acyclic && mono_level {
+            let pc = cand
+            pc.loop_depth = 2
+            let (ok2, aw2, stk2) = inl_should_inline(caller, callee_body, call_inst, callee_byval, budget, cs, pc, caps.blk_cold, caps.peer_gate)
+            if (!ok2 && stk2 <= INL_LOOP_STACK_MAX) || (ok2 && !inl_fits_site_cap(caps, cs, 2, cand.heat, budget.live_now)) {
+                return InlEval { callee_stack: 0, allow: false, always: false, loops_filled: false }
+            }
+            if ok2 && stk2 <= INL_LOOP_STACK_MAX && probe.mode == .ProbeFinalLeaf {
+                pc.loop_depth = 0
+                let (ok0, aw0, stk0) = inl_should_inline(caller, callee_body, call_inst, callee_byval, budget, cs, pc, caps.blk_cold, caps.peer_gate)
+                if ok0 && inl_fits_site_cap(caps, cs, 0, cand.heat, budget.live_now) {
+                    return InlEval { callee_stack: stk0, allow: true, always: aw0, loops_filled: false }
+                }
+            }
+            inl_fill_cand_loops(caller, probe.ci, probe.fill_start, mut sc)
+            cand = sc.scan.cands[probe.cand_idx]
+            if cand.loop_depth >= 2 {
+                return InlEval { callee_stack: stk2, allow: ok2, always: aw2, loops_filled: true }
+            }
+        } else {
+            inl_fill_cand_loops(caller, probe.ci, probe.fill_start, mut sc)
+            cand = sc.scan.cands[probe.cand_idx]
+        }
+        loops_filled = true
+    }
+    let (allow, always, callee_stack) = inl_should_inline(caller, callee_body, call_inst, callee_byval, budget, cs, cand, caps.blk_cold, caps.peer_gate)
+    InlEval { callee_stack, allow, always, loops_filled }
+}
+
+// Per-caller upper bound on `inl_max_heuristic_cost` for every non-O0 call site
+// with `max_single_cap <= inl_max_single_caller_cap(level)`. At O0 this returns
+// 0 because `inl_quick_reject` rejects all non-always_inline sites directly.
+@inline(always)
+priv fn inl_caller_max_cost_cap(level: Level, caller_attrs: u64) -> u64 {
+    let max_sc = inl_max_single_caller_cap(level)
+    let cross = inl_max_heuristic_cost(level, 0, .VeryHot, true, .Cross, max_sc, caller_attrs)
+    let peer = inl_max_heuristic_cost(level, 0, .VeryHot, false, .Peer, max_sc, caller_attrs)
+    if peer > cross { peer } else { cross }
+}
+
+// Strictly conservative upper bound on `cost_v` accepted by `inl_should_inline`
+// for a non-always_inline call site, independent of `loop_depth` and `has_loop`.
+priv fn inl_max_heuristic_cost(level: Level, live_now: u64, heat: InlHeat, single_internal: bool, scc_kind: InlSccKind, max_single_cap: u64, caller_attrs: u64) -> u64 {
+    let hc = inl_heat_caps(level, live_now, heat, caller_attrs)
+    if live_now > hc.big_gate {
+        // Above big_gate, `deep_const_ok` and `single_internal` are false and
+        // `live_now > inl_big_caller_limit(level)` for every non-O0 level.
+        let vcap = inl_vec_leaf_max_cap(hc.speed, live_now, scc_kind)
+        let bcap = if vcap > hc.big_cost_cap { vcap } else { hc.big_cost_cap }
+        return if scc_kind == .Dispatcher && INL_DISPATCHER_MAX_COST < bcap { INL_DISPATCHER_MAX_COST } else { bcap }
+    }
+    if scc_kind == .Dispatcher { return INL_DISPATCHER_MAX_COST }
+    if hc.real_hot && scc_kind == .PgoPeer { return inl_pgo_scc_shared_cap(heat) }
+    if hc.real_hot && scc_kind == .Peer { return INL_PGO_SCC_PEER_MAX_COST }
+    if !single_internal { return hc.thr_cap }
+    let scap = inl_single_caller_max(level, live_now, max_single_cap)
+    if !hc.real_hot { return scap }
+    let pgo_scap = if INL_PGO_SINGLE_MAX_COST > scap { INL_PGO_SINGLE_MAX_COST } else { scap }
+    if pgo_scap > hc.thr_cap { pgo_scap } else { hc.thr_cap }
+}

@@ -1,0 +1,1500 @@
+namespace backend.codegen
+
+// Per-function compiled object fragments, lossless `.bbfrag` binary codec,
+// and deterministic fragment-to-`obj.Image` assembly.
+//
+// Header (52 bytes, little-endian):
+//   0..4    magic          "BBFG" (0x42, 0x42, 0x46, 0x47)
+//   4..8    version        u32 = 2
+//   8..12   flags          u32 (bit 0 = BBFG_FLAG_DEBUG_VARS, bit 1 = BBFG_FLAG_CG_PROFILE, bit 2 = BBFG_FLAG_COLD_PART; remaining bits reserved, must be 0)
+//   12..20  payload_len    u64 (exact byte length following the 52-byte header)
+//   20..52  blake3_digest  [u8; 32] (BLAKE3 of payload bytes)
+
+priv const BBFG_MAGIC: [u8; 4] = [0x42, 0x42, 0x46, 0x47]
+priv const BBFG_VERSION: u32 = 2
+priv const BBFG_FLAG_DEBUG_VARS: u32 = 1
+priv const BBFG_FLAG_CG_PROFILE: u32 = 2
+priv const BBFG_FLAG_COLD_PART: u32 = 4
+priv const BBFG_KNOWN_FLAGS: u32 = BBFG_FLAG_DEBUG_VARS | BBFG_FLAG_CG_PROFILE | BBFG_FLAG_COLD_PART
+
+/// High bit in `FragJumpTable.lea_offs` and `FragJumpTable.targets` marking an
+/// offset relative to the split cold part (`<fn>.cold`) instead of the hot part.
+pub const JT_COLD_BIT: u32 = 0x8000_0000
+priv const JT_OFF_MASK: u32 = 0x7FFF_FFFF
+
+@derive(Copy, Eq, Show)
+pub enum FragKind {
+    Normal,
+    SynthLocal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FragSym {
+    Func(u32),
+    ExtraFunc(u32),
+    Global(u32),
+    Lut(u32),
+    Intern(u32),
+}
+
+@derive(Copy, Eq, Show)
+pub struct FragReloc {
+    pub offset: u32,
+    pub sym: FragSym,
+    pub kind: backend.obj.RelocKind,
+    pub addend: i64,
+}
+
+/// Outgoing real-PGO direct call edge from a fragment's function to `callee`
+/// (`.Func` or `.ExtraFunc`).
+@derive(Copy, Eq, Show)
+pub struct FragCgEdge {
+    priv callee: FragSym,
+    priv weight: u64,
+}
+
+pub struct FragConst {
+    priv align: u8,
+    priv bytes: Vec<u8>,
+}
+
+pub enum FragIntern {
+    Const(FragConst),
+    Libcall(str),
+}
+
+pub struct FragJumpTable {
+    pub lea_offs: Vec<u32>,
+    pub targets: Vec<u32>,
+}
+
+/// 32-bit PC-relative branch relocation crossing between a function's hot and
+/// split cold text parts (`addend = target - 4`, 4-byte disp field zeroed).
+@derive(Copy, Eq, Show)
+pub struct FragCrossReloc {
+    pub offset: u32,
+    pub target: u32,
+}
+
+/// Split trailing cold machine-code suffix placed in `.text.unlikely.<fn>`.
+pub struct FragColdPart {
+    pub text: Vec<u8>,
+    pub relocs: Vec<FragReloc>,
+    pub hot_to_cold: Vec<FragCrossReloc>,
+    pub cold_to_hot: Vec<FragCrossReloc>,
+}
+
+pub struct FuncFragment {
+    pub orig_fi: u32,
+    pub kind: FragKind,
+    pub temp: FuncTemp,
+    pub text: Vec<u8>,
+    pub relocs: Vec<FragReloc>,
+    pub interns: Vec<FragIntern>,
+    pub addr_sig_syms: Vec<FragSym>,
+    pub extra_funcs: Vec<str>,
+    pub jts: Vec<FragJumpTable>,
+    /// Per-function switch LUT globals carried across shards; callers must drain these into
+    /// `m.globals` (recording their start in `lut_bases`) before calling `assemble_fragments`.
+    pub luts: Vec<backend.ir.Global>,
+    pub cfi: Vec<backend.obj.CfiOp>,
+    pub line_rows: Vec<backend.obj.LineRow>,
+    pub has_frame_base: bool,
+    pub debug_vars: Vec<backend.obj.DebugVar>,
+    pub cg_edges: Vec<FragCgEdge>,
+    pub cold: Option<FragColdPart>,
+    pub icf_hash: u64,
+    pub stats: CompileStats,
+}
+
+/// Ordering for compacted `FragSym.ExtraFunc` entries.
+@derive(Copy, Eq)
+pub enum ExtraFuncOrder {
+    FirstRef,
+    ModuleOrder,
+}
+
+/// Validate `emit_fragments` slice lengths and base symbol counts against `m`.
+pub fn check_fragment_inputs(
+    m: backend.ir.Module,
+    fis: [u32],
+    lut_starts: [u32],
+    base_ng: u64,
+    base_nf: u64,
+    item: str,
+) fails { Error } {
+    if fis.len() != lut_starts.len() {
+        fail .Internal { item: item.clone(), what: "fis and lut_starts length mismatch" }
+    }
+    if base_ng > m.globals.len() || base_nf > m.funcs.len() {
+        fail .Internal { item: item.clone(), what: "base symbol count exceeds module" }
+    }
+}
+
+priv fn bbfg_mark_extra(sym: FragSym, n_extra: u64, mut remap: Vec<u32>, mut used: Vec<u32>, item: str) fails { Error } {
+    let .ExtraFunc(raw) = sym else { return }
+    let ri = raw.to_u64()
+    if ri >= n_extra {
+        for j in 0..used.len() { remap[used[j].to_u64()] = backend.ir.NONE }
+        fail .Internal { item: item.clone(), what: "extra function index out of range" }
+    }
+    if remap.len() < n_extra {
+        let filled = Vec.filled<u32>(n_extra, backend.ir.NONE)
+        let _ = std.mem.replace(mut remap, move filled)
+    }
+    if remap[ri] == backend.ir.NONE {
+        remap[ri] = used.len().to_u32()
+        used.push(raw)
+    }
+}
+
+/// Compact `FragSym.ExtraFunc` indices in `relocs`, `addr_sig_syms`, and `cg_edges`
+/// into dense indices under `order` and return their symbol names. `remap` is reusable
+/// scratch containing only `ir.NONE` on entry and restored to `ir.NONE` on return or error.
+pub fn compact_extra_funcs(
+    m: backend.ir.Module,
+    base_nf: u64,
+    order: ExtraFuncOrder,
+    mut relocs: Vec<FragReloc>,
+    mut addr_sig_syms: Vec<FragSym>,
+    mut cg_edges: Vec<FragCgEdge>,
+    mut remap: Vec<u32>,
+    item: str,
+) -> Vec<str> fails { Error } {
+    let no_cold: Vec<FragReloc> = []
+    compact_extra_funcs_with_cold(m, base_nf, order, mut relocs, mut no_cold, mut addr_sig_syms, mut cg_edges, mut remap, item)?
+}
+
+/// Compact `FragSym.ExtraFunc` indices across hot `relocs`, split `cold_relocs`,
+/// `addr_sig_syms`, and `cg_edges` into dense indices under `order`.
+pub fn compact_extra_funcs_with_cold(
+    m: backend.ir.Module,
+    base_nf: u64,
+    order: ExtraFuncOrder,
+    mut relocs: Vec<FragReloc>,
+    mut cold_relocs: Vec<FragReloc>,
+    mut addr_sig_syms: Vec<FragSym>,
+    mut cg_edges: Vec<FragCgEdge>,
+    mut remap: Vec<u32>,
+    item: str,
+) -> Vec<str> fails { Error } {
+    if base_nf > m.funcs.len() {
+        fail .Internal { item: item.clone(), what: "base symbol count exceeds module" }
+    }
+    let n_extra = m.funcs.len() - base_nf
+    let used: Vec<u32> = []
+    for i in 0..relocs.len() {
+        bbfg_mark_extra(relocs[i].sym, n_extra, mut remap, mut used, item)?
+    }
+    for i in 0..cold_relocs.len() {
+        bbfg_mark_extra(cold_relocs[i].sym, n_extra, mut remap, mut used, item)?
+    }
+    for i in 0..addr_sig_syms.len() {
+        bbfg_mark_extra(addr_sig_syms[i], n_extra, mut remap, mut used, item)?
+    }
+    for i in 0..cg_edges.len() {
+        bbfg_mark_extra(cg_edges[i].callee, n_extra, mut remap, mut used, item)?
+    }
+    if used.is_empty() { return [] }
+    if order == .ModuleOrder && used.len() > 1 {
+        used.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for i in 0..used.len() { remap[used[i].to_u64()] = i.to_u32() }
+    }
+    let extra_funcs = Vec.with_capacity<str>(used.len())
+    for i in 0..used.len() {
+        extra_funcs.push(m.funcs[base_nf + used[i].to_u64()].name.clone())
+    }
+    for i in 0..relocs.len() {
+        if relocs[i].sym is .ExtraFunc(raw) {
+            relocs[i].sym = .ExtraFunc(remap[raw.to_u64()])
+        }
+    }
+    for i in 0..cold_relocs.len() {
+        if cold_relocs[i].sym is .ExtraFunc(raw) {
+            cold_relocs[i].sym = .ExtraFunc(remap[raw.to_u64()])
+        }
+    }
+    for i in 0..addr_sig_syms.len() {
+        if addr_sig_syms[i] is .ExtraFunc(raw) {
+            addr_sig_syms[i] = .ExtraFunc(remap[raw.to_u64()])
+        }
+    }
+    for i in 0..cg_edges.len() {
+        if cg_edges[i].callee is .ExtraFunc(raw) {
+            cg_edges[i].callee = .ExtraFunc(remap[raw.to_u64()])
+        }
+    }
+    for i in 0..used.len() { remap[used[i].to_u64()] = backend.ir.NONE }
+    extra_funcs
+}
+
+priv fn bbfg_decode_fail(off: u64, msg: str) -> backend.ir.DecodeError {
+    backend.ir.DecodeError { offset: off, msg: msg.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Enum tag encoding / decoding
+// ---------------------------------------------------------------------------
+
+priv fn bbfg_encode_kind(k: FragKind) -> u8 {
+    match k {
+        .Normal => 0,
+        .SynthLocal => 1,
+    }
+}
+
+priv fn bbfg_decode_kind(tag: u8, off: u64) -> FragKind fails { backend.ir.DecodeError } {
+    match tag {
+        0 => .Normal,
+        1 => .SynthLocal,
+        _ => fail bbfg_decode_fail(off, "unknown FragKind tag $tag"),
+    }
+}
+
+priv fn bbfg_encode_temp(t: FuncTemp) -> u8 {
+    match t {
+        .Cold => 0,
+        .Warm => 1,
+        .Hot => 2,
+    }
+}
+
+priv fn bbfg_decode_temp(tag: u8, off: u64) -> FuncTemp fails { backend.ir.DecodeError } {
+    match tag {
+        0 => .Cold,
+        1 => .Warm,
+        2 => .Hot,
+        _ => fail bbfg_decode_fail(off, "unknown FuncTemp tag $tag"),
+    }
+}
+
+priv fn bbfg_encode_reloc_kind(k: backend.obj.RelocKind) -> u8 {
+    match k {
+        .X64Abs64 => 0,
+        .X64Abs32 => 1,
+        .X64Pc32 => 2,
+        .X64Plt32 => 3,
+        .X64GotPcRel => 4,
+        .X64RexGotPcRelX => 5,
+        .X64Tpoff32 => 6,
+        .X64GotTpoff => 7,
+        .X64TlsGd => 8,
+        .A64Abs64 => 9,
+        .A64Abs32 => 10,
+        .A64Prel32 => 11,
+        .A64Call26 => 12,
+        .A64Jump26 => 13,
+        .A64AdrPage21 => 14,
+        .A64AddLo12 => 15,
+        .A64Ldst8Lo12 => 16,
+        .A64Ldst16Lo12 => 17,
+        .A64Ldst32Lo12 => 18,
+        .A64Ldst64Lo12 => 19,
+        .A64Ldst128Lo12 => 20,
+        .A64GotPage21 => 21,
+        .A64GotLo12 => 22,
+        .A64TprelHi12 => 23,
+        .A64TprelLo12 => 24,
+        .A64TlvpPage21 => 25,
+        .A64TlvpLo12 => 26,
+        .Subtractor64 => 27,
+        .A64GotTprelPage21 => 28,
+        .A64GotTprelLo12 => 29,
+        .A64TlsDescPage21 => 30,
+        .A64TlsDescLd64Lo12 => 31,
+        .A64TlsDescAddLo12 => 32,
+        .A64TlsDescCall => 33,
+    }
+}
+
+priv fn bbfg_decode_reloc_kind(tag: u8, off: u64) -> backend.obj.RelocKind fails { backend.ir.DecodeError } {
+    match tag {
+        0 => .X64Abs64,
+        1 => .X64Abs32,
+        2 => .X64Pc32,
+        3 => .X64Plt32,
+        4 => .X64GotPcRel,
+        5 => .X64RexGotPcRelX,
+        6 => .X64Tpoff32,
+        7 => .X64GotTpoff,
+        8 => .X64TlsGd,
+        9 => .A64Abs64,
+        10 => .A64Abs32,
+        11 => .A64Prel32,
+        12 => .A64Call26,
+        13 => .A64Jump26,
+        14 => .A64AdrPage21,
+        15 => .A64AddLo12,
+        16 => .A64Ldst8Lo12,
+        17 => .A64Ldst16Lo12,
+        18 => .A64Ldst32Lo12,
+        19 => .A64Ldst64Lo12,
+        20 => .A64Ldst128Lo12,
+        21 => .A64GotPage21,
+        22 => .A64GotLo12,
+        23 => .A64TprelHi12,
+        24 => .A64TprelLo12,
+        25 => .A64TlvpPage21,
+        26 => .A64TlvpLo12,
+        27 => .Subtractor64,
+        28 => .A64GotTprelPage21,
+        29 => .A64GotTprelLo12,
+        30 => .A64TlsDescPage21,
+        31 => .A64TlsDescLd64Lo12,
+        32 => .A64TlsDescAddLo12,
+        33 => .A64TlsDescCall,
+        _ => fail bbfg_decode_fail(off, "unknown RelocKind tag $tag"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn bbfg_put_sym(mut out: backend.ir.FrameWriter, s: FragSym) {
+    match s {
+        .Func(id) => {
+            out.push_u8(0)
+            out.push_u32_le(id)
+        }
+        .ExtraFunc(id) => {
+            out.push_u8(1)
+            out.push_u32_le(id)
+        }
+        .Global(id) => {
+            out.push_u8(2)
+            out.push_u32_le(id)
+        }
+        .Lut(id) => {
+            out.push_u8(3)
+            out.push_u32_le(id)
+        }
+        .Intern(id) => {
+            out.push_u8(4)
+            out.push_u32_le(id)
+        }
+    }
+}
+
+priv fn bbfg_encode_cfi(mut out: backend.ir.FrameWriter, op: backend.obj.CfiOp) {
+    match op {
+        .AdvanceLoc(delta) => {
+            out.push_u8(0)
+            out.push_u32_le(delta)
+        }
+        .DefCfa(reg, off) => {
+            out.push_u8(1)
+            out.push_u8(reg)
+            out.push_u64_le(off.to_u64())
+        }
+        .DefCfaReg(reg) => {
+            out.push_u8(2)
+            out.push_u8(reg)
+        }
+        .DefCfaOffset(off) => {
+            out.push_u8(3)
+            out.push_u64_le(off.to_u64())
+        }
+        .Offset(reg, factor) => {
+            out.push_u8(4)
+            out.push_u8(reg)
+            out.push_u64_le(factor.to_u64())
+        }
+        .Restore(reg) => {
+            out.push_u8(5)
+            out.push_u8(reg)
+        }
+        .RememberState => out.push_u8(6),
+        .RestoreState => out.push_u8(7),
+    }
+}
+
+priv fn bbfg_estimate_size(frags: [FuncFragment]) -> (u64, u32) {
+    let est: u64 = 4
+    let flags: u32 = 0
+    for i in 0..frags.len() {
+        est += 78 + frags[i].text.len()
+        est += frags[i].relocs.len() * 18
+        for k in 0..frags[i].interns.len() {
+            match frags[i].interns[k] {
+                .Const(fc) => est += 6 + fc.bytes.len(),
+                .Libcall(nm) => est += 5 + nm.len(),
+            }
+        }
+        est += frags[i].addr_sig_syms.len() * 5
+        for k in 0..frags[i].extra_funcs.len() {
+            est += 4 + frags[i].extra_funcs[k].len()
+        }
+        for k in 0..frags[i].jts.len() {
+            est += 8 + (frags[i].jts[k].lea_offs.len() + frags[i].jts[k].targets.len()) * 4
+        }
+        for k in 0..frags[i].luts.len() {
+            est += 24 + frags[i].luts[k].name.len() + frags[i].luts[k].relocs.len() * 18
+            if frags[i].luts[k].init is .Bytes(bs) { est += bs.len() }
+        }
+        est += frags[i].cfi.len() * 10
+        est += frags[i].line_rows.len() * 21
+        if frags[i].has_frame_base || !frags[i].debug_vars.is_empty() {
+            flags = flags | BBFG_FLAG_DEBUG_VARS
+            for k in 0..frags[i].debug_vars.len() {
+                est += 26 + frags[i].debug_vars[k].name.len()
+            }
+        }
+        if !frags[i].cg_edges.is_empty() {
+            flags = flags | BBFG_FLAG_CG_PROFILE
+            est += frags[i].cg_edges.len() * 13
+        }
+        if frags[i].cold is .Some(cp) {
+            flags = flags | BBFG_FLAG_COLD_PART
+            est += 16 + cp.text.len() + cp.relocs.len() * 18
+            est += (cp.hot_to_cold.len() + cp.cold_to_hot.len()) * 8
+        }
+    }
+    if (flags & BBFG_FLAG_DEBUG_VARS) != 0 { est += frags.len() * 5 }
+    if (flags & BBFG_FLAG_CG_PROFILE) != 0 { est += frags.len() * 4 }
+    if (flags & BBFG_FLAG_COLD_PART) != 0 { est += frags.len() }
+    (est, flags)
+}
+
+priv fn bbfg_encode_relocs(mut out: backend.ir.FrameWriter, relocs: [FragReloc]) {
+    out.push_count(relocs.len())
+    for i in 0..relocs.len() {
+        let r = relocs[i]
+        out.push_u32_le(r.offset)
+        bbfg_put_sym(mut out, r.sym)
+        out.push_u8(bbfg_encode_reloc_kind(r.kind))
+        out.push_u64_le(r.addend.to_u64())
+    }
+}
+
+priv fn bbfg_encode_cross_relocs(mut out: backend.ir.FrameWriter, relocs: [FragCrossReloc]) {
+    out.push_count(relocs.len())
+    for i in 0..relocs.len() {
+        out.push_u32_le(relocs[i].offset)
+        out.push_u32_le(relocs[i].target)
+    }
+}
+
+priv fn bbfg_encode_one(mut out: backend.ir.FrameWriter, f: FuncFragment, flags: u32) {
+    out.push_u32_le(f.orig_fi)
+    out.push_u8(bbfg_encode_kind(f.kind))
+    out.push_u8(bbfg_encode_temp(f.temp))
+    out.push_bytes(f.text.view_of())
+
+    bbfg_encode_relocs(mut out, f.relocs.view_of())
+
+    out.push_count(f.interns.len())
+    for i in 0..f.interns.len() {
+        match f.interns[i] {
+            .Const(fc) => {
+                out.push_u8(0)
+                out.push_u8(fc.align)
+                out.push_bytes(fc.bytes.view_of())
+            }
+            .Libcall(nm) => {
+                out.push_u8(1)
+                out.push_str(nm)
+            }
+        }
+    }
+
+    out.push_count(f.addr_sig_syms.len())
+    for i in 0..f.addr_sig_syms.len() {
+        bbfg_put_sym(mut out, f.addr_sig_syms[i])
+    }
+
+    out.push_count(f.extra_funcs.len())
+    for i in 0..f.extra_funcs.len() {
+        out.push_str(f.extra_funcs[i])
+    }
+
+    out.push_count(f.jts.len())
+    for i in 0..f.jts.len() {
+        out.push_count(f.jts[i].lea_offs.len())
+        for k in 0..f.jts[i].lea_offs.len() {
+            out.push_u32_le(f.jts[i].lea_offs[k])
+        }
+        out.push_count(f.jts[i].targets.len())
+        for k in 0..f.jts[i].targets.len() {
+            out.push_u32_le(f.jts[i].targets[k])
+        }
+    }
+
+    out.push_count(f.luts.len())
+    for i in 0..f.luts.len() {
+        backend.ir.encode_global(mut out, f.luts[i])
+    }
+
+    out.push_count(f.cfi.len())
+    for i in 0..f.cfi.len() {
+        bbfg_encode_cfi(mut out, f.cfi[i])
+    }
+
+    out.push_count(f.line_rows.len())
+    for i in 0..f.line_rows.len() {
+        let row = f.line_rows[i]
+        out.push_u64_le(row.addr)
+        out.push_u32_le(row.file)
+        out.push_u32_le(row.line)
+        out.push_u32_le(row.col)
+        out.push_bool(row.is_stmt)
+    }
+
+    if (flags & BBFG_FLAG_DEBUG_VARS) != 0 {
+        out.push_bool(f.has_frame_base)
+        out.push_count(f.debug_vars.len())
+        for i in 0..f.debug_vars.len() {
+            out.push_str(f.debug_vars[i].name)
+            out.push_bool(f.debug_vars[i].is_param)
+            out.push_u32_le(f.debug_vars[i].decl_file)
+            out.push_u32_le(f.debug_vars[i].decl_line)
+            out.push_u32_le(f.debug_vars[i].ty)
+            match f.debug_vars[i].fbreg {
+                .None => out.push_bool(false),
+                .Some(off) => {
+                    out.push_bool(true)
+                    out.push_u64_le(off.to_u64())
+                }
+            }
+        }
+    }
+
+    if (flags & BBFG_FLAG_CG_PROFILE) != 0 {
+        out.push_count(f.cg_edges.len())
+        for i in 0..f.cg_edges.len() {
+            bbfg_put_sym(mut out, f.cg_edges[i].callee)
+            out.push_u64_le(f.cg_edges[i].weight)
+        }
+    }
+
+    if (flags & BBFG_FLAG_COLD_PART) != 0 {
+        match f.cold {
+            .None => out.push_bool(false),
+            .Some(cp) => {
+                out.push_bool(true)
+                out.push_bytes(cp.text.view_of())
+                bbfg_encode_relocs(mut out, cp.relocs.view_of())
+                bbfg_encode_cross_relocs(mut out, cp.hot_to_cold.view_of())
+                bbfg_encode_cross_relocs(mut out, cp.cold_to_hot.view_of())
+            }
+        }
+    }
+
+    out.push_u64_le(f.icf_hash)
+    out.push_u32_le(f.stats.funcs)
+    out.push_u64_le(f.stats.text_bytes)
+    out.push_u32_le(f.stats.spills)
+    out.push_u32_le(f.stats.reloads)
+    out.push_u32_le(f.stats.moves)
+    out.push_u32_le(f.stats.remats)
+}
+
+/// Encode `frags` losslessly and deterministically into the `.bbfrag` v2 format.
+pub fn encode_fragments(frags: [FuncFragment]) -> Vec<u8> fails { Error } {
+    let (est, flags) = bbfg_estimate_size(frags)
+    let out = backend.ir.FrameWriter.begin(BBFG_MAGIC, BBFG_VERSION, flags, est)
+    out.push_count(frags.len())
+    for i in 0..frags.len() {
+        bbfg_encode_one(mut out, frags[i], flags)
+    }
+    let res = try out.finish()
+    match res {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail .Internal { item: "encode_fragments", what: e.msg.clone() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn bbfg_decode_sym(mut r: backend.ir.FrameReader) -> FragSym fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let tag = r.read_u8()?
+    let id = r.read_u32_le()?
+    match tag {
+        0 => .Func(id),
+        1 => .ExtraFunc(id),
+        2 => .Global(id),
+        3 => .Lut(id),
+        4 => .Intern(id),
+        _ => fail bbfg_decode_fail(off, "unknown FragSym tag $tag"),
+    }
+}
+
+priv fn bbfg_decode_relocs(mut r: backend.ir.FrameReader) -> Vec<FragReloc> fails { backend.ir.DecodeError } {
+    let n = r.read_count(18, "relocs")?
+    let out = Vec.with_capacity<FragReloc>(n)
+    for _ in 0..n {
+        let offset = r.read_u32_le()?
+        let sym = bbfg_decode_sym(mut r)?
+        let koff = r.pos()
+        let kind = bbfg_decode_reloc_kind(r.read_u8()?, koff)?
+        let addend = r.read_u64_le()?.to_i64()
+        out.push(FragReloc { offset, sym, kind, addend })
+    }
+    out
+}
+
+priv fn bbfg_decode_interns(mut r: backend.ir.FrameReader) -> Vec<FragIntern> fails { backend.ir.DecodeError } {
+    let n = r.read_count(5, "interns")?
+    let out = Vec.with_capacity<FragIntern>(n)
+    for _ in 0..n {
+        let off = r.pos()
+        let tag = r.read_u8()?
+        match tag {
+            0 => {
+                let aoff = r.pos()
+                let align = r.read_u8()?
+                if align != 4 && align != 8 && align != 16 && align != 32 {
+                    fail bbfg_decode_fail(aoff, "invalid FragConst align $align")
+                }
+                let boff = r.pos()
+                let bs = r.read_bytes()?
+                if bs.len() != align.to_u64() {
+                    fail bbfg_decode_fail(boff, "FragConst byte length ${bs.len()} != align $align")
+                }
+                out.push(.Const(FragConst { align, bytes: move bs }))
+            }
+            1 => {
+                let nm = r.read_str()?
+                out.push(.Libcall(move nm))
+            }
+            _ => fail bbfg_decode_fail(off, "unknown FragIntern tag $tag"),
+        }
+    }
+    out
+}
+
+priv fn bbfg_decode_jts(mut r: backend.ir.FrameReader) -> Vec<FragJumpTable> fails { backend.ir.DecodeError } {
+    let n = r.read_count(8, "jump tables")?
+    let out = Vec.with_capacity<FragJumpTable>(n)
+    for _ in 0..n {
+        let nl = r.read_count(4, "jump table lea_offs")?
+        let lea_offs = Vec.with_capacity<u32>(nl)
+        for _ in 0..nl { lea_offs.push(r.read_u32_le()?) }
+        let nt = r.read_count(4, "jump table targets")?
+        let targets = Vec.with_capacity<u32>(nt)
+        for _ in 0..nt { targets.push(r.read_u32_le()?) }
+        out.push(FragJumpTable { lea_offs: move lea_offs, targets: move targets })
+    }
+    out
+}
+
+priv fn bbfg_decode_cfi(mut r: backend.ir.FrameReader) -> Vec<backend.obj.CfiOp> fails { backend.ir.DecodeError } {
+    let n = r.read_count(1, "cfi ops")?
+    let out = Vec.with_capacity<backend.obj.CfiOp>(n)
+    for _ in 0..n {
+        let off = r.pos()
+        let tag = r.read_u8()?
+        let op: backend.obj.CfiOp = match tag {
+            0 => .AdvanceLoc(r.read_u32_le()?),
+            1 => {
+                let reg = r.read_u8()?
+                let raw = r.read_u64_le()?
+                .DefCfa(reg, raw.to_i64())
+            }
+            2 => .DefCfaReg(r.read_u8()?),
+            3 => {
+                let raw = r.read_u64_le()?
+                .DefCfaOffset(raw.to_i64())
+            }
+            4 => {
+                let reg = r.read_u8()?
+                let raw = r.read_u64_le()?
+                .Offset(reg, raw.to_i64())
+            }
+            5 => .Restore(r.read_u8()?),
+            6 => .RememberState,
+            7 => .RestoreState,
+            _ => fail bbfg_decode_fail(off, "unknown CfiOp tag $tag"),
+        }
+        out.push(op)
+    }
+    out
+}
+
+priv fn bbfg_decode_line_rows(mut r: backend.ir.FrameReader) -> Vec<backend.obj.LineRow> fails { backend.ir.DecodeError } {
+    let n = r.read_count(21, "line rows")?
+    let out = Vec.with_capacity<backend.obj.LineRow>(n)
+    for _ in 0..n {
+        let addr = r.read_u64_le()?
+        let file = r.read_u32_le()?
+        let line = r.read_u32_le()?
+        let col = r.read_u32_le()?
+        let is_stmt = r.read_bool()?
+        out.push(backend.obj.LineRow { addr, file, line, col, is_stmt })
+    }
+    out
+}
+
+priv fn bbfg_decode_debug_vars(mut r: backend.ir.FrameReader, has_frame_base: bool) -> Vec<backend.obj.DebugVar> fails { backend.ir.DecodeError } {
+    let n = r.read_count(18, "debug vars")?
+    let out = Vec.with_capacity<backend.obj.DebugVar>(n)
+    for _ in 0..n {
+        let name = r.read_str()?
+        let is_param = r.read_bool()?
+        let decl_file = r.read_u32_le()?
+        let decl_line = r.read_u32_le()?
+        let ty_off = r.pos()
+        let ty = r.read_u32_le()?
+        if ty == backend.ir.NONE {
+            fail backend.ir.DecodeError { offset: ty_off, msg: "debug var type index is NONE" }
+        }
+        let fb_off = r.pos()
+        let has_fbreg = r.read_bool()?
+        if has_fbreg && !has_frame_base {
+            fail backend.ir.DecodeError { offset: fb_off, msg: "debug var has fbreg location without frame base" }
+        }
+        let fbreg: Option<i64> = if has_fbreg {
+            .Some(r.read_u64_le()?.to_i64())
+        } else {
+            .None
+        }
+        out.push(backend.obj.DebugVar { name: move name, is_param, decl_file, decl_line, ty, fbreg })
+    }
+    out
+}
+
+priv fn bbfg_decode_cg_edges(mut r: backend.ir.FrameReader) -> Vec<FragCgEdge> fails { backend.ir.DecodeError } {
+    let n = r.read_count(13, "cg_edges")?
+    let out = Vec.with_capacity<FragCgEdge>(n)
+    for _ in 0..n {
+        let off = r.pos()
+        let callee = bbfg_decode_sym(mut r)?
+        match callee {
+            .Func(_) | .ExtraFunc(_) => {}
+            _ => fail bbfg_decode_fail(off, "cg_edges callee must be Func or ExtraFunc"),
+        }
+        let weight = r.read_u64_le()?
+        out.push(FragCgEdge { callee, weight })
+    }
+    out
+}
+
+priv fn bbfg_decode_cross_relocs(mut r: backend.ir.FrameReader, label: str) -> Vec<FragCrossReloc> fails { backend.ir.DecodeError } {
+    let n = r.read_count(8, label)?
+    let out = Vec.with_capacity<FragCrossReloc>(n)
+    for _ in 0..n {
+        let offset = r.read_u32_le()?
+        let target = r.read_u32_le()?
+        out.push(FragCrossReloc { offset, target })
+    }
+    out
+}
+
+priv fn bbfg_decode_cold_part(mut r: backend.ir.FrameReader) -> Option<FragColdPart> fails { backend.ir.DecodeError } {
+    let present = r.read_bool()?
+    if !present { return .None }
+    let text = r.read_bytes()?
+    let relocs = bbfg_decode_relocs(mut r)?
+    let hot_to_cold = bbfg_decode_cross_relocs(mut r, "hot_to_cold")?
+    let cold_to_hot = bbfg_decode_cross_relocs(mut r, "cold_to_hot")?
+    .Some(FragColdPart {
+        text: move text,
+        relocs: move relocs,
+        hot_to_cold: move hot_to_cold,
+        cold_to_hot: move cold_to_hot,
+    })
+}
+
+priv fn bbfg_decode_one(mut r: backend.ir.FrameReader, flags: u32) -> FuncFragment fails { backend.ir.DecodeError } {
+    let orig_fi = r.read_u32_le()?
+    let koff = r.pos()
+    let kind = bbfg_decode_kind(r.read_u8()?, koff)?
+    let toff = r.pos()
+    let temp = bbfg_decode_temp(r.read_u8()?, toff)?
+    let text = r.read_bytes()?
+    let relocs = bbfg_decode_relocs(mut r)?
+    let interns = bbfg_decode_interns(mut r)?
+
+    let nas = r.read_count(5, "addr_sig_syms")?
+    let addr_sig_syms = Vec.with_capacity<FragSym>(nas)
+    for _ in 0..nas { addr_sig_syms.push(bbfg_decode_sym(mut r)?) }
+
+    let nef = r.read_count(4, "extra_funcs")?
+    let extra_funcs = Vec.with_capacity<str>(nef)
+    for _ in 0..nef { extra_funcs.push(r.read_str()?) }
+
+    let jts = bbfg_decode_jts(mut r)?
+
+    let nlut = r.read_count(17, "luts")?
+    let luts = Vec.with_capacity<backend.ir.Global>(nlut)
+    for _ in 0..nlut { luts.push(backend.ir.decode_global(mut r)?) }
+
+    let cfi = bbfg_decode_cfi(mut r)?
+    let line_rows = bbfg_decode_line_rows(mut r)?
+    let has_debug_vars = (flags & BBFG_FLAG_DEBUG_VARS) != 0
+    let has_frame_base = if has_debug_vars { r.read_bool()? } else { false }
+    let debug_vars: Vec<backend.obj.DebugVar> = if has_debug_vars {
+        bbfg_decode_debug_vars(mut r, has_frame_base)?
+    } else {
+        []
+    }
+    let cg_edges: Vec<FragCgEdge> = if (flags & BBFG_FLAG_CG_PROFILE) != 0 {
+        bbfg_decode_cg_edges(mut r)?
+    } else {
+        []
+    }
+    let cold: Option<FragColdPart> = if (flags & BBFG_FLAG_COLD_PART) != 0 {
+        bbfg_decode_cold_part(mut r)?
+    } else {
+        .None
+    }
+    let icf_hash = r.read_u64_le()?
+    if r.remaining() < 28 {
+        fail backend.ir.DecodeError { offset: r.pos(), msg: "unexpected end of payload" }
+    }
+    let funcs = r.read_u32_le()?
+    let text_bytes = r.read_u64_le()?
+    let spills = r.read_u32_le()?
+    let reloads = r.read_u32_le()?
+    let moves = r.read_u32_le()?
+    let remats = r.read_u32_le()?
+    let stats = CompileStats { funcs, text_bytes, spills, reloads, moves, remats }
+
+    FuncFragment {
+        orig_fi,
+        kind,
+        temp,
+        text: move text,
+        relocs: move relocs,
+        interns: move interns,
+        addr_sig_syms: move addr_sig_syms,
+        extra_funcs: move extra_funcs,
+        jts: move jts,
+        luts: move luts,
+        cfi: move cfi,
+        line_rows: move line_rows,
+        has_frame_base,
+        debug_vars: move debug_vars,
+        cg_edges: move cg_edges,
+        cold: move cold,
+        icf_hash,
+        stats,
+    }
+}
+
+priv fn bbfg_decode_all(bytes: [u8]) -> Vec<FuncFragment> fails { backend.ir.DecodeError } {
+    let r = backend.ir.FrameReader.open(bytes, BBFG_MAGIC, BBFG_VERSION, BBFG_KNOWN_FLAGS, "bbfrag")?
+    let flags = r.flags()
+    let dbg_min: u64 = if (flags & BBFG_FLAG_DEBUG_VARS) != 0 { 5 } else { 0 }
+    let cgp_min: u64 = if (flags & BBFG_FLAG_CG_PROFILE) != 0 { 4 } else { 0 }
+    let cold_min: u64 = if (flags & BBFG_FLAG_COLD_PART) != 0 { 1 } else { 0 }
+    let min_frag: u64 = 78 + dbg_min + cgp_min + cold_min
+    let n = r.read_count(min_frag, "fragments")?
+    let out = Vec.with_capacity<FuncFragment>(n)
+    for _ in 0..n {
+        out.push(bbfg_decode_one(mut r, flags)?)
+    }
+    r.expect_end("bbfrag")?
+    out
+}
+
+priv fn bbfg_check_offsets(frag: FuncFragment, item: str) fails { Error } {
+    let text_len = frag.text.len()
+    for i in 0..frag.relocs.len() {
+        let off = frag.relocs[i].offset.to_u64()
+        let w = frag.relocs[i].kind.byte_width()
+        if off > text_len || w > text_len - off {
+            fail .Internal { item: item.clone(), what: "reloc offset $off (len $w) exceeds text length $text_len" }
+        }
+    }
+    let cold_len: u64 = 0
+    if frag.cold is .Some(cp) {
+        cold_len = cp.text.len()
+        if text_len == 0 || cold_len == 0 {
+            fail .Internal { item: item.clone(), what: "split cold fragment requires non-empty hot and cold text" }
+        }
+        if !frag.cfi.is_empty() || !frag.line_rows.is_empty() || !frag.debug_vars.is_empty() || frag.has_frame_base {
+            fail .Internal { item: item.clone(), what: "split cold fragment cannot carry CFI or debug metadata" }
+        }
+        for i in 0..cp.relocs.len() {
+            let off = cp.relocs[i].offset.to_u64()
+            let w = cp.relocs[i].kind.byte_width()
+            if off > cold_len || w > cold_len - off {
+                fail .Internal { item: item.clone(), what: "cold reloc offset $off (len $w) exceeds cold text length $cold_len" }
+            }
+        }
+        for cr in cp.hot_to_cold {
+            let off = cr.offset.to_u64()
+            if off > text_len || 4 > text_len - off {
+                fail .Internal { item: item.clone(), what: "hot_to_cold offset $off exceeds text length $text_len" }
+            }
+            if cr.target.to_u64() >= cold_len {
+                fail .Internal { item: item.clone(), what: "hot_to_cold target ${cr.target} exceeds cold text length $cold_len" }
+            }
+        }
+        for cr in cp.cold_to_hot {
+            let off = cr.offset.to_u64()
+            if off > cold_len || 4 > cold_len - off {
+                fail .Internal { item: item.clone(), what: "cold_to_hot offset $off exceeds cold text length $cold_len" }
+            }
+            if cr.target.to_u64() >= text_len {
+                fail .Internal { item: item.clone(), what: "cold_to_hot target ${cr.target} exceeds text length $text_len" }
+            }
+        }
+    }
+    for ji in 0..frag.jts.len() {
+        for lo in frag.jts[ji].lea_offs {
+            if (lo & JT_COLD_BIT) != 0 {
+                let off = (lo & JT_OFF_MASK).to_u64()
+                if off > cold_len || 4 > cold_len - off {
+                    fail .Internal { item: item.clone(), what: "jump table cold lea offset $off exceeds cold text length $cold_len" }
+                }
+            } else {
+                let off = lo.to_u64()
+                if off > text_len || 4 > text_len - off {
+                    fail .Internal { item: item.clone(), what: "jump table lea offset $off exceeds text length $text_len" }
+                }
+            }
+        }
+        for tgt in frag.jts[ji].targets {
+            if (tgt & JT_COLD_BIT) != 0 {
+                let off = (tgt & JT_OFF_MASK).to_u64()
+                if off >= cold_len {
+                    fail .Internal { item: item.clone(), what: "jump table cold target $off exceeds cold text length $cold_len" }
+                }
+            } else if tgt.to_u64() >= text_len {
+                fail .Internal { item: item.clone(), what: "jump table target $tgt exceeds text length $text_len" }
+            }
+        }
+    }
+    let cfi_pc: u64 = 0
+    for i in 0..frag.cfi.len() {
+        if frag.cfi[i] is .AdvanceLoc(delta) {
+            let d = delta.to_u64()
+            if d > text_len - cfi_pc {
+                fail .Internal { item: item.clone(), what: "CFI AdvanceLoc $d exceeds text length $text_len" }
+            }
+            cfi_pc += d
+        }
+    }
+    for i in 0..frag.line_rows.len() {
+        let addr = frag.line_rows[i].addr
+        if addr > text_len {
+            fail .Internal { item: item.clone(), what: "line row addr $addr exceeds text length $text_len" }
+        }
+    }
+    if !frag.has_frame_base {
+        for i in 0..frag.debug_vars.len() {
+            if frag.debug_vars[i].fbreg is .Some(_) {
+                fail .Internal { item: item.clone(), what: "debug var $i has fbreg location without frame base" }
+            }
+        }
+    }
+}
+
+priv fn bbfg_check_debug_vars(vars: [backend.obj.DebugVar], eff_has_fb: bool, nfiles: u64, ntypes: u64) fails { Error } {
+    for i in 0..vars.len() {
+        let df = vars[i].decl_file
+        if df.to_u64() > nfiles {
+            fail .Internal { item: "assemble_fragments", what: "debug var $i decl_file $df out of range 0..=$nfiles" }
+        }
+        let ty = vars[i].ty
+        if ty == backend.ir.NONE || ty.to_u64() >= ntypes {
+            fail .Internal { item: "assemble_fragments", what: "debug var $i type index $ty out of range (len $ntypes)" }
+        }
+        if !eff_has_fb && (vars[i].fbreg is .Some(_)) {
+            fail .Internal { item: "assemble_fragments", what: "debug var $i has fbreg location without effective frame base" }
+        }
+    }
+}
+
+/// Decode a `.bbfrag` v2 byte slice into `Vec<FuncFragment>`, checking magic,
+/// version, flags, BLAKE3 digest, bounds, UTF-8, enum tags, and exact EOF.
+pub fn decode_fragments(bytes: [u8]) -> Vec<FuncFragment> fails { Error } {
+    let res = try bbfg_decode_all(bytes)
+    let out = match res {
+        .Ok(v) => v,
+        .Err(e) => fail .Internal { item: "decode_fragments", what: "offset ${e.offset}: ${e.msg}" },
+    }
+    for i in 0..out.len() { bbfg_check_offsets(out[i], "decode_fragments")? }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic fragment assembly (byte-identical to serial compile_module)
+// ---------------------------------------------------------------------------
+
+priv fn bbfg_index_fragments(move frags: Vec<FuncFragment>, nf: u64) -> Vec<Option<FuncFragment>> fails { Error } {
+    let slots = Vec.with_capacity<Option<FuncFragment>>(nf)
+    for _ in 0..nf { slots.push(.None) }
+    let pending = move frags
+    while !pending.is_empty() {
+        let .Some(frag) = pending.try_pop() else { break }
+        let fi = frag.orig_fi.to_u64()
+        if fi >= nf {
+            fail .Internal { item: "assemble_fragments", what: "fragment orig_fi $fi out of bounds" }
+        }
+        if slots[fi] is .Some(_) {
+            fail .Internal { item: "assemble_fragments", what: "duplicate fragment for orig_fi $fi" }
+        }
+        if !frag.luts.is_empty() {
+            fail .Internal { item: "assemble_fragments", what: "fragment orig_fi $fi has undrained luts; move them into module globals first" }
+        }
+        slots[fi] = .Some(move frag)
+    }
+    slots
+}
+
+priv fn bbfg_check_frag_kind(
+    m: backend.ir.Module,
+    fi: u64,
+    kind: FragKind,
+    remap_fi: u32,
+    is_arm64: bool,
+) fails { Error } {
+    let is_cpuid = !is_arm64 && is_synth_x86_cpuid(m, fi)
+    match kind {
+        .SynthLocal => {
+            if !is_cpuid {
+                fail .Internal {
+                    item: "assemble_fragments",
+                    what: "unexpected SynthLocal fragment for orig_fi $fi",
+                }
+            }
+        }
+        .Normal => {
+            let link = m.funcs[fi].linkage
+            let icf_demoted = link == .AvailableExternally && remap_fi.to_u64() != fi
+            if is_cpuid || is_inline_synth_import(m, fi) || (!link.is_emitted() && !icf_demoted) {
+                fail .Internal {
+                    item: "assemble_fragments",
+                    what: "unexpected Normal fragment for non-emitted or synthesized orig_fi $fi",
+                }
+            }
+        }
+    }
+}
+
+priv fn bbfg_register_funcs(
+    m: backend.ir.Module,
+    slots: Vec<Option<FuncFragment>>,
+    func_remap: [u32],
+    is_arm64: bool,
+    mut ms: ModuleState,
+) fails { Error } {
+    let nf = m.funcs.len()
+    if func_remap.len() != nf {
+        fail .Internal { item: "assemble_fragments", what: "func_remap length mismatch" }
+    }
+    ms.func_syms.reserve(nf)
+    ms.img.symbols.reserve(nf)
+    for fi in 0..nf {
+        let link = m.funcs[fi].linkage
+        if link == .Import {
+            if m.intrinsic_of(backend.ir.FuncId.from_idx(fi)) is .Some(kind) {
+                if kind.arch() is .Some(arch) {
+                    if is_arm64 && arch == .X64 {
+                        let nm = m.funcs[fi].name.clone()
+                        fail .Unsupported { item: "arm64 compile_module", what: "$nm is unsupported on AArch64" }
+                    }
+                    if !is_arm64 && arch == .Arm64 {
+                        let nm = m.funcs[fi].name.clone()
+                        fail .Unsupported { item: "x64", what: "$nm is unsupported on x86-64" }
+                    }
+                }
+            }
+        }
+        let target = func_remap[fi].to_u64()
+        if target >= nf {
+            fail .Internal { item: "assemble_fragments", what: "func_remap[$fi] = $target out of bounds" }
+        }
+        if func_remap[target].to_u64() != target {
+            fail .Internal { item: "assemble_fragments", what: "func_remap[$fi] = $target is not canonical" }
+        }
+        let is_cpuid = !is_arm64 && is_synth_x86_cpuid(m, fi)
+        if target != fi {
+            let tgt_cpuid = !is_arm64 && is_synth_x86_cpuid(m, target)
+            let src_ok = !is_cpuid && !is_inline_synth_import(m, fi) && (link.is_emitted() || link == .AvailableExternally)
+            let tgt_ok = !tgt_cpuid && !is_inline_synth_import(m, target) && m.funcs[target].linkage.is_emitted()
+            if !src_ok || !tgt_ok {
+                fail .Internal { item: "assemble_fragments", what: "invalid func_remap[$fi] = $target" }
+            }
+            if slots[target] is .None {
+                fail .Internal { item: "assemble_fragments", what: "func_remap[$fi] = $target targets missing fragment" }
+            }
+        }
+        let kind: FragKind = match slots[fi] {
+            .Some(frag) => {
+                let k = frag.kind
+                bbfg_check_frag_kind(m, fi, k, func_remap[fi], is_arm64)?
+                k
+            }
+            .None => {
+                if target == fi && (is_cpuid || link.is_emitted()) {
+                    fail .Internal {
+                        item: "assemble_fragments",
+                        what: "missing fragment for emitted orig_fi $fi",
+                    }
+                }
+                .Normal
+            }
+        }
+        register_func_sym(m, fi, kind, mut ms)
+    }
+}
+
+priv fn bbfg_register_extra_funcs(
+    slots: Vec<Option<FuncFragment>>,
+    func_remap: [u32],
+    mut ms: ModuleState,
+    mut starts: Vec<u32>,
+    mut lens: Vec<u32>,
+    mut pool: Vec<backend.obj.SymId>,
+) {
+    let nf = slots.len()
+    starts.reserve(nf)
+    lens.reserve(nf)
+    for fi in 0..nf {
+        let start = pool.len().to_u32()
+        let count: u32 = 0
+        if func_remap[fi].to_u64() == fi {
+            if slots[fi] is .Some(frag) {
+                for k in 0..frag.extra_funcs.len() {
+                    let sid = if ms.img.sym_by_name.lookup(frag.extra_funcs[k]) is .Some(existing) {
+                        existing
+                    } else {
+                        ms.img.add_symbol(backend.obj.Symbol {
+                            name: frag.extra_funcs[k].clone(),
+                            bind: .Global,
+                            vis: .Default,
+                            kind: .Func,
+                            section: backend.obj.SecId.none(),
+                            value: 0,
+                            size: 0,
+                            addr_sig: false,
+                        })
+                    }
+                    pool.push(sid)
+                    count += 1
+                }
+            }
+        }
+        starts.push(start)
+        lens.push(count)
+    }
+}
+
+priv fn bbfg_replay_interns(interns: Vec<FragIntern>, mut ms: ModuleState, mut out: Vec<backend.obj.SymId>) fails { Error } {
+    out.clear()
+    out.reserve(interns.len())
+    for i in 0..interns.len() {
+        let sid = match interns[i] {
+            .Const(fc) => {
+                if fc.bytes.len() != fc.align.to_u64() {
+                    fail .Internal { item: "assemble_fragments", what: "FragConst length ${fc.bytes.len()} != align ${fc.align}" }
+                }
+                match fc.align {
+                    4 => ms.intern_cst4(std.bytes.load_u32_le(fc.bytes.view_of(), 0)),
+                    8 => ms.intern_cst8(std.bytes.load_u64_le(fc.bytes.view_of(), 0)),
+                    16 => ms.intern_cst16(fc.bytes.view_of()),
+                    32 => ms.intern_cst32(fc.bytes.view_of()),
+                    _ => fail .Internal { item: "assemble_fragments", what: "invalid FragConst align ${fc.align}" },
+                }
+            }
+            .Libcall(nm) => ms.intern_libcall(nm),
+        }
+        out.push(sid)
+    }
+}
+
+// Read-only per-fragment symbol remap, extra-function, and intern tables.
+priv struct FragSymMap {
+    lut_base: u32,
+    global_remap: [u32],
+    func_remap: [u32],
+    extra_pool: [backend.obj.SymId],
+    extra_start: u64,
+    extra_len: u64,
+    intern_syms: [backend.obj.SymId],
+}
+
+// Shared `Func`/`ExtraFunc` lookup against `syms` and `ms.func_syms`. Returns
+// `.None` only for a sentinel `Func` entry (inline intrinsic with no symbol);
+// `ExtraFunc` entries always return `.Some` so `ms_check_sym` rejects sentinels.
+priv fn bbfg_lookup_func_sym(
+    fs: FragSym,
+    ms: ModuleState,
+    syms: FragSymMap,
+    tag: str,
+) -> Option<backend.obj.SymId> fails { Error } {
+    match fs {
+        .Func(f) => {
+            let fi = f.to_u64()
+            if fi >= syms.func_remap.len() {
+                fail .Internal { item: "assemble_fragments", what: "$tag.Func($f) out of bounds" }
+            }
+            let canon = syms.func_remap[fi].to_u64()
+            if canon >= ms.func_syms.len() {
+                fail .Internal { item: "assemble_fragments", what: "remapped $tag.Func($canon) out of bounds" }
+            }
+            let sid = ms.func_syms[canon]
+            if sid.is_none() { .None } else { .Some(sid) }
+        }
+        .ExtraFunc(k) => {
+            let ki = k.to_u64()
+            if ki >= syms.extra_len {
+                fail .Internal { item: "assemble_fragments", what: "$tag.ExtraFunc($k) out of bounds" }
+            }
+            .Some(syms.extra_pool[syms.extra_start + ki])
+        }
+        _ => fail .Internal { item: "assemble_fragments", what: "$tag callee must be Func or ExtraFunc" },
+    }
+}
+
+priv fn bbfg_resolve_sym(
+    fs: FragSym,
+    ms: ModuleState,
+    syms: FragSymMap,
+) -> backend.obj.SymId fails { Error } {
+    let sym = match fs {
+        .Func(f) => {
+            let .Some(sid) = bbfg_lookup_func_sym(fs, ms, syms, "FragSym")? else {
+                let canon = syms.func_remap[f.to_u64()].to_u64()
+                fail .Internal { item: "assemble_fragments", what: "unexpected symbol reference to inline intrinsic Func($canon)" }
+            }
+            sid
+        }
+        .ExtraFunc(_) => {
+            let .Some(sid) = bbfg_lookup_func_sym(fs, ms, syms, "FragSym")? else {
+                fail .Internal { item: "assemble_fragments", what: "unexpected empty ExtraFunc symbol" }
+            }
+            sid
+        }
+        .Global(g) => {
+            let gi = g.to_u64()
+            if gi >= syms.global_remap.len() {
+                fail .Internal { item: "assemble_fragments", what: "FragSym.Global($g) out of bounds" }
+            }
+            let canon = syms.global_remap[gi].to_u64()
+            if canon >= ms.global_syms.len() {
+                fail .Internal { item: "assemble_fragments", what: "remapped Global($canon) out of bounds" }
+            }
+            ms.global_syms[canon]
+        }
+        .Lut(k) => {
+            if syms.lut_base == backend.ir.NONE {
+                fail .Internal { item: "assemble_fragments", what: "FragSym.Lut($k) without lut_base" }
+            }
+            let gi = syms.lut_base.to_u64() + k.to_u64()
+            if gi >= syms.global_remap.len() {
+                fail .Internal { item: "assemble_fragments", what: "FragSym.Lut($k) index $gi out of bounds" }
+            }
+            let canon = syms.global_remap[gi].to_u64()
+            if canon >= ms.global_syms.len() {
+                fail .Internal { item: "assemble_fragments", what: "remapped Lut($canon) out of bounds" }
+            }
+            ms.global_syms[canon]
+        }
+        .Intern(k) => {
+            let ki = k.to_u64()
+            if ki >= syms.intern_syms.len() {
+                fail .Internal { item: "assemble_fragments", what: "FragSym.Intern($k) out of bounds" }
+            }
+            syms.intern_syms[ki]
+        }
+    }
+    ms_check_sym(ms, sym, "assemble_fragments")?
+}
+
+priv fn bbfg_resolve_cg_callee(
+    fs: FragSym,
+    ms: ModuleState,
+    syms: FragSymMap,
+) -> Option<backend.obj.SymId> fails { Error } {
+    let .Some(sid) = bbfg_lookup_func_sym(fs, ms, syms, "FragCgEdge")? else { return .None }
+    let ok = ms_check_sym(ms, sid, "assemble_fragments")?
+    .Some(ok)
+}
+
+priv fn bbfg_replay_cg_edges(
+    mut ms: ModuleState,
+    fi: u64,
+    edges: [FragCgEdge],
+    syms: FragSymMap,
+) fails { Error } {
+    if fi >= ms.func_syms.len() {
+        fail .Internal { item: "assemble_fragments", what: "FragCgEdge caller Func($fi) out of bounds" }
+    }
+    let from_sym = ms.func_syms[fi]
+    if from_sym.is_none() { return }
+    let _ = ms_check_sym(ms, from_sym, "assemble_fragments")?
+    for i in 0..edges.len() {
+        let ce = edges[i]
+        let to_opt = bbfg_resolve_cg_callee(ce.callee, ms, syms)?
+        if to_opt is .Some(to_sym) {
+            if to_sym.id != from_sym.id && ce.weight != 0 {
+                ms.img.cg_profile.push(backend.obj.CallGraphEdge {
+                    from_sym,
+                    to_sym,
+                    weight: ce.weight,
+                })
+            }
+        }
+    }
+}
+
+priv fn bbfg_place_cold(
+    mut placer: FuncPlacer,
+    mut ms: ModuleState,
+    m: backend.ir.Module,
+    span: PlacedFunc,
+    move cold: Option<FragColdPart>,
+    syms: FragSymMap,
+) -> Option<PlacedCold> fails { Error } {
+    let .Some(cp) = cold else { return .None }
+    let cp_text = move cp.text
+    let cp_relocs = move cp.relocs
+    let cp_h2c = move cp.hot_to_cold
+    let cp_c2h = move cp.cold_to_hot
+    let placed = placer.place_cold(mut ms.img, m, span.fi, mut cp_text)?
+    if !cp_relocs.is_empty() {
+        ms.img.sections[placed.sec.idx()].relocs.reserve(cp_relocs.len())
+        for i in 0..cp_relocs.len() {
+            let r = cp_relocs[i]
+            let rsym = bbfg_resolve_sym(r.sym, ms, syms)?
+            ms.img.add_reloc(placed.sec, placed.off + r.offset.to_u64(), rsym, r.kind, r.addend)
+        }
+    }
+    emit_cold_cross_relocs(mut ms.img, span, placed, cp_h2c.view_of(), cp_c2h.view_of())
+    .Some(placed)
+}
+
+/// Assemble compiled per-function fragments into a relocatable `obj.Image` in
+/// strict `fi = 0..m.funcs.len()` order, byte-identical to serial compilation.
+/// Callers must drain each fragment's `luts` into `m.globals` and pass its base
+/// index in `lut_bases` first; any non-empty `frag.luts` fails with `.Internal`.
+pub fn assemble_fragments(
+    m: backend.ir.Module,
+    move frags: Vec<FuncFragment>,
+    lut_bases: [u32],
+    global_remap: [u32],
+    func_remap: [u32],
+    spec: TargetSpec,
+) -> (backend.obj.Image, CompileStats) fails { Error } {
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+    if lut_bases.len() != nf {
+        fail .Internal { item: "assemble_fragments", what: "lut_bases length mismatch" }
+    }
+    if global_remap.len() != ng {
+        fail .Internal { item: "assemble_fragments", what: "global_remap length mismatch" }
+    }
+    for gi in 0..ng {
+        let target = global_remap[gi].to_u64()
+        if target >= ng {
+            fail .Internal { item: "assemble_fragments", what: "global_remap[$gi] = $target out of bounds" }
+        }
+        if global_remap[target].to_u64() != target {
+            fail .Internal { item: "assemble_fragments", what: "global_remap[$gi] = $target is not canonical" }
+        }
+    }
+    if func_remap.len() != nf {
+        fail .Internal { item: "assemble_fragments", what: "func_remap length mismatch" }
+    }
+
+    let is_arm64 = spec.isa == .Arm64V8
+    let ms = ModuleState.for_target(spec)?
+    spec.validate_tls()?
+    let slots = bbfg_index_fragments(move frags, nf)?
+
+    register_global_syms(m, mut ms)
+    bbfg_register_funcs(m, slots, func_remap, is_arm64, mut ms)?
+
+    let extra_starts: Vec<u32> = []
+    let extra_lens: Vec<u32> = []
+    let extra_pool: Vec<backend.obj.SymId> = []
+    bbfg_register_extra_funcs(slots, func_remap, mut ms, mut extra_starts, mut extra_lens, mut extra_pool)
+
+    emit_globals(m, mut ms, spec)?
+
+    let placer = FuncPlacer.new(m, spec)
+    let intern_syms: Vec<backend.obj.SymId> = []
+
+    for fi in 0..nf {
+        let slot = std.mem.replace(mut slots[fi], .None)
+        let .Some(frag) = slot else { continue }
+        if func_remap[fi].to_u64() != fi { continue }
+        bbfg_check_offsets(frag, "assemble_fragments")?
+
+        let es = extra_starts[fi].to_u64()
+        let el = extra_lens[fi].to_u64()
+        let lb = lut_bases[fi]
+
+        bbfg_replay_interns(frag.interns, mut ms, mut intern_syms)?
+        let syms = FragSymMap {
+            lut_base: lb,
+            global_remap,
+            func_remap,
+            extra_pool: extra_pool.view_of(),
+            extra_start: es,
+            extra_len: el,
+            intern_syms: intern_syms.view_of(),
+        }
+
+        for i in 0..frag.addr_sig_syms.len() {
+            let sid = bbfg_resolve_sym(frag.addr_sig_syms[i], ms, syms)?
+            ms.img.symbols[sid.idx()].addr_sig = true
+        }
+
+        let frag_kind = frag.kind
+        let frag_temp = frag.temp
+        if frag_kind == .SynthLocal || (!is_arm64 && is_synth_x86_cpuid(m, fi)) {
+            if !frag.relocs.is_empty() || !frag.jts.is_empty() || frag.cold is .Some(_) {
+                fail .Internal {
+                    item: "assemble_fragments",
+                    what: "synthesized local fragment must not carry relocations, jump tables, or a cold part",
+                }
+            }
+        }
+        let span = placer.place_text(mut ms.img, m, fi, frag_kind, frag_temp, mut frag.text)
+
+        for i in 0..frag.relocs.len() {
+            let r = frag.relocs[i]
+            let rsym = bbfg_resolve_sym(r.sym, ms, syms)?
+            ms.img.add_reloc(span.sec, span.off + r.offset.to_u64(), rsym, r.kind, r.addend)
+        }
+
+        let frag_cold = std.mem.replace(mut frag.cold, .None)
+        if frag_cold is .Some(_) {
+            if frag_kind != .Normal || frag_temp == .Cold || !can_split_cold(m, fi, spec) {
+                fail .Unsupported {
+                    item: "assemble_fragments",
+                    what: "target or function is ineligible for split cold fragment replay",
+                }
+            }
+        }
+        let placed_cold = bbfg_place_cold(mut placer, mut ms, m, span, move frag_cold, syms)?
+
+        if !frag.cg_edges.is_empty() && spec.os == .LinuxGnu {
+            bbfg_replay_cg_edges(mut ms, fi, frag.cg_edges.view_of(), syms)?
+        }
+
+        let fstats = frag.stats
+        let frag_has_fb = frag.has_frame_base
+        let frag_jts = move frag.jts
+        let frag_cfi = move frag.cfi
+        let frag_lines = move frag.line_rows
+        let frag_dvars = move frag.debug_vars
+        if !frag_dvars.is_empty() {
+            let eff_has_fb = spec.wants_eh_frame(m.funcs[fi].attrs) && span.len > 0 && frag_has_fb
+            bbfg_check_debug_vars(frag_dvars.view_of(), eff_has_fb, m.debug_files.len(), m.debug_types.len())?
+        }
+        placer.finish_func(mut ms, m, span, FuncMeta {
+            jts: move frag_jts,
+            cfi: move frag_cfi,
+            lines: move frag_lines,
+            has_frame_base: frag_has_fb,
+            debug_vars: move frag_dvars,
+            cold: placed_cold,
+            stats: fstats,
+        })?
+    }
+
+    backend.obj.normalize_cg_profile(mut ms.img.cg_profile)
+    let stats = placer.finish(m, mut ms.img)?
+
+    (move ms.img, stats)
+}

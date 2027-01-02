@@ -14,6 +14,8 @@ export const FLAG_HAS_DEADLINE = 8
 export const FLAG_QUIT = 16
 export const FLAG_HAS_FOCUS_VALUE = 32
 export const FLAG_MODAL = 64
+export const FLAG_UNCHANGED = 128
+export const FLAG_POINTER_CAPTURE = 256
 
 export const SURFACE_VISIBLE = 1
 export const SURFACE_OVERLAY = 2
@@ -233,6 +235,21 @@ export const EV = Object.freeze({
   commit: 16,
   a11yAction: 17,
 })
+
+export const WHEEL_PHASE = Object.freeze({
+  none: 0,
+  mayBegin: 1,
+  began: 2,
+  changed: 3,
+  stationary: 4,
+  ended: 5,
+  cancelled: 6,
+})
+export const WHEEL_PHASE_SHIFT = 16
+export const WHEEL_MOMENTUM_SHIFT = 19
+export const WHEEL_PHASE_MASK = 0x00070000
+export const WHEEL_MOMENTUM_MASK = 0x00380000
+export const WHEEL_PRECISE = 0x00400000
 
 export const A11Y_ACT = Object.freeze({
   press: 1,

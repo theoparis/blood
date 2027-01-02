@@ -1,492 +1,19 @@
-/// Composable, streaming-preserving `http.Client` middleware layers.
-///
-/// Every layer wraps the `shareable` [[Client]] to its left (`layer Wrap: Client needs { Client }`)
-/// and passes the winning response's [[OpenedResponse]] and [[BodyHandle]] straight through without
-/// buffering or re-minting handles. `execute_all` applies the same rules to each request of a
-/// batch and forwards whole waves to the wrapped [[Client]], so batches stay concurrent. Batches are
-/// buffered: [[Client.Redirects]], [[Client.Retry]], and [[Client.Cookies]] see `Location`,
-/// `Retry-After`, and `Set-Cookie` only on responses whose body fits both `max_response_bytes` and
-/// what is left of [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]], where `open` acts on the head alone.
-///
-/// - [[Client.BaseUrl]]: prepends a base URL to origin-form request targets (`"/..."`).
-/// - [[Client.DefaultHeader]]: sets a validated header when the request omits it.
-/// - [[Client.Bearer]]: sets `Authorization: Bearer <token>` when the request omits `Authorization`.
-/// - [[Client.Cookies]]: injects matching `Cookie` headers from a shared [[CookieJar]] and stores
-///   returned `Set-Cookie` headers using `std.sys.Clock.wall`.
-/// - [[Client.Redirects]]: follows `301`/`302`/`303`/`307`/`308` redirects per [[RedirectConfig]],
-///   closing intermediate redirect bodies quietly and streaming the final response.
-/// - [[Client.Retry]]: retries retryable responses and transient `Client.open` errors per
-///   [[RetryConfig]], closing discarded attempt bodies quietly and streaming the final response.
-///
-/// ## Stacking order
-///
-/// Stack layers in a single flat `provide { ... }` block. The compiler puts the non-wrapping
-/// base layer (`Client.Live`) at the bottom regardless of position, chains same-service wrapping
-/// layers (`layer W: Client needs { Client }`) left-to-right (each wrapper sees the wrapper to its
-/// left; the rightmost layer sits closest to the caller and runs first on the request), and
-/// topologically sorts distinct-service dependencies:
-///
-///     provide {
-///         Client.Live,
-///         Client.Cookies(jar),                      // binds Set-Cookie per hop origin
-///         Client.Retry(retry_config),               // retries each hop (swap with Client.Cookies if TRACE must see injected Cookie)
-///         Client.Redirects(redirect_config),        // strips Authorization/Cookie cross-origin
-///         Client.Bearer(token),                     // runs before redirects so cross-origin hops strip it
-///         Client.DefaultHeader("X-App", "demo"),
-///         Client.BaseUrl("https://api.example.test")
-///     } {
-///         Client.get("/items")?
-///     }
-///
-/// Note: because [[OpenedResponse]] carries only `(status, headers, body)`, `Client.execute`
-/// records `ClientResponse.url` and `.method` from the original request rather than the base-joined
-/// or final redirected URL/method, and providing [[Client.Retry]] to the left of [[Client.Redirects]]
-/// (as shown above) starts a fresh retry deadline per redirect hop (unlike
-/// [[execute_with_retry_and_redirects]]).
-///
-/// Covers [[Client.BaseUrl]], [[Client.DefaultHeader]], [[Client.Bearer]], [[Client.Cookies]],
-/// [[Client.Redirects]], [[Client.Retry]].
-namespace http
-
-priv fn client_layer_drop_secret(move s: str) {
-    std.text.zeroize(mut s)
-}
-
-priv fn client_layer_join_base(base: str, target: str) -> str {
-    if !target.starts_with("/") || target.starts_with("//") || base.len == 0u64 {
-        return target.clone()
-    }
-    let blen: u64 = base.len
-    let trim_len: u64 = if base.byte(blen - 1u64) == '/' { blen - 1u64 } else { blen }
-    let out: str = std.text.with_capacity(trim_len + target.len)
-    if trim_len > 0u64 {
-        out.push(base[0u64..trim_len])
-    }
-    out.push(target)
-    out
-}
-
-priv fn client_layer_target_path(target: str) -> view str {
-    let tb: [u8] = target
-    let end: u64 = std.bytes.find_byte2(tb, 0u64, tb.len(), '?', '#')
-    if end == 0u64 { "/" } else { target[0u64..end] }
-}
-
-priv fn client_open_capped(
-    req: ClientRequest,
-    abs_deadline_ns: Option<u64>,
-) -> OpenedResponse needs { http.Client, std.sys.Clock } fails { ClientError } {
-    match abs_deadline_ns {
-        .None => Client.open(req)?,
-        .Some(deadline) => {
-            let remaining_ns: u64 = client_remaining_deadline_ns(req, deadline)?
-            let timeout: ClientTimeout = client_cap_timeout(req.timeout, remaining_ns)
-            if timeout == req.timeout {
-                Client.open(req)?
-            } else {
-                let cloned: ClientRequest = client_mw_clone_request(req)
-                if std.tasks.scope_cancelled() {
-                    client_request_zeroize(mut cloned)
-                    fail client_fetch_cancelled(req.method, req.url)
-                }
-                let post_clone_ns: u64 = try { client_remaining_deadline_ns(req, deadline)? } catch {
-                    err => {
-                        client_request_zeroize(mut cloned)
-                        fail err
-                    },
-                }
-                let fresh_timeout: ClientTimeout = client_cap_timeout(req.timeout, post_clone_ns)
-                let attempt_req: ClientRequest = cloned.with_timeout(fresh_timeout)
-                defer client_request_zeroize(mut attempt_req)
-                Client.open(attempt_req)?
-            }
-        },
-    }
-}
-
-priv fn client_requests_zeroize(mut reqs: Vec<ClientRequest>) {
-    for r in mut reqs {
-        client_request_zeroize(mut r)
-    }
-    reqs.clear()
-}
-
-priv fn client_layer_invalid_header(req: ClientRequest, move err: InvalidHeader) -> ClientError {
-    ClientError.Request {
-        method: req.method,
-        url: req.url.clone(),
-        kind: RequestError.InvalidHeader { err },
-    }
-}
-
-/// Opens `rewritten` (wiping it afterwards), or `req` itself when the layer had nothing to change.
-priv fn client_open_rewritten(
-    req: ClientRequest,
-    move rewritten: Option<ClientRequest>,
-) -> OpenedResponse needs { http.Client } fails { ClientError } {
-    match move rewritten {
-        .None => Client.open(req)?,
-        .Some(owned) => {
-            defer client_request_zeroize(mut owned)
-            Client.open(owned)?
-        },
-    }
-}
-
-/// Fails `req`'s batch slot with `kind`.
-priv fn client_batch_failed(req: ClientRequest, move kind: RequestError) -> Result<ClientResponse, ClientError> {
-    Result.Err(ClientError.Request { method: req.method, url: req.url.clone(), kind })
-}
-
-/// The result a batch slot holds until its own arrives, so a request the wrapped client drops
-/// surfaces as an error instead of vanishing.
-priv fn client_batch_unanswered(req: ClientRequest) -> Result<ClientResponse, ClientError> {
-    client_batch_failed(req, RequestError.Transport { detail: "batch request was never answered" })
-}
-
-priv fn client_batch_slots(reqs: [ClientRequest]) -> Vec<Result<ClientResponse, ClientError>> {
-    let out: Vec<Result<ClientResponse, ClientError>> = []
-    for req in reqs {
-        out.push(client_batch_unanswered(req))
-    }
-    out
-}
-
-/// Labels a response with the caller's own method and URL, as [[Client.execute]] does, wiping
-/// the replaced response URL.
-priv fn client_batch_response(req: ClientRequest, move resp: ClientResponse) -> ClientResponse {
-    let ClientResponse { status, headers, body, method: _, url } = move resp
-    std.text.zeroize(mut url)
-    ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
-}
-
-/// Wipes the URL, headers, body, and owned error strings of a batch result nobody will see.
-priv fn client_batch_discard(move res: Result<ClientResponse, ClientError>) {
-    match move res {
-        .Ok(resp) => client_response_zeroize(mut resp),
-        .Err(err) => client_error_zeroize(move err),
-    }
-}
-
-/// Stores `value` at `out[slot]`, wiping the replaced slot value (or `value` itself if `slot`
-/// is out of range).
-priv fn client_batch_set(
-    mut out: Vec<Result<ClientResponse, ClientError>>,
-    slot: u64,
-    move value: Result<ClientResponse, ClientError>,
-) {
-    if slot < out.len() {
-        client_batch_discard(std.mem.replace(mut out[slot], move value))
-    } else {
-        client_batch_discard(move value)
-    }
-}
-
-/// Body bytes a batch that already keeps `kept_bytes` may still return.
-priv fn client_batch_room(kept_bytes: u64) -> u64 {
-    std.u64.saturating_sub(CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES, kept_bytes)
-}
-
-/// Restates a `BodyTooLarge` caused by sending `req` with its limit lowered to `room`: as `req`'s own
-/// limit when the body was past that too, and otherwise as the batch overflow it is. Every other
-/// error passes through.
-priv fn client_batch_room_error(req: ClientRequest, room: u64, move err: ClientError) -> ClientError {
-    let over: Option<(u64, u64)> = match err {
-        ClientError.Response { kind: ResponseError.BodyTooLarge { seen, max }, .. } =>
-            if max != room || room >= req.max_response_bytes {
-                Option.None
-            } else if seen > req.max_response_bytes {
-                Option.Some((seen, req.max_response_bytes))
-            } else {
-                let total: u64 = std.u64.saturating_add(CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES - room, seen)
-                Option.Some((total, CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES))
-            },
-        _ => Option.None,
-    }
-    let .Some((seen, max)) = over else { return move err }
-    match move err {
-        ClientError.Response { method, url, status, headers, body, .. } => ClientError.Response {
-            method,
-            url,
-            status,
-            headers,
-            body,
-            kind: ResponseError.BodyTooLarge { seen, max },
-        },
-        other => move other,
-    }
-}
-
-/// The `BodyTooLarge` that keeping `n` more body bytes would cause in a batch already keeping
-/// `kept_bytes`.
-priv fn client_batch_past_cap(kept_bytes: u64, n: u64) -> Option<ResponseError> {
-    if kept_bytes > CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES || n > CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES - kept_bytes {
-        return Option.Some(ResponseError.BodyTooLarge {
-            seen: std.u64.saturating_add(kept_bytes, n),
-            max: CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES,
-        })
-    }
-    Option.None
-}
-
-/// Stores the final result of `req`, which was sent with room for `room` body bytes, and counts
-/// its body, on a response or an error, in `kept_bytes`. A body that would take the batch past
-/// [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]] is wiped (along with the replaced response URL)
-/// and reported as `BodyTooLarge` instead.
-priv fn client_batch_settle(
-    mut out: Vec<Result<ClientResponse, ClientError>>,
-    mut kept_bytes: u64,
-    slot: u64,
-    req: ClientRequest,
-    room: u64,
-    move res: Result<ClientResponse, ClientError>,
-) {
-    let settled: Result<ClientResponse, ClientError> = match move res {
-        .Ok(resp) => {
-            let n: u64 = resp.body.len()
-            let over: Option<ResponseError> = client_batch_past_cap(kept_bytes, n)
-            match move over {
-                .None => {
-                    kept_bytes += n
-                    Result.Ok(move resp)
-                },
-                .Some(too_large) => {
-                    let ClientResponse { status, headers, body, method: _, url } = move resp
-                    std.text.zeroize(mut url)
-                    std.crypto.Wipe.wipe_in_place(mut body)
-                    Result.Err(ClientError.Response {
-                        method: req.method,
-                        url: req.url.clone(),
-                        status,
-                        headers,
-                        body: [],
-                        kind: move too_large,
-                    })
-                },
-            }
-        },
-        .Err(err) => {
-            let failed: ClientError = client_batch_room_error(req, room, move err)
-            match move failed {
-                ClientError.Response { method, url, status, headers, body, kind } => {
-                    let n: u64 = body.len()
-                    let over: Option<ResponseError> =
-                        if n > 0u64 { client_batch_past_cap(kept_bytes, n) } else { Option.None }
-                    match move over {
-                        .None => {
-                            kept_bytes += n
-                            Result.Err(ClientError.Response { method, url, status, headers, body, kind })
-                        },
-                        .Some(too_large) => {
-                            std.crypto.Wipe.wipe_in_place(mut body)
-                            Result.Err(ClientError.Response {
-                                method,
-                                url,
-                                status,
-                                headers,
-                                body: [],
-                                kind: move too_large,
-                            })
-                        },
-                    }
-                },
-                other => Result.Err(move other),
-            }
-        },
-    }
-    client_batch_set(mut out, slot, move settled)
-}
-
-/// Sends one batch through the wrapped client with each request rewritten (`Ok(None)` keeps the
-/// original). A request whose rewrite failed keeps that error and is never sent. Every rewritten
-/// copy is wiped before returning.
-priv fn client_execute_rewritten(
-    reqs: [ClientRequest],
-    move rewritten: Vec<Result<Option<ClientRequest>, ClientError>>,
-    max_in_flight: u64,
-) -> Vec<Result<ClientResponse, ClientError>> needs { http.Client } {
-    let out: Vec<Result<ClientResponse, ClientError>> = client_batch_slots(reqs)
-    let wave: Vec<ClientRequest> = []
-    defer client_requests_zeroize(mut wave)
-    let slots: Vec<u64> = []
-    let at: u64 = 0u64
-    for item in move rewritten {
-        let slot: u64 = at
-        at += 1u64
-        match move item {
-            .Ok(owned_opt) => {
-                let owned: ClientRequest = match move owned_opt {
-                    .Some(r) => move r,
-                    .None => client_mw_clone_request(reqs[slot]),
-                }
-                wave.push(move owned)
-                slots.push(slot)
-            },
-            .Err(err) => {
-                client_batch_set(mut out, slot, .Err(move err))
-            },
-        }
-    }
-    if wave.len() == 0u64 {
-        return out
-    }
-    let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(wave.view_of(), max_in_flight)
-    let sent: u64 = 0u64
-    for res in move results {
-        if sent >= slots.len() {
-            client_batch_discard(move res)
-            continue
-        }
-        let slot: u64 = slots[sent]
-        sent += 1u64
-        match move res {
-            .Ok(resp) => {
-                client_batch_set(mut out, slot, .Ok(client_batch_response(reqs[slot], move resp)))
-            },
-            .Err(err) => {
-                client_batch_set(mut out, slot, .Err(move err))
-            },
-        }
-    }
-    out
-}
-
-/// `req` with `base` joined onto its origin-form URL, or `None` when its URL stands on its own.
-priv fn client_base_url_request(base: str, req: ClientRequest) -> Option<ClientRequest> {
-    if !req.url.starts_with("/") || req.url.starts_with("//") || base.len == 0u64 {
-        return Option.None
-    }
-    Option.Some(client_mw_clone_request_with_url(req, client_layer_join_base(base, req.url)))
-}
-
-/// Prepends `base` to origin-form request URLs starting with a single `'/'` (leaving absolute
-/// URLs and protocol-relative `"//..."` URLs unchanged). Trims one trailing `'/'` from `base`.
-/// Provide to the right of (closer to the caller than) [[Client.Cookies]] and [[Client.Redirects]]
-/// so those layers receive absolute URLs.
-pub layer http.Client.BaseUrl(move base: str): Client needs { Client } {
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        client_open_rewritten(req, client_base_url_request(base, req))?
-    }
-
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
-        let rewritten: Vec<Result<Option<ClientRequest>, ClientError>> = []
-        for req in reqs {
-            rewritten.push(Result.Ok(client_base_url_request(base, req)))
-        }
-        client_execute_rewritten(reqs, move rewritten, max_in_flight)
-    }
-
-    ..
-}
-
-/// `req` with `name: value` set, or `None` when it already carries `name` or `name` is a
-/// sensitive header omitted after a cross-origin redirect.
-priv fn client_default_header_request(
-    name: str,
-    value: str,
-    req: ClientRequest,
-) -> Option<ClientRequest> fails { ClientError } {
-    if req.headers.contains(name)
-        || (req.headers.omit_default_credentials && is_sensitive_redirect_header(name))
-    {
-        return Option.None
-    }
-    let owned: ClientRequest = client_mw_clone_request(req)
-    try {
-        owned.headers.set(name, value)?
-    } catch {
-        err => {
-            client_request_zeroize(mut owned)
-            fail client_layer_invalid_header(req, move err)
-        },
-    }
-    Option.Some(move owned)
-}
-
-/// Sets `name: value` on every outgoing request that does not already carry `name` (ASCII
-/// case-insensitive). Fails with `RequestError.InvalidHeader` if `name` or `value` is invalid.
-/// Zeroizes the owned `value` string when the `provide` scope exits. When `name` is
-/// `Authorization`, `Proxy-Authorization`, or `Cookie`, follow-up hops after a cross-origin
-/// redirect with `RedirectConfig.strip_sensitive_cross_origin` enabled do not re-attach it
-/// (across [[Client.Redirects]], [[execute_with_redirects]], and
-/// [[execute_with_retry_and_redirects]]). Still provide it to the right of (closer to the
-/// caller than) [[Client.Retry]] so `TRACE` safety checks see it. Custom credential headers
-/// such as `X-Api-Key` are **not** stripped across origins by [[Client.Redirects]] in either
-/// order; disable redirects or avoid attaching them here when following untrusted redirects.
-pub layer http.Client.DefaultHeader(move name: str, move value: str): Client needs { Client } {
-    defer client_layer_drop_secret(move value)
-
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        client_open_rewritten(req, client_default_header_request(name, value, req)?)?
-    }
-
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
-        let rewritten: Vec<Result<Option<ClientRequest>, ClientError>> = []
-        for req in reqs {
-            let owned: Result<Option<ClientRequest>, ClientError> = try client_default_header_request(name, value, req)
-            rewritten.push(move owned)
-        }
-        client_execute_rewritten(reqs, move rewritten, max_in_flight)
-    }
-
-    ..
-}
-
-/// `req` with `Authorization: Bearer <token>` set, or `None` when it already carries
-/// `Authorization` or sensitive defaults are omitted after a cross-origin redirect.
-priv fn client_bearer_request(token: str, req: ClientRequest) -> Option<ClientRequest> fails { ClientError } {
-    if req.headers.contains("Authorization") || req.headers.omit_default_credentials {
-        return Option.None
-    }
-    let owned: ClientRequest = client_mw_clone_request(req)
-    let authed: ClientRequest = try {
-        owned.with_bearer(token)?
-    } catch {
-        err => fail client_layer_invalid_header(req, move err),
-    }
-    Option.Some(move authed)
-}
-
-/// Sets `Authorization: Bearer <token>` on every outgoing request that omits `Authorization`.
-/// Fails with `RequestError.InvalidHeader` if `token` is not a valid bearer token. Zeroizes the
-/// owned `token` string when the `provide` scope exits.
-///
-/// Follow-up hops after a cross-origin redirect with
-/// `RedirectConfig.strip_sensitive_cross_origin` enabled do not re-attach `Authorization`
-/// (across [[Client.Redirects]], [[execute_with_redirects]], and
-/// [[execute_with_retry_and_redirects]]). Provide to the right of (closer to the caller than)
-/// [[Client.Redirects]] and [[Client.Retry]] (so `TRACE` safety checks see it).
-pub layer http.Client.Bearer(move token: str): Client needs { Client } {
-    defer client_layer_drop_secret(move token)
-
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        client_open_rewritten(req, client_bearer_request(token, req)?)?
-    }
-
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
-        let rewritten: Vec<Result<Option<ClientRequest>, ClientError>> = []
-        for req in reqs {
-            let owned: Result<Option<ClientRequest>, ClientError> = try client_bearer_request(token, req)
-            rewritten.push(move owned)
-        }
-        client_execute_rewritten(reqs, move rewritten, max_in_flight)
-    }
-
-    ..
-}
+/// Stateful `http.Client` middleware layers requiring `std.sys.Clock` or `schedule`:
+/// `http.client.Cookies` and `http.client.Retry`.
+namespace http.client
 
 /// `req` with the `Cookie` header `jar` holds for `url`, or `None` when nothing matches or it
 /// already sets `Cookie`.
 priv fn client_cookie_request(
     jar: std.sync.Shared<std.sync.Mutex<CookieJar>>,
-    url: Url,
-    req: ClientRequest,
-) -> Option<ClientRequest> needs { std.sys.Clock } fails { ClientError } {
+    url: http.Url,
+    req: http.ClientRequest,
+) -> Option<http.ClientRequest> needs { std.sys.Clock } fails { http.ClientError } {
     if req.headers.contains("Cookie") {
         return Option.None
     }
     let path: view str = client_layer_target_path(url.target)
-    let is_https: bool = url.scheme is Scheme.Https
+    let is_https: bool = url.scheme is http.Scheme.Https
     let now_secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let found: Option<str> = Option.None
     std.sync.Shared.with_mutex<CookieJar, ()>(jar, |mut j: CookieJar| {
@@ -496,13 +23,13 @@ priv fn client_cookie_request(
         .None => Option.None,
         .Some(cookie_val) => {
             defer std.text.zeroize(mut cookie_val)
-            let owned: ClientRequest = client_mw_clone_request(req)
+            let owned: http.ClientRequest = http.internal.client_mw_clone_request(req)
             try {
                 owned.headers.set("Cookie", cookie_val)?
             } catch {
                 err => {
-                    client_request_zeroize(mut owned)
-                    fail client_layer_invalid_header(req, move err)
+                    http.ClientRequest.zeroize(mut owned)
+                    fail http.internal.client_layer_invalid_header(req, move err)
                 },
             }
             Option.Some(move owned)
@@ -513,15 +40,15 @@ priv fn client_cookie_request(
 /// Stores every valid `Set-Cookie` in `headers` under `url`'s origin.
 priv fn client_cookie_store(
     jar: std.sync.Shared<std.sync.Mutex<CookieJar>>,
-    url: Url,
-    headers: ClientHeaders,
+    url: http.Url,
+    headers: http.ClientHeaders,
 ) needs { std.sys.Clock } {
     let set_cookies: Vec<str> = headers.get_all("Set-Cookie")
     if set_cookies.len() == 0u64 {
         return
     }
     let path: view str = client_layer_target_path(url.target)
-    let is_https: bool = url.scheme is Scheme.Https
+    let is_https: bool = url.scheme is http.Scheme.Https
     let resp_secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     std.sync.Shared.with_mutex<CookieJar, ()>(jar, |mut j: CookieJar| {
         for i in 0u64..set_cookies.len() {
@@ -533,6 +60,21 @@ priv fn client_cookie_store(
     }
 }
 
+priv fn client_url_zeroize(mut u: http.Url) {
+    std.text.zeroize(mut u.host)
+    std.text.zeroize(mut u.target)
+}
+
+priv fn cookie_uploads_new() -> std.sync.Mutex<std.Map<http.internal.RedirectBodyKey, http.Url>> {
+    std.sync.Mutex.new<std.Map<http.internal.RedirectBodyKey, http.Url>>(std.Map.new<http.internal.RedirectBodyKey, http.Url>())
+}
+
+priv fn cookie_uploads_drop(move uploads: std.sync.Mutex<std.Map<http.internal.RedirectBodyKey, http.Url>>) {
+    let map: std.Map<http.internal.RedirectBodyKey, http.Url> =
+        std.sync.Mutex.into_inner<std.Map<http.internal.RedirectBodyKey, http.Url>>(move uploads)
+    map.for_each_mut { _, mut url => client_url_zeroize(mut url) }
+}
+
 /// Attaches matching `Cookie` headers from `jar` (when `req` does not already set `Cookie`) and
 /// stores every valid `Set-Cookie` response header into `jar` using `std.sys.Clock.wall`.
 ///
@@ -541,26 +83,63 @@ priv fn client_cookie_store(
 /// next hop. Providing [[Client.Cookies]] to the right of [[Client.Redirects]] would attribute a
 /// cross-origin redirect target's `Set-Cookie` to the original request host and skip intermediate
 /// hops. Provide to the left of [[Client.BaseUrl]] so relative URLs are resolved first.
-pub layer http.Client.Cookies(
+pub layer Cookies(
     jar: std.sync.Shared<std.sync.Mutex<CookieJar>>,
-): Client needs { Client, std.sys.Clock } {
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        let parsed: Url = client_fetch_parse_url(req.method, req.url)?
-        let opened: OpenedResponse = client_open_rewritten(req, client_cookie_request(jar, parsed, req)?)?
-        let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+): http.Client needs { http.Client, std.sys.Clock } {
+    let uploads: std.sync.Mutex<std.Map<http.internal.RedirectBodyKey, http.Url>> = cookie_uploads_new()
+    defer cookie_uploads_drop(move uploads)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let parsed: http.Url = http.internal.client_fetch_parse_url(req.method, req.url)?
+        let opened: http.OpenedResponse = http.internal.client_open_rewritten(req, client_cookie_request(jar, parsed, req)?)?
+        let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
         client_cookie_store(jar, parsed, headers)
-        OpenedResponse.new(status, move headers, move body)
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+
+    fn open_upload(req: http.ClientRequest, content_length: Option<u64>) -> http.UploadHandle fails { http.ClientError } {
+        let parsed: http.Url = http.internal.client_fetch_parse_url(req.method, req.url)?
+        let handle: http.UploadHandle = try {
+            http.internal.client_open_upload_rewritten(req, client_cookie_request(jar, parsed, req)?, content_length)?
+        } catch {
+            err => {
+                client_url_zeroize(mut parsed)
+                fail err
+            },
+        }
+        if http.internal.upload_meta_insert<http.Url>(uploads, http.internal.upload_handle_key(handle), move parsed) is .Some(old) {
+            client_url_zeroize(mut old)
+        }
+        move handle
+    }
+
+    fn finish_body(move handle: http.UploadHandle) -> http.OpenedResponse fails { http.ClientError } {
+        let .Some(parsed) = http.internal.upload_meta_remove<http.Url>(uploads, http.internal.upload_handle_key(handle)) else {
+            return http.Client.finish_body(move handle)?
+        }
+        defer client_url_zeroize(mut parsed)
+        let opened: http.OpenedResponse = http.Client.finish_body(move handle)?
+        let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        client_cookie_store(jar, parsed, headers)
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+
+    fn abort_body(move handle: http.UploadHandle) fails { http.ClientError } {
+        if http.internal.upload_meta_remove<http.Url>(uploads, http.internal.upload_handle_key(handle)) is .Some(parsed) {
+            client_url_zeroize(mut parsed)
+        }
+        http.Client.abort_body(move handle)?
     }
 
     // Every request sees the jar as it was before the batch; responses are stored in input order.
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
-        let urls: Vec<Option<Url>> = []
-        let rewritten: Vec<Result<Option<ClientRequest>, ClientError>> = []
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let urls: Vec<Option<http.Url>> = []
+        let rewritten: Vec<Result<Option<http.ClientRequest>, http.ClientError>> = []
         for req in reqs {
-            let parsed: Result<Url, ClientError> = try client_fetch_parse_url(req.method, req.url)
+            let parsed: Result<http.Url, http.ClientError> = try http.internal.client_fetch_parse_url(req.method, req.url)
             match move parsed {
                 .Ok(url) => {
-                    let owned: Result<Option<ClientRequest>, ClientError> = try client_cookie_request(jar, url, req)
+                    let owned: Result<Option<http.ClientRequest>, http.ClientError> = try client_cookie_request(jar, url, req)
                     rewritten.push(move owned)
                     urls.push(Option.Some(move url))
                 },
@@ -570,7 +149,7 @@ pub layer http.Client.Cookies(
                 },
             }
         }
-        let out: Vec<Result<ClientResponse, ClientError>> = client_execute_rewritten(reqs, move rewritten, max_in_flight)
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = http.internal.client_execute_rewritten(reqs, move rewritten, max_in_flight)
         for i in 0u64..out.len() {
             if out[i] is .Ok(resp) {
                 if urls[i] is .Some(url) {
@@ -584,250 +163,16 @@ pub layer http.Client.Cookies(
     ..
 }
 
-@derive(std.Eq, std.Hash, Copy)
-priv struct RedirectBodyKey {
-    priv issuer: u64,
-    priv slot: u32,
-    priv gen: u32,
-}
-
-priv fn redirect_body_key(h: BodyHandle) -> RedirectBodyKey {
-    RedirectBodyKey { issuer: h.issuer, slot: h.slot, gen: h.gen }
-}
-
-priv fn redirect_bodies_new() -> std.sync.Mutex<std.Map<RedirectBodyKey, Method>> {
-    std.sync.Mutex.new<std.Map<RedirectBodyKey, Method>>(std.Map.new<RedirectBodyKey, Method>())
-}
-
-priv fn redirect_bodies_drop(move m: std.sync.Mutex<std.Map<RedirectBodyKey, Method>>) {
-    let _: std.Map<RedirectBodyKey, Method> =
-        std.sync.Mutex.into_inner<std.Map<RedirectBodyKey, Method>>(move m)
-}
-
-priv fn redirect_bodies_insert(
-    m: view std.sync.Mutex<std.Map<RedirectBodyKey, Method>>,
-    count: std.sync.Atomic<u64>,
-    key: RedirectBodyKey,
-    orig_method: Method,
-) {
-    std.sync.Mutex.with<std.Map<RedirectBodyKey, Method>, ()>(m, |mut map: std.Map<RedirectBodyKey, Method>| {
-        let before: u64 = map.len()
-        map.insert(key, orig_method)
-        if map.len() > before {
-            let _ = count.fetch_add(1u64, std.sync.Ordering.Release)
-        }
-    })
-}
-
-priv fn redirect_bodies_get(
-    m: view std.sync.Mutex<std.Map<RedirectBodyKey, Method>>,
-    count: std.sync.Atomic<u64>,
-    key: RedirectBodyKey,
-) -> Option<Method> {
-    if count.load(std.sync.Ordering.Acquire) == 0u64 { return Option.None }
-    std.sync.Mutex.with<std.Map<RedirectBodyKey, Method>, Option<Method>>(
-        m,
-        |mut map: std.Map<RedirectBodyKey, Method>| -> Option<Method> {
-            match map.get_view(key) {
-                .Some(method) => Option.Some(method.to_owned()),
-                .None => Option.None,
-            }
-        },
-    )
-}
-
-priv fn redirect_bodies_remove(
-    m: view std.sync.Mutex<std.Map<RedirectBodyKey, Method>>,
-    count: std.sync.Atomic<u64>,
-    key: RedirectBodyKey,
-) -> Option<Method> {
-    if count.load(std.sync.Ordering.Acquire) == 0u64 { return Option.None }
-    std.sync.Mutex.with<std.Map<RedirectBodyKey, Method>, Option<Method>>(
-        m,
-        |mut map: std.Map<RedirectBodyKey, Method>| -> Option<Method> {
-            let removed: Option<Method> = map.remove(key)
-            if removed is .Some(_) {
-                let _ = count.fetch_sub(1u64, std.sync.Ordering.Release)
-            }
-            removed
-        },
-    )
-}
-
-/// Follows a batch's redirects one hop per round: every request still redirecting goes out
-/// together, so `hops` is the same for the whole round. All rounds share
-/// [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]], which only the bodies returned, error bodies included,
-/// count towards. The round in flight may buffer up to its own 256 MiB beside them.
-priv fn client_execute_all_redirects(
-    reqs: [ClientRequest],
-    config: RedirectConfig,
-    max_in_flight: u64,
-) -> Vec<Result<ClientResponse, ClientError>> needs { http.Client } {
-    let out: Vec<Result<ClientResponse, ClientError>> = client_batch_slots(reqs)
-    let kept_bytes: u64 = 0u64
-    let wave: Vec<ClientRequest> = []
-    let slots: Vec<u64> = []
-    for i in 0u64..reqs.len() {
-        wave.push(client_mw_clone_request(reqs[i]))
-        slots.push(i)
-    }
-    let hops: u32 = 0u32
-    while wave.len() > 0u64 {
-        let room: u64 = client_batch_room(kept_bytes)
-        for r in mut wave {
-            r.max_response_bytes = std.num.min<u64>(r.max_response_bytes, room)
-        }
-        let results: Vec<Result<ClientResponse, ClientError>> = Client.execute_all(wave.view_of(), max_in_flight)
-        let next_wave: Vec<ClientRequest> = []
-        let next_slots: Vec<u64> = []
-        let sent: u64 = 0u64
-        for res in move results {
-            if sent >= slots.len() {
-                client_batch_discard(move res)
-                continue
-            }
-            let slot: u64 = slots[sent]
-            let orig_method: Method = reqs[slot].method
-            let cur: ClientRequest = std.mem.replace<ClientRequest>(mut wave[sent], ClientRequest.get(""))
-            sent += 1u64
-            match move res {
-                .Err(err) => {
-                    client_request_zeroize(mut cur)
-                    let failed: ClientError = client_redirect_hop_error(orig_method, hops, move err)
-                    client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], room, Result.Err(move failed))
-                },
-                .Ok(resp) => {
-                    let step: Result<Option<ClientRequest>, ClientError> =
-                        try client_redirect_next(resp.status, resp.headers, move cur, orig_method, hops, config)
-                    match move step {
-                        .Ok(next_opt) => match move next_opt {
-                            .None => {
-                                let labeled: Result<ClientResponse, ClientError> =
-                                    Result.Ok(client_batch_response(reqs[slot], move resp))
-                                client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], room, move labeled)
-                            },
-                            .Some(next_req) => {
-                                client_response_zeroize(mut resp)
-                                next_wave.push(move next_req)
-                                next_slots.push(slot)
-                            },
-                        },
-                        .Err(err) => {
-                            client_response_zeroize(mut resp)
-                            client_batch_set(mut out, slot, .Err(move err))
-                        },
-                    }
-                },
-            }
-        }
-        client_requests_zeroize(mut wave)
-        wave = move next_wave
-        slots = move next_slots
-        hops += 1u32
-    }
-    out
-}
-
-/// Streaming-preserving redirect-following layer parameterized by [[RedirectConfig]].
-///
-/// Shares redirect planning, downgrade refusal, cross-origin sensitive-header stripping, and
-/// method/body rewriting with [[execute_with_redirects]], while closing intermediate redirect
-/// bodies quietly and returning the final [[OpenedResponse]] without buffering. Failures
-/// escaping after at least one redirect preserve the original request method and demote pre-wire
-/// `Connect`, `Dns`, and `Timeout { phase: TimeoutPhase.Connect }` to `Transport` /
-/// `Timeout { phase: TimeoutPhase.Total }`.
-///
-/// Handles returned after at least one redirect are tracked by `(issuer, slot, gen)` (without
-/// buffering or re-minting handles) until `close_body` consumes them, so mid-body `read_body`
-/// and `close_body` failures normalize with the original request method and the same pre-wire
-/// demotion. Because `BodyHandle`s are passed through without re-minting, handles opened through
-/// one `Client.Redirects` layer instance must be read and closed through that same instance;
-/// reading a handle outside that layer bypasses redirect-error normalization (without
-/// preventing a later same-layer close from evicting it); closing it directly on an enclosing or
-/// underlying `Client` while the `Client.Redirects` scope remains active also retains its
-/// tracking entry until that scope exits (keeping the atomic empty fast path inactive and risking
-/// mis-normalization if a provider reuses `(issuer, slot, gen)` within that scope). `ResponseError.Status`
-/// errors still follow `ClientError.is_retryable`'s existing status-only contract, and `TRACE`
-/// requests carrying a body or credentials should still be gated on `ClientRequest`.
-pub layer http.Client.Redirects(config: RedirectConfig): Client needs { Client } {
-    let tracked: std.sync.Mutex<std.Map<RedirectBodyKey, Method>> = redirect_bodies_new()
-    defer redirect_bodies_drop(move tracked)
-    let tracked_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
-        let orig_method: Method = req.method
-        loop (cur: ClientRequest = client_mw_clone_request(req), hops: u32 = 0u32) {
-            let opened: OpenedResponse = try { Client.open(cur)? } catch {
-                err => {
-                    client_request_zeroize(mut cur)
-                    fail client_redirect_hop_error(orig_method, hops, move err)
-                },
-            }
-            let (status, headers, body): (u16, ClientHeaders, BodyHandle) =
-                OpenedResponse.into_parts(move opened)
-            let next_opt: Option<ClientRequest> = try {
-                client_redirect_next(status, headers, move cur, orig_method, hops, config)?
-            } catch {
-                err => {
-                    Client.close_body_quiet(move body)
-                    client_headers_zeroize(mut headers)
-                    fail err
-                },
-            }
-            match move next_opt {
-                .None => {
-                    if hops > 0u32 {
-                        redirect_bodies_insert(tracked, tracked_count, redirect_body_key(body), orig_method)
-                    }
-                    break OpenedResponse.new(status, move headers, move body)
-                },
-                .Some(next_req) => {
-                    Client.close_body_quiet(move body)
-                    client_headers_zeroize(mut headers)
-                    continue(next_req, hops + 1u32)
-                },
-            }
-        }
-    }
-
-    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
-        let key: RedirectBodyKey = redirect_body_key(handle)
-        try {
-            Client.read_body(mut handle, max_bytes)?
-        } catch {
-            err => match redirect_bodies_get(tracked, tracked_count, key) {
-                .Some(orig_method) => fail client_redirect_hop_error(orig_method, 1u32, move err),
-                .None => fail move err,
-            },
-        }
-    }
-
-    fn close_body(move handle: BodyHandle) fails { ClientError } {
-        let key: RedirectBodyKey = redirect_body_key(handle)
-        let orig_opt: Option<Method> = redirect_bodies_remove(tracked, tracked_count, key)
-        try {
-            Client.close_body(move handle)?
-        } catch {
-            err => match orig_opt {
-                .Some(orig_method) => fail client_redirect_hop_error(orig_method, 1u32, move err),
-                .None => fail move err,
-            },
-        }
-    }
-
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
-        client_execute_all_redirects(reqs, config, max_in_flight)
-    }
-}
 
 /// Whether a batch may resend after `err`. `BodyRead` and an `Idle` timeout are final, as they are for
 /// `Client.Retry.open`, which never retries `read_body`. `Transport` and a `Total` timeout can come
 /// from before or after the response headers, so they follow [[client_error_is_retryable]].
-priv fn client_batch_error_is_retryable(err: ClientError, allow_non_idempotent: bool) -> bool {
+priv fn client_batch_error_is_retryable(err: http.ClientError, allow_non_idempotent: bool) -> bool {
     match err {
-        ClientError.Request { kind: RequestError.BodyRead { .. }, .. } => false,
-        ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Idle }, .. } => false,
-        _ => client_error_is_retryable(err, allow_non_idempotent),
+        http.ClientError.Request { kind: http.RequestError.BodyRead { .. }, .. } => false,
+        http.ClientError.Request { kind: http.RequestError.BodyWrite { .. }, .. } => false,
+        http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. } => false,
+        _ => http.internal.client_error_is_retryable(err, allow_non_idempotent),
     }
 }
 
@@ -841,7 +186,7 @@ priv fn client_retry_too_late(abs_deadline: Option<u64>, at_ns: u64) -> bool {
 
 /// `timeout` capped to what is left of the shared deadline at `now`, rounded up to a whole
 /// millisecond.
-priv fn client_retry_timeout(timeout: ClientTimeout, abs_deadline: Option<u64>, now: u64) -> ClientTimeout {
+priv fn client_retry_timeout(timeout: http.ClientTimeout, abs_deadline: Option<u64>, now: u64) -> http.ClientTimeout {
     match abs_deadline {
         .None => timeout,
         .Some(deadline) => client_cap_timeout(timeout, std.u64.saturating_sub(deadline, now)),
@@ -868,8 +213,8 @@ priv struct RetryItem {
 priv fn client_retry_reschedule(
     mut item: RetryItem,
     mut timers: Vec<RetryTimer>,
-    req: ClientRequest,
-    res: Result<ClientResponse, ClientError>,
+    req: http.ClientRequest,
+    res: Result<http.ClientResponse, http.ClientError>,
     config: RetryConfig,
     started: u64,
     abs_deadline: Option<u64>,
@@ -879,7 +224,7 @@ priv fn client_retry_reschedule(
     }
     let hint: Option<u64> = match res {
         .Ok(resp) => {
-            if !is_retryable_status(resp.status) {
+            if !http.is_retryable_status(resp.status) {
                 return false
             }
             client_retry_after_hint_ns(resp, config.respect_retry_after, config.max_retry_after_ns)
@@ -914,7 +259,7 @@ priv fn client_retry_reschedule(
     match schedule.Driver.step(mut timers[at].driver, now, word, hint) {
         schedule.Step.Done => false,
         schedule.Step.Continue { delay_ns, .. } => {
-            let wake_at: u64 = sat_add_u64(now, delay_ns)
+            let wake_at: u64 = std.u64.saturating_add(now, delay_ns)
             if client_retry_too_late(abs_deadline, wake_at) {
                 return false
             }
@@ -926,13 +271,13 @@ priv fn client_retry_reschedule(
 
 /// Fails every one of `slots` with `kind` without sending it.
 priv fn client_retry_fill(
-    reqs: [ClientRequest],
+    reqs: [http.ClientRequest],
     slots: [u64],
-    kind: RequestError,
-) -> Vec<Result<ClientResponse, ClientError>> {
-    let out: Vec<Result<ClientResponse, ClientError>> = []
+    kind: http.RequestError,
+) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
     for slot in slots {
-        out.push(client_batch_failed(reqs[slot], kind.clone()))
+        out.push(http.internal.client_batch_failed(reqs[slot], kind.clone()))
     }
     out
 }
@@ -942,49 +287,49 @@ priv fn client_retry_fill(
 /// cap changes them, and copies otherwise. Once the scope is cancelled or the deadline has passed,
 /// every slot fails without being sent.
 priv fn client_retry_wave(
-    reqs: [ClientRequest],
+    reqs: [http.ClientRequest],
     slots: [u64],
     abs_deadline: Option<u64>,
     room: u64,
     max_in_flight: u64,
-) -> Vec<Result<ClientResponse, ClientError>> needs { http.Client, std.sys.Clock } {
+) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client, std.sys.Clock } {
     if std.tasks.scope_cancelled() {
-        return client_retry_fill(reqs, slots, RequestError.Cancelled)
+        return client_retry_fill(reqs, slots, http.RequestError.Cancelled)
     }
     let now: u64 = std.sys.Clock.now()
     if client_retry_too_late(abs_deadline, now) {
-        return client_retry_fill(reqs, slots, RequestError.Timeout { phase: TimeoutPhase.Total })
+        return client_retry_fill(reqs, slots, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
     }
     let first: u64 = slots[0u64]
     let end: u64 = slots[slots.len() - 1u64] + 1u64
     let unchanged: bool = end - first == slots.len()
     for slot in slots {
-        let timeout: ClientTimeout = reqs[slot].timeout
+        let timeout: http.ClientTimeout = reqs[slot].timeout
         if reqs[slot].max_response_bytes > room || client_retry_timeout(timeout, abs_deadline, now) != timeout {
             unchanged = false
         }
     }
     if unchanged {
-        return Client.execute_all(reqs[first..end], max_in_flight)
+        return http.Client.execute_all(reqs[first..end], max_in_flight)
     }
-    let wave: Vec<ClientRequest> = []
-    defer client_requests_zeroize(mut wave)
+    let wave: Vec<http.ClientRequest> = []
+    defer http.internal.client_requests_zeroize(mut wave)
     for slot in slots {
-        wave.push(client_mw_clone_request(reqs[slot]))
+        wave.push(http.internal.client_mw_clone_request(reqs[slot]))
     }
     // Checked again after cloning, so a large copy cannot dispatch late or with a stale timeout.
     if std.tasks.scope_cancelled() {
-        return client_retry_fill(reqs, slots, RequestError.Cancelled)
+        return client_retry_fill(reqs, slots, http.RequestError.Cancelled)
     }
     let cloned_at: u64 = std.sys.Clock.now()
     if client_retry_too_late(abs_deadline, cloned_at) {
-        return client_retry_fill(reqs, slots, RequestError.Timeout { phase: TimeoutPhase.Total })
+        return client_retry_fill(reqs, slots, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
     }
     for r in mut wave {
         r.timeout = client_retry_timeout(r.timeout, abs_deadline, cloned_at)
         r.max_response_bytes = std.num.min<u64>(r.max_response_bytes, room)
     }
-    Client.execute_all(wave.view_of(), max_in_flight)
+    http.Client.execute_all(wave.view_of(), max_in_flight)
 }
 
 /// Sleeps until the earliest waiting attempt and moves every item ready by then into `due`. Returns
@@ -1038,11 +383,11 @@ priv fn client_retry_wait_due(
 /// count towards. The wave in flight may buffer up to its own 256 MiB beside them. Once the scope is
 /// cancelled, results already in are kept and nothing more is sent.
 priv fn client_execute_all_retrying(
-    reqs: [ClientRequest],
+    reqs: [http.ClientRequest],
     config: RetryConfig,
     max_in_flight: u64,
-) -> Vec<Result<ClientResponse, ClientError>> needs { http.Client, std.sys.Clock } {
-    let out: Vec<Result<ClientResponse, ClientError>> = client_batch_slots(reqs)
+) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client, std.sys.Clock } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = http.internal.client_batch_slots(reqs)
     if reqs.len() == 0u64 {
         return out
     }
@@ -1066,19 +411,19 @@ priv fn client_execute_all_retrying(
             if std.tasks.scope_cancelled() {
                 for k in from..due.len() {
                     let slot: u64 = due[k]
-                    client_batch_set(mut out, slot, client_batch_failed(reqs[slot], .Cancelled))
+                    http.internal.client_batch_set(mut out, slot, http.internal.client_batch_failed(reqs[slot], .Cancelled))
                 }
                 stopped = true
                 break
             }
             let to: u64 = if one_by_one { from + 1u64 } else { due.len() }
-            let room: u64 = client_batch_room(kept_bytes)
-            let results: Vec<Result<ClientResponse, ClientError>> =
+            let room: u64 = http.internal.client_batch_room(kept_bytes)
+            let results: Vec<Result<http.ClientResponse, http.ClientError>> =
                 client_retry_wave(reqs, due.view_of()[from..to], abs_deadline, room, max_in_flight)
             let sent: u64 = from
             for res in move results {
                 if sent >= to {
-                    client_batch_discard(move res)
+                    http.internal.client_batch_discard(move res)
                     continue
                 }
                 let slot: u64 = due[sent]
@@ -1087,9 +432,9 @@ priv fn client_execute_all_retrying(
                     client_retry_reschedule(mut items[slot], mut timers, reqs[slot], res, config, started, abs_deadline)
                 if again {
                     // Wiped now, so nothing is held while backing off.
-                    client_batch_discard(move res)
+                    http.internal.client_batch_discard(move res)
                 } else {
-                    client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], room, move res)
+                    http.internal.client_batch_settle(mut out, mut kept_bytes, slot, reqs[slot], room, move res)
                 }
             }
             from = to
@@ -1102,12 +447,12 @@ priv fn client_execute_all_retrying(
     let cancelled: bool = std.tasks.scope_cancelled()
     for slot in 0u64..items.len() {
         if items[slot].ready_ns.is_some() {
-            let kind: RequestError = if cancelled {
-                RequestError.Cancelled
+            let kind: http.RequestError = if cancelled {
+                http.RequestError.Cancelled
             } else {
-                RequestError.Timeout { phase: TimeoutPhase.Total }
+                http.RequestError.Timeout { phase: http.TimeoutPhase.Total }
             }
-            client_batch_set(mut out, slot, client_batch_failed(reqs[slot], move kind))
+            http.internal.client_batch_set(mut out, slot, http.internal.client_batch_failed(reqs[slot], move kind))
         }
     }
     out
@@ -1155,22 +500,25 @@ priv fn client_execute_all_retrying(
 /// `max_in_flight == 1`, requests go out one by one with the budget left at that moment, so no
 /// wrapped client can start one after the deadline. With any other `max_in_flight`, a sequential
 /// provider such as [[ClientFetch]] applies each request's relative timeout when that request begins.
-pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, std.sys.Clock } {
-    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+///
+/// Streaming uploads (`open_upload`) are forwarded once without buffering or replaying the body;
+/// `RequestError.BodyWrite` is always final (non-retryable).
+pub layer Retry(move config: RetryConfig): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let started: u64 = std.sys.Clock.now()
         let abs_deadline: Option<u64> = client_retry_abs_deadline(config.deadline_ns, started)
         let driver: schedule.Driver = schedule.Schedule.start_at(config.schedule, started)
         let rng: std.rand.Rng = std.rand.seeded(config.seed)
         let can_retry: bool = client_retry_permitted(req, config.retry_non_idempotent)
         loop {
-            client_fetch_check_cancel(req.method, req.url)?
+            http.internal.client_fetch_check_cancel(req.method, req.url)?
             let outcome = try client_open_capped(req, abs_deadline)
             match move outcome {
                 .Ok(opened) => {
-                    let (status, headers, body): (u16, ClientHeaders, BodyHandle) =
-                        OpenedResponse.into_parts(move opened)
-                    if !can_retry || !is_retryable_status(status) || std.tasks.scope_cancelled() {
-                        break OpenedResponse.new(status, move headers, move body)
+                    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+                        http.OpenedResponse.into_parts(move opened)
+                    if !can_retry || !http.is_retryable_status(status) || std.tasks.scope_cancelled() {
+                        break http.OpenedResponse.new(status, move headers, move body)
                     }
                     let hint: Option<u64> = client_retry_after_hint_headers_ns(
                         status,
@@ -1180,16 +528,16 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                     )
                     let now_before_close: u64 = std.sys.Clock.now()
                     match client_retry_next_delay_ns(mut driver, mut rng, hint, abs_deadline) {
-                        .None => break OpenedResponse.new(status, move headers, move body),
+                        .None => break http.OpenedResponse.new(status, move headers, move body),
                         .Some(delay_ns) => {
                             if std.tasks.scope_cancelled() {
-                                break OpenedResponse.new(status, move headers, move body)
+                                break http.OpenedResponse.new(status, move headers, move body)
                             }
-                            let wake_at: u64 = sat_add_u64(now_before_close, delay_ns)
+                            let wake_at: u64 = std.u64.saturating_add(now_before_close, delay_ns)
                             // Release the discarded attempt's body/connection before backing off.
-                            Client.close_body_quiet(move body)
-                            client_headers_zeroize(mut headers)
-                            client_fetch_check_cancel(req.method, req.url)?
+                            http.Client.close_body_quiet(move body)
+                            http.internal.zeroize_client_headers(mut headers)
+                            http.internal.client_fetch_check_cancel(req.method, req.url)?
                             let after_close: u64 = std.sys.Clock.now()
                             let sleep_ns: u64 = std.u64.saturating_sub(wake_at, after_close)
                             match abs_deadline {
@@ -1197,34 +545,34 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                                 .Some(deadline) => {
                                     let post_rem: u64 = std.u64.saturating_sub(deadline, after_close)
                                     if post_rem == 0u64 || sleep_ns >= post_rem {
-                                        fail ClientError.Request {
+                                        fail http.ClientError.Request {
                                             method: req.method,
                                             url: req.url.clone(),
-                                            kind: RequestError.Timeout { phase: TimeoutPhase.Total },
+                                            kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
                                         }
                                     }
                                 },
                             }
                             if sleep_ns > 0u64 {
                                 std.sys.Clock.sleep(std.time.nanos(sleep_ns))
-                                client_fetch_check_cancel(req.method, req.url)?
+                                http.internal.client_fetch_check_cancel(req.method, req.url)?
                             }
                         },
                     }
                 },
                 .Err(err) => {
                     if !can_retry
-                        || !client_error_is_retryable(err, config.retry_non_idempotent)
+                        || !http.internal.client_error_is_retryable(err, config.retry_non_idempotent)
                         || std.tasks.scope_cancelled()
                     {
                         fail err
                     }
                     match client_retry_wait(mut driver, mut rng, .None, abs_deadline) {
-                        .Continue => client_error_zeroize(move err),
+                        .Continue => http.internal.client_error_zeroize(move err),
                         .Stop => fail err,
                         .Cancelled => {
-                            client_error_zeroize(move err)
-                            fail client_fetch_cancelled(req.method, req.url)
+                            http.internal.client_error_zeroize(move err)
+                            fail http.internal.client_fetch_cancelled(req.method, req.url)
                         },
                     }
                 },
@@ -1232,9 +580,47 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
         }
     }
 
-    fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         client_execute_all_retrying(reqs, config, max_in_flight)
     }
 
     ..
+}
+
+priv fn client_open_capped(
+    req: http.ClientRequest,
+    abs_deadline_ns: Option<u64>,
+) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    match abs_deadline_ns {
+        .None => http.Client.open(req)?,
+        .Some(deadline) => {
+            let remaining_ns: u64 = client_remaining_deadline_ns(req, deadline)?
+            let timeout: http.ClientTimeout = client_cap_timeout(req.timeout, remaining_ns)
+            if timeout == req.timeout {
+                http.Client.open(req)?
+            } else {
+                let cloned: http.ClientRequest = http.internal.client_mw_clone_request(req)
+                if std.tasks.scope_cancelled() {
+                    http.ClientRequest.zeroize(mut cloned)
+                    fail http.internal.client_fetch_cancelled(req.method, req.url)
+                }
+                let post_clone_ns: u64 = try { client_remaining_deadline_ns(req, deadline)? } catch {
+                    err => {
+                        http.ClientRequest.zeroize(mut cloned)
+                        fail err
+                    },
+                }
+                let fresh_timeout: http.ClientTimeout = client_cap_timeout(req.timeout, post_clone_ns)
+                let attempt_req: http.ClientRequest = cloned.with_timeout(fresh_timeout)
+                defer http.ClientRequest.zeroize(mut attempt_req)
+                http.Client.open(attempt_req)?
+            }
+        },
+    }
+}
+
+priv fn client_layer_target_path(target: str) -> view str {
+    let tb: [u8] = target
+    let end: u64 = std.bytes.find_byte2(tb, 0u64, tb.len(), '?', '#')
+    if end == 0u64 { "/" } else { target[0u64..end] }
 }

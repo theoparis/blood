@@ -1,0 +1,2125 @@
+namespace linker.driver
+
+// Capability-free incremental shard planner (`plan_incremental_delta` / `plan_incremental`).
+// Parses only replaced regular-object shards, validates TLS/fixed-section
+// signatures, COMDAT ownership, and global symbol bindings, runs shard-local
+// GC, translates ELF64 (x86-64 and AArch64) relocations into a `ldincr.ShardDelta`,
+// and delegates to `ldincr.plan_batch_delta` (returning `DeltaOutcome`;
+// `MachArm64` dispatches to `driver/incr_plan_macho.blood`).
+
+@derive(Copy, Eq, Ord)
+priv struct AtomKey {
+    shard: u32,
+    name_id: u32,
+    dup_ord: u32,
+    idx: u32,
+}
+
+/// Exact O(log K) lookup over `AtomKey`s keyed by `tg.names` `NameId` (avoids
+/// repeated hashing or byte comparison of long shared section names).
+priv fn find_atom_key(keys: [AtomKey], shard: u32, name_id: u32, dup_ord: u32) -> u32 {
+    if keys.is_empty() || name_id == linker.core.NIL { return linker.core.NIL }
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = keys[mid]
+        if k.shard < shard || (k.shard == shard && (k.name_id < name_id || (k.name_id == name_id && k.dup_ord < dup_ord))) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < keys.len() && keys[lo].shard == shard && keys[lo].name_id == name_id && keys[lo].dup_ord == dup_ord {
+        keys[lo].idx
+    } else {
+        linker.core.NIL
+    }
+}
+
+/// Binary search over strictly ascending `xs`, returning the matching index.
+priv fn find_sorted_u32(xs: [u32], v: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = xs[mid]
+        if cur == v { return .Some(mid) }
+        if cur < v { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+@inline(always)
+priv fn contains_u32(xs: [u32], v: u32) -> bool {
+    let n = xs.len()
+    if n == 1 { return xs[0] == v }
+    if n == 0 { return false }
+    find_sorted_u32(xs, v) is .Some(_)
+}
+
+priv const PEEK_COMDAT_MAX_SIGS: u64 = 4096
+
+priv struct PeekedComdats {
+    pool: linker.core.NamePool,
+    len_mask: u64,
+    count: u64,
+    has_empty: bool,
+}
+
+@inline(always)
+priv fn peeked_comdat_has(pc: PeekedComdats, nm: [u8]) -> bool {
+    if nm.is_empty() { pc.has_empty } else { !pc.pool.find(nm).is_nil() }
+}
+
+/// Peek all `GRP_COMDAT` signatures across the replaced shards so
+/// `plan_incremental_delta` only interns/claims unchanged `state.comdats` that
+/// can actually collide with a replaced shard. Returns `.None` to fall back to
+/// the full `state.comdats` pre-claim path on any unusual or over-cap input.
+priv fn peek_replaced_comdats(
+    pool: [Option<ShardInput>],
+    seed: [u8; 16],
+    max_secs: u64,
+) -> Option<PeekedComdats> {
+    let np = linker.core.NamePool.with_seed(seed, 16)
+    let len_mask: u64 = 0
+    let count: u64 = 0
+    let has_empty = false
+    for item in pool {
+        let .Some(si) = item else { return .None }
+        match si.input {
+            .Bytes { data, .. } => {
+                let rem = PEEK_COMDAT_MAX_SIGS - count
+                let .Some(spans) = linker.elf.peek_comdat_sigs(data.view_of(), max_secs, rem) else {
+                    return .None
+                }
+                let dv = data.view_of()
+                for sp in spans.view_of() {
+                    let nm = dv[sp.0..sp.0 + sp.1]
+                    if nm.is_empty() {
+                        has_empty = true
+                    } else if (try np.intern(nm)) is .Err(_) {
+                        return .None
+                    }
+                    len_mask = len_mask | (1u64 << (nm.len() & 63))
+                    count += 1
+                }
+            }
+            .Object { obj } => {
+                for sec in obj.sections.view_of() {
+                    if sec.comdat is .Some(cb) {
+                        if count >= PEEK_COMDAT_MAX_SIGS || cb.len() > linker.core.MAX_NAME_BYTES {
+                            return .None
+                        }
+                        let nm = cb.view_of()
+                        if nm.is_empty() {
+                            has_empty = true
+                        } else if (try np.intern(nm)) is .Err(_) {
+                            return .None
+                        }
+                        len_mask = len_mask | (1u64 << (nm.len() & 63))
+                        count += 1
+                    }
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(PeekedComdats { pool: np, len_mask, count, has_empty })
+}
+
+/// Returns `(is_bounded, min_live_synth_rank)` for a C-identifier section name.
+/// Also treats unresolved weak or omitted `__start_X`/`__stop_X` names as bounded
+/// so adding a brand-new section `X` cannot silently synthesize a missing bound.
+priv fn bounded_info_in_state(state: linker.incr.StateView, name: [u8]) -> (bool, u32) {
+    if !linker.core.is_c_ident(name) {
+        return (false, linker.core.NIL)
+    }
+    let bnd = false
+    let min_r: u32 = linker.core.NIL
+    let b1: Vec<u8> = Vec.with_capacity(8 + name.len())
+    b1.push_bytes(b"__start_")
+    b1.push_bytes(name)
+    let s1 = state.find_symbol(b1.view_of())
+    if s1 != linker.core.NIL {
+        let sr = state.sym(s1.to_u64())
+        if sr.tag == .Synth {
+            bnd = true
+            if sr.is_live && sr.gc_rank < min_r { min_r = sr.gc_rank }
+        } else if sr.tag == .UndefWeakStatic || sr.tag == .UndefWeakDyn {
+            bnd = true
+        }
+    } else if state.may_match_dead_sym(b1.view_of()) {
+        bnd = true
+    }
+    let b2: Vec<u8> = Vec.with_capacity(7 + name.len())
+    b2.push_bytes(b"__stop_")
+    b2.push_bytes(name)
+    let s2 = state.find_symbol(b2.view_of())
+    if s2 != linker.core.NIL {
+        let sr = state.sym(s2.to_u64())
+        if sr.tag == .Synth {
+            bnd = true
+            if sr.is_live && sr.gc_rank < min_r { min_r = sr.gc_rank }
+        } else if sr.tag == .UndefWeakStatic || sr.tag == .UndefWeakDyn {
+            bnd = true
+        }
+    } else if state.may_match_dead_sym(b2.view_of()) {
+        bnd = true
+    }
+    (bnd, min_r)
+}
+
+priv fn table_entry_va(base: u64, idx: u32, stride: u64) -> Option<u64> {
+    if idx == linker.core.NIL { return .None }
+    let .Some(off) = linker.core.checked_mul(idx.to_u64(), stride) else { return .None }
+    linker.core.checked_add(base, off)
+}
+
+@derive(Copy, Eq)
+priv enum IncrTgt {
+    Local { rt: linker.incr.RelTarget, fixed_va: u64, is_tls: bool, got: u32, tpgot: u32, plt: u32 },
+    Abs { val: u64, got: u32, plt: u32 },
+    WeakStatic { is_tls: bool, got: u32, tpgot: u32, plt: u32 },
+    Dyn { sym_idx: u32, is_tls: bool, got: u32, tpgot: u32, plt: u32 },
+}
+
+priv fn resolve_incr_sym(
+    state: linker.incr.StateView,
+    tg: linker.core.Graph,
+    sid: linker.core.SymId,
+    is_patchable: [bool],
+    atom_to_delta: [u32],
+    atom_to_fixed: [u32],
+    tgid_to_old: [u32],
+    tgid_to_new: [u32],
+    is_losing_weak: [bool],
+    old_sym_dropped: [bool],
+) -> IncrTgt fails { linker.incr.FallbackReason } {
+    let sy = tg.symbols[sid.idx()]
+    if sy.bind == .Local {
+        if sy.place == .Abs {
+            return .Abs { val: sy.value, got: linker.core.NIL, plt: linker.core.NIL }
+        }
+        if sy.place != .Atom || sy.atom.is_nil() {
+            fail .UnsupportedReloc
+        }
+        let ai = sy.atom.idx()
+        let a = tg.atoms[ai]
+        let is_tls = sy.kind == .Tls || (a.flags & linker.core.ATOM_TLS) != 0
+        if is_patchable[ai] {
+            let di = atom_to_delta[ai]
+            if di == linker.core.NIL { fail .UnknownAtom }
+            return .Local { rt: .NewAtom { delta_idx: di, off: sy.value }, fixed_va: 0, is_tls, got: linker.core.NIL, tpgot: linker.core.NIL, plt: linker.core.NIL }
+        }
+        // Local `.eh_frame` offsets require CIE/FDE merge translation not stored in `fixed_atoms`.
+        if a.kind == .EhFrame {
+            fail .UnsupportedSection
+        }
+        let fi = atom_to_fixed[ai]
+        if fi == linker.core.NIL { fail .UnsupportedSection }
+        let .Some(va) = linker.core.checked_add(state.fixed(fi.to_u64()).vaddr, sy.value) else {
+            fail .RelocOverflow
+        }
+        return .Local { rt: .Fixed { vaddr: va }, fixed_va: va, is_tls, got: linker.core.NIL, tpgot: linker.core.NIL, plt: linker.core.NIL }
+    }
+    if sy.place == .SigOnly || sy.global.is_nil() {
+        fail .UnsupportedReloc
+    }
+    let gi = sy.global.idx()
+    let gl = tg.globals[gi]
+    let osi = tgid_to_old[gi]
+    let nsi = tgid_to_new[gi]
+    if nsi != linker.core.NIL {
+        return .Local { rt: .NewSym { new_idx: nsi }, fixed_va: 0, is_tls: false, got: linker.core.NIL, tpgot: linker.core.NIL, plt: linker.core.NIL }
+    }
+    if osi == linker.core.NIL {
+        let nm = tg.names.bytes_of(gl.name)
+        if state.may_match_dso_dyn(nm) {
+            fail .NewSharedImport
+        }
+        fail .UnknownSymbol
+    }
+    let os = state.sym(osi.to_u64())
+    let losing = is_losing_weak[gi]
+    let redefined = !losing && (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common)
+    if old_sym_dropped[osi.to_u64()] || (!redefined && !os.is_live) {
+        fail if losing { .SymbolRebound } else { .UnknownSymbol }
+    }
+    if (sy.kind == .Tls) != os.is_tls || (gl.tls_known && ((gl.kind == .Tls) != os.is_tls || (gl.kind == .Tls) != (os.kind == .Tls))) {
+        fail .TlsLayoutChanged
+    }
+    match os.tag {
+        .DefGlobal | .DefWeak | .Common => {
+            // Global STT_SECTION symbols (e.g. in merged .eh_frame) translate
+            // relocation addends through input-to-output maps not stored in State.
+            if os.kind == .Section {
+                fail .UnsupportedSection
+            }
+            .Local { rt: .Sym { sym: osi }, fixed_va: os.vaddr, is_tls: os.is_tls, got: os.got_slot, tpgot: os.tpgot_slot, plt: os.plt_stub }
+        }
+        .Synth => {
+            // Linker-synthesized addresses are never TLS targets (matching
+            // `ldcore.global_target_is_tls`); fall back conservatively if declared TLS.
+            if os.is_tls || os.kind == .Tls {
+                fail .TlsLayoutChanged
+            }
+            if os.kind == .Section {
+                fail .UnsupportedSection
+            }
+            .Local { rt: .Sym { sym: osi }, fixed_va: os.vaddr, is_tls: false, got: os.got_slot, tpgot: linker.core.NIL, plt: os.plt_stub }
+        }
+        .Abs | .AbsWeak => .Abs { val: os.vaddr, got: os.got_slot, plt: os.plt_stub },
+        .UndefWeakStatic => {
+            if gl.state == .Undef || is_strong_sym_ref(sy) { fail .UnknownSymbol }
+            .WeakStatic { is_tls: os.is_tls, got: os.got_slot, tpgot: os.tpgot_slot, plt: os.plt_stub }
+        }
+        .UndefWeakDyn => {
+            if gl.state == .Undef || is_strong_sym_ref(sy) { fail .NewSharedImport }
+            .Dyn { sym_idx: osi, is_tls: os.is_tls, got: os.got_slot, tpgot: os.tpgot_slot, plt: os.plt_stub }
+        }
+        .Shared => {
+            .Dyn { sym_idx: osi, is_tls: os.is_tls, got: os.got_slot, tpgot: os.tpgot_slot, plt: os.plt_stub }
+        }
+    }
+}
+
+priv fn ingest_shard_into(mut tg: linker.core.Graph, move inp: Input, target: linker.core.Target) -> linker.core.FileId fails { linker.core.Error } {
+    match inp {
+        .Object { obj } => tg.ingest_object(move obj, target, false)?,
+        .Bytes { label, data, .. } => {
+            if linker.elf.is_bitcode(data.view_of()) || linker.ar.is_thin(data.view_of()) || linker.ar.is_archive(data.view_of()) || linker.elf.peek_type(data.view_of()) != .Some(linker.elf.ET_REL) {
+                fail linker.core.Error.of(.Unsupported, label, "incremental shard must be a relocatable ELF64 object")
+            }
+            let dlen = data.len()
+            let blob = tg.add_blob(move data)?
+            linker.elf.ingest_object_slice(mut tg, blob, 0, dlen, label, false, target)?
+        }
+        .LazyArchive { label, .. } | .WholeArchive { label, .. } | .ThinArchive { label, .. } => fail linker.core.Error.of(.Unsupported, label, "archive change requires full relink"),
+        .View { label, .. } => fail linker.core.Error.of(.Unsupported, label, "borrowed Input.View is not supported in plan_incremental"),
+        .MachStub { label, .. } => fail linker.core.Error.of(.Unsupported, label, "Mach-O dylib stub is not valid in ELF incremental link"),
+    }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct LvlSeed {
+    lvl: u32,
+    atom: u32,
+}
+
+priv fn relax_lvl_with_group(tg: linker.core.Graph, ai: u64, lvl: u32, mut atom_lvl: Vec<u32>, mut q: Vec<u32>) {
+    if (tg.atoms[ai].flags & linker.core.ATOM_DISCARDED) != 0 || atom_lvl[ai] <= lvl {
+        return
+    }
+    atom_lvl[ai] = lvl
+    q.push(ai.to_u32())
+    if ai < tg.atom_group.len() && tg.atom_group[ai] != linker.core.NIL {
+        let gs = tg.groups[tg.atom_group[ai].to_u64()]
+        let s = gs.start.to_u64()
+        let e = s + gs.len.to_u64()
+        for k in s..e {
+            let mi = tg.group_members[k].idx()
+            if tg.atoms[mi].kind != .EhFrame && (tg.atoms[mi].flags & linker.core.ATOM_DISCARDED) == 0 && atom_lvl[mi] > lvl {
+                atom_lvl[mi] = lvl
+                q.push(mi.to_u32())
+            }
+        }
+    }
+}
+
+/// Translate one `ElfArm64` relocation in a replaced patchable atom into an
+/// `ldincr.OutReloc`, failing closed on unsupported encodings/relocations.
+priv fn translate_arm64_incr_reloc(
+    state: linker.incr.StateView,
+    src: [u8],
+    r: linker.core.Reloc,
+    it: IncrTgt,
+    tgt_tls: bool,
+    cur_di: u32,
+    atom_kind: linker.core.AtomKind,
+    atom_align: u64,
+    old_slot: u32,
+) -> linker.incr.OutReloc fails { linker.incr.FallbackReason } {
+    if r.code == linker.elf.R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 || r.code == linker.elf.R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC {
+        if !tgt_tls { fail .TlsLayoutChanged }
+        if r.addend != 0 { fail .UnsupportedReloc }
+        let tpg = match it {
+            .Local { tpgot, .. } => tpgot,
+            .WeakStatic { tpgot, .. } => tpgot,
+            .Dyn { tpgot, .. } => tpgot,
+            .Abs => linker.core.NIL,
+        }
+        let .Some(gva) = table_entry_va(state.got_vaddr, tpg, 8) else {
+            fail .NewGotSlot
+        }
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        let rk: linker.incr.RevKind = if r.code == linker.elf.R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 {
+            if linker.incr.arm64_insn_template(.Arm64Adrp, raw_insn) is .None {
+                fail .UnsupportedReloc
+            }
+            .Arm64Adrp
+        } else {
+            if linker.core.arm64_pageoff12_shift(raw_insn) != .Some(3) {
+                fail .UnsupportedReloc
+            }
+            .Arm64PageOff12
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: 0, target: .Fixed { vaddr: gva }, sub: .None, kind: rk }
+    }
+    if linker.elf.is_arm64_tlsle(r.code) {
+        if !tgt_tls { fail .TlsLayoutChanged }
+        // TLSLE emits as `.Abs32` (bypassing `is_arm64_rev_kind`'s `(p_va & 3) == 0`
+        // check in `ldincr`), so enforce 4-byte instruction alignment here to match
+        // `apply_one_arm64_reloc`. ARM64 `.Text` slab carves always align to >= 4.
+        let base_al4 = atom_align >= 4 || (atom_kind == .Text && (old_slot == linker.core.NIL || (state.slot(old_slot.to_u64()).vaddr & 3) == 0))
+        if (r.offset & 3) != 0 || !base_al4 {
+            fail .RelocOverflow
+        }
+        let base_tp: u64 = match it {
+            .Local { rt, fixed_va, .. } => {
+                if (rt is .NewAtom) || !state.has_tls || state.tls_align == 0 || fixed_va < state.tls_vaddr {
+                    fail .TlsLayoutChanged
+                }
+                let .Some(v) = linker.core.checked_add(linker.elf.arm64_tcb_size(state.tls_align), fixed_va - state.tls_vaddr) else {
+                    fail .RelocOverflow
+                }
+                v
+            }
+            .WeakStatic => 0,
+            _ => fail .UnsupportedReloc,
+        }
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        let .Ok(w) = linker.elf.encode_arm64_tlsle(r.code, raw_insn, base_tp, r.addend) else {
+            fail .RelocOverflow
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: 0, target: .Const { value: w.to_u64() }, sub: .None, kind: .Abs32 }
+    }
+    if r.code == linker.elf.R_AARCH64_TLSDESC_ADR_PAGE21
+        || r.code == linker.elf.R_AARCH64_TLSDESC_LD64_LO12
+        || r.code == linker.elf.R_AARCH64_TLSDESC_ADD_LO12
+        || r.code == linker.elf.R_AARCH64_TLSDESC_CALL {
+        fail .UnsupportedReloc
+    }
+    if tgt_tls { fail .TlsLayoutChanged }
+    if r.code == linker.elf.R_AARCH64_ABS64 {
+        let rt: linker.incr.RelTarget = match it {
+            .Abs { val, .. } => .Const { value: val },
+            .WeakStatic => .Const { value: 0 },
+            .Local { rt, .. } => {
+                if state.is_pie { fail .DynRelocChanged }
+                rt
+            }
+            .Dyn => fail .DynRelocChanged,
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: .Abs64 }
+    }
+    if r.code == linker.elf.R_AARCH64_ABS32 {
+        let rt: linker.incr.RelTarget = match it {
+            .Abs { val, .. } => .Const { value: val },
+            .WeakStatic => .Const { value: 0 },
+            .Local { rt, .. } => {
+                if state.is_pie { fail .UnsupportedReloc }
+                rt
+            }
+            .Dyn => fail .UnsupportedReloc,
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: .Abs32 }
+    }
+    if r.code == linker.elf.R_AARCH64_PREL32 || r.code == linker.elf.R_AARCH64_PREL64 {
+        let rt: linker.incr.RelTarget = match it {
+            .Local { rt, .. } => rt,
+            .Abs { val, .. } => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: val }
+            }
+            .WeakStatic => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: 0 }
+            }
+            .Dyn => fail .UnsupportedReloc,
+        }
+        let rk: linker.incr.RevKind = if r.code == linker.elf.R_AARCH64_PREL64 { .Pc64 } else { .Pc32 }
+        return linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: rk }
+    }
+    if r.code == linker.elf.R_AARCH64_CALL26 || r.code == linker.elf.R_AARCH64_JUMP26 {
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        if linker.incr.arm64_insn_template(.Arm64Branch26, raw_insn) is .None {
+            fail .UnsupportedReloc
+        }
+        let (rt, add): (linker.incr.RelTarget, i64) = match it {
+            .Local { rt, .. } => (rt, r.addend),
+            .WeakStatic => {
+                // AAELF64: unresolved static weak branch falls through to P + 4.
+                if r.addend != 0 { fail .UnsupportedReloc }
+                (.NewAtom { delta_idx: cur_di, off: r.offset }, 4)
+            }
+            .Abs { val, plt, .. } => {
+                if state.is_pie {
+                    if r.addend != 0 { fail .UnsupportedReloc }
+                    if (val & 3) != 0 { fail .RelocOverflow }
+                    let .Some(pva) = table_entry_va(state.plt_vaddr, plt, linker.elf.STUB_SIZE) else {
+                        fail .NewGotSlot
+                    }
+                    (.Fixed { vaddr: pva }, 0)
+                } else {
+                    (.Const { value: val }, r.addend)
+                }
+            }
+            .Dyn { plt, .. } => {
+                if r.addend != 0 { fail .UnsupportedReloc }
+                let .Some(pva) = table_entry_va(state.plt_vaddr, plt, linker.elf.STUB_SIZE) else {
+                    fail .NewGotSlot
+                }
+                (.Fixed { vaddr: pva }, 0)
+            }
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: add, target: rt, sub: .None, kind: .Arm64Branch26 }
+    }
+    if r.code == linker.elf.R_AARCH64_CONDBR19 || r.code == linker.elf.R_AARCH64_TSTBR14 {
+        let rk: linker.incr.RevKind = if r.code == linker.elf.R_AARCH64_CONDBR19 { .Arm64CondBr19 } else { .Arm64TstBr14 }
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        if linker.incr.arm64_insn_template(rk, raw_insn) is .None {
+            fail .UnsupportedReloc
+        }
+        let (rt, add): (linker.incr.RelTarget, i64) = match it {
+            .Local { rt, .. } => (rt, r.addend),
+            .WeakStatic => {
+                // AAELF64: unresolved static weak conditional branch falls through to P + 4.
+                if r.addend != 0 { fail .UnsupportedReloc }
+                (.NewAtom { delta_idx: cur_di, off: r.offset }, 4)
+            }
+            .Abs { val, .. } => {
+                if state.is_pie { fail .UnsupportedReloc }
+                (.Const { value: val }, r.addend)
+            }
+            .Dyn => fail .UnsupportedReloc,
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: add, target: rt, sub: .None, kind: rk }
+    }
+    if r.code == linker.elf.R_AARCH64_ADR_PREL_PG_HI21 || r.code == linker.elf.R_AARCH64_ADR_PREL_LO21 {
+        let rk: linker.incr.RevKind = if r.code == linker.elf.R_AARCH64_ADR_PREL_LO21 { .Arm64Adr } else { .Arm64Adrp }
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        if linker.incr.arm64_insn_template(rk, raw_insn) is .None {
+            fail .UnsupportedReloc
+        }
+        let rt: linker.incr.RelTarget = match it {
+            .Local { rt, .. } => rt,
+            .Abs { val, .. } => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: val }
+            }
+            .WeakStatic => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: 0 }
+            }
+            .Dyn => fail .UnsupportedReloc,
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: rk }
+    }
+    if arm64_pageoff_want_shift(r.code) is .Some(want_sh) {
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        if linker.core.arm64_pageoff12_shift(raw_insn) != .Some(want_sh) {
+            fail .UnsupportedReloc
+        }
+        let rt: linker.incr.RelTarget = match it {
+            .Local { rt, .. } => rt,
+            .Abs { val, .. } => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: val }
+            }
+            .WeakStatic => {
+                if state.is_pie { fail .UnsupportedReloc }
+                .Const { value: 0 }
+            }
+            .Dyn => fail .UnsupportedReloc,
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: .Arm64PageOff12 }
+    }
+    if r.code == linker.elf.R_AARCH64_ADR_GOT_PAGE || r.code == linker.elf.R_AARCH64_LD64_GOT_LO12_NC {
+        if r.addend != 0 { fail .UnsupportedReloc }
+        let gs = match it {
+            .Local { got, .. } => got,
+            .Abs { got, .. } => got,
+            .WeakStatic { got, .. } => got,
+            .Dyn { got, .. } => got,
+        }
+        let .Some(gva) = table_entry_va(state.got_vaddr, gs, 8) else {
+            fail .NewGotSlot
+        }
+        let raw_insn = std.bytes.load_u32_le(src, r.offset)
+        let rk: linker.incr.RevKind = if r.code == linker.elf.R_AARCH64_ADR_GOT_PAGE {
+            if linker.incr.arm64_insn_template(.Arm64Adrp, raw_insn) is .None {
+                fail .UnsupportedReloc
+            }
+            .Arm64Adrp
+        } else {
+            if linker.core.arm64_pageoff12_shift(raw_insn) != .Some(3) {
+                fail .UnsupportedReloc
+            }
+            .Arm64PageOff12
+        }
+        return linker.incr.OutReloc { off: r.offset, addend: 0, target: .Fixed { vaddr: gva }, sub: .None, kind: rk }
+    }
+    fail .UnsupportedReloc
+}
+
+/// Source shard, GC rank, and edge-recording flags for `push_incr_edge` (`<= 64` B).
+@derive(Copy)
+priv struct IncrEdgeSrc {
+    pub shard: u32,
+    pub src_rank: u32,
+    pub do_gc: bool,
+    pub imports: bool,
+}
+
+priv fn push_incr_edge(
+    state: linker.incr.StateView,
+    tg: linker.core.Graph,
+    fid_to_shard: [u32],
+    tgid_to_old: [u32],
+    tgid_to_new: [u32],
+    is_losing_weak: [bool],
+    edge: IncrEdgeSrc,
+    sy: linker.core.Symbol,
+    mut out: Vec<linker.incr.DynEdge>,
+) {
+    let sh = edge.shard
+    let src_rank = edge.src_rank
+    let do_gc = edge.do_gc
+    let imports = edge.imports
+    let gi = sy.global.idx()
+    let gl = tg.globals[gi]
+    let is_strong = is_strong_sym_ref(sy)
+    let osi = tgid_to_old[gi]
+    if osi != linker.core.NIL {
+        let os = state.sym(osi.to_u64())
+        if os.tag == .Shared || os.tag == .UndefWeakDyn {
+            out.push(linker.incr.DynEdge { shard: sh, sym_idx: osi, strong: is_strong, imports, src_rank })
+        } else if os.tracks_symtab_ref() {
+            out.push(linker.incr.DynEdge { shard: sh, sym_idx: osi, strong: is_strong, imports: false, src_rank })
+        } else if do_gc && (is_local_gc_tag(os.tag) || (os.tag == .Synth && os.gc_rank != linker.core.NIL)) {
+            let losing = gi < is_losing_weak.len() && is_losing_weak[gi]
+            let tgt_owner = if !losing && (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.def.is_nil() {
+                fid_to_shard[tg.symbols[gl.def.idx()].file.idx()]
+            } else {
+                os.owner_shard
+            }
+            if tgt_owner != sh {
+                out.push(linker.incr.DynEdge { shard: sh, sym_idx: osi, strong: is_strong, imports: false, src_rank })
+            }
+        }
+    } else if do_gc {
+        let nsi = tgid_to_new[gi]
+        if nsi != linker.core.NIL && !gl.def.is_nil() {
+            let tgt_owner = fid_to_shard[tg.symbols[gl.def.idx()].file.idx()]
+            if tgt_owner != sh {
+                let idx = (state.n_syms() + nsi.to_u64()).to_u32()
+                out.push(linker.incr.DynEdge { shard: sh, sym_idx: idx, strong: is_strong, imports: false, src_rank })
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ShardOrd {
+    shard: u32,
+    idx: u32,
+}
+
+/// True iff a replaced ELF shard's non-COMDAT definition `gl`/`ds` is strictly
+/// guaranteed to lose to unchanged `os` in a fresh full link without altering
+/// `os`'s binding, visibility, kind, archive extraction, or unwind metadata.
+priv fn can_accept_losing_weak(
+    tg: linker.core.Graph,
+    gl: linker.core.Global,
+    ds: linker.core.Symbol,
+    ntag: linker.incr.SymTag,
+    new_owner: u32,
+    os: linker.incr.SymRecord,
+    gc: linker.core.GcMode,
+) -> bool {
+    if ntag != .DefWeak || os.is_tls || ds.place != .Atom || ds.atom.is_nil() {
+        return false
+    }
+    if os.from_archive || os.owner_shard == linker.core.NIL {
+        return false
+    }
+    if gc != .Sections && !os.is_live {
+        return false
+    }
+    let winner_beats = match os.tag {
+        // `SYM_EDIT_REC` cannot flip `pinned`; require an already-pinned
+        // `DefGlobal` so a later edit cannot drop it without promoting this
+        // losing weak definition.
+        .DefGlobal => os.pinned,
+        // `DefWeak` cannot be dropped or transferred incrementally, and
+        // `owner_shard` strictly follows input link order (first weak wins).
+        .DefWeak => os.owner_shard < new_owner,
+        _ => false,
+    }
+    if !winner_beats {
+        return false
+    }
+    if gl.kind != os.kind || (gl.kind != .Data && gl.kind != .NoType) {
+        return false
+    }
+    if linker.core.Vis.narrow(os.vis, gl.vis) != os.vis {
+        return false
+    }
+    let da = tg.atoms[ds.atom.idx()]
+    da.kind != .EhFrame && (da.flags & linker.core.ATOM_EXEC) == 0
+}
+
+/// Recorded ELF `is_pie` and `is_dyn_pie` flags from an incremental sidecar.
+@derive(Copy, Eq)
+priv struct ElfPieFlags {
+    pub is_pie: bool,
+    pub is_dyn_pie: bool,
+}
+
+/// True iff an ELF `State`'s `is_pie` and `is_dyn_pie` flags agree with `kind`.
+priv fn elf_pie_flags_match(flags: ElfPieFlags, kind: linker.core.OutputKind) -> bool {
+    match kind {
+        .StaticExec => !flags.is_pie && !flags.is_dyn_pie,
+        .StaticPie => flags.is_pie && !flags.is_dyn_pie,
+        .DynamicPie => flags.is_pie && flags.is_dyn_pie,
+        .SharedLib => false,
+    }
+}
+
+/// Return a short tag naming the first option that disables incremental
+/// patching for `options`, or `.None` when `options` is eligible.
+/// Shared by the ELF and Mach-O incremental planners and CLI pre-checks;
+/// does not inspect input contents (such as debug info or branch veneers)
+/// or `options.limits`.
+pub fn incr_ineligible_reason(options: linker.core.Options) -> Option<str> {
+    let reason = match options.target {
+        .ElfX64 | .ElfArm64 => linker.elf.incr_ineligible_reason(options),
+        .MachArm64 => {
+            if options.pad != .Incremental { return .Some("pad") }
+            if options.kind == .SharedLib { return .Some("shared") }
+            if options.kind != .DynamicPie { return .Some("output-kind") }
+            if options.page_size != linker.macho.MACHO_PAGE_SIZE { return .Some("page-size") }
+            if options.relr != .Off { return .Some("relr") }
+            if options.eh_frame_hdr { return .Some("eh-frame-hdr") }
+            if !(options.build_id is .Off) { return .Some("build-id") }
+            if !options.rpaths.is_empty() { return .Some("rpath") }
+            if !options.new_dtags { return .Some("dtags") }
+            if options.nodelete { return .Some("nodelete") }
+            if options.isa != .Baseline { return .Some("isa") }
+            if options.strip == .Locals { return .Some("strip-locals") }
+            if options.threads == 0 { return .Some("threads") }
+            .None
+        }
+        _ => .Some("target"),
+    }
+    // options_hash omits options.wasm on non-Wasm32 targets, yet full link rejects it.
+    if reason is .None && has_foreign_wasm_options(options) {
+        return .Some("wasm")
+    }
+    reason
+}
+
+/// Plan an incremental patch for one or more replaced regular-object shards
+/// against a previous `ldincr.State` (`caps: []`).
+/// Returns `Outcome.FullRelink { reason }` cleanly whenever an invariant,
+/// schema, dynamic symbol set, TLS layout, GOT/PLT table, or overflow slab
+/// cannot accommodate the delta (or on malformed shard bytes so the caller's
+/// full relink emits the canonical diagnostic).
+pub fn plan_incremental(state: linker.incr.State, move changes: Vec<ShardInput>, options: linker.core.Options) -> linker.incr.Outcome {
+    plan_incremental_delta(state, move changes, options).into_outcome(state)
+}
+
+/// Zero-clone variant of `plan_incremental` returning a `PatchPlan` and compact
+/// `StateCommit` (for `State.commit`, `apply_and_commit`, or `IncrSession`)
+/// without cloning unchanged `ldincr.State` arenas (`caps: []`).
+pub fn plan_incremental_delta(state: linker.incr.State, move changes: Vec<ShardInput>, options: linker.core.Options) -> linker.incr.DeltaOutcome {
+    plan_incremental_delta_view(state.as_view(), move changes, options)
+}
+
+/// Pre-seed `tgid_to_old` from `rep_old_syms` (owned by the replaced shards) so
+/// unchanged definitions avoid probing `sym_hidx` at all. Skips empty names
+/// (handled by `find_symbol`) and returns `false` on duplicate names or a lazy
+/// base verification error.
+priv fn preseed_tgid_to_old(
+    state: linker.incr.StateView, tg: linker.core.Graph, rep_old_syms: [u32], mut tgid_to_old: Vec<u32>,
+) -> bool {
+    for si_u in rep_old_syms {
+        let nm = state.sym_name(si_u.to_u64())
+        if state.has_lazy_error() { return false }
+        if nm.is_empty() { continue }
+        let nid = tg.names.find(nm)
+        if nid.is_nil() { continue }
+        let gid = tg.find_global(nid)
+        if gid.is_nil() { continue }
+        let gi = gid.idx()
+        if tgid_to_old[gi] != linker.core.NIL { return false }
+        tgid_to_old[gi] = si_u
+    }
+    !state.has_lazy_error()
+}
+
+/// Zero-copy variant of `plan_incremental_delta` planning directly against a
+/// `ldincr.StateView` (owned `State.as_view()` or mapped v14 sidecar).
+pub fn plan_incremental_delta_view(state: linker.incr.StateView, move changes: Vec<ShardInput>, options: linker.core.Options) -> linker.incr.DeltaOutcome {
+    if state.has_lazy_error() {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    let out = plan_incremental_delta_view_inner(state, move changes, options)
+    if state.has_lazy_error() {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    out
+}
+
+priv fn plan_incremental_delta_view_inner(state: linker.incr.StateView, move changes: Vec<ShardInput>, options: linker.core.Options) -> linker.incr.DeltaOutcome {
+    if state.version != linker.incr.STATE_VERSION {
+        return .FullRelink { reason: .StateVersionMismatch }
+    }
+    let want_target: linker.incr.Target = match options.target {
+        .ElfX64 => .ElfX64,
+        .ElfArm64 => .ElfArm64,
+        .MachArm64 => return plan_incremental_macho(state, move changes, options),
+        _ => return .FullRelink { reason: .OptionsChanged },
+    }
+    let is_arm64 = options.target == .ElfArm64
+    if state.target != want_target {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    let lim = options.limits
+    if !limits_in_bounds(lim) {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    if state.image_len > lim.max_output_bytes
+        || (state.has_tls && state.tls_blk > lim.max_bss_bytes)
+        || (is_arm64 && state.x86_isa_needed != 0)
+        || state.totals.atoms > lim.max_total_atoms
+        || state.totals.group_members > lim.max_total_atoms
+        || state.totals.symbols > lim.max_total_symbols
+        || state.totals.relocs > lim.max_total_relocs
+        || state.totals.globals > lim.max_total_symbols
+        || state.totals.names > linker.core.MAX_NAMES
+        || state.totals.name_bytes > linker.core.MAX_POOL_BYTES {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    if incr_ineligible_reason(options) is .Some(_) {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    let want_oh = options_hash(options)
+    if !std.bytes.eq(state.options_hash[0..32], want_oh[0..32]) {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    if !elf_pie_flags_match(ElfPieFlags { is_pie: state.is_pie, is_dyn_pie: state.is_dyn_pie }, options.kind) {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    if changes.is_empty() {
+        return linker.incr.plan_batch_delta_view(state, linker.incr.ShardDelta.empty())
+    }
+
+    // Sort replaced shards in original link order and reject duplicates/unknown shards.
+    let n_chg = changes.len()
+    let ords: Vec<ShardOrd> = Vec.with_capacity(n_chg)
+    for i in 0..n_chg {
+        ords.push(ShardOrd { shard: changes[i].shard, idx: i.to_u32() })
+    }
+    if n_chg > 1 { ords.sort() }
+    let n_smeta = state.n_smeta()
+    if !state.is_mapped() {
+        for k in 0..n_smeta {
+            let s = state.smeta_shard(k)
+            if s == linker.core.NIL || (k > 0 && s <= state.smeta_shard(k - 1)) {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+        }
+    }
+    let rep_shards: Vec<u32> = Vec.with_capacity(n_chg)
+    let rep_meta_idx: Vec<u64> = Vec.with_capacity(n_chg)
+    for i in 0..n_chg {
+        let sh = ords[i].shard
+        if sh == linker.core.NIL || (i > 0 && sh == ords[i - 1].shard) {
+            return .FullRelink { reason: .InputsChanged }
+        }
+        let .Some(mi) = state.find_smeta(sh) else {
+            return .FullRelink { reason: .InputsChanged }
+        }
+        rep_shards.push(sh)
+        rep_meta_idx.push(mi)
+    }
+
+    let pool: Vec<Option<ShardInput>> = Vec.with_capacity(n_chg)
+    for ch in move changes { pool.push(.Some(move ch)) }
+
+    // Parse only the replaced shards into a scratch Graph with unchanged COMDATs pre-claimed.
+    let tg = linker.core.Graph.new(options.hash_seed, options.limits)
+    tg.keep_atom_names = true
+    tg.debug.skip = options.strip == .All || options.strip_debug
+    let wraps_n = options.wraps.len()
+    for wi in 0..wraps_n {
+        let w = options.wraps[wi].clone()
+        if (try tg.register_wrap(w)) is .Err(_) {
+            return .FullRelink { reason: .InputsChanged }
+        }
+    }
+    // Interleave unchanged COMDAT winners in ascending `owner_shard` order so an
+    // earlier replaced shard introducing a competing group is detected instead of
+    // silently losing to a later unchanged winner. When `peek_replaced_comdats`
+    // succeeds, only colliding unchanged signatures are pre-interned: (a) a
+    // replaced shard referencing an un-peeked unchanged COMDAT name counts it in
+    // the conservative `add_names`/`add_name_bytes` upper bound, and (b) crafted
+    // duplicate COMDAT names among un-peeked unchanged shards are skipped (never
+    // rewritten; only the `.None` fallback claims all unchanged COMDATs).
+    let ext_owner = linker.core.FileId { raw: linker.core.NIL - 1 }
+    let rep_v = rep_shards.view_of()
+    let n_cds = state.n_comdats()
+    let peeked_cd: Option<PeekedComdats> = if n_cds > 0 {
+        peek_replaced_comdats(pool.view_of(), options.hash_seed, lim.max_sections_per_obj)
+    } else {
+        .None
+    }
+    let unch_comdats: Vec<ShardOrd> = []
+    let rep_comdats: Vec<u32> = []
+    let str_len_all = state.n_str()
+    match peeked_cd {
+        .Some(pc) => {
+            let lmask = pc.len_mask
+            let n_peek = (pc.pool.len() - 1) + (if pc.has_empty { 1 } else { 0 })
+            let use_idx = lmask != 0 && state.is_mapped() && n_peek <= 256 && n_peek * 16 < n_cds
+            for ci in 0..n_cds {
+                let c = state.comdat(ci)
+                if contains_u32(rep_v, c.owner_shard) {
+                    rep_comdats.push(ci.to_u32())
+                } else if lmask != 0 && !use_idx {
+                    let nlu = c.name_len.to_u64()
+                    if (lmask & (1u64 << (nlu & 63))) != 0 {
+                        if !linker.core.range_ok(str_len_all, c.name_off.to_u64(), nlu) {
+                            return .FullRelink { reason: .CorruptSidecar }
+                        }
+                        if peeked_comdat_has(pc, state.str_at(c.name_off, c.name_len)) {
+                            unch_comdats.push(ShardOrd { shard: c.owner_shard, idx: ci.to_u32() })
+                        }
+                    }
+                }
+            }
+            if use_idx {
+                let start_ni: u64 = if pc.has_empty { 0 } else { 1 }
+                for ni in start_ni..pc.pool.len() {
+                    let nm = pc.pool.bytes_of(linker.core.NameId { raw: ni.to_u32() })
+                    let ci = state.find_comdat(nm)
+                    if ci != linker.core.NIL {
+                        let c = state.comdat(ci.to_u64())
+                        if !contains_u32(rep_v, c.owner_shard) {
+                            unch_comdats.push(ShardOrd { shard: c.owner_shard, idx: ci })
+                        }
+                    }
+                }
+            }
+            if state.has_lazy_error() { return .FullRelink { reason: .CorruptSidecar } }
+        }
+        .None => {
+            for ci in 0..n_cds {
+                let c = state.comdat(ci)
+                if !contains_u32(rep_v, c.owner_shard) {
+                    unch_comdats.push(ShardOrd { shard: c.owner_shard, idx: ci.to_u32() })
+                }
+            }
+        }
+    }
+    if unch_comdats.len() > 1 { unch_comdats.sort() }
+    let uc_pos: u64 = 0
+
+    let fid_to_shard: Vec<u32> = Vec.with_capacity(n_chg)
+    let add_names: u64 = 0
+    let add_name_bytes: u64 = 0
+    for i in 0..n_chg {
+        let cur_sh = ords[i].shard
+        while uc_pos < unch_comdats.len() && unch_comdats[uc_pos].shard < cur_sh {
+            let c = state.comdat(unch_comdats[uc_pos].idx.to_u64())
+            let .Ok(nid) = try tg.names.intern(state.str_at(c.name_off, c.name_len)) else {
+                return .FullRelink { reason: .InputsChanged }
+            }
+            if !tg.claim_comdat(nid, ext_owner) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            uc_pos += 1
+        }
+        let taken = std.mem.replace(mut pool[ords[i].idx.to_u64()], .None)
+        let .Some(si) = taken else { return .FullRelink { reason: .InputsChanged } }
+        let nn0 = tg.names.len()
+        let nb0 = tg.names.bytes_len()
+        let .Ok(fid) = try ingest_shard_into(mut tg, move si.input, options.target) else {
+            return .FullRelink { reason: .InputsChanged }
+        }
+        // Conservative monotonic upper bound (includes already-interned names);
+        // drift across many edits triggers a periodic full relink that resets it.
+        add_names += tg.names.len() - nn0
+        add_name_bytes += tg.names.bytes_len() - nb0
+        if fid.idx() != i {
+            return .FullRelink { reason: .InputsChanged }
+        }
+        fid_to_shard.push(si.shard)
+    }
+    while uc_pos < unch_comdats.len() {
+        let c = state.comdat(unch_comdats[uc_pos].idx.to_u64())
+        let .Ok(nid) = try tg.names.intern(state.str_at(c.name_off, c.name_len)) else {
+            return .FullRelink { reason: .InputsChanged }
+        }
+        if !tg.claim_comdat(nid, ext_owner) {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        uc_pos += 1
+    }
+
+    // Enforce whole-link aggregate input limits (including unchanged shards,
+    // archives, materialized Common atoms, and pre-NONE-strip relocations).
+    let base_atoms = state.totals.atoms
+    let base_syms = state.totals.symbols
+    let base_rels = state.totals.relocs
+    let base_grp = state.totals.group_members
+    for mi in rep_meta_idx.view_of() {
+        let om = state.smeta(mi)
+        if om.in_atoms.to_u64() > base_atoms || om.in_symbols.to_u64() > base_syms
+            || om.in_relocs > base_rels || om.in_group_members.to_u64() > base_grp {
+            return .FullRelink { reason: .CorruptSidecar }
+        }
+        base_atoms -= om.in_atoms.to_u64()
+        base_syms -= om.in_symbols.to_u64()
+        base_rels -= om.in_relocs
+        base_grp -= om.in_group_members.to_u64()
+    }
+    let tg_grp_cnt: Vec<u32> = Vec.filled(n_chg, 0)
+    for aid in tg.group_members.view_of() {
+        let af = tg.atoms[aid.idx()].file
+        if !af.is_nil() { tg_grp_cnt[af.idx()] += 1 }
+    }
+    let new_rels: u64 = 0
+    let shard_counts: Vec<linker.incr.ShardCounts> = Vec.with_capacity(n_chg)
+    for i in 0..n_chg {
+        let fi = tg.files[i]
+        let .Some(nr) = linker.core.checked_add(new_rels, fi.raw_rel_len) else {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        new_rels = nr
+        shard_counts.push(linker.incr.ShardCounts {
+            relocs: fi.raw_rel_len, shard: fid_to_shard[i],
+            atoms: fi.atom_len, symbols: fi.sym_len, group_members: tg_grp_cnt[i],
+        })
+    }
+    if tg.atoms.len() > lim.max_total_atoms - base_atoms
+        || tg.group_members.len() > lim.max_total_atoms - base_grp
+        || tg.symbols.len() > lim.max_total_symbols - base_syms
+        || base_rels > lim.max_total_relocs
+        || new_rels > lim.max_total_relocs - base_rels
+        || add_names > linker.core.MAX_NAMES - state.totals.names
+        || add_name_bytes > linker.core.MAX_POOL_BYTES - state.totals.name_bytes {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+
+    if (tg.x86_isa_needed & (std.u32.MAX ^ state.x86_isa_needed)) != 0 {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    if !tg.debug.secs.is_empty() {
+        return .FullRelink { reason: .UnsupportedSection }
+    }
+    // Mirror full-link x86-64 TLSGD/TLSLD pre-relaxation before computing
+    // fixed-section signatures, shard-local GC, and relocation translation.
+    let tls_plan = if !is_arm64 {
+        linker.elf.pre_relax_tls_x64(mut tg, options.kind)
+    } else {
+        linker.elf.TlsRelaxPlan.empty()
+    }
+
+    // Verify COMDAT winners previously owned by replaced shards remain claimed
+    // by the same shard, and collect any brand-new COMDAT signatures in linear
+    // time via `tg.names` IDs (exact byte equality, no O(k * C) scan).
+    // Cumulative remaining sidecar strtab budget (checked before materializing
+    // any owned name copy for new COMDATs, new symbols, or newly added slots).
+    let str_budget: u64 = if str_len_all >= linker.incr.MAX_STRTAB { 0 } else { linker.incr.MAX_STRTAB - str_len_all }
+    let str_used: u64 = 0
+    let new_comdats: Vec<linker.incr.NewComdat> = []
+    let skip_cd_post = if peeked_cd is .Some(pc) {
+        if pc.count == 0 {
+            if !tg.comdat_winners.is_empty() || !rep_comdats.is_empty() {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            true
+        } else {
+            // Defense-in-depth: every COMDAT claimed by a replaced shard must
+            // have been present in the peeked filter set.
+            for cw in tg.comdat_winners.view_of() {
+                if cw.1.raw != ext_owner.raw && !peeked_comdat_has(pc, tg.names.bytes_of(cw.0)) {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            }
+            false
+        }
+    } else {
+        false
+    }
+    if !skip_cd_post && (n_cds > 0 || !tg.comdat_winners.is_empty()) {
+        let n_names = tg.names.len()
+        let cw_owner: Vec<u32> = Vec.filled(n_names, linker.core.NIL)
+        let old_seen: Vec<bool> = Vec.filled(n_names, false)
+        for cw in tg.comdat_winners.view_of() {
+            if cw.1.raw != ext_owner.raw && cw.0.idx() < n_names {
+                cw_owner[cw.0.idx()] = fid_to_shard[cw.1.idx()]
+            }
+        }
+        if peeked_cd is .Some(_) {
+            for uc in unch_comdats.view_of() {
+                let c = state.comdat(uc.idx.to_u64())
+                let nid = tg.names.find(state.str_at(c.name_off, c.name_len))
+                if !nid.is_nil() && nid.idx() < n_names {
+                    old_seen[nid.idx()] = true
+                }
+            }
+            for rci in rep_comdats.view_of() {
+                let c = state.comdat(rci.to_u64())
+                let nid = tg.names.find(state.str_at(c.name_off, c.name_len))
+                if !nid.is_nil() && nid.idx() < n_names {
+                    old_seen[nid.idx()] = true
+                }
+                if nid.is_nil() || nid.idx() >= n_names || cw_owner[nid.idx()] != c.owner_shard {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            }
+        } else {
+            for ci in 0..n_cds {
+                let c = state.comdat(ci)
+                let nid = tg.names.find(state.str_at(c.name_off, c.name_len))
+                if !nid.is_nil() && nid.idx() < n_names {
+                    old_seen[nid.idx()] = true
+                }
+                if contains_u32(rep_v, c.owner_shard) {
+                    if nid.is_nil() || nid.idx() >= n_names || cw_owner[nid.idx()] != c.owner_shard {
+                        return .FullRelink { reason: .SymbolRebound }
+                    }
+                }
+            }
+        }
+        for cw in tg.comdat_winners.view_of() {
+            if cw.1.raw == ext_owner.raw || (cw.0.idx() < n_names && old_seen[cw.0.idx()]) {
+                continue
+            }
+            let cl = tg.names.bytes_of(cw.0).len()
+            if cl > linker.core.MAX_NAME_BYTES || cl > str_budget - str_used {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            str_used += cl
+        }
+        for cw in tg.comdat_winners.view_of() {
+            if cw.1.raw == ext_owner.raw || (cw.0.idx() < n_names && old_seen[cw.0.idx()]) {
+                continue
+            }
+            let cnm = tg.names.bytes_of(cw.0)
+            let nv: Vec<u8> = Vec.with_capacity(cnm.len())
+            nv.push_bytes(cnm)
+            new_comdats.push(linker.incr.NewComdat { name: move nv, owner_shard: fid_to_shard[cw.1.idx()] })
+        }
+    }
+
+    // Index existing alive slots and fixed atoms belonging to replaced shards
+    // by exact `tg.names` ID (each sidecar name is probed once; total bytes are
+    // bounded by `State.decode`'s cumulative name budgets).
+    let n_slots_all = state.n_slots()
+    let rep_old_slots = state.shard_slots(rep_v)
+    if state.has_lazy_error() { return .FullRelink { reason: .CorruptSidecar } }
+    let slot_keys: Vec<AtomKey> = Vec.with_capacity(rep_old_slots.len())
+    for si_u in rep_old_slots.view_of() {
+        let sr = state.slot(si_u.to_u64())
+        if sr.alive {
+            let nid = tg.names.find(state.str_at(sr.name_off, sr.name_len))
+            slot_keys.push(AtomKey { shard: sr.shard, name_id: nid.raw, dup_ord: sr.dup_ord, idx: si_u })
+        }
+    }
+    if state.has_lazy_error() { return .FullRelink { reason: .CorruptSidecar } }
+    if slot_keys.len() > 1 { slot_keys.sort() }
+    let fixed_keys: Vec<AtomKey> = []
+    for i in 0..state.n_fixed() {
+        let fa = state.fixed(i)
+        if contains_u32(rep_shards.view_of(), fa.shard) {
+            let nid = tg.names.find(state.str_at(fa.name_off, fa.name_len))
+            if !nid.is_nil() {
+                fixed_keys.push(AtomKey { shard: fa.shard, name_id: nid.raw, dup_ord: fa.dup_ord, idx: i.to_u32() })
+            }
+        }
+    }
+    if fixed_keys.len() > 1 { fixed_keys.sort() }
+
+    // Compute dup_ord, patchability, TLS/fixed signatures, and slot/fixed matches.
+    let na = tg.atoms.len()
+    let atom_dup: Vec<u32> = Vec.filled(na, 0)
+    let is_patchable: Vec<bool> = Vec.filled(na, false)
+    let atom_to_old_slot: Vec<u32> = Vec.filled(na, linker.core.NIL)
+    let atom_to_fixed: Vec<u32> = Vec.filled(na, linker.core.NIL)
+    let shard_has_eh: Vec<bool> = Vec.filled(n_chg, false)
+    let name_cnt: Vec<u32> = Vec.filled(tg.names.len(), 0)
+    // 0 = unknown, 1 = unbounded, 2 = bounded by __start_/__stop_ in state.
+    let bnd_cache: Vec<u8> = Vec.filled(tg.names.len(), 0)
+    let bnd_rank: Vec<u32> = Vec.filled(tg.names.len(), linker.core.NIL)
+    let nsig = name_sig_cache_empty()
+
+    for fi_idx in 0..n_chg {
+        let fi = tg.files[fi_idx]
+        let sh = fid_to_shard[fi_idx]
+        compute_file_dup_ords(tg, mut atom_dup, mut name_cnt, fi)
+        let as_ = fi.atom_start.to_u64()
+        let ae = as_ + fi.atom_len.to_u64()
+        let saw_dyn_data = false
+        for ai in as_..ae {
+            let a = tg.atoms[ai]
+            if (a.flags & linker.core.ATOM_DISCARDED) != 0 { continue }
+            let ni = a.name.idx()
+            let bc = bnd_cache[ni]
+            let bnd = if bc != 0 {
+                bc == 2
+            } else {
+                let (r, mr) = bounded_info_in_state(state, tg.names.bytes_of(a.name))
+                bnd_cache[ni] = if r { 2 } else { 1 }
+                bnd_rank[ni] = mr
+                r
+            }
+            if !bnd && linker.elf.is_incr_patchable_atom(tg, a, state.is_pie, options.target) {
+                is_patchable[ai] = true
+                atom_to_old_slot[ai] = find_atom_key(slot_keys.view_of(), sh, a.name.raw, atom_dup[ai])
+            } else {
+                if a.kind == .DataRelRo || (state.is_pie && a.kind == .Data && a.size > 0 && !bnd) {
+                    saw_dyn_data = true
+                }
+                atom_to_fixed[ai] = find_atom_key(fixed_keys.view_of(), sh, a.name.raw, atom_dup[ai])
+            }
+        }
+        let (t1, t2, f1, f2, _, has_eh) = compute_shard_sigs(mut nsig, tg, fi, atom_dup.view_of(), is_patchable.view_of())
+        let sm = state.smeta(rep_meta_idx[fi_idx])
+        if fi.x86_isa_needed != sm.x86_isa_needed {
+            return .FullRelink { reason: .OptionsChanged }
+        }
+        if t1 != sm.tls_sig || t2 != sm.tls_sig2 {
+            return .FullRelink { reason: .TlsLayoutChanged }
+        }
+        if f1 != sm.fixed_sig || f2 != sm.fixed_sig2 {
+            return .FullRelink { reason: if saw_dyn_data { .DynRelocChanged } else { .UnsupportedSection } }
+        }
+        shard_has_eh[fi_idx] = has_eh
+    }
+
+    // Validate globals defined in replaced shards against `state.symbols`.
+    let ng = tg.globals.len()
+    let tgid_to_old: Vec<u32> = Vec.filled(ng, linker.core.NIL)
+    let tgid_to_new: Vec<u32> = Vec.filled(ng, linker.core.NIL)
+    let n_syms_all = state.n_syms()
+    let rep_old_syms = state.shard_syms(rep_v)
+    if state.has_lazy_error() || !preseed_tgid_to_old(state, tg, rep_old_syms.view_of(), mut tgid_to_old) {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    let is_losing_weak: Vec<bool> = Vec.filled(ng, false)
+    let old_sym_redef: Vec<bool> = Vec.filled(n_syms_all, false)
+    let redef_syms: Vec<u32> = []
+    let new_sym_gids: Vec<u32> = []
+    let add_globals: u64 = 0
+    for gi in 0..ng {
+        let gl = tg.globals[gi]
+        let nm = tg.names.bytes_of(gl.name)
+        let osi = if tgid_to_old[gi] != linker.core.NIL {
+            tgid_to_old[gi]
+        } else {
+            let found = state.find_symbol(nm)
+            tgid_to_old[gi] = found
+            found
+        }
+        // Omitted symbols matching dead_sym_hashes are pinned by ar_sig (128-bit
+        // SHA-256) and already counted in state.totals.globals; every other
+        // unknown global increments the conservative whole-link upper bound.
+        if osi == linker.core.NIL && !state.may_match_dead_sym(nm) {
+            add_globals += 1
+        }
+        if gl.state != .DefGlobal && gl.state != .DefWeak && gl.state != .Common {
+            if osi != linker.core.NIL {
+                let os = state.sym(osi.to_u64())
+                if gl.tls_known && ((gl.kind == .Tls) != os.is_tls || (gl.kind == .Tls) != (os.kind == .Tls)) {
+                    return .FullRelink { reason: .TlsLayoutChanged }
+                }
+                if linker.core.Vis.narrow(os.vis, gl.vis) != os.vis {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            } else if gl.tls_known && gl.kind == .Tls && !state.may_match_dead_sym(nm) {
+                // Reject brand-new TLS undefined declarations (even dead) so they
+                // cannot conflict with omitted non-TLS DSO exports or later edits.
+                return .FullRelink { reason: .TlsLayoutChanged }
+            }
+            if gl.state == .Undef {
+                // Strong undefs run before GC during archive extraction and can
+                // also promote weak-only symbols; reject even from dead atoms.
+                if osi != linker.core.NIL {
+                    let ot = state.sym_tag(osi.to_u64())
+                    if ot == .UndefWeakDyn { return .FullRelink { reason: .NewSharedImport } }
+                    if ot == .UndefWeakStatic { return .FullRelink { reason: .UnknownSymbol } }
+                }
+                // Added, removed, or swapped strong undefs matching dead_sym_hashes
+                // (GC'd archive defs and unextracted lazy symbols) are caught below by
+                // compute_ar_demand_sig, preserving unchanged dead-atom refs under GC.
+            }
+            continue
+        }
+        if gl.state == .Common {
+            return .FullRelink { reason: .UnsupportedSection }
+        }
+        // Multiple non-discarded definitions of the same symbol within a batch
+        // can create unrecorded losing weak/FDE/visibility interactions.
+        if gl.had_multi_def {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        let ds = tg.symbols[gl.def.idx()]
+        let is_abs = gl.is_abs || ds.place == .Abs
+        let is_tls = linker.core.global_target_is_tls(tg, gl)
+        let ntag: linker.incr.SymTag = if is_abs {
+            if gl.state == .DefWeak { .AbsWeak } else { .Abs }
+        } else if gl.state == .DefGlobal { .DefGlobal } else { .DefWeak }
+        if osi != linker.core.NIL {
+            let os = state.sym(osi.to_u64())
+            if !contains_u32(rep_shards.view_of(), os.owner_shard) {
+                if !is_tls && !ds.file.is_nil()
+                    && can_accept_losing_weak(tg, gl, ds, ntag, fid_to_shard[ds.file.idx()], os, options.gc) {
+                    is_losing_weak[gi] = true
+                    continue
+                }
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if is_tls != os.is_tls {
+                return .FullRelink { reason: .TlsLayoutChanged }
+            }
+            if ntag != os.tag || gl.vis != os.vis || gl.kind != os.kind {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            let new_owner = fid_to_shard[ds.file.idx()]
+            if new_owner != os.owner_shard && (
+                os.tag != .DefGlobal || os.vis != .Default || os.from_archive || os.pinned
+                || state.may_match_dso_dyn(nm) || state.may_match_dead_sym(nm)
+            ) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if is_abs {
+                if ds.value != os.vaddr || ds.size != os.size || new_owner != os.owner_shard {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            } else if !is_patchable[ds.atom.idx()] {
+                if (os.is_live && os.slot != linker.core.NIL) || new_owner != os.owner_shard {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                let fi = atom_to_fixed[ds.atom.idx()]
+                if tg.atoms[ds.atom.idx()].kind == .EhFrame {
+                    if (fi == linker.core.NIL && os.is_live) || ds.value != os.slot_off || ds.size != os.size {
+                        return .FullRelink { reason: .SymbolRebound }
+                    }
+                } else if fi != linker.core.NIL {
+                    let fa = state.fixed(fi.to_u64())
+                    if linker.core.checked_add(fa.vaddr, ds.value) != .Some(os.vaddr) || ds.size != os.size {
+                        return .FullRelink { reason: .SymbolRebound }
+                    }
+                } else if os.is_live {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            } else if os.is_live && os.slot == linker.core.NIL {
+                // Previously fixed definitions lack reverse-reloc tracking.
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if !old_sym_redef[osi.to_u64()] {
+                old_sym_redef[osi.to_u64()] = true
+                redef_syms.push(osi)
+            }
+        } else {
+            if is_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+            if is_abs { return .FullRelink { reason: .SymbolRebound } }
+            if linker.core.is_reserved_def_name(nm, options.kind != .StaticExec) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if !is_patchable[ds.atom.idx()] { return .FullRelink { reason: .UnsupportedSection } }
+            if state.may_match_dead_sym(nm) { return .FullRelink { reason: .SymbolRebound } }
+            if state.may_match_dso_dyn(nm) { return .FullRelink { reason: .DynamicSymbolChanged } }
+            // Reject any new definition under an active version script (even
+            // Hidden/Internal), since exact global/local conflict checks run
+            // before visibility filtering in apply_export_policy.
+            if (options.version_script is .Some(_)) || (options.export_dynamic && (gl.vis == .Default || gl.vis == .Protected)) {
+                return .FullRelink { reason: .DynamicSymbolChanged }
+            }
+            tgid_to_new[gi] = new_sym_gids.len().to_u32()
+            new_sym_gids.push(gi.to_u32())
+        }
+    }
+
+    if add_globals > lim.max_total_symbols - state.totals.globals {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+
+    // Verify each replaced shard's archive-demand, weak-kind, visibility, and fixed-symbol digest is unchanged.
+    for fi_idx in 0..n_chg {
+        let (a1, a2) = compute_ar_demand_sig(mut nsig, tg, tg.files[fi_idx], fid_to_shard[fi_idx], atom_dup.view_of(), is_patchable.view_of(), tgid_to_old.view_of(), .View { v: state })
+        let sm = state.smeta(rep_meta_idx[fi_idx])
+        if a1 != sm.ar_sig || a2 != sm.ar_sig2 {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+    }
+
+    // Rank-stratified 0-1 BFS under --gc-sections: weight 0 for intra-shard and
+    // section-group edges, weight 1 for cross-shard edges within the batch.
+    // Seeds come strictly from true GC roots (level 0), --wrap-rewritten
+    // keep_symbols (level 0), live __start_/__stop_ Synth ranks (+1), and
+    // surviving cross-shard/DSO/export DynEdges (src_rank + 1) -- never from
+    // .eh_frame pc_begin, GOT/PLT slots, pinned, or stale fixed-atom liveness.
+    let do_gc = options.gc == .Sections
+    let atom_lvl: Vec<u32> = Vec.filled(na, linker.core.NIL)
+    if !do_gc {
+        for ai in 0..na {
+            if (tg.atoms[ai].flags & linker.core.ATOM_DISCARDED) == 0 {
+                atom_lvl[ai] = 0
+            }
+        }
+    } else {
+        if redef_syms.len() > 1 { redef_syms.sort() }
+        let redef_v = redef_syms.view_of()
+        let redef_lvl: Vec<u32> = Vec.filled(redef_v.len(), linker.core.NIL)
+        let n_old_syms = n_syms_all
+        let redef_flags = old_sym_redef.view_of()
+        let de_cur = state.dedge_cursor()
+        while state.dedge_next(mut de_cur) is .Some(de) {
+            let su = de.sym_idx.to_u64()
+            if de.src_rank >= linker.core.NIL - 2 || su >= n_old_syms {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+            if !redef_flags[su] { continue }
+            if de.shard != linker.core.NIL && contains_u32(rep_v, de.shard) {
+                continue
+            }
+            let cand = de.src_rank + 1
+            if find_sorted_u32(redef_v, de.sym_idx) is .Some(ri) {
+                if cand < redef_lvl[ri] {
+                    redef_lvl[ri] = cand
+                }
+            }
+        }
+        if state.has_lazy_error() { return .FullRelink { reason: .CorruptSidecar } }
+        let keep_nid: Vec<bool> = []
+        if !options.keep_symbols.is_empty() {
+            keep_nid = Vec.filled(tg.names.len(), false)
+            for ks in options.keep_symbols.view_of() {
+                let kb = std.bytes.of_str(ks)
+                // `register_wrap` already interned orig, __wrap_*, and __real_*.
+                let kn = tg.names.find(kb.view_of())
+                if !kn.is_nil() {
+                    let eff = tg.rewrite_undef_name(kn)
+                    if !eff.is_nil() && eff.idx() < keep_nid.len() {
+                        keep_nid[eff.idx()] = true
+                    }
+                }
+            }
+        }
+        let seeds: Vec<LvlSeed> = []
+        for ai in 0..na {
+            let a = tg.atoms[ai]
+            if (a.flags & linker.core.ATOM_DISCARDED) != 0 { continue }
+            if linker.core.is_gc_root_atom(a) {
+                seeds.push(LvlSeed { lvl: 0, atom: ai.to_u32() })
+            } else if bnd_cache[a.name.idx()] == 2 {
+                let br = bnd_rank[a.name.idx()]
+                if br != linker.core.NIL {
+                    if br >= linker.core.NIL - 2 {
+                        return .FullRelink { reason: .CorruptSidecar }
+                    }
+                    seeds.push(LvlSeed { lvl: br + 1, atom: ai.to_u32() })
+                }
+            }
+        }
+        for gi in 0..ng {
+            if is_losing_weak[gi] { continue }
+            let gl = tg.globals[gi]
+            if (gl.state != .DefGlobal && gl.state != .DefWeak) || gl.is_abs { continue }
+            let ds = tg.symbols[gl.def.idx()]
+            if ds.place != .Atom || ds.atom.is_nil() { continue }
+            let osi = tgid_to_old[gi]
+            let is_keep = !keep_nid.is_empty() && keep_nid[gl.name.idx()]
+            if is_keep || (osi != linker.core.NIL && osi == state.entry_sym) {
+                seeds.push(LvlSeed { lvl: 0, atom: ds.atom.raw })
+            } else if osi != linker.core.NIL {
+                if find_sorted_u32(redef_v, osi) is .Some(ri) {
+                    let el = redef_lvl[ri]
+                    if el != linker.core.NIL {
+                        seeds.push(LvlSeed { lvl: el, atom: ds.atom.raw })
+                    }
+                }
+            }
+        }
+        if seeds.len() > 1 { seeds.sort() }
+        let sp: u64 = 0
+        let cur_lvl: u32 = 0
+        let cur_q: Vec<u32> = []
+        let next_q: Vec<u32> = []
+        while !cur_q.is_empty() || !next_q.is_empty() || sp < seeds.len() {
+            if cur_q.is_empty() {
+                if !next_q.is_empty() {
+                    cur_lvl += 1
+                    cur_q = std.mem.take(mut next_q)
+                } else {
+                    cur_lvl = seeds[sp].lvl
+                }
+            }
+            while sp < seeds.len() && seeds[sp].lvl == cur_lvl {
+                relax_lvl_with_group(tg, seeds[sp].atom.to_u64(), cur_lvl, mut atom_lvl, mut cur_q)
+                sp += 1
+            }
+            let qh: u64 = 0
+            while qh < cur_q.len() {
+                let ai = cur_q[qh].to_u64()
+                qh += 1
+                if atom_lvl[ai] != cur_lvl { continue }
+                let a = tg.atoms[ai]
+                if a.kind == .EhFrame { continue }
+                let rs = a.rel_start.to_u64()
+                let re = rs + a.rel_len.to_u64()
+                for ri in rs..re {
+                    let r = tg.relocs[ri]
+                    if !r.sub.is_nil() {
+                        return .FullRelink { reason: .UnsupportedReloc }
+                    }
+                    if linker.elf.elf_is_none_reloc(options.target, r.code) { continue }
+                    let sy = tg.symbols[r.sym.idx()]
+                    let tgt_ai: u32 = if sy.bind == .Local {
+                        if sy.place == .Atom && !sy.atom.is_nil() { sy.atom.raw } else { linker.core.NIL }
+                    } else {
+                        if sy.place == .SigOnly || sy.global.is_nil() {
+                            return .FullRelink { reason: .UnsupportedReloc }
+                        }
+                        let tgi = sy.global.idx()
+                        let gl = tg.globals[tgi]
+                        if !is_losing_weak[tgi] && (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.is_abs {
+                            let ds = tg.symbols[gl.def.idx()]
+                            if ds.place == .Atom && !ds.atom.is_nil() { ds.atom.raw } else { linker.core.NIL }
+                        } else {
+                            linker.core.NIL
+                        }
+                    }
+                    if tgt_ai != linker.core.NIL {
+                        let tu = tgt_ai.to_u64()
+                        if tg.atoms[tu].file == a.file {
+                            relax_lvl_with_group(tg, tu, cur_lvl, mut atom_lvl, mut cur_q)
+                        } else {
+                            if cur_lvl >= linker.core.NIL - 2 {
+                                return .FullRelink { reason: .SymbolRebound }
+                            }
+                            relax_lvl_with_group(tg, tu, cur_lvl + 1, mut atom_lvl, mut next_q)
+                        }
+                    }
+                }
+            }
+            cur_q.clear()
+        }
+    }
+
+    // Assign delta indices to live patchable atoms; reject newly-live or
+    // newly-dead fixed atoms, and pre-check cumulative name and payload budgets
+    // before allocating any owned delta buffers.
+    let atom_to_delta: Vec<u32> = Vec.filled(na, linker.core.NIL)
+    let live_patch_atoms: Vec<u32> = []
+    let old_slot_used: Vec<bool> = Vec.filled(n_slots_all, false)
+    let payload_used: u64 = 0
+    for ai in 0..na {
+        let a = tg.atoms[ai]
+        if (a.flags & linker.core.ATOM_DISCARDED) != 0 { continue }
+        let is_live_a = atom_lvl[ai] != linker.core.NIL
+        if !is_patchable[ai] {
+            if is_live_a {
+                if atom_to_fixed[ai] == linker.core.NIL {
+                    return .FullRelink { reason: .UnsupportedSection }
+                }
+            } else if a.kind != .EhFrame && atom_to_fixed[ai] != linker.core.NIL {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+            continue
+        }
+        if !is_live_a { continue }
+        if a.size > linker.incr.MAX_PLAN_WRITE_BYTES - payload_used {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        payload_used += a.size
+        let osl = atom_to_old_slot[ai]
+        let has_eh = shard_has_eh[a.file.idx()]
+        if osl != linker.core.NIL {
+            let rec = state.slot(osl.to_u64())
+            if a.align > options.page_size && a.align > rec.align {
+                return .FullRelink { reason: .AlignmentIncreased }
+            }
+            if has_eh && (a.size != rec.used || (rec.vaddr % a.align) != 0) {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+            old_slot_used[osl.to_u64()] = true
+        } else {
+            if a.align > options.page_size {
+                return .FullRelink { reason: .AlignmentIncreased }
+            }
+            if has_eh {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+            let nl = tg.names.bytes_of(a.name).len()
+            if nl > linker.core.MAX_NAME_BYTES || nl > str_budget - str_used {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            str_used += nl
+        }
+        atom_to_delta[ai] = live_patch_atoms.len().to_u32()
+        live_patch_atoms.push(ai.to_u32())
+    }
+    if n_syms_all >= linker.core.NIL.to_u64() || new_sym_gids.len() >= linker.core.NIL.to_u64() - n_syms_all {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+    for ngi in new_sym_gids.view_of() {
+        let nl = tg.names.bytes_of(tg.globals[ngi.to_u64()].name).len()
+        if nl > linker.core.MAX_NAME_BYTES || nl > str_budget - str_used {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        str_used += nl
+    }
+
+    let delta = linker.incr.ShardDelta.empty()
+    delta.new_comdats = move new_comdats
+    delta.replaced_shards = rep_shards.clone()
+
+    for sk in slot_keys.view_of() {
+        let si = sk.idx.to_u64()
+        if !old_slot_used[si] {
+            let rec = state.slot(si)
+            let fi_idx = find_sorted_u32(rep_shards.view_of(), rec.shard) ?? 0
+            if shard_has_eh[fi_idx] {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+            delta.removed_slots.push(sk.idx)
+        }
+    }
+
+    // Build SymUpdates (redefined + dropped) and NewSyms.
+    let old_sym_dropped: Vec<bool> = Vec.filled(n_syms_all, false)
+    for gi in 0..ng {
+        if is_losing_weak[gi] { continue }
+        let gl = tg.globals[gi]
+        if gl.state != .DefGlobal && gl.state != .DefWeak { continue }
+        let osi = tgid_to_old[gi]
+        if osi == linker.core.NIL { continue }
+        let ds = tg.symbols[gl.def.idx()]
+        if gl.is_abs || ds.place == .Abs { continue }
+        let os = state.sym(osi.to_u64())
+        let new_owner = fid_to_shard[ds.file.idx()]
+        let dai = ds.atom.idx()
+        if !is_patchable[dai] {
+            if do_gc && os.is_live {
+                let nlvl = atom_lvl[dai]
+                if nlvl == linker.core.NIL {
+                    if os.gc_rank != linker.core.NIL {
+                        return .FullRelink { reason: .UnsupportedSection }
+                    }
+                } else if nlvl != os.gc_rank {
+                    delta.sym_updates.push(linker.incr.SymUpdate {
+                        sym_idx: osi, delta_atom: linker.core.NIL, slot: linker.core.NIL, owner_shard: new_owner,
+                        gc_rank: nlvl, slot_off: os.slot_off, size: os.size, is_live: true,
+                    })
+                }
+            }
+            continue
+        }
+        let di = atom_to_delta[dai]
+        if di != linker.core.NIL {
+            if !os.is_live && os.pinned {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            let gr = if do_gc { atom_lvl[dai] } else { linker.core.NIL }
+            delta.sym_updates.push(linker.incr.SymUpdate {
+                sym_idx: osi, delta_atom: di, slot: linker.core.NIL, owner_shard: new_owner,
+                gc_rank: gr, slot_off: ds.value, size: ds.size, is_live: true,
+            })
+        } else {
+            if os.export_dyn { return .FullRelink { reason: .DynamicSymbolChanged } }
+            if (os.is_live && os.pinned) || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL || osi == state.entry_sym {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            old_sym_dropped[osi.to_u64()] = true
+            delta.sym_updates.push(linker.incr.SymUpdate {
+                sym_idx: osi, delta_atom: linker.core.NIL, slot: linker.core.NIL, owner_shard: new_owner,
+                gc_rank: linker.core.NIL, slot_off: 0, size: 0, is_live: false,
+            })
+        }
+    }
+    let keep_old_built = false
+    let keep_old: Vec<bool> = []
+    let redef_fv = old_sym_redef.view_of()
+    for si_u in rep_old_syms.view_of() {
+        let si = si_u.to_u64()
+        if redef_fv[si] {
+            continue
+        }
+        let os = state.sym(si)
+        if os.tag != .DefGlobal && os.tag != .DefWeak && os.tag != .Common && os.tag != .Abs && os.tag != .AbsWeak {
+            continue
+        }
+        if os.is_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+        if os.export_dyn || state.may_match_dso_dyn(state.str_at(os.name_off, os.name_len)) || (os.vis != .Default && options.export_dynamic) {
+            return .FullRelink { reason: .DynamicSymbolChanged }
+        }
+        // Removing a definition (even GC'd) can break exact version-script names.
+        if options.version_script is .Some(_) {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        if os.tag != .DefGlobal || os.from_archive || os.pinned || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL || os.tpgot_slot != linker.core.NIL || state.entry_sym == si.to_u32() {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        // Defense-in-depth alongside build_incr_state's keep_gids pinning:
+        // dropping a --wrap-rewritten keep root can expose a synthesized
+        // __start_/__stop_ GC root in a fresh link.
+        if !options.keep_symbols.is_empty() {
+            if !keep_old_built {
+                keep_old_built = true
+                keep_old = Vec.filled(n_syms_all, false)
+                for ks in options.keep_symbols.view_of() {
+                    let kb = std.bytes.of_str(ks)
+                    let kn = tg.names.find(kb.view_of())
+                    let ksi = if !kn.is_nil() {
+                        let eff = tg.rewrite_undef_name(kn)
+                        if eff.is_nil() { linker.core.NIL } else { state.find_symbol(tg.names.bytes_of(eff)) }
+                    } else {
+                        state.find_symbol(kb.view_of())
+                    }
+                    if ksi != linker.core.NIL { keep_old[ksi.to_u64()] = true }
+                }
+            }
+            if keep_old[si] {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+        }
+        if os.is_live {
+            // Fixed definitions have no reverse-reloc tracking for surviving callers.
+            if os.slot == linker.core.NIL {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            old_sym_dropped[si] = true
+            delta.sym_updates.push(linker.incr.SymUpdate {
+                sym_idx: si.to_u32(), delta_atom: linker.core.NIL, slot: linker.core.NIL, owner_shard: os.owner_shard,
+                gc_rank: linker.core.NIL, slot_off: 0, size: 0, is_live: false,
+            })
+        }
+    }
+    for ngi in new_sym_gids.view_of() {
+        let gl = tg.globals[ngi.to_u64()]
+        let ds = tg.symbols[gl.def.idx()]
+        let di = atom_to_delta[ds.atom.idx()]
+        let nm = tg.names.bytes_of(gl.name)
+        let nv: Vec<u8> = Vec.with_capacity(nm.len())
+        nv.push_bytes(nm)
+        delta.new_syms.push(linker.incr.NewSym {
+            name: move nv,
+            delta_atom: di,
+            slot_off: if di != linker.core.NIL { ds.value } else { 0 },
+            size: ds.size,
+            owner_shard: fid_to_shard[ds.file.idx()],
+            gc_rank: if do_gc && di != linker.core.NIL { atom_lvl[ds.atom.idx()] } else { linker.core.NIL },
+            tag: if gl.state == .DefGlobal { .DefGlobal } else { .DefWeak },
+            vis: gl.vis,
+            kind: gl.kind,
+            is_live: di != linker.core.NIL,
+        })
+    }
+
+    // Collect dynamic-import and cross-shard GC edges from live fixed atoms of replaced shards.
+    let new_dyn_raw: Vec<linker.incr.DynEdge> = []
+    for ai in 0..na {
+        if atom_lvl[ai] == linker.core.NIL || is_patchable[ai] { continue }
+        let a = tg.atoms[ai]
+        // Raw .eh_frame may include relocs from discarded/dead FDEs or unused CIEs
+        // even when GC is off; omit them conservatively so they cannot mask a drop.
+        if a.kind == .EhFrame { continue }
+        let sh = fid_to_shard[a.file.idx()]
+        let sr = if do_gc { atom_lvl[ai] } else { 0 }
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = tg.relocs[ri]
+            if !r.sub.is_nil() || (!is_arm64 && (r.code == linker.elf.R_X86_64_TLSGD || r.code == linker.elf.R_X86_64_TLSLD)) {
+                return .FullRelink { reason: .UnsupportedReloc }
+            }
+            if linker.elf.elf_is_none_reloc(options.target, r.code) { continue }
+            let sy = tg.symbols[r.sym.idx()]
+            if sy.bind != .Local {
+                if sy.place == .SigOnly || sy.global.is_nil() {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                let rgi = sy.global.idx()
+                let osi = tgid_to_old[rgi]
+                if osi != linker.core.NIL && (old_sym_dropped[osi.to_u64()] || (is_losing_weak[rgi] && !state.sym(osi.to_u64()).is_live)) {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                push_incr_edge(state, tg, fid_to_shard.view_of(), tgid_to_old.view_of(), tgid_to_new.view_of(), is_losing_weak.view_of(), IncrEdgeSrc { shard: sh, src_rank: sr, do_gc, imports: elf_reloc_imports_dyn(options.target, r.code) }, sy, mut new_dyn_raw)
+            }
+        }
+    }
+
+    // Translate live patchable atoms and their ELF64 relocations into `delta.atoms`.
+    delta.atoms.reserve(live_patch_atoms.len())
+    for ai_u in live_patch_atoms.view_of() {
+        let ai = ai_u.to_u64()
+        let a = tg.atoms[ai]
+        let sh = fid_to_shard[a.file.idx()]
+        let cur_di = delta.atoms.len().to_u32()
+        let src = tg.atom_bytes(linker.core.AtomId { raw: ai_u })
+        let bytes: Vec<u8> = Vec.with_capacity(src.len())
+        bytes.push_bytes(src)
+        let out_rels: Vec<linker.incr.OutReloc> = Vec.with_capacity(a.rel_len.to_u64())
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        // Reject overlapping relocations on ElfArm64 so instruction opcode/shift
+        // checks against `src` cannot be invalidated by an earlier relocation.
+        if is_arm64 && a.rel_len > 1 && elf_atom_relocs_overlap(tg, options.target, rs, re) {
+            return .FullRelink { reason: .UnsupportedReloc }
+        }
+        let xspans = linker.elf.X64RelSpans.empty()
+        let is_exec = (a.flags & linker.core.ATOM_EXEC) != 0
+        let track_tls_rw = !is_arm64 && is_exec && tg.has_tls_gd_ld
+        let tls_rw: Vec<RelRange> = []
+        let got_rw: Vec<RelRange> = []
+
+        for ri in rs..re {
+            let r = tg.relocs[ri]
+            if !r.sub.is_nil() {
+                return .FullRelink { reason: .UnsupportedReloc }
+            }
+            if linker.elf.elf_is_none_reloc(options.target, r.code) { continue }
+            let .Some(w) = linker.elf.elf_reloc_width(options.target, r.code) else {
+                return .FullRelink { reason: .UnsupportedReloc }
+            }
+            if !linker.core.range_ok(a.size, r.offset, w) {
+                return .FullRelink { reason: .RelocOverflow }
+            }
+            let tres = try resolve_incr_sym(state, tg, r.sym, is_patchable.view_of(), atom_to_delta.view_of(), atom_to_fixed.view_of(), tgid_to_old.view_of(), tgid_to_new.view_of(), is_losing_weak.view_of(), old_sym_dropped.view_of())
+            let .Ok(it) = tres else {
+                if tres is .Err(reason) { return .FullRelink { reason } }
+                return .FullRelink { reason: .UnknownSymbol }
+            }
+            let rsy = tg.symbols[r.sym.idx()]
+            if rsy.bind != .Local && !rsy.global.is_nil() {
+                let sr = if do_gc { atom_lvl[ai] } else { 0 }
+                push_incr_edge(state, tg, fid_to_shard.view_of(), tgid_to_old.view_of(), tgid_to_new.view_of(), is_losing_weak.view_of(), IncrEdgeSrc { shard: sh, src_rank: sr, do_gc, imports: elf_reloc_imports_dyn(options.target, r.code) }, rsy, mut new_dyn_raw)
+            }
+            let tgt_tls = match it {
+                .Local { is_tls, .. } => is_tls,
+                .WeakStatic { is_tls, .. } => is_tls,
+                .Dyn { is_tls, .. } => is_tls,
+                .Abs => false,
+            }
+
+            if is_arm64 {
+                match try translate_arm64_incr_reloc(state, src, r, it, tgt_tls, cur_di, a.kind, a.align, atom_to_old_slot[ai]) {
+                    .Ok(or) => out_rels.push(or),
+                    .Err(reason) => return .FullRelink { reason },
+                }
+            } else if r.code == linker.elf.R_X86_64_TPOFF32 {
+                if !tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                let bits_opt = match it {
+                    .Local { rt, fixed_va, .. } => {
+                        if (rt is .NewAtom) || !state.has_tls || fixed_va < state.tls_vaddr {
+                            return .FullRelink { reason: .TlsLayoutChanged }
+                        }
+                        linker.core.WideDelta.eval(fixed_va - state.tls_vaddr, r.addend, state.tls_blk).to_i32_bits()
+                    }
+                    .WeakStatic => linker.core.WideDelta.eval(0, r.addend, 0).to_i32_bits(),
+                    _ => return .FullRelink { reason: .UnsupportedReloc },
+                }
+                let .Some(bits) = bits_opt else { return .FullRelink { reason: .RelocOverflow } }
+                // Queue in input order so overlapping relocations match full emission.
+                out_rels.push(linker.incr.OutReloc { off: r.offset, addend: 0, target: .Const { value: bits.to_u64() }, sub: .None, kind: .Abs32 })
+            } else if r.code == linker.elf.R_X86_64_DTPOFF32 || r.code == linker.elf.R_X86_64_DTPOFF64 {
+                if !tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                // Incremental ELF outputs are always executables (SharedLib is rejected above),
+                // so all TLSLD sequences relax to LE (%fs:0) and DTPOFF is TP-relative.
+                let d = match it {
+                    .Local { rt, fixed_va, .. } => {
+                        if (rt is .NewAtom) || !state.has_tls || fixed_va < state.tls_vaddr {
+                            return .FullRelink { reason: .TlsLayoutChanged }
+                        }
+                        linker.core.WideDelta.eval(fixed_va - state.tls_vaddr, r.addend, state.tls_blk)
+                    }
+                    .WeakStatic => linker.core.WideDelta.eval(0, r.addend, 0),
+                    _ => return .FullRelink { reason: .UnsupportedReloc },
+                }
+                if r.code == linker.elf.R_X86_64_DTPOFF32 {
+                    let .Some(bits) = d.to_i32_bits() else { return .FullRelink { reason: .RelocOverflow } }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: 0, target: .Const { value: bits.to_u64() }, sub: .None, kind: .Abs32 })
+                } else {
+                    let .Some(w64) = d.to_i64() else { return .FullRelink { reason: .RelocOverflow } }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: 0, target: .Const { value: linker.core.i64_to_bits(w64) }, sub: .None, kind: .Abs64 })
+                }
+            } else if r.code == linker.elf.R_X86_64_TLSGD {
+                if !tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                if !is_exec { return .FullRelink { reason: .UnsupportedReloc } }
+                let .Some((_, _)) = tls_plan.lookup(ri.to_u32()) else {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                let blen = bytes.len()
+                if r.offset < 4 || !linker.core.range_ok(blen, r.offset - 4, 16) {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                match it {
+                    .Local { rt, fixed_va, .. } => {
+                        if (rt is .NewAtom) || !state.has_tls || fixed_va < state.tls_vaddr {
+                            return .FullRelink { reason: .TlsLayoutChanged }
+                        }
+                        let .Some(bits) = linker.core.pcrel_i32_bits(fixed_va - state.tls_vaddr, 0, state.tls_blk) else {
+                            return .FullRelink { reason: .RelocOverflow }
+                        }
+                        let bsl = bytes.slice_mut(0, blen)
+                        linker.elf.emit_tlsgd_le(mut bsl, r.offset, bits)
+                    }
+                    .WeakStatic => {
+                        let bsl = bytes.slice_mut(0, blen)
+                        linker.elf.emit_tlsgd_le(mut bsl, r.offset, 0)
+                    }
+                    .Dyn { tpgot, .. } => {
+                        let .Some(gva) = table_entry_va(state.got_vaddr, tpgot, 8) else {
+                            return .FullRelink { reason: .NewGotSlot }
+                        }
+                        {
+                            let bsl = bytes.slice_mut(0, blen)
+                            linker.elf.emit_tlsgd_ie(mut bsl, r.offset, 0)
+                        }
+                        out_rels.push(linker.incr.OutReloc { off: r.offset + 8, addend: -4, target: .Fixed { vaddr: gva }, sub: .None, kind: .Pc32 })
+                    }
+                    .Abs => return .FullRelink { reason: .TlsLayoutChanged },
+                }
+                tls_rw.push(RelRange { lo: r.offset - 4, hi: r.offset + 12 })
+            } else if r.code == linker.elf.R_X86_64_TLSLD {
+                if !tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                if !is_exec { return .FullRelink { reason: .UnsupportedReloc } }
+                let .Some((_, form)) = tls_plan.lookup(ri.to_u32()) else {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                let is_13 = form == 2
+                let seq_len: u64 = if is_13 { 13 } else { 12 }
+                let blen = bytes.len()
+                if r.offset < 3 || !linker.core.range_ok(blen, r.offset - 3, seq_len) {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                {
+                    let bsl = bytes.slice_mut(0, blen)
+                    linker.elf.emit_tlsld_le(mut bsl, r.offset, is_13)
+                }
+                tls_rw.push(RelRange { lo: r.offset - 3, hi: r.offset - 3 + seq_len })
+            } else if r.code == linker.elf.R_X86_64_GOTTPOFF {
+                if !tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                let tpg = match it {
+                    .Local { tpgot, .. } => tpgot,
+                    .WeakStatic { tpgot, .. } => tpgot,
+                    .Dyn { tpgot, .. } => tpgot,
+                    .Abs => linker.core.NIL,
+                }
+                let .Some(gva) = table_entry_va(state.got_vaddr, tpg, 8) else {
+                    return .FullRelink { reason: .NewGotSlot }
+                }
+                out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: .Fixed { vaddr: gva }, sub: .None, kind: .Pc32 })
+            } else {
+                if tgt_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                if r.code == linker.elf.R_X86_64_PC32 || r.code == linker.elf.R_X86_64_PC64 {
+                    let rt: linker.incr.RelTarget = match it {
+                        .Local { rt, .. } => rt,
+                        .Abs { val, .. } => {
+                            if state.is_pie { return .FullRelink { reason: .UnsupportedReloc } }
+                            .Const { value: val }
+                        }
+                        .WeakStatic => {
+                            if state.is_pie { return .FullRelink { reason: .UnsupportedReloc } }
+                            .Const { value: 0 }
+                        }
+                        .Dyn => return .FullRelink { reason: .UnsupportedReloc },
+                    }
+                    let rk: linker.incr.RevKind = if r.code == linker.elf.R_X86_64_PC64 { .Pc64 } else { .Pc32 }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: rk })
+                } else if r.code == linker.elf.R_X86_64_PLT32 {
+                    let rt: linker.incr.RelTarget = match it {
+                        .Local { rt, .. } => rt,
+                        .Abs { val, plt, .. } => {
+                            if state.is_pie {
+                                let .Some(pva) = table_entry_va(state.plt_vaddr, plt, linker.elf.STUB_SIZE) else { return .FullRelink { reason: .NewGotSlot } }
+                                .Fixed { vaddr: pva }
+                            } else {
+                                .Const { value: val }
+                            }
+                        }
+                        .WeakStatic { plt, .. } => {
+                            if state.is_pie {
+                                let .Some(pva) = table_entry_va(state.plt_vaddr, plt, linker.elf.STUB_SIZE) else { return .FullRelink { reason: .NewGotSlot } }
+                                .Fixed { vaddr: pva }
+                            } else {
+                                .Const { value: 0 }
+                            }
+                        }
+                        .Dyn { plt, .. } => {
+                            let .Some(pva) = table_entry_va(state.plt_vaddr, plt, linker.elf.STUB_SIZE) else { return .FullRelink { reason: .NewGotSlot } }
+                            .Fixed { vaddr: pva }
+                        }
+                    }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: .Pc32 })
+                } else if r.code == linker.elf.R_X86_64_GOTPC32 {
+                    if state.got_plt_vaddr == 0 {
+                        return .FullRelink { reason: .NewGotSlot }
+                    }
+                    // `GOTPC32` evaluates `.got.plt + A - P` (no `RevReloc`), and
+                    // `SYM_EDIT_REC` cannot flip `pinned`. Fail closed when a
+                    // non-local target is an unpinned, droppable `DefGlobal` in
+                    // another shard so a later edit cannot silently drop it.
+                    if rsy.bind != .Local && !rsy.global.is_nil() {
+                        let gi = rsy.global.idx()
+                        let nsi = tgid_to_new[gi]
+                        if nsi != linker.core.NIL {
+                            let ns = delta.new_syms[nsi.to_u64()]
+                            if ns.tag == .DefGlobal && ns.owner_shard != sh {
+                                return .FullRelink { reason: .UnsupportedReloc }
+                            }
+                        } else {
+                            let osi = tgid_to_old[gi]
+                            if osi != linker.core.NIL {
+                                let os = state.sym(osi.to_u64())
+                                let gl = tg.globals[gi]
+                                let eff_owner = if !is_losing_weak[gi] && (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.def.is_nil() {
+                                    fid_to_shard[tg.symbols[gl.def.idx()].file.idx()]
+                                } else {
+                                    os.owner_shard
+                                }
+                                if os.tag == .DefGlobal && !os.pinned && !os.from_archive && !os.export_dyn
+                                    && os.got_slot == linker.core.NIL && os.plt_stub == linker.core.NIL
+                                    && os.tpgot_slot == linker.core.NIL && state.entry_sym != osi
+                                    && eff_owner != sh {
+                                    return .FullRelink { reason: .UnsupportedReloc }
+                                }
+                            }
+                        }
+                    }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: .Fixed { vaddr: state.got_plt_vaddr }, sub: .None, kind: .Pc32 })
+                } else if r.code == linker.elf.R_X86_64_GOTPCREL || r.code == linker.elf.R_X86_64_GOTPCRELX || r.code == linker.elf.R_X86_64_REX_GOTPCRELX {
+                    let rk: linker.elf.RelaxKind = if r.code != linker.elf.R_X86_64_GOTPCREL && state.relax_got && is_exec && (it is .Local) {
+                        xspans.decide(tg, a, src, ri)
+                    } else {
+                        .Keep
+                    }
+                    if rk != .Keep {
+                        let .Local { rt, .. } = it else { return .FullRelink { reason: .UnsupportedReloc } }
+                        if track_tls_rw {
+                            let rw_lo = if rk == .MovToLea { r.offset - 3 } else { r.offset - 2 }
+                            got_rw.push(RelRange { lo: rw_lo, hi: r.offset + 4 })
+                        }
+                        match rk {
+                            .MovToLea => {
+                                bytes[r.offset - 2] = 0x8D
+                                out_rels.push(linker.incr.OutReloc { off: r.offset, addend: -4, target: rt, sub: .None, kind: .Pc32 })
+                            }
+                            .CallToDirect => {
+                                bytes[r.offset - 2] = 0x67
+                                bytes[r.offset - 1] = 0xE8
+                                out_rels.push(linker.incr.OutReloc { off: r.offset, addend: -4, target: rt, sub: .None, kind: .Pc32 })
+                            }
+                            .JmpToDirect => {
+                                bytes[r.offset - 2] = 0xE9
+                                bytes[r.offset + 3] = 0x90
+                                out_rels.push(linker.incr.OutReloc { off: r.offset - 1, addend: -4, target: rt, sub: .None, kind: .Pc32 })
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let gs = match it {
+                            .Local { got, .. } => got,
+                            .Abs { got, .. } => got,
+                            .WeakStatic { got, .. } => got,
+                            .Dyn { got, .. } => got,
+                        }
+                        let .Some(gva) = table_entry_va(state.got_vaddr, gs, 8) else {
+                            return .FullRelink { reason: .NewGotSlot }
+                        }
+                        out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: .Fixed { vaddr: gva }, sub: .None, kind: .Pc32 })
+                    }
+                } else if r.code == linker.elf.R_X86_64_64 {
+                    let rt: linker.incr.RelTarget = match it {
+                        .Abs { val, .. } => .Const { value: val },
+                        .WeakStatic => .Const { value: 0 },
+                        .Local { rt, .. } => {
+                            if state.is_pie { return .FullRelink { reason: .DynRelocChanged } }
+                            rt
+                        }
+                        .Dyn => return .FullRelink { reason: .DynRelocChanged },
+                    }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: .Abs64 })
+                } else if r.code == linker.elf.R_X86_64_32 || r.code == linker.elf.R_X86_64_32S {
+                    let rt: linker.incr.RelTarget = match it {
+                        .Abs { val, .. } => .Const { value: val },
+                        .WeakStatic => .Const { value: 0 },
+                        .Local { rt, .. } => {
+                            if state.is_pie { return .FullRelink { reason: .UnsupportedReloc } }
+                            rt
+                        }
+                        .Dyn => return .FullRelink { reason: .UnsupportedReloc },
+                    }
+                    let rk: linker.incr.RevKind = if r.code == linker.elf.R_X86_64_32 { .Abs32 } else { .Abs32S }
+                    out_rels.push(linker.incr.OutReloc { off: r.offset, addend: r.addend, target: rt, sub: .None, kind: rk })
+                } else {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+            }
+        }
+        // `pre_relax_tls_x64` neutralizes the paired `__tls_get_addr` reloc to
+        // `R_X86_64_NONE`, so reject any crafted overlap between a rewritten
+        // TLSGD/TLSLD sequence and a relaxed GOTPCRELX opcode prefix.
+        if !tls_rw.is_empty() {
+            if tls_rw.len() > 1 {
+                tls_rw.sort()
+                for ti in 1..tls_rw.len() {
+                    if tls_rw[ti].lo < tls_rw[ti - 1].hi {
+                        return .FullRelink { reason: .UnsupportedReloc }
+                    }
+                }
+            }
+            if !got_rw.is_empty() {
+                if got_rw.len() > 1 { got_rw.sort() }
+                let ti: u64 = 0
+                let gi: u64 = 0
+                while ti < tls_rw.len() && gi < got_rw.len() {
+                    let tr = tls_rw[ti]
+                    let gr = got_rw[gi]
+                    if tr.hi <= gr.lo {
+                        ti += 1
+                    } else if gr.hi <= tr.lo {
+                        gi += 1
+                    } else {
+                        return .FullRelink { reason: .UnsupportedReloc }
+                    }
+                }
+            }
+        }
+        let osl = atom_to_old_slot[ai]
+        // Existing slots keep their stored strtab name; copy only for new slots
+        // (already pre-charged against `str_budget`).
+        let nv: Vec<u8> = if osl == linker.core.NIL {
+            let nm = tg.names.bytes_of(a.name)
+            let b: Vec<u8> = Vec.with_capacity(nm.len())
+            b.push_bytes(nm)
+            b
+        } else {
+            []
+        }
+        delta.atoms.push(linker.incr.AtomDelta {
+            slot_idx: osl,
+            shard: sh,
+            dup_ord: atom_dup[ai],
+            name: move nv,
+            kind: a.kind,
+            align: a.align,
+            bytes: move bytes,
+            relocs: move out_rels,
+        })
+    }
+
+    delta.new_dyn_edges = dedup_dyn_edges(mut new_dyn_raw)
+    delta.shard_counts = move shard_counts
+    delta.add_globals = add_globals
+    delta.add_names = add_names
+    delta.add_name_bytes = add_name_bytes
+    linker.incr.plan_batch_delta_view(state, delta)
+}

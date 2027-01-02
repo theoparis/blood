@@ -1,0 +1,2294 @@
+namespace backend.codegen
+
+// Ion live-range splitting: CFG connected-component peeling and multi-vreg,
+// cold, loop-tier, inner-loop hole, call-crossing, and large-hole splits.
+
+priv struct IonSplitScratch {
+    blk_mark: Vec<u32>,
+    blk_local: Vec<u32>,
+    blk_stamp: u32,
+    sel_list: Vec<u32>,
+    seeds: Vec<u32>,
+    grp_pool: Vec<u32>,
+    grp_start: Vec<u32>,
+    grp_len: Vec<u32>,
+    grp_min: Vec<u32>,
+    rest: Vec<u32>,
+    peeled: Vec<bool>,
+    queue: Vec<u32>,
+    trim_wl: Vec<u32>,
+    trim_queued: Vec<bool>,
+    part_a: Vec<u32>,
+    part_b: Vec<u32>,
+    sort_keys: Vec<IonLrKey>,
+}
+
+@derive(Copy)
+priv struct IonBfsQuery {
+    v: u32,
+    st: u32,
+    cf_scale: u64,
+    qcap: u64,
+    mode: u8,
+    is_remat: bool,
+    sel_has_def: bool,
+    w_sat: bool,
+}
+
+// Read-only bundle, CFG, and liveness slices shared across one
+// `ion_split_components` call (mark, remat trim, and BFS).
+priv struct IonSplitView {
+    cur_lrs: [u32],
+    lrs: [IonLr],
+    blocks: [RaBlock],
+    block_weight: [u64],
+    block_tier: [u8],
+    pred_start: [u32],
+    pred_list: [u32],
+    live_in: [u64],
+    n_words: u64,
+    real_pgo: bool,
+}
+
+// Unfloored BFI block weight for call-free split profitability (`mode != 0`).
+// `live.block_weight` floors non-cold loop blocks by depth (64 at depth 1,
+// 256 at depth 2, ...) to protect nested loops during eviction, which inflates
+// rare call-bearing side-arms relative to a modest-BFI loop body. Every
+// `mode != 0` comparison is scale-invariant, so return raw `blocks[b].weight`
+// directly with no division, scaling only unset (`weight == 0`) blocks onto
+// the entry-weight scale.
+@inline(always)
+@overflow(wrap)
+priv fn ion_split_cf_scale(f: RaFunc, live: IonLiveness) -> u64 {
+    if !live.has_bfi || f.blocks.is_empty() { return 0 }
+    let rw = f.blocks[0].weight
+    if rw == 0 { 1024 } else { rw.to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_split_cf_bw(
+    blocks: [RaBlock],
+    block_weight: [u64],
+    block_tier: [u8],
+    scale_base: u64,
+    real_pgo: bool,
+    b: u64,
+) -> u64 {
+    if scale_base == 0 { return block_weight[b] }
+    if block_tier[b] == 0 { return 1 }
+    let rw = blocks[b].weight
+    if rw != 0 { return rw.to_u64() }
+    // block_weight[b] <= RA_BFI_MAX_BW (< 2^24) and scale_base <= u32::MAX (< 2^32).
+    let shift: u64 = if real_pgo { 12 } else { 8 }
+    let fb = (block_weight[b] * scale_base) >> shift
+    if fb == 0 { 1 } else if fb > 0xFFFF_FFFF { 0xFFFF_FFFF } else { fb }
+}
+
+@derive(Copy)
+priv struct IonCompWeights {
+    op_use_w: u64,
+    entry_w: u64,
+    entry_eff_w: u64,
+    boundary_w: u64,
+}
+
+@derive(Copy)
+priv struct IonCompFlags {
+    op_uses: u32,
+    entry_edges: u32,
+    exit_edges: u32,
+    has_def: bool,
+    in_loop: bool,
+    is_warm: bool,
+    has_warm_nondef_use: bool,
+    has_self_edge: bool,
+    has_bypass_entry: bool,
+    all_entries_bypassed: bool,
+    all_exits_side_arm: bool,
+}
+
+priv fn ion_new_split_scratch(n_blocks: u64) -> IonSplitScratch {
+    IonSplitScratch {
+        blk_mark: Vec.filled<u32>(n_blocks, 0),
+        blk_local: Vec.filled<u32>(n_blocks, 0),
+        blk_stamp: 0,
+        sel_list: [],
+        seeds: [],
+        grp_pool: [],
+        grp_start: [],
+        grp_len: [],
+        grp_min: [],
+        rest: [],
+        peeled: [],
+        queue: [],
+        trim_wl: [],
+        trim_queued: [],
+        part_a: [],
+        part_b: [],
+        sort_keys: [],
+    }
+}
+
+priv fn ion_reset_split_scratch(mut sc: IonSplitScratch, n_blocks: u64) {
+    // `blk_mark` is generation-stamped and `blk_local` is only read when
+    // `blk_mark[b] == st`, so only grow both to the high-water block count.
+    // `peeled` is grown lazily and cleared on exit of `ion_split_components`.
+    backend.ir.grow_u32(mut sc.blk_mark, n_blocks, 0)
+    backend.ir.grow_u32(mut sc.blk_local, n_blocks, 0)
+    sc.sel_list.clear()
+    sc.seeds.clear()
+    sc.grp_pool.clear()
+    sc.grp_start.clear()
+    sc.grp_len.clear()
+    sc.grp_min.clear()
+    sc.rest.clear()
+    sc.queue.clear()
+    sc.trim_wl.clear()
+    sc.trim_queued.clear()
+    sc.part_a.clear()
+    sc.part_b.clear()
+    sc.sort_keys.clear()
+}
+
+priv fn ion_split_next_stamp(mut sc: IonSplitScratch) -> u32 {
+    let cur = sc.blk_stamp
+    let st = ion_next_stamp(mut sc.blk_mark, mut cur)
+    sc.blk_stamp = cur
+    st
+}
+
+// Reserve an even/odd generation pair `(st, st | 1)` with `st >= 2` so BFS can
+// track both selected-unvisited (`st`) and selected-visited (`st | 1`) directly
+// in `blk_mark` without a separate visited array or `blk_local` load on
+// already-visited edges.
+@overflow(wrap)
+priv fn ion_split_next_stamp_pair(mut sc: IonSplitScratch) -> u32 {
+    let cur = sc.blk_stamp
+    if cur >= 0xFFFF_FFFC {
+        for elem in mut sc.blk_mark { elem = 0 }
+        sc.blk_stamp = 3
+        return 2
+    }
+    let st = (cur + 2) & 0xFFFF_FFFE
+    sc.blk_stamp = st + 1
+    st
+}
+
+// For rematerializable call-free splits, iteratively strip zero-use boundary
+// blocks before forming CFG components: exiting a remat region is free, and
+// dropping a zero-use entry block when out_inside_w <= in_outside_w pushes
+// the remat past post-call merges/branches toward real uses without raising
+// weighted entry cost or entering a hotter loop. Trimming before BFS also
+// separates disconnected sub-regions so each is scored on its own.
+@overflow(wrap)
+priv fn ion_split_trim_remat(q: IonBfsQuery, sv: IonSplitView, init_sel_cnt: u64, mut sc: IonSplitScratch) -> u64 {
+    let cur_lrs = sv.cur_lrs
+    let lrs = sv.lrs
+    let m = cur_lrs.len()
+    sc.trim_wl.clear()
+    backend.ir.grow_bool(mut sc.trim_queued, m, false)
+    let st = q.st
+    let cf_scale = q.cf_scale
+    let real_pgo = sv.real_pgo
+    let blocks = sv.blocks
+    let block_weight = sv.block_weight
+    let block_tier = sv.block_tier
+    let pred_start = sv.pred_start
+    let pred_list = sv.pred_list
+    let sel_cnt = init_sel_cnt
+    for si in 0..sc.sel_list.len() {
+        let i32 = sc.sel_list[si]
+        let i = i32.to_u64()
+        let lri = cur_lrs[i].to_u64()
+        if lrs[lri].op_uses == 0 && !lrs[lri].has_def {
+            sc.trim_queued[i] = true
+            sc.trim_wl.push(i32)
+        }
+    }
+    let wi: u64 = 0
+    while wi < sc.trim_wl.len() {
+        let li = sc.trim_wl[wi].to_u64()
+        wi += 1
+        sc.trim_queued[li] = false
+        let lri = cur_lrs[li].to_u64()
+        let b = lrs[lri].block.to_u64()
+        if sc.blk_mark[b] != st { continue }
+        let bw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, b)
+        let in_inside_cnt: u32 = 0
+        let in_outside_w: u64 = 0
+        if lrs[lri].is_live_in {
+            let ps = pred_start[b].to_u64()
+            let pe = pred_start[b + 1].to_u64()
+            for pi in ps..pe {
+                let pr = pred_list[pi].to_u64()
+                if pr == b { continue }
+                if sc.blk_mark[pr] == st {
+                    in_inside_cnt = 1
+                    break
+                } else {
+                    let pw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, pr)
+                    let ew = if pw < bw { pw } else { bw }
+                    in_outside_w = ra_sat_add(in_outside_w, ew, ION_MAX_WEIGHT)
+                }
+            }
+        }
+        let out_inside_cnt: u32 = 0
+        let out_inside_w: u64 = 0
+        let succs = blocks[b].succs.view_of()
+        if lrs[lri].is_live_out {
+            for si in 0..succs.len() {
+                let sb = succs[si].to_u64()
+                if sb == b { continue }
+                if sc.blk_mark[sb] == st {
+                    let ni = sc.blk_local[sb].to_u64()
+                    if lrs[cur_lrs[ni].to_u64()].is_live_in {
+                        out_inside_cnt += 1
+                        if in_inside_cnt > 0 { break }
+                        let sw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, sb)
+                        let ew = if sw < bw { sw } else { bw }
+                        out_inside_w = ra_sat_add(out_inside_w, ew, ION_MAX_WEIGHT)
+                        if out_inside_w > in_outside_w { break }
+                    }
+                }
+            }
+        }
+        if out_inside_cnt == 0 || (in_inside_cnt == 0 && out_inside_w <= in_outside_w) {
+            sc.blk_mark[b] = 0
+            sel_cnt -= 1
+            if in_inside_cnt > 0 {
+                let ps = pred_start[b].to_u64()
+                let pe = pred_start[b + 1].to_u64()
+                for pi in ps..pe {
+                    let pr = pred_list[pi].to_u64()
+                    if sc.blk_mark[pr] == st {
+                        let ni = sc.blk_local[pr].to_u64()
+                        if !sc.trim_queued[ni] {
+                            let nlri = cur_lrs[ni].to_u64()
+                            if lrs[nlri].op_uses == 0 && !lrs[nlri].has_def {
+                                sc.trim_queued[ni] = true
+                                sc.trim_wl.push(ni.to_u32())
+                            }
+                        }
+                    }
+                }
+            }
+            if out_inside_cnt > 0 {
+                for si in 0..succs.len() {
+                    let sb = succs[si].to_u64()
+                    if sc.blk_mark[sb] == st {
+                        let ni = sc.blk_local[sb].to_u64()
+                        if !sc.trim_queued[ni] {
+                            let nlri = cur_lrs[ni].to_u64()
+                            if lrs[nlri].op_uses == 0 && !lrs[nlri].has_def {
+                                sc.trim_queued[ni] = true
+                                sc.trim_wl.push(ni.to_u32())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sel_cnt
+}
+
+// Mark-only BFS continuation for a component already proven unprofitable, so
+// later seeds in the same component cannot re-seed a partial subset. Stops as
+// soon as the last remaining seed across `sel_list` is popped.
+@overflow(wrap)
+priv fn ion_split_bfs_drain(
+    qi_in: u64,
+    qlen_in: u64,
+    q: IonBfsQuery,
+    sv: IonSplitView,
+    mut blk_mark: [u32],
+    blk_local: [u32],
+    mut queue: [u32],
+    mut mk: IonSelMark,
+) {
+    let cur_lrs = sv.cur_lrs
+    let lrs = sv.lrs
+    let real_pgo = sv.real_pgo
+    let blocks = sv.blocks
+    let block_weight = sv.block_weight
+    let block_tier = sv.block_tier
+    let pred_start = sv.pred_start
+    let pred_list = sv.pred_list
+    let st = q.st
+    let st_vis = st | 1
+    let cf_scale = q.cf_scale
+    let is_remat = q.is_remat
+    let use_raw_w = q.mode == 0 && !is_remat
+    let qi = qi_in
+    let qlen = qlen_in
+    while qi < qlen {
+        let li = queue[qi].to_u64()
+        qi += 1
+        let lri = cur_lrs[li].to_u64()
+        let b = lrs[lri].block.to_u64()
+        if lrs[lri].use_count != 0 {
+            let ou = lrs[lri].op_uses
+            if ou > 0 || (!is_remat && lrs[lri].has_def) {
+                if !q.w_sat {
+                    let sw = if use_raw_w {
+                        lrs[lri].use_weight
+                    } else if ou > 0 {
+                        let bw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, b)
+                        if ou == 1 { bw } else { ion_sat_mul(ou.to_u64(), bw, ION_MAX_WEIGHT) }
+                    } else {
+                        0
+                    }
+                    mk.rem_w = if mk.rem_w >= sw { mk.rem_w - sw } else { 0 }
+                }
+                mk.rem_seeds -= 1
+                if mk.rem_seeds == 0 { return }
+            }
+        }
+        let succs = blocks[b].succs.view_of()
+        for si in 0..succs.len() {
+            let sb = succs[si].to_u64()
+            if blk_mark[sb] == st {
+                blk_mark[sb] = st_vis
+                queue[qlen] = blk_local[sb]
+                qlen += 1
+            }
+        }
+        let ps = pred_start[b].to_u64()
+        let pe = pred_start[b + 1].to_u64()
+        for pi in ps..pe {
+            let pr = pred_list[pi].to_u64()
+            if blk_mark[pr] == st {
+                blk_mark[pr] = st_vis
+                queue[qlen] = blk_local[pr]
+                qlen += 1
+            }
+        }
+    }
+}
+
+// Lean BFS for `mode == 0` (loop-tier, low-freq, and used-component splits).
+// Every `block_weight[b] <= RA_BFI_MAX_BW` (1.6e7), so edge weights sum in
+// `u64` without overflow and match `ra_sat_add(..., ION_MAX_WEIGHT)` once
+// clamped. Returns whether the component is profitable.
+@overflow(wrap)
+priv fn ion_split_bfs_mode0(
+    seed: u64,
+    q: IonBfsQuery,
+    sv: IonSplitView,
+    mut blk_mark_v: Vec<u32>,
+    blk_local: [u32],
+    mut queue_v: Vec<u32>,
+    mut mk: IonSelMark,
+) -> u64 {
+    let cur_lrs = sv.cur_lrs
+    let lrs = sv.lrs
+    let st = q.st
+    let st_vis = st | 1
+    let is_remat = q.is_remat
+    let bm_n = blk_mark_v.len()
+    let blk_mark: [u32] = blk_mark_v.slice_mut(0, bm_n)
+    let queue: [u32] = queue_v.slice_mut(0, q.qcap)
+    blk_mark[lrs[cur_lrs[seed].to_u64()].block.to_u64()] = st_vis
+    queue[0] = seed.to_u32()
+    let qlen: u64 = 1
+    let blocks = sv.blocks
+    let block_weight = sv.block_weight
+    let pred_start = sv.pred_start
+    let pred_list = sv.pred_list
+    let live_in = sv.live_in
+    let n_words = sv.n_words
+    let vu = q.v.to_u64()
+    let v_word = vu >> 6
+    let one: u64 = 1
+    let v_mask = one << (vu & 63)
+
+    let c_op_uses: u32 = 0
+    let c_uses: u32 = 0
+    let c_has_def = false
+    let c_gain_w: u64 = 0
+    let c_bnd_w: u64 = 0
+    let bnd_limit: u64 = (mk.rem_w + 1) >> 1
+
+    let qi: u64 = 0
+    while qi < qlen {
+        let li = queue[qi].to_u64()
+        qi += 1
+        let lri = cur_lrs[li].to_u64()
+        let b = lrs[lri].block.to_u64()
+        let bw = block_weight[b]
+        let uc = lrs[lri].use_count
+        if uc != 0 {
+            let ou = lrs[lri].op_uses
+            let hd = lrs[lri].has_def
+            c_op_uses += ou
+            c_uses += uc
+            if hd { c_has_def = true }
+            if is_remat {
+                if ou > 0 {
+                    let ou_w = if ou == 1 { bw } else { ion_sat_mul(ou.to_u64(), bw, ION_MAX_WEIGHT) }
+                    c_gain_w = ra_sat_add(c_gain_w, ou_w, ION_MAX_WEIGHT)
+                    mk.rem_seeds -= 1
+                    if mk.rem_seeds == 0 {
+                        bnd_limit = (c_gain_w + 1) >> 1
+                        if c_bnd_w >= bnd_limit {
+                            if !q.w_sat { mk.rem_w -= c_gain_w }
+                            return 0
+                        }
+                    }
+                }
+            } else {
+                let uw = lrs[lri].use_weight
+                if uw > 0 { c_gain_w = ra_sat_add(c_gain_w, uw, ION_MAX_WEIGHT) }
+                if ou > 0 || hd {
+                    mk.rem_seeds -= 1
+                    if mk.rem_seeds == 0 {
+                        bnd_limit = (c_gain_w + 1) >> 1
+                        if c_bnd_w >= bnd_limit {
+                            if !q.w_sat { mk.rem_w -= c_gain_w }
+                            return 0
+                        }
+                    }
+                }
+            }
+        }
+
+        let measure_out = !is_remat && lrs[lri].is_live_out
+        let succs = blocks[b].succs.view_of()
+        for si in 0..succs.len() {
+            let sb = succs[si].to_u64()
+            let bm = blk_mark[sb]
+            if (bm | 1) == st_vis {
+                if bm == st {
+                    blk_mark[sb] = st_vis
+                    queue[qlen] = blk_local[sb]
+                    qlen += 1
+                }
+            } else if measure_out && (live_in[sb * n_words + v_word] & v_mask) != 0 {
+                let sw = block_weight[sb]
+                c_bnd_w += if sw < bw { sw } else { bw }
+                if c_bnd_w >= bnd_limit {
+                    if mk.rem_seeds == 0 {
+                        if !q.w_sat { mk.rem_w -= c_gain_w }
+                        return 0
+                    }
+                    measure_out = false
+                }
+            }
+        }
+
+        let measure_in = c_bnd_w < bnd_limit && lrs[lri].is_live_in
+        let ps = pred_start[b].to_u64()
+        let pe = pred_start[b + 1].to_u64()
+        for pi in ps..pe {
+            let pr = pred_list[pi].to_u64()
+            let bm = blk_mark[pr]
+            if (bm | 1) == st_vis {
+                if bm == st {
+                    blk_mark[pr] = st_vis
+                    queue[qlen] = blk_local[pr]
+                    qlen += 1
+                }
+            } else if measure_in {
+                let pw = block_weight[pr]
+                c_bnd_w += if pw < bw { pw } else { bw }
+                if c_bnd_w >= bnd_limit {
+                    if mk.rem_seeds == 0 {
+                        if !q.w_sat { mk.rem_w -= c_gain_w }
+                        return 0
+                    }
+                    measure_in = false
+                }
+            }
+        }
+        if c_bnd_w >= bnd_limit {
+            if !q.w_sat { mk.rem_w -= c_gain_w }
+            if mk.rem_seeds > 0 {
+                ion_split_bfs_drain(qi, qlen, q, sv, mut blk_mark, blk_local, mut queue, mut mk)
+            }
+            return 0
+        }
+    }
+    if !q.w_sat { mk.rem_w -= c_gain_w }
+    let has_real = if is_remat { c_op_uses >= 1 } else { c_op_uses >= 1 || (c_has_def && c_uses >= 2) }
+    if has_real && c_bnd_w < ((c_gain_w + 1) >> 1) { qlen } else { 0 }
+}
+
+// BFS for `mode == 1 | 2` (call-free splits). When `!q.sel_has_def`, neither
+// `boundary_w`, `exit_edges`, nor `all_exits_side_arm` affects profitability,
+// so successor `live_in` bitset lookups are skipped completely.
+@overflow(wrap)
+priv fn ion_split_bfs_callfree(
+    seed: u64,
+    q: IonBfsQuery,
+    sv: IonSplitView,
+    mut blk_mark_v: Vec<u32>,
+    blk_local: [u32],
+    mut queue_v: Vec<u32>,
+    mut mk: IonSelMark,
+) -> u64 {
+    let cur_lrs = sv.cur_lrs
+    let lrs = sv.lrs
+    let st = q.st
+    let st_vis = st | 1
+    let is_remat = q.is_remat
+    let track_side_arm = !is_remat
+    let need_out = !is_remat && q.sel_has_def
+    let bm_n = blk_mark_v.len()
+    let blk_mark: [u32] = blk_mark_v.slice_mut(0, bm_n)
+    let queue: [u32] = queue_v.slice_mut(0, q.qcap)
+    blk_mark[lrs[cur_lrs[seed].to_u64()].block.to_u64()] = st_vis
+    queue[0] = seed.to_u32()
+    let qlen: u64 = 1
+    let real_pgo = sv.real_pgo
+    let blocks = sv.blocks
+    let block_weight = sv.block_weight
+    let block_tier = sv.block_tier
+    let cf_scale = q.cf_scale
+    let pred_start = sv.pred_start
+    let pred_list = sv.pred_list
+    let live_in = sv.live_in
+    let n_words = sv.n_words
+    let vu = q.v.to_u64()
+    let v_word = vu >> 6
+    let one: u64 = 1
+    let v_mask = one << (vu & 63)
+
+    let c_op_uses: u32 = 0
+    let c_op_use_w: u64 = 0
+    let c_entry_w: u64 = 0
+    let c_entry_eff_w: u64 = 0
+    let c_exit_w: u64 = 0
+    let c_entry_edges: u32 = 0
+    let c_exit_edges: u32 = 0
+    let c_has_def = false
+    let c_in_loop = false
+    let c_is_warm = false
+    let c_has_warm_nondef_use = false
+    let seed_self_edge = false
+    let c_has_bypass_entry = false
+    let c_all_entries_bypassed = true
+    let c_all_exits_side_arm = need_out
+
+    let qi: u64 = 0
+    while qi < qlen {
+        let li = queue[qi].to_u64()
+        let is_seed = qi == 0
+        qi += 1
+        let lri = cur_lrs[li].to_u64()
+        let b = lrs[lri].block.to_u64()
+        let bw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, b)
+        let uc = lrs[lri].use_count
+        if uc != 0 {
+            let ou = lrs[lri].op_uses
+            let hd = lrs[lri].has_def
+            let lr_tier = lrs[lri].tier
+            if ou > 0 {
+                c_op_uses += ou
+                let ou_w = if ou == 1 { bw } else { ion_sat_mul(ou.to_u64(), bw, ION_MAX_WEIGHT) }
+                c_op_use_w = ra_sat_add(c_op_use_w, ou_w, ION_MAX_WEIGHT)
+                if lr_tier >= 1 { c_is_warm = true }
+                if lr_tier >= 2 { c_in_loop = true }
+            }
+            if hd {
+                c_has_def = true
+            } else if lr_tier >= 1 {
+                c_has_warm_nondef_use = true
+            }
+            if ou > 0 || (!is_remat && hd) {
+                mk.rem_seeds -= 1
+            }
+        }
+
+        let measure_out = need_out && lrs[lri].is_live_out
+        let succs = blocks[b].succs.view_of()
+        let n_succ = succs.len()
+        let b_succ_out: u64 = 0
+        for si in 0..n_succ {
+            let sb = succs[si].to_u64()
+            let bm = blk_mark[sb]
+            if (bm | 1) == st_vis {
+                if is_seed && sb == b { seed_self_edge = true }
+                if bm == st {
+                    blk_mark[sb] = st_vis
+                    queue[qlen] = blk_local[sb]
+                    qlen += 1
+                }
+            } else if measure_out && (live_in[sb * n_words + v_word] & v_mask) != 0 {
+                let sw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, sb)
+                c_exit_w += if sw < bw { sw } else { bw }
+                c_exit_edges += 1
+                if c_all_exits_side_arm {
+                    if c_entry_edges > 0 || c_exit_edges > 4 {
+                        c_all_exits_side_arm = false
+                    } else {
+                        b_succ_out += 1
+                        let sb_preds = pred_start[sb + 1] - pred_start[sb]
+                        if sb_preds != 1 || sw > bw {
+                            c_all_exits_side_arm = false
+                        }
+                    }
+                }
+            }
+        }
+        if c_all_exits_side_arm && b_succ_out > 0 && b_succ_out >= n_succ {
+            c_all_exits_side_arm = false
+        }
+
+        let measure_in = lrs[lri].is_live_in
+        let ps = pred_start[b].to_u64()
+        let pe = pred_start[b + 1].to_u64()
+        let b_in_c: u32 = 0
+        let b_out_c: u32 = 0
+        let b_out_w_nc: u64 = 0
+        let b_out_w_other: u64 = 0
+        for pi in ps..pe {
+            let pr = pred_list[pi].to_u64()
+            let bm = blk_mark[pr]
+            if (bm | 1) == st_vis {
+                if measure_in && pr != b { b_in_c += 1 }
+                if bm == st {
+                    blk_mark[pr] = st_vis
+                    queue[qlen] = blk_local[pr]
+                    qlen += 1
+                }
+            } else if measure_in {
+                let pw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, pr)
+                let ew = if pw < bw { pw } else { bw }
+                c_entry_w += ew
+                c_entry_edges += 1
+                if track_side_arm {
+                    b_out_c += 1
+                    if pw <= bw && blocks[pr].succs.len() == 1 {
+                        b_out_w_nc += ew
+                    } else {
+                        c_all_entries_bypassed = false
+                        b_out_w_other += ew
+                    }
+                }
+            }
+        }
+        if track_side_arm && b_out_c > 0 {
+            if b_out_w_nc > ION_MAX_WEIGHT { b_out_w_nc = ION_MAX_WEIGHT }
+            if b_out_w_other > ION_MAX_WEIGHT { b_out_w_other = ION_MAX_WEIGHT }
+            if b_in_c > 0 {
+                c_has_bypass_entry = true
+                // Bypassed non-critical side-arm merge: at least one
+                // call-free predecessor reaches `b` without reloading.
+                c_entry_eff_w += ((b_out_w_nc + 1) >> 1) + b_out_w_other
+            } else {
+                c_all_entries_bypassed = false
+                c_entry_eff_w += b_out_w_nc + b_out_w_other
+            }
+            if c_entry_eff_w > ION_MAX_WEIGHT { c_entry_eff_w = ION_MAX_WEIGHT }
+        }
+
+        let cap_w = if mk.rem_seeds == 0 { c_op_use_w } else { mk.rem_w }
+        let multi_blk = qlen > 1
+        let doomed = if is_remat {
+            c_entry_w > cap_w || (multi_blk && c_entry_w >= cap_w)
+        } else {
+            let sa_ok = need_out && (
+                (c_all_entries_bypassed && c_entry_edges <= 4 && c_exit_edges <= 6) ||
+                (c_entry_edges == 0 && c_exit_edges <= 4 && c_all_exits_side_arm)
+            )
+            !sa_ok && (c_entry_eff_w > cap_w || (multi_blk && c_entry_eff_w >= cap_w))
+        }
+        if doomed {
+            if !q.w_sat { mk.rem_w -= c_op_use_w }
+            if mk.rem_seeds > 0 {
+                ion_split_bfs_drain(qi, qlen, q, sv, mut blk_mark, blk_local, mut queue, mut mk)
+            }
+            return 0
+        }
+    }
+    if !q.w_sat { mk.rem_w -= c_op_use_w }
+    let entry_w = if c_entry_w > ION_MAX_WEIGHT { ION_MAX_WEIGHT } else { c_entry_w }
+    let exit_w = if c_exit_w > ION_MAX_WEIGHT { ION_MAX_WEIGHT } else { c_exit_w }
+    let w = IonCompWeights {
+        op_use_w: c_op_use_w,
+        entry_w,
+        entry_eff_w: c_entry_eff_w,
+        boundary_w: ra_sat_add(entry_w, exit_w, ION_MAX_WEIGHT),
+    }
+    let fl = IonCompFlags {
+        op_uses: c_op_uses,
+        entry_edges: c_entry_edges,
+        exit_edges: c_exit_edges,
+        has_def: c_has_def,
+        in_loop: c_in_loop,
+        is_warm: c_is_warm,
+        has_warm_nondef_use: c_has_warm_nondef_use,
+        has_self_edge: qlen == 1 && seed_self_edge,
+        has_bypass_entry: c_has_bypass_entry,
+        all_entries_bypassed: c_all_entries_bypassed,
+        all_exits_side_arm: c_all_exits_side_arm,
+    }
+    if ion_split_comp_profitable(w, fl, q.mode, is_remat) { qlen } else { 0 }
+}
+
+priv fn ion_split_comp_profitable(
+    w: IonCompWeights,
+    fl: IonCompFlags,
+    mode: u8,
+    is_remat: bool,
+) -> bool {
+    // Side-arm call bypass: keep a warm def-to-use call-free spine in a
+    // caller-saved register and confine spill/reload to bypassed non-critical
+    // call arms (e.g. `b0 -> b_call -> b_join` alongside `b0 -> b_join`).
+    let side_arm_bypass = !is_remat && fl.has_def && fl.has_warm_nondef_use &&
+        fl.has_bypass_entry && fl.all_entries_bypassed &&
+        fl.entry_edges <= 4 && fl.exit_edges <= 6
+    let side_arm_exit = !is_remat && fl.has_def && fl.is_warm && fl.op_uses >= 1 &&
+        fl.entry_edges == 0 && fl.exit_edges >= 1 && fl.exit_edges <= 4 &&
+        fl.all_exits_side_arm
+
+    if mode == 1 {
+        // Peel call-free loop components that strictly save weighted
+        // reloads/remats over their entry boundary, or warm def-containing
+        // components whose only call edges are bounded bypassed side-arms.
+        if is_remat {
+            let self_ok = fl.has_self_edge && fl.entry_edges <= 1 && w.op_use_w >= w.entry_w
+            fl.in_loop && fl.op_uses >= 1 && (w.op_use_w > w.entry_w || self_ok)
+        } else {
+            let self_ok = fl.has_self_edge && fl.op_uses >= 1 && w.op_use_w >= w.entry_w
+            let cost_w = if fl.has_def { w.boundary_w } else { w.entry_eff_w }
+            let warm_dense = fl.is_warm && fl.op_uses >= 2 && w.op_use_w > cost_w * 2
+            (fl.in_loop && (w.op_use_w > w.entry_eff_w || self_ok)) || warm_dense || side_arm_bypass || side_arm_exit
+        }
+    } else {
+        // No allocatable register survives the bundle's clobbers, so the
+        // unsplit bundle must spill/remat anyway. Peel warm or loop
+        // call-free components when real operand uses beat entry cost or
+        // when calls live solely on bounded bypassed side-arms.
+        if is_remat {
+            if fl.is_warm && fl.op_uses >= 1 {
+                if fl.op_uses == 1 && !fl.has_self_edge {
+                    // Keep single non-loop uses in Loc.Remat so backends can
+                    // fold constant-pool loads directly into the consumer.
+                    w.op_use_w >= w.entry_w * 2
+                } else {
+                    let self_ok = fl.has_self_edge && fl.entry_edges <= 1 && w.op_use_w >= w.entry_w
+                    w.op_use_w > w.entry_w || self_ok
+                }
+            } else {
+                false
+            }
+        } else {
+            let cost_w = if fl.has_def { w.boundary_w } else { w.entry_eff_w }
+            let self_ok = fl.has_self_edge && fl.op_uses >= 1 && w.op_use_w >= w.entry_w
+            (fl.is_warm && (w.op_use_w > cost_w || self_ok)) || side_arm_bypass || side_arm_exit
+        }
+    }
+}
+
+// Partition selected LRs of a single-vreg bundle into CFG connected components
+// and peel off only the profitable ones. `mode == 0`: loop-region split (3b);
+// `mode == 1`: call-free split (3c) when a register survives clobbers;
+// `mode == 2`: call-free split (3c) when no allocatable register survives
+// clobbers (e.g. SysV x64 Float across a call). `cur_lrs` must be sorted by `from`.
+@derive(Copy)
+priv enum IonSplitPred {
+    MinTier(u8),
+    MinWeight(u64),
+    CallFree,
+    Used,
+}
+
+@derive(Copy)
+priv struct IonSelMark {
+    sel_cnt: u64,
+    rem_w: u64,
+    rem_seeds: u32,
+    sel_uses: u32,
+    sel_op_uses: u32,
+    sel_max_op_tier: u8,
+    sel_has_def: bool,
+    has_exact: bool,
+}
+
+@derive(Copy)
+priv enum IonSelUseMode {
+    RawWeight,
+    OpWeight,
+    Remat,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_split_accum_sel_use(
+    lrs: [IonLr],
+    lri: u64,
+    bw: u64,
+    i32: u32,
+    uc: u32,
+    mode: IonSelUseMode,
+    mut mk: IonSelMark,
+    mut seeds: Vec<u32>,
+) {
+    mk.sel_uses = ion_sat_add_u32(mk.sel_uses, uc)
+    let ou = lrs[lri].op_uses
+    let hd = lrs[lri].has_def
+    if hd { mk.sel_has_def = true }
+    if ou > 0 {
+        mk.sel_op_uses = ion_sat_add_u32(mk.sel_op_uses, ou)
+        let t = lrs[lri].tier
+        if t > mk.sel_max_op_tier { mk.sel_max_op_tier = t }
+    }
+    if ou > 0 || (!(mode is .Remat) && hd) {
+        seeds.push(i32)
+        mk.rem_seeds += 1
+        if mode is .RawWeight {
+            let uw = lrs[lri].use_weight
+            if uw > 0 { mk.rem_w = ra_sat_add(mk.rem_w, uw, ION_MAX_WEIGHT) }
+        } else if ou > 0 {
+            let ou_w = if ou == 1 { bw } else { ion_sat_mul(ou.to_u64(), bw, ION_MAX_WEIGHT) }
+            mk.rem_w = ra_sat_add(mk.rem_w, ou_w, ION_MAX_WEIGHT)
+        }
+    }
+}
+
+// Single-pass predicate selection, `blk_mark`/`blk_local` stamping, and seed
+// collection. `sel_list` is populated only when `is_remat && mode != 0`
+// (for `ion_split_trim_remat`).
+@overflow(wrap)
+priv fn ion_split_mark_pred(
+    pred: IonSplitPred,
+    q: IonBfsQuery,
+    cur_lrs: [u32],
+    lrs: [IonLr],
+    f: RaFunc,
+    live: IonLiveness,
+    mut blk_mark: Vec<u32>,
+    mut blk_local: Vec<u32>,
+    mut seeds: Vec<u32>,
+    mut sel_list: Vec<u32>,
+) -> IonSelMark {
+    let m = cur_lrs.len()
+    let nb = blk_mark.len()
+    let bm_s: [u32] = blk_mark.slice_mut(0, nb)
+    let bl_s: [u32] = blk_local.slice_mut(0, nb)
+    let st = q.st
+    let cf_scale = q.cf_scale
+    let is_remat = q.is_remat
+    let real_pgo = f.real_pgo
+    let blocks = f.blocks.view_of()
+    let block_weight = live.block_weight.view_of()
+    let block_tier = live.block_tier.view_of()
+    let sel_mode: IonSelUseMode = if is_remat { .Remat } else if q.mode == 0 { .RawWeight } else { .OpWeight }
+    seeds.clear()
+    let mk = IonSelMark {
+        sel_cnt: 0,
+        rem_w: 0,
+        rem_seeds: 0,
+        sel_uses: 0,
+        sel_op_uses: 0,
+        sel_max_op_tier: 0,
+        sel_has_def: false,
+        has_exact: true,
+    }
+    match pred {
+        .MinTier(d_hot) => {
+            mk.has_exact = d_hot < 64
+            for i in 0..m {
+                let lri = cur_lrs[i].to_u64()
+                let lr_tier = lrs[lri].tier
+                if lr_tier < d_hot { continue }
+                if lr_tier == d_hot { mk.has_exact = true }
+                let i32 = i.to_u32()
+                let b = lrs[lri].block.to_u64()
+                bm_s[b] = st
+                bl_s[b] = i32
+                mk.sel_cnt += 1
+                let uc = lrs[lri].use_count
+                if uc != 0 {
+                    ion_split_accum_sel_use(lrs, lri, block_weight[b], i32, uc, sel_mode, mut mk, mut seeds)
+                }
+            }
+        }
+        .MinWeight(min_hot_bw) => {
+            for i in 0..m {
+                let lri = cur_lrs[i].to_u64()
+                let b = lrs[lri].block.to_u64()
+                if block_weight[b] < min_hot_bw { continue }
+                let i32 = i.to_u32()
+                bm_s[b] = st
+                bl_s[b] = i32
+                mk.sel_cnt += 1
+                let uc = lrs[lri].use_count
+                if uc != 0 {
+                    ion_split_accum_sel_use(lrs, lri, block_weight[b], i32, uc, sel_mode, mut mk, mut seeds)
+                }
+            }
+        }
+        .CallFree => {
+            if is_remat {
+                sel_list.clear()
+                for i in 0..m {
+                    let lri = cur_lrs[i].to_u64()
+                    if lrs[lri].crosses_call { continue }
+                    let i32 = i.to_u32()
+                    let b = lrs[lri].block.to_u64()
+                    bm_s[b] = st
+                    bl_s[b] = i32
+                    sel_list.push(i32)
+                    mk.sel_cnt += 1
+                    let uc = lrs[lri].use_count
+                    if uc != 0 {
+                        let bw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, b)
+                        ion_split_accum_sel_use(lrs, lri, bw, i32, uc, .Remat, mut mk, mut seeds)
+                    }
+                }
+            } else {
+                for i in 0..m {
+                    let lri = cur_lrs[i].to_u64()
+                    if lrs[lri].crosses_call { continue }
+                    let i32 = i.to_u32()
+                    let b = lrs[lri].block.to_u64()
+                    bm_s[b] = st
+                    bl_s[b] = i32
+                    mk.sel_cnt += 1
+                    let uc = lrs[lri].use_count
+                    if uc != 0 {
+                        let bw = ion_split_cf_bw(blocks, block_weight, block_tier, cf_scale, real_pgo, b)
+                        ion_split_accum_sel_use(lrs, lri, bw, i32, uc, .OpWeight, mut mk, mut seeds)
+                    }
+                }
+            }
+        }
+        .Used => {
+            for i in 0..m {
+                let lri = cur_lrs[i].to_u64()
+                let uc = lrs[lri].use_count
+                if uc == 0 { continue }
+                let ou = lrs[lri].op_uses
+                let hd = lrs[lri].has_def
+                if ou == 0 && !hd { continue }
+                let i32 = i.to_u32()
+                let b = lrs[lri].block.to_u64()
+                bm_s[b] = st
+                bl_s[b] = i32
+                mk.sel_cnt += 1
+                mk.sel_uses = ion_sat_add_u32(mk.sel_uses, uc)
+                if hd { mk.sel_has_def = true }
+                if ou > 0 { mk.sel_op_uses = ion_sat_add_u32(mk.sel_op_uses, ou) }
+                seeds.push(i32)
+                mk.rem_seeds += 1
+                let uw = lrs[lri].use_weight
+                if uw > 0 { mk.rem_w = ra_sat_add(mk.rem_w, uw, ION_MAX_WEIGHT) }
+            }
+        }
+    }
+    mk
+}
+
+@inline(always)
+priv fn ion_split_record_group(cur_lrs: [u32], queue: [u32], gl: u64, m: u64, mut peeled: Vec<bool>, mut grp_pool: Vec<u32>) {
+    grp_pool.reserve(gl)
+    let ps: [bool] = peeled.slice_mut(0, m)
+    for k in 0..gl {
+        let li = queue[k].to_u64()
+        ps[li] = true
+        grp_pool.push(cur_lrs[li])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_split_collect_rest(cur_lrs: [u32], m: u64, peeled_cnt: u64, mut peeled: Vec<bool>, mut rest: Vec<u32>) {
+    rest.reserve(m - peeled_cnt)
+    let ps: [bool] = peeled.slice_mut(0, m)
+    for i in 0..m {
+        if ps[i] { ps[i] = false } else { rest.push(cur_lrs[i]) }
+    }
+}
+
+@overflow(wrap)
+priv fn ion_split_components(
+    v: u32,
+    is_remat: bool,
+    mode: u8,
+    pred: IonSplitPred,
+    cur_lrs: [u32],
+    f: RaFunc,
+    lrs: [IonLr],
+    live: IonLiveness,
+    mut sc: IonSplitScratch,
+) -> bool {
+    let m = cur_lrs.len()
+    sc.grp_pool.clear()
+    sc.grp_start.clear()
+    sc.grp_len.clear()
+    sc.grp_min.clear()
+    sc.rest.clear()
+    if m < 2 { return false }
+
+    let st = ion_split_next_stamp_pair(mut sc)
+    let cf_scale: u64 = if mode != 0 { ion_split_cf_scale(f, live) } else { 0 }
+    let q = IonBfsQuery { v, st, cf_scale, qcap: 0, mode, is_remat, sel_has_def: false, w_sat: false }
+    let mk = ion_split_mark_pred(
+        pred, q, cur_lrs, lrs, f, live,
+        mut sc.blk_mark, mut sc.blk_local, mut sc.seeds, mut sc.sel_list,
+    )
+    let sel_cnt = mk.sel_cnt
+    if !mk.has_exact || sel_cnt == 0 || sel_cnt == m { return false }
+    if pred is .Used && m - sel_cnt < 2 { return false }
+    let sel_has_def = mk.sel_has_def
+    if mk.rem_seeds == 0 { return false }
+    if mk.rem_w == 0 && (mode == 0 || is_remat || !sel_has_def) { return false }
+    if mode == 0 {
+        if !is_remat && mk.sel_op_uses == 0 && (!sel_has_def || mk.sel_uses < 2) { return false }
+    } else if is_remat {
+        if (mode == 1 && mk.sel_max_op_tier < 2) || (mode != 1 && mk.sel_max_op_tier < 1) { return false }
+    } else if !sel_has_def {
+        if mk.sel_max_op_tier < 1 { return false }
+        if mode == 1 && mk.sel_max_op_tier < 2 && mk.sel_op_uses < 2 { return false }
+    }
+    q.qcap = sel_cnt
+    q.sel_has_def = sel_has_def
+    q.w_sat = mk.rem_w >= ION_MAX_WEIGHT
+    let sv = IonSplitView {
+        cur_lrs,
+        lrs,
+        blocks: f.blocks.view_of(),
+        block_weight: live.block_weight.view_of(),
+        block_tier: live.block_tier.view_of(),
+        pred_start: live.pred_start.view_of(),
+        pred_list: live.pred_list.view_of(),
+        live_in: live.live_in.view_of(),
+        n_words: live.n_words,
+        real_pgo: f.real_pgo,
+    }
+
+    if is_remat && mode != 0 {
+        sel_cnt = ion_split_trim_remat(q, sv, sel_cnt, mut sc)
+        if sel_cnt == 0 { return false }
+    }
+
+    backend.ir.grow_u32(mut sc.queue, q.qcap, 0)
+    let n_seeds = sc.seeds.len()
+
+    // Seed BFS only from blocks with a real use (or non-remat def) so entire
+    // zero-use connected components are never traversed.
+    for si in 0..n_seeds {
+        if mk.rem_seeds == 0 { break }
+        let i = sc.seeds[si].to_u64()
+        let lri = cur_lrs[i].to_u64()
+        if sc.blk_mark[lrs[lri].block.to_u64()] != st { continue }
+        let gl = if mode == 0 {
+            ion_split_bfs_mode0(i, q, sv, mut sc.blk_mark, sc.blk_local.view_of(), mut sc.queue, mut mk)
+        } else {
+            ion_split_bfs_callfree(i, q, sv, mut sc.blk_mark, sc.blk_local.view_of(), mut sc.queue, mut mk)
+        }
+        if gl > 0 {
+            backend.ir.grow_bool(mut sc.peeled, m, false)
+            if gl > 1 {
+                let qs: [u32] = sc.queue.slice_mut(0, gl)
+                ion_sort_u32(mut qs)
+            }
+            let gs = sc.grp_pool.len().to_u32()
+            ion_split_record_group(cur_lrs, sc.queue.view_of(), gl, m, mut sc.peeled, mut sc.grp_pool)
+            sc.grp_start.push(gs)
+            sc.grp_len.push(gl.to_u32())
+            sc.grp_min.push(sc.queue[0])
+        }
+    }
+
+    let ng = sc.grp_start.len()
+    if ng > 1 {
+        // Restore canonical ascending min-index component order.
+        let ordered = for gi in 1..ng {
+            if sc.grp_min[gi] < sc.grp_min[gi - 1] { break false }
+        } else {
+            true
+        }
+        if !ordered {
+            sc.sort_keys.clear()
+            for gi in 0..ng {
+                sc.sort_keys.push(IonLrKey { k1: sc.grp_min[gi], k2: sc.grp_start[gi], id: sc.grp_len[gi] })
+            }
+            ion_sort_lr_keys(mut sc.sort_keys)
+            for gi in 0..ng {
+                sc.grp_start[gi] = sc.sort_keys[gi].k2
+                sc.grp_len[gi] = sc.sort_keys[gi].id
+            }
+        }
+    }
+    if ng == 0 { return false }
+    let peeled_cnt = sc.grp_pool.len()
+    if peeled_cnt >= m {
+        backend.ir.fill_prefix_bool(mut sc.peeled, m, false)
+        sc.grp_pool.clear()
+        sc.grp_start.clear()
+        sc.grp_len.clear()
+        return false
+    }
+    ion_split_collect_rest(cur_lrs, m, peeled_cnt, mut sc.peeled, mut sc.rest)
+    true
+}
+
+priv fn ion_spawn_split_groups(
+    f: RaFunc,
+    bi: u64,
+    can_remat: [bool],
+    bfi_bw: [u64],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> u64 {
+    let sv = bs.bundles[bi].first_vreg
+    let cls = bs.bundles[bi].class
+    bs.bundles[bi].active = false
+    ion_bundle_clear_lrs(mut bs, bi)
+    ast.vreg_is_split[sv.to_u64()] = true
+    let ng = sc.grp_start.len()
+    for gi in 0..ng {
+        let gs = sc.grp_start[gi].to_u64()
+        let ge = gs + sc.grp_len[gi].to_u64()
+        if gs < ge {
+            ion_spawn_bundle(cls, sc.grp_pool[gs..ge], mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+        }
+    }
+    sc.grp_pool.clear()
+    sc.grp_start.clear()
+    sc.grp_len.clear()
+    // `ion_spawn_bundle` stamps and inspects each remaining LR's `use_count`
+    // directly in one pass, avoiding any `u32` use-total equality inference.
+    let rest_bi = bs.bundles.len()
+    ion_spawn_bundle(cls, sc.rest.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    sc.rest.clear()
+    rest_bi
+}
+
+@derive(Copy, Eq)
+priv enum IonMultiSplit {
+    PerVreg,
+    CallOnly,
+    Progressive,
+}
+
+// Minimum allocatable registers in a bundle's class for progressive multi-vreg
+// splitting. Narrow register files (e.g. x86-64: 13-14 GPR, 15 FPR) keep direct
+// per-vreg splitting to avoid move churn; wide ones (e.g. AArch64: 26 GPR,
+// 30 FPR) have spare registers to absorb split halves.
+priv const ION_MULTI_SPLIT_MIN_REGS: u64 = 20
+
+@overflow(wrap)
+priv fn ion_spawn_multi_part(
+    cls: RegClass, n_vregs: u32, mut ids: Vec<u32>, mut sort_keys: Vec<IonLrKey>,
+    mut lrs: Vec<IonLr>, f: RaFunc, can_remat: [bool], bfi_bw: [u64],
+    mut bs: IonBundles, mut stamps: Vec<u32>,
+) -> u32 {
+    let nid = bs.bundles.len().to_u32()
+    let saved_lo = bs.lo_only
+    if n_vregs > 1 {
+        sort_keys.clear()
+        let lrs_v = lrs.view_of()
+        for lid in ids.view_of() {
+            sort_keys.push(IonLrKey { k1: lrs_v[lid.to_u64()].from, k2: 0, id: lid })
+        }
+        ion_sort_lr_keys(mut sort_keys)
+        ids.clear()
+        for k in sort_keys.view_of() { ids.push(k.id) }
+        // Route through `ion_new_bundle` so `multi_vreg` is computed accurately.
+        bs.lo_only = false
+    }
+    ion_spawn_bundle(cls, ids.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    bs.lo_only = saved_lo
+    nid
+}
+
+@overflow(wrap)
+priv fn ion_multi_pick_fit_reg(
+    env: RegEnv, regs: [PReg], b_clob: PRegSet, keys: [IonLrKey], lrs: [IonLr], ast: IonAllocState,
+) -> PReg {
+    let bf = ast.blk_full.view_of()
+    let n = keys.len()
+    if bf.is_empty() || n == 0 { return PReg.none() }
+    let ba = ast.blk_any.view_of()
+    let max_bad = n >> 1
+    let one: u64 = 1
+    let best_p = PReg.none()
+    let best_sc: u64 = 0
+    for p in regs {
+        if p.id >= 64 || b_clob.has(p) || (env.callee_saved.has(p) && !ast.callee_used.has(p)) { continue }
+        let bit = one << p.id.to_u64()
+        let bad: u64 = 0
+        let sc: u64 = 0
+        for k in keys {
+            let lri = k.id.to_u64()
+            let blk = lrs[lri].block.to_u64()
+            if ((bf[blk] | lrs[lri].fixed_avoid.lo) & bit) != 0 {
+                bad += 1
+                if bad > max_bad { break }
+            } else {
+                sc += if (ba[blk] & bit) == 0 { 2 } else { 1 }
+            }
+        }
+        if bad <= max_bad && sc > best_sc {
+            best_sc = sc
+            best_p = p
+        }
+    }
+    best_p
+}
+
+// Partition `sc.sort_keys` (sorted by `(vreg, from)`) by whole vreg: when `fp`
+// is none, keep call-free vregs in `part_a`; otherwise keep vregs free in `fp`.
+@overflow(wrap)
+priv fn ion_multi_partition(fp: PReg, lrs: [IonLr], ast: IonAllocState, mut sc: IonSplitScratch) -> (u32, u32) {
+    sc.part_a.clear()
+    sc.part_b.clear()
+    let n_keys = sc.sort_keys.len()
+    let by_reg = fp.is_some()
+    let n_a: u32 = 0
+    let n_b: u32 = 0
+    let si: u64 = 0
+    while si < n_keys {
+        let gv = sc.sort_keys[si].k1
+        let ok = true
+        sc.rest.clear()
+        while si < n_keys && sc.sort_keys[si].k1 == gv {
+            let lid = sc.sort_keys[si].id
+            let lri = lid.to_u64()
+            let bad = if by_reg { lrs[lri].clobbers.has(fp) || lrs[lri].fixed_avoid.has(fp) } else { lrs[lri].crosses_call }
+            if bad { ok = false }
+            sc.rest.push(lid)
+            si += 1
+        }
+        if ok && by_reg { ok = ion_ast_reg_is_free(ast, fp, sc.rest.view_of(), lrs) }
+        if ok {
+            for ri in 0..sc.rest.len() { sc.part_a.push(sc.rest[ri]) }
+            n_a += 1
+        } else {
+            for ri in 0..sc.rest.len() { sc.part_b.push(sc.rest[ri]) }
+            n_b += 1
+        }
+    }
+    sc.rest.clear()
+    (n_a, n_b)
+}
+
+// 3a: split a merged multi-vreg bundle while preserving whole-vreg phi webs
+// (peel call-crossing vregs, or commit a >= 50% LR subset fitting one register)
+// on wide register files (>= ION_MULTI_SPLIT_MIN_REGS) before falling back to
+// per-vreg sub-bundles.
+@derive(Copy)
+priv struct IonMultiSplitArgs {
+    bi: u64,
+    mode: IonMultiSplit,
+    regs: [PReg],
+    can_remat: [bool],
+    bfi_bw: [u64],
+}
+
+@overflow(wrap)
+priv fn ion_split_multi_vreg(
+    f: RaFunc, env: RegEnv, args: IonMultiSplitArgs,
+    mut lrs: Vec<IonLr>, mut bs: IonBundles,
+    mut ast: IonAllocState, mut stamps: Vec<u32>, mut sc: IonSplitScratch,
+) {
+    let bi = args.bi
+    let cls = bs.bundles[bi].class
+    let mode = args.mode
+    let regs = args.regs
+    let can_remat = args.can_remat
+    let bfi_bw = args.bfi_bw
+    let crosses = bs.bundles[bi].crosses_call
+    let b_clob = bs.bundles[bi].clobbers
+    let allow_fit = (bs.bundles[bi].sum.flags & ION_SPLIT_NO_MULTI_FIT) == 0
+    bs.bundles[bi].active = false
+    sc.sort_keys.clear()
+    {
+        let cur_lrs = ion_bundle_lrs(bs, bi)
+        let lrs_v = lrs.view_of()
+        sc.sort_keys.reserve(cur_lrs.len())
+        for lid in cur_lrs {
+            let lri = lid.to_u64()
+            sc.sort_keys.push(IonLrKey { k1: lrs_v[lri].vreg, k2: lrs_v[lri].from, id: lid })
+        }
+    }
+    ion_bundle_clear_lrs(mut bs, bi)
+    ion_sort_lr_keys(mut sc.sort_keys)
+    let n_keys = sc.sort_keys.len()
+    if mode != .PerVreg && regs.len() >= ION_MULTI_SPLIT_MIN_REGS && n_keys >= 3 {
+        let v0 = sc.sort_keys[0].k1
+        let v1 = sc.sort_keys[n_keys - 1].k1
+        let has_three = for k in sc.sort_keys.view_of() {
+            if k.k1 != v0 && k.k1 != v1 { break true }
+        } else { false }
+        if has_three {
+            let fit_reg = PReg.none()
+            let n_a: u32 = 0
+            let n_b: u32 = 0
+            if crosses {
+                let (ca, cb) = ion_multi_partition(PReg.none(), lrs.view_of(), ast, mut sc)
+                if ca >= 1 && cb >= 1 {
+                    n_a = ca
+                    n_b = cb
+                }
+            }
+            if n_a == 0 && mode == .Progressive && allow_fit {
+                let fp = ion_multi_pick_fit_reg(env, regs, b_clob, sc.sort_keys.view_of(), lrs.view_of(), ast)
+                if fp.is_some() {
+                    let (fa, fb) = ion_multi_partition(fp, lrs.view_of(), ast, mut sc)
+                    if fa >= 2 && fb >= 1 && sc.part_a.len() * 2 >= n_keys {
+                        fit_reg = fp
+                        n_a = fa
+                        n_b = fb
+                    }
+                }
+            }
+            if n_a > 0 {
+                let nid_a = ion_spawn_multi_part(cls, n_a, mut sc.part_a, mut sc.sort_keys, mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+                if fit_reg.is_some() {
+                    let ai = nid_a.to_u64()
+                    bs.bundles[ai].sum.flags = bs.bundles[ai].sum.flags | ION_SPLIT_NO_MULTI_FIT
+                    ion_commit_assign(env, nid_a, fit_reg, lrs.view_of(), mut bs, mut ast)
+                }
+                let _ = ion_spawn_multi_part(cls, n_b, mut sc.part_b, mut sc.sort_keys, mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+                sc.part_a.clear()
+                sc.part_b.clear()
+                return
+            }
+            sc.part_b.clear()
+        }
+    }
+    let gi: u64 = 0
+    while gi < n_keys {
+        let gv = sc.sort_keys[gi].k1
+        sc.part_a.clear()
+        while gi < n_keys && sc.sort_keys[gi].k1 == gv {
+            sc.part_a.push(sc.sort_keys[gi].id)
+            gi += 1
+        }
+        ion_spawn_bundle(cls, sc.part_a.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    }
+    sc.part_a.clear()
+}
+
+priv const ION_SPLIT_UNIFORM_BFI: u8 = 1
+priv const ION_SPLIT_NO_CF_MODE1: u8 = 2
+priv const ION_SPLIT_NO_CF_MODE2: u8 = 4
+priv const ION_SPLIT_NO_USED: u8 = 8
+priv const ION_SPLIT_NO_LOW_FREQ: u8 = 16
+priv const ION_SPLIT_NO_MULTI_FIT: u8 = 64
+
+// Stored inline on `IonBundle`; only the BFI threshold and exact skip flags
+// for already-exhausted maximal-component splits on a `rest` child are kept.
+// All other split-gate counters are computed lazily by `ion_compute_split_stats`.
+@derive(Copy, Eq)
+priv struct IonSplitSummary {
+    bfi_max_use_bw: u32,
+    flags: u8,
+    // When non-zero, `ion_split_loop_tiers` already peeled or rejected every
+    // maximal CFG component with `tier >= max_done_tier` on this `rest` child.
+    max_done_tier: u8,
+}
+
+@inline(always)
+priv fn ion_empty_split_summary() -> IonSplitSummary {
+    IonSplitSummary { bfi_max_use_bw: 0, flags: 0, max_done_tier: 0 }
+}
+
+@inline(always)
+priv fn ion_child_bfi_weights(live: IonLiveness, uniform: bool) -> [u64] {
+    if !uniform && live.has_bfi { live.block_weight.view_of() } else { live.block_weight[0..0] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_split_mark_tier_hole(
+    cur_lrs: [u32],
+    lrs: [IonLr],
+    max_tier: u8,
+    st_h: u32,
+    mut blk_mark: Vec<u32>,
+    mut sel_list: Vec<u32>,
+) {
+    let bm_n = blk_mark.len()
+    let bm_s: [u32] = blk_mark.slice_mut(0, bm_n)
+    for lid in cur_lrs {
+        let lri = lid.to_u64()
+        if lrs[lri].tier == max_tier {
+            bm_s[lrs[lri].block.to_u64()] = st_h
+            sel_list.push(lid)
+        }
+    }
+}
+
+@inline(always)
+priv fn ion_mark_uniform_from(mut bs: IonBundles, old_nb: u64) {
+    let nb = bs.bundles.len()
+    for nbi in old_nb..nb {
+        bs.bundles[nbi].sum.flags = bs.bundles[nbi].sum.flags | ION_SPLIT_UNIFORM_BFI
+    }
+}
+
+@derive(Copy)
+priv struct IonSplitStats {
+    tier_mask: u64,
+    rest_use_w: u64,
+    hole_uses: u32,
+    hole_cnt: u32,
+    rest_op_uses: u32,
+    call_free_cnt: u32,
+    used_cnt: u32,
+    zero_lr_cnt: u32,
+    max_use_tier: u8,
+    any_use: bool,
+    call_free_has_seed: bool,
+}
+
+@overflow(wrap)
+priv fn ion_compute_split_stats(
+    b_lrs: [u32],
+    lrs: [IonLr],
+    min_t: u8,
+    max_t: u8,
+    is_remat: bool,
+) -> IonSplitStats {
+    let call_free_cnt: u32 = 0
+    let used_cnt: u32 = 0
+    let zero_lr_cnt: u32 = 0
+    let cf_op_use = false
+    let cf_has_def = false
+    let any_op_use = false
+    let has_def = false
+    if min_t == max_t {
+        for lid in b_lrs {
+            let lri = lid.to_u64()
+            let lr_cc = lrs[lri].crosses_call
+            if !lr_cc { call_free_cnt += 1 }
+            if lrs[lri].use_count == 0 {
+                zero_lr_cnt += 1
+            } else {
+                let ou = lrs[lri].op_uses
+                let hd = lrs[lri].has_def
+                if ou > 0 {
+                    any_op_use = true
+                    used_cnt += 1
+                    if !lr_cc { cf_op_use = true }
+                } else if hd {
+                    used_cnt += 1
+                }
+                if hd {
+                    has_def = true
+                    if !lr_cc { cf_has_def = true }
+                }
+            }
+        }
+        let any_use = if is_remat { any_op_use } else { any_op_use || has_def }
+        return IonSplitStats {
+            tier_mask: 0,
+            rest_use_w: 0,
+            hole_uses: 0,
+            hole_cnt: 0,
+            rest_op_uses: 0,
+            call_free_cnt,
+            used_cnt,
+            zero_lr_cnt,
+            max_use_tier: if any_use { max_t } else { 0 },
+            any_use,
+            call_free_has_seed: if is_remat { cf_op_use } else { cf_op_use || cf_has_def },
+        }
+    }
+    let one: u64 = 1
+    let tier_mask: u64 = 0
+    let rest_use_w: u64 = 0
+    let hole_uses: u32 = 0
+    let rest_op_uses: u32 = 0
+    let hole_cnt: u32 = 0
+    let max_op_tier: u8 = 0
+    let max_def_tier: u8 = 0
+    for lid in b_lrs {
+        let lri = lid.to_u64()
+        let lr_tier = lrs[lri].tier
+        if lr_tier < 64 { tier_mask = tier_mask | (one << lr_tier.to_u64()) }
+        let is_max = lr_tier == max_t
+        if is_max { hole_cnt += 1 }
+        let lr_cc = lrs[lri].crosses_call
+        if !lr_cc { call_free_cnt += 1 }
+        let uc = lrs[lri].use_count
+        if uc == 0 {
+            zero_lr_cnt += 1
+        } else {
+            let ou = lrs[lri].op_uses
+            let hd = lrs[lri].has_def
+            if is_max {
+                hole_uses = ion_sat_add_u32(hole_uses, uc)
+            } else {
+                rest_op_uses = ion_sat_add_u32(rest_op_uses, ou)
+                let uw = lrs[lri].use_weight
+                if uw != 0 { rest_use_w = ra_sat_add(rest_use_w, uw, ION_MAX_WEIGHT) }
+            }
+            if ou > 0 {
+                if !any_op_use || lr_tier > max_op_tier {
+                    max_op_tier = lr_tier
+                    any_op_use = true
+                }
+                used_cnt += 1
+                if !lr_cc { cf_op_use = true }
+            } else if hd {
+                used_cnt += 1
+            }
+            if hd {
+                if !has_def || lr_tier > max_def_tier {
+                    max_def_tier = lr_tier
+                    has_def = true
+                }
+                if !lr_cc { cf_has_def = true }
+            }
+        }
+    }
+    let any_use = if is_remat { any_op_use } else { any_op_use || has_def }
+    let max_use_tier = if is_remat {
+        max_op_tier
+    } else if any_op_use && has_def {
+        if max_op_tier > max_def_tier { max_op_tier } else { max_def_tier }
+    } else if any_op_use {
+        max_op_tier
+    } else {
+        max_def_tier
+    }
+    IonSplitStats {
+        tier_mask,
+        rest_use_w,
+        hole_uses,
+        hole_cnt,
+        rest_op_uses,
+        call_free_cnt,
+        used_cnt,
+        zero_lr_cnt,
+        max_use_tier,
+        any_use,
+        call_free_has_seed: if is_remat { cf_op_use } else { cf_op_use || cf_has_def },
+    }
+}
+
+// 3b-cold: always peel off cold blocks (tier == 0) when warm blocks have uses,
+// so cold trap/error calls never force a hot value out of caller-saved regs.
+@overflow(wrap)
+priv fn ion_split_cold(
+    f: RaFunc,
+    bi: u64,
+    can_remat: [bool],
+    bfi_bw: [u64],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    let warm_uses: u64 = 0
+    let warm_op_uses: u64 = 0
+    let warm_has_def = false
+    let cold_has_use = false
+    sc.part_a.clear()
+    sc.part_b.clear()
+    {
+        let lrs_v = lrs.view_of()
+        for lid in ion_bundle_lrs(bs, bi) {
+            let lri = lid.to_u64()
+            if lrs_v[lri].tier > 0 {
+                sc.part_a.push(lid)
+                let uc = lrs_v[lri].use_count
+                if uc != 0 {
+                    warm_uses += uc.to_u64()
+                    warm_op_uses += lrs_v[lri].op_uses.to_u64()
+                    if lrs_v[lri].has_def { warm_has_def = true }
+                }
+            } else {
+                sc.part_b.push(lid)
+                if lrs_v[lri].use_count != 0 { cold_has_use = true }
+            }
+        }
+    }
+    let warm_ok = if bs.bundles[bi].is_remat {
+        warm_op_uses > 0 ||
+            (warm_uses > 1 && warm_has_def) ||
+            (warm_uses > 0 && !warm_has_def)
+    } else {
+        warm_uses > 0
+    }
+    if !warm_ok || sc.part_a.is_empty() || sc.part_b.is_empty() { return false }
+    let sv = bs.bundles[bi].first_vreg
+    let cls = bs.bundles[bi].class
+    bs.bundles[bi].active = false
+    ion_bundle_clear_lrs(mut bs, bi)
+    ast.vreg_is_split[sv.to_u64()] = true
+    ion_spawn_bundle(cls, sc.part_a.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    // Every tier-0 block has uniform weight 1, so skip BFI lookups on the cold tail.
+    if !cold_has_use {
+        ion_spawn_zero_use_bundle(cls, sc.part_b.view_of(), mut lrs, f, can_remat, mut bs, mut stamps)
+    } else {
+        ion_spawn_bundle(cls, sc.part_b.view_of(), mut lrs, f, can_remat, [], mut bs, mut stamps)
+    }
+    true
+}
+
+// Cap peeled call-crossing live ranges (per-(vreg, block) LRs, not individual
+// call sites) so splitting around many cold blocks does not bloat code size
+// and I-cache footprint compared to one prologue/epilogue CSR save/restore.
+priv const ION_COLD_CALL_SPLIT_MAX_LRS: u64 = 8
+
+@derive(Copy)
+priv struct IonColdSplitArgs {
+    bi: u64,
+    csr_policy: IonCsrPolicy,
+    regs: [PReg],
+    can_remat: [bool],
+}
+
+// Peel strictly-cold call-crossing LRs off a warm bundle before spending a
+// fresh callee-saved register, when the call-free part fits in a free
+// caller-saved or already-used callee-saved register. Coalesced multi-vreg
+// bundles are first split back into single-vreg pieces so each piece can be
+// colored or split around its own cold calls on a later pop.
+priv fn ion_split_cold_calls(
+    f: RaFunc,
+    env: RegEnv,
+    live: IonLiveness,
+    args: IonColdSplitArgs,
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    let csr_policy = args.csr_policy
+    if csr_policy == .OptSize { return false }
+    let bi = args.bi
+    let regs = args.regs
+    let can_remat = args.can_remat
+    let entry_w = live.entry_weight
+    let real_pgo = csr_policy == .RealPgo
+    let max_lrs: u32 = if real_pgo { 1_024 } else { 256 }
+    let m_lrs = bs.lr_len[bi]
+    if !live.has_bfi || entry_w < ION_COLD_CS_MIN_ENTRY_W || m_lrs < 2 || m_lrs > max_lrs { return false }
+    let is_multi = bs.bundles[bi].multi_vreg
+    if !bs.bundles[bi].crosses_call || bs.bundles[bi].is_remat ||
+        (!is_multi && bs.bundles[bi].first_vreg == NO_REG) {
+        return false
+    }
+    // An odd already-used CSR count on a paired-CSR target gives one free
+    // partner CSR (0 extra save/restore insns), so do not split to avoid it.
+    if ion_fresh_csr_cost(env, ast.callee_used, regs, 0) == .FreePartner {
+        return false
+    }
+    // Saving and restoring a fresh CSR costs 2 insns at entry_w; share the
+    // cold-CSR caps with ion_cold_skip_fresh_cs so peeled call-crossing LRs
+    // also stay off fresh CSRs when popped.
+    let cold_blk_cap = ion_cold_cs_block_cap(entry_w, real_pgo)
+    let cold_sum_cap = ion_cold_cs_sum_cap(entry_w, real_pgo)
+    let cold_bw: u64 = 0
+    let cold_use_w: u64 = 0
+    let warm_has_use = false
+    let first_seen_v: u32 = NO_REG
+    let has_two_vregs = false
+    let warm_clob = PRegSet.empty()
+    let warm_avoid = PRegSet.empty()
+    let warm_fh = FixedHint { reg: PReg.none(), conflict: false }
+    sc.part_a.clear()
+    sc.part_b.clear()
+    {
+        let lrs_v = lrs.view_of()
+        let block_weight = live.block_weight.view_of()
+        for lid in ion_bundle_lrs(bs, bi) {
+            let lri = lid.to_u64()
+            if is_multi && !has_two_vregs {
+                let lv = lrs_v[lri].vreg
+                if first_seen_v == NO_REG {
+                    first_seen_v = lv
+                } else if lv != first_seen_v {
+                    has_two_vregs = true
+                }
+            }
+            if lrs_v[lri].crosses_call {
+                if sc.part_b.len() >= ION_COLD_CALL_SPLIT_MAX_LRS { return false }
+                let bw = block_weight[lrs_v[lri].block.to_u64()]
+                if bw > cold_blk_cap || (!real_pgo && lrs_v[lri].tier > 1) { return false }
+                let uw = lrs_v[lri].use_weight
+                if bw > cold_sum_cap - cold_bw || uw > cold_sum_cap - cold_use_w { return false }
+                cold_bw += bw
+                cold_use_w += uw
+                sc.part_b.push(lid)
+            } else {
+                warm_clob = warm_clob.union(lrs_v[lri].clobbers)
+                warm_avoid = warm_avoid.union(lrs_v[lri].fixed_avoid)
+                if !warm_fh.conflict && (lrs_v[lri].fixed_conflict || lrs_v[lri].fixed_req.is_some()) {
+                    warm_fh = ion_merge_fixed(
+                        warm_fh,
+                        FixedHint { reg: lrs_v[lri].fixed_req, conflict: lrs_v[lri].fixed_conflict },
+                    )
+                }
+                if lrs_v[lri].use_count != 0 { warm_has_use = true }
+                sc.part_a.push(lid)
+            }
+        }
+        if is_multi && !has_two_vregs { return false }
+        if !warm_has_use || sc.part_a.is_empty() || sc.part_b.is_empty() { return false }
+        let warm_lrs = sc.part_a.view_of()
+        // A positive `fixed_req` on a fresh CSR would pull the call-free part
+        // right back onto that CSR; otherwise accept any free non-fresh-CSR
+        // register, letting `fixed_req` ignore `fixed_avoid` like `ion_find_free_reg`.
+        let fr = warm_fh.reg
+        if fr.is_some() && env.callee_saved.has(fr) && !ast.callee_used.has(fr) {
+            return false
+        }
+        let has_free_warm = for p in regs {
+            if env.callee_saved.has(p) && !ast.callee_used.has(p) { continue }
+            if warm_clob.has(p) || (p != fr && warm_avoid.has(p)) { continue }
+            if ion_ast_reg_is_free(ast, p, warm_lrs, lrs_v) { break true }
+        } else { false }
+        if !has_free_warm { return false }
+    }
+    let cls = bs.bundles[bi].class
+    if is_multi {
+        let parent_uniform = (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0
+        let old_nb = bs.bundles.len()
+        let bfi_bw = ion_child_bfi_weights(live, parent_uniform)
+        let ms = IonMultiSplitArgs { bi, mode: .CallOnly, regs, can_remat, bfi_bw }
+        ion_split_multi_vreg(f, env, ms, mut lrs, mut bs, mut ast, mut stamps, mut sc)
+        if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+        return true
+    }
+    let sv = bs.bundles[bi].first_vreg
+    let bfi_bw = ion_bfi_weights(live)
+    bs.bundles[bi].active = false
+    ion_bundle_clear_lrs(mut bs, bi)
+    ast.vreg_is_split[sv.to_u64()] = true
+    ion_spawn_bundle(cls, sc.part_a.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    ion_spawn_bundle(cls, sc.part_b.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    true
+}
+
+// 3b-loop: peel profitable CFG connected components at tier >= d_hot,
+// keeping separate loops (e.g. insert vs lookup vs delete) independent.
+@overflow(wrap)
+priv fn ion_split_loop_tiers(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    sum: IonSplitStats,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    if !sum.any_use { return false }
+    let m_lrs = bs.lr_len[bi].to_u64()
+    let min_tier = bs.bundles[bi].min_tier
+    let d_hot: u8 = bs.bundles[bi].max_tier
+    if d_hot > sum.max_use_tier { d_hot = sum.max_use_tier }
+    let done_t = bs.bundles[bi].sum.max_done_tier
+    if done_t > 0 && d_hot >= done_t { d_hot = done_t - 1 }
+    if m_lrs <= 1 || d_hot <= min_tier { return false }
+    let sv = bs.bundles[bi].first_vreg
+    let is_remat = bs.bundles[bi].is_remat
+    let tier_mask = sum.tier_mask
+    let one: u64 = 1
+    while d_hot > min_tier {
+        if d_hot < 64 {
+            let hi_mask = if d_hot == 63 { 0xFFFF_FFFF_FFFF_FFFF } else { (one << (d_hot.to_u64() + 1)) - 1 }
+            let rem = tier_mask & hi_mask
+            if rem == 0 { break }
+            let next_t = (63 - std.u64.leading_zeros(rem)).to_u8()
+            if next_t <= min_tier { break }
+            d_hot = next_t
+        }
+        let ok = ion_split_components(
+            sv, is_remat, 0, .MinTier(d_hot),
+            ion_bundle_lrs(bs, bi), f, lrs.view_of(), live, mut sc,
+        )
+        if ok {
+            let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+            let rest_bi = ion_spawn_split_groups(f, bi, can_remat, bfi_bw, mut lrs, mut bs, mut ast, mut stamps, mut sc)
+            if rest_bi < bs.bundles.len() {
+                bs.bundles[rest_bi].sum.max_done_tier = d_hot
+            }
+            return true
+        }
+        d_hot -= 1
+    }
+    false
+}
+
+// If max_tier is purely a 0-use inner-loop hole and the outer part has
+// enough uses to justify the hole boundary, peel off the 0-use hole.
+@overflow(wrap)
+priv fn ion_split_inner_loop_hole(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    sum: IonSplitStats,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    let m_lrs = bs.lr_len[bi].to_u64()
+    let hole_cnt = sum.hole_cnt.to_u64()
+    if !(hole_cnt > 0 && hole_cnt < m_lrs && sum.hole_uses == 0 && sum.rest_op_uses >= 2) {
+        return false
+    }
+    let sv = bs.bundles[bi].first_vreg
+    let cls = bs.bundles[bi].class
+    let max_tier = bs.bundles[bi].max_tier
+    let is_remat = bs.bundles[bi].is_remat
+    let rest_use_w = sum.rest_use_w
+    let st_h = ion_split_next_stamp(mut sc)
+    sc.sel_list.clear()
+    sc.sel_list.reserve(hole_cnt)
+    ion_split_mark_tier_hole(ion_bundle_lrs(bs, bi), lrs.view_of(), max_tier, st_h, mut sc.blk_mark, mut sc.sel_list)
+    {
+        let lrs_v = lrs.view_of()
+        let bm_v = sc.blk_mark.view_of()
+        let sel_v = sc.sel_list.view_of()
+        let blocks = f.blocks.view_of()
+        let block_weight = live.block_weight.view_of()
+        let pred_start = live.pred_start.view_of()
+        let pred_list = live.pred_list.view_of()
+        let live_in = live.live_in.view_of()
+        let n_words = live.n_words
+        let svu = sv.to_u64()
+        let v_word = svu >> 6
+        let one: u64 = 1
+        let v_mask = one << (svu & 63)
+        let hole_bw: u64 = 0
+        for lid in sel_v {
+            let lri = lid.to_u64()
+            let b = lrs_v[lri].block.to_u64()
+            let bw = block_weight[b]
+            if lrs_v[lri].is_live_in && !is_remat {
+                let ps = pred_start[b].to_u64()
+                let pe = pred_start[b + 1].to_u64()
+                for pi in ps..pe {
+                    let pr = pred_list[pi].to_u64()
+                    if bm_v[pr] != st_h {
+                        let pw = block_weight[pr]
+                        let ew = if pw < bw { pw } else { bw }
+                        hole_bw = ra_sat_add(hole_bw, ew, ION_MAX_WEIGHT)
+                    }
+                }
+            }
+            if lrs_v[lri].is_live_out {
+                let succs = blocks[b].succs.view_of()
+                for si in 0..succs.len() {
+                    let sb = succs[si].to_u64()
+                    if bm_v[sb] != st_h && (live_in[sb * n_words + v_word] & v_mask) != 0 {
+                        let sw = block_weight[sb]
+                        let ew = if sw < bw { sw } else { bw }
+                        hole_bw = ra_sat_add(hole_bw, ew, ION_MAX_WEIGHT)
+                    }
+                }
+            }
+            let cur_thresh = if live.has_bfi { hole_bw } else { hole_bw * 2 }
+            if rest_use_w <= cur_thresh { return false }
+        }
+        let hole_thresh = if live.has_bfi { hole_bw } else { hole_bw * 2 }
+        if rest_use_w <= hole_thresh { return false }
+    }
+    sc.part_a.clear()
+    sc.part_b.clear()
+    sc.part_a.reserve(m_lrs - hole_cnt)
+    sc.part_b.reserve(hole_cnt)
+    {
+        let cur_lrs = ion_bundle_lrs(bs, bi)
+        let lrs_v = lrs.view_of()
+        for lid in cur_lrs {
+            if lrs_v[lid.to_u64()].tier == max_tier {
+                sc.part_b.push(lid)
+            } else {
+                sc.part_a.push(lid)
+            }
+        }
+    }
+    let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+    bs.bundles[bi].active = false
+    ion_bundle_clear_lrs(mut bs, bi)
+    ast.vreg_is_split[sv.to_u64()] = true
+    ion_spawn_bundle(cls, sc.part_a.view_of(), mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    // `part_b` has `sum.hole_uses == 0`, so spawn it in a single zero-use pass.
+    ion_spawn_zero_use_bundle(cls, sc.part_b.view_of(), mut lrs, f, can_remat, mut bs, mut stamps)
+    true
+}
+
+// 3b-bfi: when BFI shows a >8x frequency gap inside a bundle (e.g. hot loop
+// spine vs rare side-arm/switch-arm at the same loop depth), peel profitable
+// CFG-connected hot components so spills/reloads stay on the rare path.
+@overflow(wrap)
+priv fn ion_split_low_freq(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    if (bs.bundles[bi].sum.flags & ION_SPLIT_NO_LOW_FREQ) != 0 { return false }
+    let max_use_bw = bs.bundles[bi].sum.bfi_max_use_bw.to_u64()
+    if max_use_bw == 0 { return false }
+    let min_hot_bw = (max_use_bw + 7) >> 3
+    let ok = ion_split_components(
+        bs.bundles[bi].first_vreg,
+        bs.bundles[bi].is_remat,
+        0,
+        .MinWeight(min_hot_bw),
+        ion_bundle_lrs(bs, bi),
+        f,
+        lrs.view_of(),
+        live,
+        mut sc,
+    )
+    if !ok { return false }
+    let rest_bi = ion_spawn_split_groups(f, bi, can_remat, ion_bfi_weights(live), mut lrs, mut bs, mut ast, mut stamps, mut sc)
+    if rest_bi < bs.bundles.len() {
+        let rmax = bs.bundles[rest_bi].sum.bfi_max_use_bw.to_u64()
+        if rmax > 0 && ((rmax + 7) >> 3) == min_hot_bw {
+            bs.bundles[rest_bi].sum.flags = bs.bundles[rest_bi].sum.flags | ION_SPLIT_NO_LOW_FREQ
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn ion_has_surviving_reg(clobbers: PRegSet, regs: [PReg]) -> bool {
+    for ri in 0..regs.len() {
+        if !clobbers.has(regs[ri]) { return true }
+    }
+    false
+}
+
+// 3c: call-crossing split - peel only profitable call-free CFG components
+// (never shatter into tiny 1-block 0/1-use gaps between calls).
+@overflow(wrap)
+priv fn ion_split_call_crossing(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    use_tier: u8,
+    split_mode: u8,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    let is_remat = bs.bundles[bi].is_remat
+    if !is_remat && bs.bundles[bi].max_tier == 0 { return false }
+    let no_flag: u8 = if split_mode == 1 { ION_SPLIT_NO_CF_MODE1 } else { ION_SPLIT_NO_CF_MODE2 }
+    if is_remat {
+        if split_mode == 1 && use_tier < 2 { return false }
+        if split_mode == 2 && use_tier < 1 { return false }
+    } else if (bs.bundles[bi].sum.flags & no_flag) != 0 {
+        return false
+    }
+    let ok = ion_split_components(
+        bs.bundles[bi].first_vreg,
+        is_remat,
+        split_mode,
+        .CallFree,
+        ion_bundle_lrs(bs, bi),
+        f,
+        lrs.view_of(),
+        live,
+        mut sc,
+    )
+    if !ok { return false }
+    let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+    let rest_bi = ion_spawn_split_groups(f, bi, can_remat, bfi_bw, mut lrs, mut bs, mut ast, mut stamps, mut sc)
+    if !is_remat && rest_bi < bs.bundles.len() {
+        bs.bundles[rest_bi].sum.flags = bs.bundles[rest_bi].sum.flags | no_flag
+    }
+    true
+}
+
+// 3d: frequency-weighted interior 0-use live-through hole split. Ranks
+// contiguous interior 0-use runs by summed `block_weight * len` (not raw LR
+// count), allowing either >= 4 LRs (with >= 2 operand uses per side) or a
+// smaller high-weight loop/call-crossing hole whose weight justifies the
+// boundary moves. Skip call-crossing remats (already handled by 3c).
+@overflow(wrap)
+priv fn ion_split_large_hole(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    sv: u32,
+    cls: RegClass,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+) -> bool {
+    let base_s32 = bs.lr_start[bi]
+    let m_lrs = bs.lr_len[bi].to_u64()
+    let block_weight = live.block_weight.view_of()
+    let best_hs: u64 = 0
+    let best_he: u64 = 0
+    {
+        let cur_lrs = ion_bundle_lrs(bs, bi)
+        let lrs_v = lrs.view_of()
+        // Trim leading and trailing zero-use runs; only interior holes are eligible.
+        let first_used: u64 = 0
+        while first_used < m_lrs && lrs_v[cur_lrs[first_used].to_u64()].use_count == 0 {
+            first_used += 1
+        }
+        if first_used + 2 >= m_lrs { return false }
+        let last_used = m_lrs - 1
+        while last_used > first_used && lrs_v[cur_lrs[last_used].to_u64()].use_count == 0 {
+            last_used -= 1
+        }
+        if last_used <= first_used + 1 { return false }
+        let best_hw: u64 = 0
+        let cur_hs: u64 = 0
+        let cur_hw: u64 = 0
+        let cur_hot = false
+        let in_hole = false
+        let scan_s = first_used + 1
+        let scan_e = last_used + 1
+        for i in scan_s..scan_e {
+            let lri = cur_lrs[i].to_u64()
+            if lrs_v[lri].use_count == 0 {
+                if !in_hole {
+                    cur_hs = i
+                    cur_hw = 0
+                    cur_hot = false
+                    in_hole = true
+                }
+                let lf = lrs_v[lri].from
+                let lt = lrs_v[lri].to
+                let lr_len: u64 = if lt > lf { (lt - lf).to_u64() } else { 1 }
+                let bw = block_weight[lrs_v[lri].block.to_u64()]
+                cur_hw = ra_sat_add(cur_hw, ion_sat_mul(bw, lr_len, ION_MAX_WEIGHT), ION_MAX_WEIGHT)
+                if lrs_v[lri].tier >= 2 || lrs_v[lri].crosses_call { cur_hot = true }
+            } else if in_hole {
+                let run_len = i - cur_hs
+                let eligible = run_len >= 4 ||
+                    (run_len >= 2 && cur_hot) ||
+                    (run_len == 1 && cur_hot && cur_hw >= 1_280)
+                if eligible {
+                    let best_len = best_he - best_hs
+                    if best_len == 0 || cur_hw > best_hw || (cur_hw == best_hw && run_len > best_len) {
+                        best_hs = cur_hs
+                        best_he = i
+                        best_hw = cur_hw
+                    }
+                }
+                in_hole = false
+            }
+        }
+        let best_len = best_he - best_hs
+        if best_len == 0 || best_hs == 0 || best_he >= m_lrs { return false }
+        if best_len >= 4 {
+            let left_uses: u32 = 0
+            for i in first_used..best_hs {
+                left_uses = ion_sat_add_u32(left_uses, lrs_v[cur_lrs[i].to_u64()].op_uses)
+                if left_uses >= 2 { break }
+            }
+            if left_uses < 2 { return false }
+            let right_uses: u32 = 0
+            let right_end = last_used + 1
+            for i in best_he..right_end {
+                right_uses = ion_sat_add_u32(right_uses, lrs_v[cur_lrs[i].to_u64()].op_uses)
+                if right_uses >= 2 { break }
+            }
+            if right_uses < 2 { return false }
+        } else {
+            let left_uses: u32 = 0
+            let right_uses: u32 = 0
+            let left_w: u64 = 0
+            let right_w: u64 = 0
+            for i in first_used..best_hs {
+                let lri = cur_lrs[i].to_u64()
+                left_uses = ion_sat_add_u32(left_uses, lrs_v[lri].op_uses)
+                left_w = ra_sat_add(left_w, lrs_v[lri].use_weight, ION_MAX_WEIGHT)
+            }
+            if left_uses < 1 { return false }
+            let right_end = last_used + 1
+            for i in best_he..right_end {
+                let lri = cur_lrs[i].to_u64()
+                right_uses = ion_sat_add_u32(right_uses, lrs_v[lri].op_uses)
+                right_w = ra_sat_add(right_w, lrs_v[lri].use_weight, ION_MAX_WEIGHT)
+            }
+            if right_uses < 1 { return false }
+            let lw = block_weight[lrs_v[cur_lrs[best_hs - 1].to_u64()].block.to_u64()]
+            let h0w = block_weight[lrs_v[cur_lrs[best_hs].to_u64()].block.to_u64()]
+            let h1w = block_weight[lrs_v[cur_lrs[best_he - 1].to_u64()].block.to_u64()]
+            let rw = block_weight[lrs_v[cur_lrs[best_he].to_u64()].block.to_u64()]
+            let entry_w = if lw < h0w { lw } else { h0w }
+            let exit_w = if h1w < rw { h1w } else { rw }
+            let bnd_w = ra_sat_add(entry_w, exit_w, ION_MAX_WEIGHT)
+            if best_hw < ion_sat_mul(bnd_w, 8, ION_MAX_WEIGHT) { return false }
+            if left_uses < 2 && right_uses < 2 && (left_w < entry_w || right_w < exit_w) {
+                return false
+            }
+        }
+    }
+    let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+    bs.bundles[bi].active = false
+    ion_bundle_clear_lrs(mut bs, bi)
+    ast.vreg_is_split[sv.to_u64()] = true
+    let hs32 = best_hs.to_u32()
+    let he32 = best_he.to_u32()
+    let m32 = m_lrs.to_u32()
+    ion_spawn_bundle_span(cls, base_s32, hs32, mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    ion_spawn_zero_use_span(cls, base_s32 + hs32, he32 - hs32, mut lrs, f, can_remat, mut bs, mut stamps)
+    ion_spawn_bundle_span(cls, base_s32 + he32, m32 - he32, mut lrs, f, can_remat, bfi_bw, mut bs, mut stamps)
+    true
+}
+
+// 3d-used: peel dense CFG-connected components of used/def blocks away from
+// zero-use passthrough blocks when LR-order hole splitting cannot isolate them
+// (e.g. a def followed by many 0-use blocks and a dense use cluster, or
+// scattered 0-use passthrough blocks inside a large same-tier region).
+@overflow(wrap)
+priv fn ion_split_used_components(
+    f: RaFunc,
+    live: IonLiveness,
+    bi: u64,
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) -> bool {
+    if (bs.bundles[bi].sum.flags & ION_SPLIT_NO_USED) != 0 { return false }
+    let ok = ion_split_components(
+        bs.bundles[bi].first_vreg,
+        false,
+        0,
+        .Used,
+        ion_bundle_lrs(bs, bi),
+        f,
+        lrs.view_of(),
+        live,
+        mut sc,
+    )
+    if !ok { return false }
+    let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+    let rest_bi = ion_spawn_split_groups(f, bi, can_remat, bfi_bw, mut lrs, mut bs, mut ast, mut stamps, mut sc)
+    if rest_bi < bs.bundles.len() {
+        bs.bundles[rest_bi].sum.flags = bs.bundles[rest_bi].sum.flags | ION_SPLIT_NO_USED
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn ion_split_or_spill_bundle(
+    f: RaFunc,
+    env: RegEnv,
+    live: IonLiveness,
+    bi: u64,
+    regs: [PReg],
+    can_remat: [bool],
+    mut lrs: Vec<IonLr>,
+    mut bs: IonBundles,
+    mut ast: IonAllocState,
+    mut stamps: Vec<u32>,
+    mut sc: IonSplitScratch,
+) {
+    if bs.lr_len[bi] <= 1 {
+        bs.bundles[bi].spilled = true
+        bs.bundles[bi].reg = PReg.none()
+        return
+    }
+
+    let cls = bs.bundles[bi].class
+    let parent_uniform = (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0
+    let old_nb = bs.bundles.len()
+    let bfi_bw = ion_child_bfi_weights(live, (bs.bundles[bi].sum.flags & ION_SPLIT_UNIFORM_BFI) != 0)
+    if bs.bundles[bi].multi_vreg {
+        let ms = IonMultiSplitArgs { bi, mode: .Progressive, regs, can_remat, bfi_bw }
+        ion_split_multi_vreg(f, env, ms, mut lrs, mut bs, mut ast, mut stamps, mut sc)
+        if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+        return
+    }
+
+    let sv = bs.bundles[bi].first_vreg
+    let m_lrs = bs.lr_len[bi].to_u64()
+    let min_tier = bs.bundles[bi].min_tier
+    let max_tier = bs.bundles[bi].max_tier
+    let is_remat = bs.bundles[bi].is_remat
+    let crosses_call = bs.bundles[bi].crosses_call
+    let total_uses = bs.bundles[bi].total_uses
+    let total_op_uses = bs.bundles[bi].total_op_uses
+    if total_uses == 0 ||
+        (min_tier == max_tier && !crosses_call && (m_lrs < 3 || total_op_uses == 0 || (!live.has_bfi && total_op_uses < 2))) {
+        bs.bundles[bi].spilled = true
+        bs.bundles[bi].reg = PReg.none()
+        return
+    }
+    if min_tier == 0 && max_tier > 0 {
+        if ion_split_cold(f, bi, can_remat, bfi_bw, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+    if is_remat && total_op_uses == 0 {
+        bs.bundles[bi].spilled = true
+        bs.bundles[bi].reg = PReg.none()
+        return
+    }
+    let sum = ion_compute_split_stats(ion_bundle_lrs(bs, bi), lrs.view_of(), min_tier, max_tier, is_remat)
+    if min_tier < max_tier {
+        if ion_split_loop_tiers(f, live, bi, sum, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+        if ion_split_inner_loop_hole(f, live, bi, sum, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+    let can_cf = crosses_call && sum.call_free_has_seed && sum.call_free_cnt > 0 && sum.call_free_cnt.to_u64() < m_lrs
+    // When no allocatable register survives the bundle's clobbers (e.g. SysV
+    // x64 Float across a call), peel call blocks before low-freq splitting so
+    // a cooler call-free backedge is not severed and bundled with the calls.
+    let cf_first = can_cf && !ion_has_surviving_reg(bs.bundles[bi].clobbers, regs)
+    if cf_first {
+        if ion_split_call_crossing(f, live, bi, sum.max_use_tier, 2, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+    if live.has_bfi && m_lrs >= 3 && total_op_uses > 0 && sum.any_use && bs.bundles[bi].sum.bfi_max_use_bw > 0 {
+        if ion_split_low_freq(f, live, bi, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            return
+        }
+    }
+    if can_cf && !cf_first {
+        if ion_split_call_crossing(f, live, bi, sum.max_use_tier, 1, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+    if m_lrs >= 3 && sum.zero_lr_cnt > 0 && sum.used_cnt >= 2 && total_op_uses >= 2 && !(is_remat && crosses_call) {
+        if ion_split_large_hole(f, live, bi, sv, cls, can_remat, mut lrs, mut bs, mut ast, mut stamps) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+    if m_lrs >= 4 && total_op_uses >= 3 && !is_remat && sum.used_cnt > 0 && m_lrs - sum.used_cnt.to_u64() >= 2 {
+        if ion_split_used_components(f, live, bi, can_remat, mut lrs, mut bs, mut ast, mut stamps, mut sc) {
+            if parent_uniform { ion_mark_uniform_from(mut bs, old_nb) }
+            return
+        }
+    }
+
+    // 3e: no profitable split -> spill (or remat) the bundle cleanly as a whole.
+    bs.bundles[bi].spilled = true
+    bs.bundles[bi].reg = PReg.none()
+}

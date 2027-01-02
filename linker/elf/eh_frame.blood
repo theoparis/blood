@@ -1,0 +1,983 @@
+namespace linker.elf
+
+// Strict `.eh_frame` CIE/FDE splitting, dead/ICF-folded FDE garbage collection,
+// relocation-free CIE deduplication, and `--eh-frame-hdr` (`PT_GNU_EH_FRAME`)
+// binary-search table generation (LSB Core / DWARF `.eh_frame` format).
+//
+// When `.eh_frame` is absent or has zero live FDEs, `hdr_size` is strictly 0
+// (no `.eh_frame_hdr` section and no `PT_GNU_EH_FRAME` program header).
+
+priv const MAX_EH_RECORDS: u64 = 2_000_000
+priv const MAX_CIE_DEDUP_SCAN: u64 = 64
+
+@derive(Copy, Eq)
+priv struct EhCie {
+    atom: linker.core.AtomId,
+    in_off: u64,
+    in_len: u64, // total record bytes including 4-byte length prefix
+    rel_lo: u32, // index into `EhParsed.rec_relocs`
+    rel_hi: u32,
+    fde_enc: u8,
+    has_lsda: bool,
+    has_pers: bool,
+}
+
+@derive(Copy, Eq)
+priv enum FdeOwner {
+    Unrelocated,
+    Atom,
+    Discarded,
+    Abs,
+    Unresolved,
+}
+
+@derive(Copy, Eq)
+priv struct EhFde {
+    atom: linker.core.AtomId,
+    cie_idx: u32,
+    in_off: u64,
+    in_len: u64,
+    rel_lo: u32,
+    rel_hi: u32,
+    /// Original target code atom (captured before ICF rewrites `Symbol.atom`).
+    target_atom: linker.core.AtomId,
+    pc_sym: linker.core.SymId,
+    pc_addend: i64,
+    pc_code: u32,
+    owner: FdeOwner,
+}
+
+@derive(Copy, Eq)
+priv struct EhTerm {
+    atom: linker.core.AtomId,
+    in_off: u64,
+}
+
+pub struct EhParsed {
+    priv atoms: Vec<linker.core.AtomId>,
+    priv cies: Vec<EhCie>,
+    priv fdes: Vec<EhFde>,
+    priv terms: Vec<EhTerm>,
+    /// Indices into `Graph.relocs`, grouped per CIE/FDE.
+    priv rec_relocs: Vec<u32>,
+}
+
+priv fn eh_parsed_empty() -> EhParsed {
+    EhParsed { atoms: [], cies: [], fdes: [], terms: [], rec_relocs: [] }
+}
+
+@derive(Copy, Eq)
+pub struct EhReloc {
+    pub out_off: u64,
+    pub addend: i64,
+    pub sym: linker.core.SymId,
+    pub file: linker.core.FileId,
+    pub code: u32,
+}
+
+@derive(Copy, Eq)
+priv struct EhFdeOut {
+    priv out_off: u64,
+    priv pc_addend: i64,
+    priv pc_sym: linker.core.SymId,
+    priv fde_enc: u8,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct EhSpanMap {
+    atom: u32,
+    in_off: u64,
+    in_len: u64,
+    out_off: u64,
+}
+
+priv struct EhOutput {
+    priv bytes: Vec<u8>,
+    priv relocs: Vec<EhReloc>,
+    priv fdes: Vec<EhFdeOut>,
+    priv hdr_size: u64,
+    priv term_off: u64,
+    priv maps: Vec<EhSpanMap>,
+    priv terms: Vec<EhTerm>,
+    /// `(atom.raw, out_off)` for 0-byte boundary `.eh_frame` contributions.
+    priv empties: Vec<(u32, u64)>,
+}
+
+/// Translate `(atom, off)` in an input `.eh_frame` atom to its merged output
+/// offset. Returns `.None` for discarded/GC'd/ICF-folded or unmapped offsets so
+/// callers never silently redirect a reference to offset zero.
+priv fn eh_translate_sym(eo: EhOutput, atom: linker.core.AtomId, off: u64) -> Option<u64> {
+    if eo.bytes.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = eo.maps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let m = eo.maps[mid]
+        if m.atom < atom.raw || (m.atom == atom.raw && m.in_off <= off) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 {
+        let m = eo.maps[lo - 1]
+        if m.atom == atom.raw && off >= m.in_off && off < m.in_off + m.in_len {
+            return .Some(m.out_off + (off - m.in_off))
+        }
+    }
+    // `eo.terms` is strictly ascending in `(atom.raw, in_off)`.
+    let tlo: u64 = 0
+    let thi: u64 = eo.terms.len()
+    while tlo < thi {
+        let mid = tlo + (thi - tlo) / 2
+        let t = eo.terms[mid]
+        if t.atom.raw < atom.raw || (t.atom.raw == atom.raw && t.in_off <= off) {
+            tlo = mid + 1
+        } else {
+            thi = mid
+        }
+    }
+    if tlo > 0 {
+        let t = eo.terms[tlo - 1]
+        if t.atom == atom {
+            if off == t.in_off { return .Some(eo.term_off) }
+            if off - t.in_off == 4 && eo.term_off + 4 <= eo.bytes.len() {
+                return .Some(eo.term_off + 4)
+            }
+        }
+    }
+    // `eo.empties` is strictly ascending in `atom.raw`.
+    if off == 0 && !eo.empties.is_empty() {
+        let elo: u64 = 0
+        let ehi: u64 = eo.empties.len()
+        while elo < ehi {
+            let mid = elo + (ehi - elo) / 2
+            let em = eo.empties[mid]
+            if em.0 == atom.raw { return .Some(em.1) }
+            if em.0 < atom.raw { elo = mid + 1 } else { ehi = mid }
+        }
+    }
+    .None
+}
+
+priv fn fde_pc_reloc_ok(target: linker.core.Target, fde_enc: u8, code: u32, w: u64, pc_w: u64) -> bool {
+    if w != pc_w { return false }
+    let app = fde_enc & 0x70
+    if target == .ElfArm64 {
+        if app == 0x10 {
+            (pc_w == 4 && code == R_AARCH64_PREL32) || (pc_w == 8 && code == R_AARCH64_PREL64)
+        } else if app == 0x00 {
+            (pc_w == 4 && code == R_AARCH64_ABS32) || (pc_w == 8 && code == R_AARCH64_ABS64)
+        } else {
+            false
+        }
+    } else {
+        if app == 0x10 {
+            (pc_w == 4 && code == R_X86_64_PC32) || (pc_w == 8 && code == R_X86_64_PC64)
+        } else if app == 0x00 {
+            (pc_w == 4 && (code == R_X86_64_32 || code == R_X86_64_32S)) || (pc_w == 8 && code == R_X86_64_64)
+        } else {
+            false
+        }
+    }
+}
+
+priv fn eh_enc_size(enc: u8) -> Option<u64> {
+    if enc == 0xFF { return .Some(0) } // DW_EH_PE_omit
+    if (enc & 0x70) == 0x50 { return .None } // DW_EH_PE_aligned unsupported
+    match enc & 0x0F {
+        0x00 => .Some(8), // DW_EH_PE_absptr (ELF64)
+        0x02 | 0x0A => .Some(2), // udata2 / sdata2
+        0x03 | 0x0B => .Some(4), // udata4 / sdata4
+        0x04 | 0x0C => .Some(8), // udata8 / sdata8
+        _ => .None,
+    }
+}
+
+/// Decode an emitted FDE `initial_location` field at `bytes[field_fo..]` (bounded
+/// by `rec_end`, virtual address `field_va`) using the CIE's `fde_enc` signedness
+/// and base (absptr `0x00` or pcrel `0x10`). Returns `.None` on unsupported or
+/// overflowing encodings.
+priv fn decode_eh_fde_pc(bytes: [u8], field_fo: u64, rec_end: u64, field_va: u64, fde_enc: u8) -> Option<u64> {
+    if (fde_enc & 0x80) != 0 || fde_enc == 0xFF { return .None }
+    let app = fde_enc & 0x70
+    if app != 0x00 && app != 0x10 { return .None }
+    let fmt = fde_enc & 0x0F
+    if fmt == 0x03 || fmt == 0x0B {
+        if field_fo > rec_end || rec_end - field_fo < 4 || rec_end > bytes.len() { return .None }
+        let w32 = std.bytes.load_u32_le(bytes, field_fo)
+        if fmt == 0x03 {
+            if app == 0x00 { .Some(w32.to_u64()) } else { linker.core.checked_add(field_va, w32.to_u64()) }
+        } else {
+            let sv = i32_from_u32(w32)
+            if app == 0x00 { .Some(linker.core.i64_to_bits(sv)) } else { linker.core.WideDelta.eval(field_va, sv, 0).to_word64() }
+        }
+    } else if fmt == 0x00 || fmt == 0x04 || fmt == 0x0C {
+        if field_fo > rec_end || rec_end - field_fo < 8 || rec_end > bytes.len() { return .None }
+        let w64 = std.bytes.load_u64_le(bytes, field_fo)
+        if app == 0x00 {
+            .Some(w64)
+        } else if fmt == 0x04 {
+            linker.core.checked_add(field_va, w64)
+        } else {
+            linker.core.WideDelta.eval(field_va, linker.core.bits_to_i64(w64), 0).to_word64()
+        }
+    } else {
+        .None
+    }
+}
+
+priv const MAX_CIE_AUG_BYTES: u64 = 64
+
+@derive(Copy, Eq)
+priv struct CieHeader {
+    priv hdr_end: u64,
+    priv pers_off: u64,
+    priv pers_len: u64,
+    priv fde_enc: u8,
+    priv has_lsda: bool,
+    priv has_pers: bool,
+}
+
+priv fn parse_cie_header(raw: [u8], pos: u64, rec_end: u64, label: str) -> CieHeader fails { linker.core.Error } {
+    if pos > rec_end || rec_end - pos < 9 || rec_end > raw.len() {
+        fail linker.core.Error.of(.MalformedObject, label, "truncated .eh_frame CIE header")
+    }
+    let ver = raw[pos + 8]
+    if ver != 1 && ver != 3 {
+        fail linker.core.Error.of(.Unsupported, label, "unsupported .eh_frame CIE version $ver")
+    }
+    let aug_start = pos + 9
+    let p = aug_start
+    while p < rec_end && raw[p] != 0 {
+        if p - aug_start >= MAX_CIE_AUG_BYTES {
+            fail linker.core.Error.of(.Unsupported, label, ".eh_frame CIE augmentation string exceeds $MAX_CIE_AUG_BYTES bytes")
+        }
+        p += 1
+    }
+    if p >= rec_end {
+        fail linker.core.Error.of(.MalformedObject, label, "unterminated .eh_frame CIE augmentation string")
+    }
+    let aug_end = p
+    p += 1
+    // code_alignment_factor (ULEB128)
+    let .Some((_, p1)) = linker.core.read_uleb128(raw[0..rec_end], p) else {
+        fail linker.core.Error.of(.MalformedObject, label, "malformed CIE code_alignment_factor")
+    }
+    // data_alignment_factor (SLEB128)
+    let .Some((_, p2)) = linker.core.read_sleb128(raw[0..rec_end], p1) else {
+        fail linker.core.Error.of(.MalformedObject, label, "malformed CIE data_alignment_factor")
+    }
+    // return_address_register (u8 in v1, ULEB128 in v3)
+    let p3 = if ver == 1 {
+        if p2 >= rec_end {
+            fail linker.core.Error.of(.MalformedObject, label, "truncated CIE return_address_register")
+        }
+        p2 + 1
+    } else {
+        let .Some((_, pn)) = linker.core.read_uleb128(raw[0..rec_end], p2) else {
+            fail linker.core.Error.of(.MalformedObject, label, "malformed CIE return_address_register")
+        }
+        pn
+    }
+    let fde_enc: u8 = 0x00 // DW_EH_PE_absptr
+    let has_r = false
+    let has_lsda = false
+    let has_pers = false
+    let hdr_end = p3
+    let pers_off: u64 = 0
+    let pers_len: u64 = 0
+    if aug_end > aug_start && raw[aug_start] == 'z' {
+        let .Some((aug_len, dp0)) = linker.core.read_uleb128(raw[0..rec_end], p3) else {
+            fail linker.core.Error.of(.MalformedObject, label, "malformed CIE augmentation data length")
+        }
+        if aug_len > rec_end - dp0 {
+            fail linker.core.Error.of(.MalformedObject, label, "CIE augmentation data exceeds record")
+        }
+        let aug_data_end = dp0 + aug_len
+        hdr_end = aug_data_end
+        let dp = dp0
+        for ai in (aug_start + 1)..aug_end {
+            let ch = raw[ai]
+            if ch == 'R' {
+                if has_r || dp >= aug_data_end {
+                    fail linker.core.Error.of(.MalformedObject, label, "duplicate or truncated CIE 'R' augmentation")
+                }
+                has_r = true
+                fde_enc = raw[dp]
+                dp += 1
+            } else if ch == 'L' {
+                if has_lsda || dp >= aug_data_end {
+                    fail linker.core.Error.of(.MalformedObject, label, "duplicate or truncated CIE 'L' augmentation")
+                }
+                has_lsda = true
+                dp += 1
+            } else if ch == 'P' {
+                if has_pers || dp >= aug_data_end {
+                    fail linker.core.Error.of(.MalformedObject, label, "duplicate or truncated CIE 'P' augmentation")
+                }
+                let penc = raw[dp]
+                dp += 1
+                let .Some(psz) = eh_enc_size(penc) else {
+                    fail linker.core.Error.of(.Unsupported, label, "unsupported CIE personality encoding $penc")
+                }
+                if psz > aug_data_end - dp {
+                    fail linker.core.Error.of(.MalformedObject, label, "truncated CIE personality pointer")
+                }
+                has_pers = true
+                pers_off = dp
+                pers_len = psz
+                dp += psz
+            } else if ch == 'S' || ch == 'B' {
+                // Signal frame / AArch64 B-key: 0 augmentation-data bytes.
+            } else {
+                // Unknown augmentation after 'z': stop scanning augmentation data.
+                // Reject if 'R' follows because its position would be ambiguous.
+                for rem_i in (ai + 1)..aug_end {
+                    if raw[rem_i] == 'R' || raw[rem_i] == 'L' || raw[rem_i] == 'P' {
+                        fail linker.core.Error.of(.Unsupported, label, "unsupported CIE augmentation character before R/L/P")
+                    }
+                }
+                break
+            }
+        }
+    } else if aug_end > aug_start {
+        fail linker.core.Error.of(.Unsupported, label, "unsupported non-'z' CIE augmentation string")
+    }
+    // Reject DW_EH_PE_omit, DW_EH_PE_indirect (0x80), and bases other than
+    // absptr (0x00) / pcrel (0x10) for FDE initial_location (personality 'P'
+    // still permits indirect encodings via eh_enc_size above).
+    let fde_app = fde_enc & 0x70
+    if eh_enc_size(fde_enc) is .None || fde_enc == 0xFF || (fde_enc & 0x80) != 0 || (fde_app != 0x00 && fde_app != 0x10) {
+        fail linker.core.Error.of(.Unsupported, label, "unsupported CIE FDE pointer encoding $fde_enc")
+    }
+    CieHeader { hdr_end, pers_off, pers_len, fde_enc, has_lsda, has_pers }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct RelOrd {
+    off: u64,
+    ri: u32,
+}
+
+/// Strictly parse all non-discarded `.EhFrame` atoms into CIE and FDE records.
+pub fn parse_eh_frames(g: linker.core.Graph, target: linker.core.Target) -> EhParsed fails { linker.core.Error } {
+    let out = eh_parsed_empty()
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if a.kind != .EhFrame || (a.flags & linker.core.ATOM_DISCARDED) != 0 || (a.flags & linker.core.ATOM_ALLOC) == 0 {
+            continue
+        }
+        let aid = linker.core.AtomId { raw: ai.to_u32() }
+        out.atoms.push(aid)
+        if a.size == 0 {
+            continue
+        }
+        let label = if a.file.is_nil() { "synthetic" } else { g.files[a.file.idx()].label.clone() }
+        let raw = g.atom_bytes(aid)
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        let rord: Vec<RelOrd> = Vec.with_capacity(re - rs)
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if elf_is_none_reloc(target, r.code) { continue }
+            rord.push(RelOrd { off: r.offset, ri: ri.to_u32() })
+        }
+        if rord.len() > 1 { rord.sort() }
+        let rp: u64 = 0
+        let local_cie_start = out.cies.len()
+        let pos: u64 = 0
+        while pos < raw.len() {
+            if raw.len() - pos < 4 {
+                fail linker.core.Error.of(.MalformedObject, label, "truncated .eh_frame record length at offset $pos")
+            }
+            let len32 = std.bytes.load_u32_le(raw, pos)
+            if len32 == 0 {
+                // Zero terminator (4 bytes); must not contain any relocation.
+                if rp < rord.len() && rord[rp].off < pos + 4 {
+                    fail linker.core.Error.of(.MalformedObject, label, "relocation inside .eh_frame zero terminator")
+                }
+                if out.cies.len() + out.fdes.len() + out.terms.len() >= MAX_EH_RECORDS {
+                    fail linker.core.Error.limit(label, ".eh_frame record count exceeds limit")
+                }
+                out.terms.push(EhTerm { atom: aid, in_off: pos })
+                pos += 4
+                continue
+            }
+            if len32 == 0xFFFF_FFFF {
+                fail linker.core.Error.of(.Unsupported, label, "64-bit DWARF .eh_frame records are not supported")
+            }
+            let l64 = len32.to_u64()
+            if l64 < 4 || l64 > raw.len() - pos - 4 {
+                fail linker.core.Error.of(.MalformedObject, label, "invalid .eh_frame record length $len32 at offset $pos")
+            }
+            if out.cies.len() + out.fdes.len() + out.terms.len() >= MAX_EH_RECORDS {
+                fail linker.core.Error.limit(label, ".eh_frame record count exceeds limit")
+            }
+            let rec_len = 4 + l64
+            let rec_end = pos + rec_len
+            let rel_lo = out.rec_relocs.len().to_u32()
+            while rp < rord.len() && rord[rp].off < rec_end {
+                let r = g.relocs[rord[rp].ri.to_u64()]
+                let .Some(w) = elf_reloc_width(target, r.code) else {
+                    fail linker.core.Error.of(.Unsupported, label, "unsupported relocation ${r.code} in .eh_frame")
+                }
+                if r.offset < pos + 8 || !linker.core.range_ok(rec_end, r.offset, w) {
+                    fail linker.core.Error.of(.MalformedObject, label, "relocation at ${r.offset} straddles .eh_frame record header/boundary")
+                }
+                out.rec_relocs.push(rord[rp].ri)
+                rp += 1
+            }
+            let rel_hi = out.rec_relocs.len().to_u32()
+            let cie_id = std.bytes.load_u32_le(raw, pos + 4)
+            if cie_id == 0 {
+                if rel_hi - rel_lo > 8 {
+                    fail linker.core.Error.of(.Unsupported, label, ".eh_frame CIE has excessive relocations")
+                }
+                let ch = parse_cie_header(raw, pos, rec_end, label)?
+                // Disallow relocations that mutate parsed CIE header/augmentation
+                // fields (such as version, augmentation string, or 'R' fde_enc);
+                // inside [pos, hdr_end) only the exact 'P' pointer payload may relocate.
+                for rk in rel_lo.to_u64()..rel_hi.to_u64() {
+                    let r = g.relocs[out.rec_relocs[rk].to_u64()]
+                    if elf_is_none_reloc(target, r.code) { continue }
+                    let rw = elf_reloc_width(target, r.code) ?? 0
+                    if r.offset < ch.hdr_end {
+                        if ch.pers_len == 0 || r.offset != ch.pers_off || rw != ch.pers_len {
+                            fail linker.core.Error.of(.MalformedObject, label, "relocation at ${r.offset} overlaps CIE header or augmentation encoding")
+                        }
+                    }
+                }
+                out.cies.push(EhCie { atom: aid, in_off: pos, in_len: rec_len, rel_lo, rel_hi, fde_enc: ch.fde_enc, has_lsda: ch.has_lsda, has_pers: ch.has_pers })
+            } else {
+                let cp = cie_id.to_u64()
+                if cp > pos + 4 {
+                    fail linker.core.Error.of(.MalformedObject, label, "FDE CIE pointer $cie_id underflows .eh_frame at $pos")
+                }
+                let want_cie_off = (pos + 4) - cp
+                // O(1) fast path for immediately preceding CIE, else binary search (strictly ascending in_off).
+                let found_cie: u32 = linker.core.NIL
+                let cend = out.cies.len()
+                if cend > local_cie_start && out.cies[cend - 1].in_off == want_cie_off {
+                    found_cie = (cend - 1).to_u32()
+                } else {
+                    let clo = local_cie_start
+                    let chi = cend
+                    while clo < chi {
+                        let cm = clo + (chi - clo) / 2
+                        let co = out.cies[cm].in_off
+                        if co == want_cie_off { found_cie = cm.to_u32(); break }
+                        if co < want_cie_off { clo = cm + 1 } else { chi = cm }
+                    }
+                }
+                if found_cie == linker.core.NIL {
+                    fail linker.core.Error.of(.MalformedObject, label, "FDE at $pos references invalid CIE offset $want_cie_off")
+                }
+                let cie = out.cies[found_cie.to_u64()]
+                let pc_w = eh_enc_size(cie.fde_enc) ?? 0
+                if pc_w == 0 || rec_end - (pos + 8) < pc_w * 2 {
+                    fail linker.core.Error.of(.MalformedObject, label, "truncated FDE pc_begin/pc_range at $pos")
+                }
+                let target_atom = linker.core.AtomId.nil()
+                let pc_sym = linker.core.SymId.nil()
+                let pc_addend: i64 = 0
+                let pc_code: u32 = 0
+                let owner: FdeOwner = .Unrelocated
+                let pc_end = pos + 8 + pc_w
+                let range_end = pc_end + pc_w
+                for rk in rel_lo.to_u64()..rel_hi.to_u64() {
+                    let r = g.relocs[out.rec_relocs[rk].to_u64()]
+                    let rw = elf_reloc_width(target, r.code) ?? 0
+                    if r.offset < pc_end {
+                        if r.offset != pos + 8 || owner != .Unrelocated {
+                            fail linker.core.Error.of(.MalformedObject, label, "duplicate or misaligned FDE initial_location relocation at ${r.offset}")
+                        }
+                        if !fde_pc_reloc_ok(target, cie.fde_enc, r.code, rw, pc_w) {
+                            fail linker.core.Error.of(.MalformedObject, label, "FDE initial_location relocation ${r.code} (width $rw) mismatches CIE encoding ${cie.fde_enc} (width $pc_w)")
+                        }
+                        pc_sym = r.sym
+                        pc_addend = r.addend
+                        pc_code = r.code
+                        let sy = g.symbols[r.sym.idx()]
+                        if sy.place == .Discarded {
+                            owner = .Discarded
+                        } else if sy.bind == .Local {
+                            if sy.place == .Atom {
+                                target_atom = sy.atom
+                                owner = .Atom
+                            } else if sy.place == .Abs {
+                                owner = .Abs
+                            } else {
+                                owner = .Unresolved
+                            }
+                        } else if !sy.global.is_nil() {
+                            let gl = g.globals[sy.global.idx()]
+                            if (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.def.is_nil() {
+                                let ds = g.symbols[gl.def.idx()]
+                                if gl.is_abs || ds.place == .Abs {
+                                    owner = .Abs
+                                } else if sy.place == .Atom && sy.atom != ds.atom {
+                                    // Drop FDE of a losing weak definition when another file won.
+                                    owner = .Discarded
+                                } else if ds.place == .Atom {
+                                    target_atom = ds.atom
+                                    owner = .Atom
+                                } else {
+                                    owner = .Unresolved
+                                }
+                            } else {
+                                owner = .Unresolved
+                            }
+                        } else {
+                            owner = .Unresolved
+                        }
+                    } else if r.offset < range_end && r.offset + rw > range_end {
+                        fail linker.core.Error.of(.MalformedObject, label, "relocation at ${r.offset} straddles FDE pc_range boundary")
+                    }
+                }
+                out.fdes.push(EhFde {
+                    atom: aid, cie_idx: found_cie, in_off: pos, in_len: rec_len,
+                    rel_lo, rel_hi, target_atom, pc_sym, pc_addend, pc_code, owner,
+                })
+            }
+            pos = rec_end
+        }
+        if rp < rord.len() {
+            fail linker.core.Error.of(.MalformedObject, label, "trailing relocation outside .eh_frame records")
+        }
+    }
+    out
+}
+
+/// Conditional GC edges: when `fde.target_atom` is live, retain its LSDA and
+/// its CIE's personality routine (never rooting dead `.text` from `.eh_frame`).
+pub fn EhParsed.gc_deps(eh: EhParsed, g: linker.core.Graph) -> Vec<linker.core.EhDep> {
+    let deps: Vec<linker.core.EhDep> = []
+    for f in eh.fdes.view_of() {
+        if f.owner == .Discarded { continue }
+        for rk in f.rel_lo.to_u64()..f.rel_hi.to_u64() {
+            let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+            if r.offset == f.in_off + 8 { continue }
+            deps.push(linker.core.EhDep { owner: f.target_atom, sym: r.sym })
+        }
+        let cie = eh.cies[f.cie_idx.to_u64()]
+        for rk in cie.rel_lo.to_u64()..cie.rel_hi.to_u64() {
+            let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+            deps.push(linker.core.EhDep { owner: f.target_atom, sym: r.sym })
+        }
+    }
+    deps
+}
+
+/// Global symbols targeted by omitted (non-live) atom-owned FDEs so incremental
+/// linking pins them against dead-to-live revival without their unwind record.
+pub fn EhParsed.dead_fde_globals(eh: EhParsed, g: linker.core.Graph) -> Vec<linker.core.GlobalId> {
+    let out: Vec<linker.core.GlobalId> = []
+    for f in eh.fdes.view_of() {
+        if f.owner != .Atom || fde_is_live(g, f) || f.pc_sym.is_nil() { continue }
+        let sy = g.symbols[f.pc_sym.idx()]
+        if sy.bind != .Local && !sy.global.is_nil() {
+            out.push(sy.global)
+        }
+    }
+    out
+}
+
+priv fn fde_is_live(g: linker.core.Graph, f: EhFde) -> bool {
+    match f.owner {
+        .Discarded => false,
+        .Unrelocated | .Abs | .Unresolved => true,
+        .Atom => {
+            let fl = g.atoms[f.target_atom.idx()].flags
+            (fl & linker.core.ATOM_LIVE) != 0 && (fl & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) == 0
+        }
+    }
+}
+
+priv fn mark_eh_atom_if_needed(mut g: linker.core.Graph, aid: linker.core.AtomId, mut newly_live: u64) {
+    if aid.is_nil() { return }
+    let a = g.atoms[aid.idx()]
+    if a.kind == .EhFrame && (a.flags & (linker.core.ATOM_LIVE | linker.core.ATOM_DISCARDED)) == 0 && (a.flags & linker.core.ATOM_ALLOC) != 0 {
+        g.atoms[aid.idx()].flags |= linker.core.ATOM_LIVE
+        newly_live += 1
+    }
+}
+
+/// Mark `.EhFrame` atoms that contain at least one live FDE (or are referenced
+/// by a live non-`.EhFrame` atom or exported global, including when GC is off)
+/// as `ATOM_LIVE`, and return `(file, sym)` for every relocation in live CIEs
+/// and live FDEs so `Graph.validate_live_refs` checks only live ones.
+pub fn EhParsed.mark_live_and_collect_refs(
+    eh: EhParsed,
+    mut g: linker.core.Graph,
+    target: linker.core.Target,
+    gc_mode: linker.core.GcMode,
+) -> (u64, Vec<(linker.core.FileId, linker.core.SymId)>) {
+    if eh.atoms.is_empty() {
+        return (0, [])
+    }
+    let cie_live: Vec<bool> = Vec.filled(eh.cies.len(), false)
+    let refs: Vec<(linker.core.FileId, linker.core.SymId)> = []
+    let newly_live: u64 = 0
+    for f in eh.fdes.view_of() {
+        if !fde_is_live(g, f) { continue }
+        cie_live[f.cie_idx.to_u64()] = true
+        mark_eh_atom_if_needed(mut g, f.atom, mut newly_live)
+        let fid = g.atoms[f.atom.idx()].file
+        for rk in f.rel_lo.to_u64()..f.rel_hi.to_u64() {
+            let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+            refs.push((fid, r.sym))
+        }
+    }
+    for ci in 0..eh.cies.len() {
+        if !cie_live[ci] { continue }
+        let c = eh.cies[ci]
+        let fid = g.atoms[c.atom.idx()].file
+        for rk in c.rel_lo.to_u64()..c.rel_hi.to_u64() {
+            let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+            refs.push((fid, r.sym))
+        }
+    }
+    // Under GcMode.Sections, `mark_live` already marked `.EhFrame` atoms reached
+    // by live relocations or `export_dyn` globals. Under GcMode.Off, `.EhFrame`
+    // atoms were skipped, so mark any referenced/exported ones explicitly.
+    if gc_mode == .Off {
+        let any_unmarked = for aid in eh.atoms.view_of() {
+            if (g.atoms[aid.idx()].flags & linker.core.ATOM_LIVE) == 0 { break true }
+        } else { false }
+        if any_unmarked {
+            for ai in 0..g.atoms.len() {
+                let a = g.atoms[ai]
+                if a.kind == .EhFrame || (a.flags & linker.core.ATOM_LIVE) == 0 || (a.flags & linker.core.ATOM_DISCARDED) != 0 {
+                    continue
+                }
+                let rs = a.rel_start.to_u64()
+                let re = rs + a.rel_len.to_u64()
+                for ri in rs..re {
+                    let r = g.relocs[ri]
+                    if elf_is_none_reloc(target, r.code) { continue }
+                    let sy = g.symbols[r.sym.idx()]
+                    if sy.bind == .Local {
+                        if sy.place == .Atom { mark_eh_atom_if_needed(mut g, sy.atom, mut newly_live) }
+                    } else if !sy.global.is_nil() {
+                        let gl = g.globals[sy.global.idx()]
+                        if (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.is_abs && !gl.def.is_nil() {
+                            let ds = g.symbols[gl.def.idx()]
+                            if ds.place == .Atom { mark_eh_atom_if_needed(mut g, ds.atom, mut newly_live) }
+                        }
+                    }
+                }
+            }
+            for gi in 0..g.globals.len() {
+                let gl = g.globals[gi]
+                if gl.export_dyn && (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.is_abs && !gl.def.is_nil() {
+                    let ds = g.symbols[gl.def.idx()]
+                    if ds.place == .Atom { mark_eh_atom_if_needed(mut g, ds.atom, mut newly_live) }
+                }
+            }
+        }
+    }
+    (newly_live, refs)
+}
+
+/// Per-atom exact `.eh_frame` equivalence class for `--icf=safe`: `(0, 0)` = no
+/// FDE, `(u64.MAX, u64.MAX)` = do not fold (LSDA, personality, extra reloc,
+/// multiple FDEs, or oversized record), else `(class_id, 0)` interned by exact
+/// byte-for-byte equality of normalized `(CIE, pc_code, pc_sym_off, pc_addend,
+/// FDE body)` via `ldcore.NamePool` (insertion-order ID, seed-independent).
+pub fn EhParsed.icf_sigs(eh: EhParsed, g: linker.core.Graph) -> Vec<(u64, u64)> {
+    if eh.fdes.is_empty() {
+        return []
+    }
+    let sigs: Vec<(u64, u64)> = Vec.filled(g.atoms.len(), (0, 0))
+    let cie_hint = if eh.cies.len() > 4096 { 4096 } else { eh.cies.len() }
+    let cie_pool = linker.core.NamePool.with_seed(g.hash_seed, cie_hint)
+    // 0 = unvisited, ldcore.NIL = disqualified (pool limit), else exact NameId.raw (>= 1).
+    let cie_class: Vec<u32> = Vec.filled(eh.cies.len(), 0)
+    let hint = if eh.fdes.len() > 65_536 { 65_536 } else { eh.fdes.len() }
+    let pool = linker.core.NamePool.with_seed(g.hash_seed, hint)
+    let buf: Vec<u8> = []
+    for f in eh.fdes.view_of() {
+        if !fde_is_live(g, f) || f.owner != .Atom || f.target_atom.is_nil() { continue }
+        let ti = f.target_atom.idx()
+        let ci = f.cie_idx.to_u64()
+        let cie = eh.cies[ci]
+        let n_frel = f.rel_hi - f.rel_lo
+        let cur = sigs[ti]
+        if (cur.0 != 0 || cur.1 != 0) || cie.has_lsda || cie.has_pers || cie.rel_hi != cie.rel_lo || n_frel != 1 {
+            sigs[ti] = (std.u64.MAX, std.u64.MAX)
+            continue
+        }
+        // Intern each shared CIE's exact bytes once so work stays O(sum |CIE| + sum |FDE|).
+        let cc = cie_class[ci]
+        if cc == 0 {
+            let craw = g.atom_bytes(cie.atom)[cie.in_off..cie.in_off + cie.in_len]
+            cc = if craw.len() > linker.core.MAX_NAME_BYTES {
+                linker.core.NIL
+            } else {
+                match try cie_pool.intern(craw) {
+                    .Ok(id) => id.raw,
+                    .Err(_) => linker.core.NIL,
+                }
+            }
+            cie_class[ci] = cc
+        }
+        if cc == linker.core.NIL {
+            sigs[ti] = (std.u64.MAX, std.u64.MAX)
+            continue
+        }
+        let pc_w = eh_enc_size(cie.fde_enc) ?? 0
+        let fraw = g.atom_bytes(f.atom)[f.in_off..f.in_off + f.in_len]
+        if fraw.len() > linker.core.MAX_NAME_BYTES {
+            sigs[ti] = (std.u64.MAX, std.u64.MAX)
+            continue
+        }
+        buf.clear()
+        buf.push_u32_le(cc)
+        buf.push_u64_le(fraw.len())
+        buf.push_u32_le(f.pc_code)
+        let psy = g.symbols[f.pc_sym.idx()]
+        let pval = if psy.bind == .Local { psy.value } else { g.symbols[g.globals[psy.global.idx()].def.idx()].value }
+        buf.push_u64_le(pval)
+        buf.push_u64_le(linker.core.i64_to_bits(f.pc_addend))
+        // Skip cie_pointer ([4..8)) and pc_begin ([8..8+pc_w)); keep pc_range and CFI ops.
+        buf.push_bytes(fraw[8 + pc_w..fraw.len()])
+        let .Ok(cid) = try pool.intern(buf.view_of()) else {
+            sigs[ti] = (std.u64.MAX, std.u64.MAX)
+            continue
+        }
+        // `buf` is non-empty, so `cid.raw >= 1` and `< MAX_NAMES < u64.MAX`.
+        sigs[ti] = (cid.raw.to_u64(), 0)
+    }
+    sigs
+}
+
+priv fn any_live_ref_to_eh(g: linker.core.Graph, target: linker.core.Target) -> bool {
+    for a in g.atoms.view_of() {
+        if a.kind == .EhFrame || (a.flags & linker.core.ATOM_LIVE) == 0 || (a.flags & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) != 0 {
+            continue
+        }
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if elf_is_none_reloc(target, r.code) { continue }
+            let sy = g.symbols[r.sym.idx()]
+            if sy.bind == .Local {
+                if sy.place == .Atom && !sy.atom.is_nil() && g.atoms[sy.atom.idx()].kind == .EhFrame {
+                    return true
+                }
+            } else if !sy.global.is_nil() {
+                let gl = g.globals[sy.global.idx()]
+                if (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.is_abs && !gl.def.is_nil() {
+                    let ds = g.symbols[gl.def.idx()]
+                    if ds.place == .Atom && !ds.atom.is_nil() && g.atoms[ds.atom.idx()].kind == .EhFrame {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    for gl in g.globals.view_of() {
+        if gl.export_dyn && (gl.state == .DefGlobal || gl.state == .DefWeak) && !gl.is_abs && !gl.def.is_nil() {
+            let ds = g.symbols[gl.def.idx()]
+            if ds.place == .Atom && !ds.atom.is_nil() && g.atoms[ds.atom.idx()].kind == .EhFrame {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Assemble the merged, GC'd `.eh_frame` byte buffer (with 8-byte-aligned
+/// records, deduplicated relocation-free CIEs, rewritten FDE `cie_pointer`s,
+/// and a single trailing 4-byte zero terminator) plus its output relocations
+/// and `.eh_frame_hdr` byte size.
+priv fn build_eh_output(g: linker.core.Graph, eh: EhParsed, target: linker.core.Target, want_hdr: bool, max_bytes: u64) -> EhOutput fails { linker.core.Error } {
+    if eh.atoms.is_empty() {
+        return EhOutput { bytes: [], relocs: [], fdes: [], hdr_size: 0, term_off: 0, maps: [], terms: [], empties: [] }
+    }
+    let bytes: Vec<u8> = []
+    let relocs: Vec<EhReloc> = []
+    let fdes: Vec<EhFdeOut> = []
+    let maps: Vec<EhSpanMap> = []
+    let empties: Vec<(u32, u64)> = []
+    let ea_idx: u64 = 0
+    let cie_out_off: Vec<u64> = Vec.filled(eh.cies.len(), std.u64.MAX)
+    let dedup_cies: Vec<(u64, u64, u64)> = [] // (hash, out_off, padded_len)
+
+    for f in eh.fdes.view_of() {
+        while ea_idx < eh.atoms.len() && eh.atoms[ea_idx].raw < f.atom.raw {
+            let eaid = eh.atoms[ea_idx]
+            if g.atoms[eaid.idx()].size == 0 { empties.push((eaid.raw, bytes.len())) }
+            ea_idx += 1
+        }
+        if !fde_is_live(g, f) { continue }
+        if f.owner == .Unresolved {
+            let ffid = g.atoms[f.atom.idx()].file
+            let lbl = if ffid.is_nil() { "synthetic" } else { g.files[ffid.idx()].label.clone() }
+            fail linker.core.Error.of(.Unsupported, lbl, ".eh_frame FDE initial_location references unresolved or non-local symbol")
+        }
+        let ci = f.cie_idx.to_u64()
+        let c_off = cie_out_off[ci]
+        if c_off == std.u64.MAX {
+            let c = eh.cies[ci]
+            let .Some(cpad) = linker.core.align_up(c.in_len, 8) else {
+                fail linker.core.Error.limit(".eh_frame", "CIE alignment overflow")
+            }
+            if cpad - 4 >= 0xFFFF_FFFF {
+                fail linker.core.Error.limit(".eh_frame", "CIE record too large")
+            }
+            let craw = g.atom_bytes(c.atom)[c.in_off..c.in_off + c.in_len]
+            let reused: u64 = std.u64.MAX
+            let chash: u64 = 0
+            if c.rel_lo == c.rel_hi {
+                chash = std.hash.xxh64(craw, cpad)
+                let start = if dedup_cies.len() > MAX_CIE_DEDUP_SCAN { dedup_cies.len() - MAX_CIE_DEDUP_SCAN } else { 0 }
+                for di in start..dedup_cies.len() {
+                    let (dh, doff, dlen) = dedup_cies[di]
+                    if dh == chash && dlen == cpad && std.bytes.eq(bytes[doff + 4..doff + c.in_len], craw[4..c.in_len]) {
+                        let tail_zero = for k in c.in_len..cpad { if bytes[doff + k] != 0 { break false } } else { true }
+                        if tail_zero {
+                            reused = doff
+                            break
+                        }
+                    }
+                }
+            }
+            if reused != std.u64.MAX {
+                c_off = reused
+            } else {
+                if cpad > max_bytes || bytes.len() > max_bytes - cpad {
+                    fail linker.core.Error.limit(".eh_frame", "output .eh_frame exceeds max_output_bytes")
+                }
+                c_off = bytes.len()
+                bytes.push_bytes(craw)
+                bytes.resize_u8(c_off + cpad, 0) // DW_CFA_nop padding
+                bytes.put_u32_le(c_off, (cpad - 4).to_u32())
+                let cfid = g.atoms[c.atom.idx()].file
+                for rk in c.rel_lo.to_u64()..c.rel_hi.to_u64() {
+                    let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+                    relocs.push(EhReloc { out_off: c_off + (r.offset - c.in_off), addend: r.addend, sym: r.sym, file: cfid, code: r.code })
+                }
+                if c.rel_lo == c.rel_hi {
+                    dedup_cies.push((chash, c_off, cpad))
+                }
+            }
+            cie_out_off[ci] = c_off
+            maps.push(EhSpanMap { atom: c.atom.raw, in_off: c.in_off, in_len: c.in_len, out_off: c_off })
+        }
+
+        let .Some(fpad) = linker.core.align_up(f.in_len, 8) else {
+            fail linker.core.Error.limit(".eh_frame", "FDE alignment overflow")
+        }
+        if fpad - 4 >= 0xFFFF_FFFF || fpad > max_bytes || bytes.len() > max_bytes - fpad {
+            fail linker.core.Error.limit(".eh_frame", "output .eh_frame exceeds limit")
+        }
+        let f_off = bytes.len()
+        let fraw = g.atom_bytes(f.atom)[f.in_off..f.in_off + f.in_len]
+        bytes.push_bytes(fraw)
+        bytes.resize_u8(f_off + fpad, 0) // DW_CFA_nop padding
+        bytes.put_u32_le(f_off, (fpad - 4).to_u32())
+        let delta = (f_off + 4) - c_off
+        if delta > std.u32.MAX.to_u64() {
+            fail linker.core.Error.limit(".eh_frame", "FDE CIE pointer exceeds u32")
+        }
+        bytes.put_u32_le(f_off + 4, delta.to_u32())
+        let ffid = g.atoms[f.atom.idx()].file
+        for rk in f.rel_lo.to_u64()..f.rel_hi.to_u64() {
+            let r = g.relocs[eh.rec_relocs[rk].to_u64()]
+            relocs.push(EhReloc { out_off: f_off + (r.offset - f.in_off), addend: r.addend, sym: r.sym, file: ffid, code: r.code })
+        }
+        if want_hdr && f.owner == .Unrelocated {
+            let lbl = if ffid.is_nil() { "synthetic" } else { g.files[ffid.idx()].label.clone() }
+            fail linker.core.Error.of(.Unsupported, lbl, "--eh-frame-hdr requires relocated FDE initial_location")
+        }
+        fdes.push(EhFdeOut { out_off: f_off, pc_addend: f.pc_addend, pc_sym: f.pc_sym, fde_enc: eh.cies[ci].fde_enc })
+        maps.push(EhSpanMap { atom: f.atom.raw, in_off: f.in_off, in_len: f.in_len, out_off: f_off })
+    }
+    while ea_idx < eh.atoms.len() {
+        let eaid = eh.atoms[ea_idx]
+        if g.atoms[eaid.idx()].size == 0 { empties.push((eaid.raw, bytes.len())) }
+        ea_idx += 1
+    }
+
+    let term_off: u64 = 0
+    if !fdes.is_empty() || any_live_ref_to_eh(g, target) {
+        if bytes.len() > max_bytes || max_bytes - bytes.len() < 4 {
+            fail linker.core.Error.limit(".eh_frame", "output .eh_frame terminator exceeds limit")
+        }
+        term_off = bytes.len()
+        bytes.push_u32_le(0)
+    }
+
+    let hdr_size: u64 = if want_hdr && !fdes.is_empty() {
+        if fdes.len() > std.u32.MAX.to_u64() {
+            fail linker.core.Error.limit(".eh_frame_hdr", "FDE count exceeds u32")
+        }
+        let .Some(tbl) = linker.core.checked_mul(fdes.len(), 8) else {
+            fail linker.core.Error.limit(".eh_frame_hdr", "table size overflow")
+        }
+        let .Some(tot) = linker.core.checked_add(12, tbl) else {
+            fail linker.core.Error.limit(".eh_frame_hdr", "header size overflow")
+        }
+        tot
+    } else {
+        0
+    }
+    if maps.len() > 1 { maps.sort() }
+    EhOutput { bytes, relocs, fdes, hdr_size, term_off, maps, terms: eh.terms.clone(), empties }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct HdrEntry {
+    init_loc: i64,
+    fde_ptr: i64,
+}
+
+/// Write the `.eh_frame_hdr` binary-search table (`version = 1`,
+/// `eh_frame_ptr_enc = pcrel|sdata4`, `fde_count_enc = udata4`,
+/// `table_enc = datarel|sdata4`). `entries` holds `(pc_begin_va, fde_va)`.
+priv fn emit_eh_frame_hdr(mut out: Vec<u8>, hdr: SecSpan, eh: SecSpan, entries: [(u64, u64)]) -> () fails { linker.core.Error } {
+    if !hdr.present || hdr.size == 0 {
+        return
+    }
+    let ho = hdr.file_off
+    let hva = hdr.vaddr
+    out[ho] = 1        // version
+    out[ho + 1] = 0x1B // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+    out[ho + 2] = 0x03 // DW_EH_PE_udata4
+    out[ho + 3] = 0x3B // DW_EH_PE_datarel | DW_EH_PE_sdata4
+    let .Some(eh_ptr) = linker.core.WideDelta.eval(eh.vaddr, 0, hva + 4).to_i32_bits() else {
+        fail linker.core.Error.of(.RelocOverflow, ".eh_frame_hdr", "eh_frame_ptr overflows i32")
+    }
+    out.put_u32_le(ho + 4, eh_ptr)
+    out.put_u32_le(ho + 8, entries.len().to_u32())
+
+    let sorted: Vec<HdrEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let .Some(il_b) = linker.core.WideDelta.eval(e.0, 0, hva).to_i32_bits() else {
+            fail linker.core.Error.of(.RelocOverflow, ".eh_frame_hdr", "FDE initial_location overflows i32")
+        }
+        let .Some(fp_b) = linker.core.WideDelta.eval(e.1, 0, hva).to_i32_bits() else {
+            fail linker.core.Error.of(.RelocOverflow, ".eh_frame_hdr", "FDE pointer overflows i32")
+        }
+        let il = linker.core.WideDelta.eval(e.0, 0, hva).to_i64() ?? 0
+        let fp = linker.core.WideDelta.eval(e.1, 0, hva).to_i64() ?? 0
+        let _ = il_b
+        let _ = fp_b
+        sorted.push(HdrEntry { init_loc: il, fde_ptr: fp })
+    }
+    if sorted.len() > 1 {
+        sorted.sort()
+    }
+    for i in 0..sorted.len() {
+        let p = ho + 12 + i * 8
+        let il_u = (linker.core.i64_to_bits(sorted[i].init_loc) & 0xFFFF_FFFF).to_u32()
+        let fp_u = (linker.core.i64_to_bits(sorted[i].fde_ptr) & 0xFFFF_FFFF).to_u32()
+        out.put_u32_le(p, il_u)
+        out.put_u32_le(p + 4, fp_u)
+    }
+}

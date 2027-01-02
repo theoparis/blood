@@ -1,0 +1,616 @@
+namespace backend.opt
+
+// Deterministic, K-independent ThinLTO-lite across a set of IR shards.
+//
+// 1. Optionally deduce per-shard function attributes (`deduce_func_attrs`).
+// 2. Build a compact, sorted summary per shard of exported/hidden definitions
+//    and direct non-local call sites.
+// 3. Index definitions across all shards (failing loudly on duplicate strong
+//    `.External` definitions) and count global direct call sites.
+// 4. Plan bounded, deterministic cross-shard imports (BFS prioritizing
+//    `alwaysinline`/`inlinehint`, then smaller instruction count, then symbol
+//    name) and import them as `.AvailableExternally` + `FATTR_DSO_LOCAL` via
+//    `import_avail_extern_funcs` (dropped by `opt` before object emission).
+// 5. Propagate cross-shard function attributes and `Global.dso_local`/`hidden`
+//    onto `.Import` declarations (including newly declared transitive imports).
+// 6. When `allow_custom_cc` is enabled, promote eligible non-interposable
+//    definitions (and matching `.Import`/`.AvailableExternally` declarations)
+//    to `CallConv.Cold` or `CallConv.Internal` via an `O(V + E)` global
+//    greatest fixpoint.
+// 7. When `whole_program` is enabled, internalize single-shard hidden `.External`
+//    strong function definitions (no cross-shard references, including via
+//    imported or `available_externally` bodies, and not address-taken) and
+//    single-shard hidden readonly global definitions after body importing.
+
+@derive(Eq, Show)
+pub struct ThinLtoStats {
+    pub imported_insts: u64,
+    pub internalized_funcs: u64,
+    pub rej_size: u64,
+    pub rej_budget: u64,
+    pub rej_local_fn: u64,
+    pub rej_local_glob: u64,
+    pub rej_cold: u64,
+    pub rej_other: u64,
+    pub rej_inelig: u64,
+    pub rej_orphan: u64,
+    pub rej_clone: u64,
+    pub shards: u32,
+    pub exported_funcs: u32,
+    pub exported_globals: u32,
+    pub propagated_funcs: u32,
+    pub propagated_params: u32,
+    pub propagated_globals: u32,
+    pub imported_funcs: u32,
+    pub promoted_cold: u32,
+    pub promoted_internal: u32,
+}
+
+@derive(Copy, Eq)
+priv enum TlCcChoice {
+    Keep,
+    Cold,
+    Internal,
+}
+
+@inline(always)
+priv fn tl_prop_fattrs() -> u64 {
+    // Callee-behavior guarantees only; never propagate caller preconditions or
+    // ABI return-extension attributes. FATTR_RET_NONNULL is safe because
+    // ll/import gates it on noundef (unconditional non-null, no poison).
+    // Locality bits (FATTR_DSO_LOCAL, FATTR_HIDDEN) are added separately in
+    // tl_propagate_attrs so FATTR_HIDDEN is emitted only when def.hidden holds.
+    backend.ir.FATTR_READNONE | backend.ir.FATTR_READONLY | backend.ir.FATTR_ARGMEM_ONLY | backend.ir.FATTR_NOFREE |
+        backend.ir.FATTR_RET_NOALIAS | backend.ir.FATTR_RET_NONNULL | backend.ir.FATTR_NOTRAP | backend.ir.FATTR_NORETURN |
+        backend.ir.FATTR_COLD | backend.ir.FATTR_PURE_EXCEPT_TRAPS | backend.ir.FATTR_NOSYNC |
+        backend.ir.FATTR_NOWRITE_ON_RET
+}
+
+/// True when an indexed ThinLTO definition cannot be replaced at link or load
+/// time by a different-behavior body.
+@inline(always)
+priv fn tl_def_non_interposable(def: TlFuncRef, whole_program: bool) -> bool {
+    backend.ir.func_def_non_interposable(def.linkage, def.attrs, whole_program)
+}
+
+priv fn tl_reset_unexec_weights(mut m: backend.ir.Module, fi: u64) {
+    if fi >= m.funcs.len() { return }
+    m.funcs[fi].attrs = backend.ir.fattr_clear(m.funcs[fi].attrs, backend.ir.FATTR_PGO_ZERO)
+    let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(f) = bopt else { return }
+    let changed = false
+    if (f.attrs & backend.ir.FATTR_PGO_ZERO) != 0 {
+        f.attrs = backend.ir.fattr_clear(f.attrs, backend.ir.FATTR_PGO_ZERO)
+        changed = true
+    }
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].weight.or_zero() == backend.ir.PGO_WEIGHT_ZERO && !f.blocks[bi].cold {
+            f.blocks[bi].weight = backend.ir.Freq.unset()
+            changed = true
+        }
+    }
+    if changed { f.bump() }
+    m.funcs[fi].body = .Some(move f)
+}
+
+priv fn tl_restore_false_zero_pgo(mut modules: Vec<backend.ir.Module>, index: TlIndex) {
+    let nm = modules.len()
+    for d in 0..index.funcs.len() {
+        let def = index.funcs[d]
+        if !def.pgo_false_zero { continue }
+        let si = def.shard_idx.to_u64()
+        if si < nm {
+            tl_reset_unexec_weights(mut modules[si], def.func_idx.to_u64())
+        }
+    }
+}
+
+priv fn tl_propagate_param_attrs(mut m: backend.ir.Module, fi: u64, src_pa: [u16]) -> u64 {
+    if src_pa.is_empty() { return 0 }
+    let sid = m.funcs[fi].sig.idx()
+    if sid >= m.sigs.len() { return 0 }
+    let np = m.sigs[sid].params.len()
+    if np != src_pa.len() { return 0 }
+    let changed: u64 = 0
+    for pi in 0..np {
+        let p = m.sigs[sid].params[pi]
+        let add = tl_safe_param_add(p, src_pa[pi])
+        if (p.attrs | add) != p.attrs {
+            changed += 1
+        }
+    }
+    if changed == 0 { return 0 }
+    // Clone and intern via add_sig so sibling declarations, defined functions,
+    // and CallIndirect sites sharing the old SigId are never mutated.
+    let nsig = m.sigs[sid].clone()
+    for pi in 0..np {
+        let p = nsig.params[pi]
+        let add = tl_safe_param_add(p, src_pa[pi])
+        if (p.attrs | add) != p.attrs {
+            p.attrs = p.attrs | add
+            nsig.params[pi] = p
+        }
+    }
+    let nsid = m.add_sig(move nsig)
+    m.funcs[fi].sig = nsid
+    changed
+}
+
+priv fn tl_propagate_attrs(
+    mut m: backend.ir.Module,
+    shard_idx: u32,
+    summaries: [ThinShardSummary],
+    index: TlIndex,
+    whole_program: bool,
+) -> (u64, u64, u64) {
+    let mask = tl_prop_fattrs()
+    let pf: u64 = 0
+    let pp: u64 = 0
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].linkage != .Import { continue }
+        if (m.funcs[fi].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0 { continue }
+        let .Some(id) = index.func_by_name.lookup(m.funcs[fi].name) else { continue }
+        let def = index.funcs[id.to_u64()]
+        if def.shard_idx == shard_idx { continue }
+        // Match aa_callee_attrs_trusted: downstream passes trust bodyless
+        // .Import declarations directly, so never propagate behavior, return,
+        // locality, or parameter attributes from a preemptible definition.
+        if !tl_def_non_interposable(def, whole_program) { continue }
+        let dso_bit: u64 = if def.hidden || (def.attrs & backend.ir.FATTR_DSO_LOCAL) != 0 || (!def.is_odr && whole_program) {
+            backend.ir.FATTR_DSO_LOCAL
+        } else {
+            0
+        }
+        let hid_bit: u64 = if def.hidden { backend.ir.FATTR_HIDDEN } else { 0 }
+        let extra = (def.attrs & mask) | dso_bit | hid_bit
+        let old = m.funcs[fi].attrs
+        if (old & backend.ir.FATTR_RETURNS_TWICE) != 0 {
+            extra = backend.ir.fattr_clear(extra, backend.ir.FATTR_NORETURN | backend.ir.FATTR_NOTRAP)
+        }
+        let ret_ptr_mask = backend.ir.FATTR_RET_NOALIAS | backend.ir.FATTR_RET_NONNULL
+        if (extra & ret_ptr_mask) != 0 {
+            let sid = m.funcs[fi].sig.idx()
+            let ret_ptr = sid < m.sigs.len() && m.sigs[sid].rets.len() == 1 && m.sigs[sid].rets[0] == .Ptr
+            if !ret_ptr {
+                extra = backend.ir.fattr_clear(extra, ret_ptr_mask)
+            }
+        }
+        let next = old | extra
+        if (extra & backend.ir.FATTR_READNONE) != 0 &&
+           (extra & backend.ir.FATTR_NOTRAP) != 0 &&
+           (def.attrs & backend.ir.FATTR_PURE_EXCEPT_TRAPS) == 0 {
+            next = backend.ir.fattr_clear(next, backend.ir.FATTR_PURE_EXCEPT_TRAPS)
+        }
+        if next != old {
+            m.funcs[fi].attrs = next
+            pf += 1
+        }
+        let s_u = def.shard_idx.to_u64()
+        let f_u = def.summary_idx.to_u64()
+        if s_u < summaries.len() && f_u < summaries[s_u].funcs.len() {
+            pp += tl_propagate_param_attrs(mut m, fi, summaries[s_u].funcs[f_u].param_attrs.view_of())
+        }
+    }
+    let pg: u64 = 0
+    let scope = tl_link_scope(whole_program)
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].linkage != .Import { continue }
+        let .Some(id) = index.glob_by_name.lookup(m.globals[gi].name) else { continue }
+        let def = index.globals[id.to_u64()]
+        if def.shard_idx == shard_idx { continue }
+        let changed = false
+        let loc = TlGlobalLocality { dso_local: def.dso_local, hidden: def.hidden }
+        if tl_strong_global_dso_local(loc, scope) && !m.globals[gi].dso_local {
+            m.globals[gi].dso_local = true
+            changed = true
+        }
+        if def.hidden && !m.globals[gi].hidden {
+            m.globals[gi].set_hidden(true)
+            changed = true
+        }
+        if changed { pg += 1 }
+    }
+    (pf, pp, pg)
+}
+
+priv fn tl_empty_stats() -> ThinLtoStats {
+    ThinLtoStats {
+        imported_insts: 0,
+        internalized_funcs: 0,
+        rej_size: 0,
+        rej_budget: 0,
+        rej_local_fn: 0,
+        rej_local_glob: 0,
+        rej_cold: 0,
+        rej_other: 0,
+        rej_inelig: 0,
+        rej_orphan: 0,
+        rej_clone: 0,
+        shards: 0,
+        exported_funcs: 0,
+        exported_globals: 0,
+        propagated_funcs: 0,
+        propagated_params: 0,
+        propagated_globals: 0,
+        imported_funcs: 0,
+        promoted_cold: 0,
+        promoted_internal: 0,
+    }
+}
+
+priv fn tl_select_callconvs(
+    summaries: [ThinShardSummary],
+    index: TlIndex,
+    policy: ThinLtoPolicy,
+) -> (Vec<TlCcChoice>, bool) {
+    let nd = index.funcs.len()
+    let is_cold = Vec.filled<bool>(nd, false)
+    let cand = Vec.filled<bool>(nd, false)
+    for d in 0..nd {
+        let def = index.funcs[d]
+        if !def.cc_eligible || def.is_odr || !tl_def_non_interposable(def, policy.whole_program) ||
+           def.musttail_called || def.addr_taken {
+            continue
+        }
+        // Only promote `FATTR_COLD` to preserve-most `CallConv.Cold` when PGO
+        // proved the function unexecuted, size opt is off, and at least one
+        // direct caller function is warm/hot; otherwise its heavy VPR/GPR save
+        // prologue hurts frequently called slow-path helpers and code size.
+        if (def.attrs & backend.ir.FATTR_COLD) != 0 && def.pgo_unexecuted &&
+           policy.allow_cold_cc && def.has_warm_caller {
+            // `CallConv.Cold` does not preserve low FP/vector argument registers,
+            // so cold definitions must never enter the `CallConv.Internal` set.
+            is_cold[d] = true
+        } else if def.no_vpr_local {
+            cand[d] = true
+        }
+    }
+
+    // O(V + E) greatest fixpoint via the shared CSR worklist: drop any candidate
+    // that directly calls an unindexed or non-candidate returning function (cold
+    // callees stay excluded; non-VPR noreturn calls do not force VPR saves).
+    let edge_start: Vec<u32> = Vec.with_capacity<u32>(nd)
+    let edge_len: Vec<u32> = Vec.with_capacity<u32>(nd)
+    let edges: Vec<u32> = []
+    for d in 0..nd {
+        if !cand[d] {
+            edge_start.push(0)
+            edge_len.push(0)
+            continue
+        }
+        let def = index.funcs[d]
+        let s_u = def.shard_idx.to_u64()
+        let f_u = def.summary_idx.to_u64()
+        let nc = summaries[s_u].funcs[f_u].callees.len()
+        let estart = edges.len()
+        let all_ok = for k in 0..nc {
+            let evpr = summaries[s_u].funcs[f_u].callees[k].vpr
+            if evpr == .NoretNoVpr { continue }
+            let cname = summaries[s_u].funcs[f_u].callees[k].name
+            let .Some(cid) = index.func_by_name.lookup(cname) else { break false }
+            let cu = cid.to_u64()
+            if evpr == .NoVprImport &&
+               tl_def_non_interposable(index.funcs[cu], policy.whole_program) &&
+               (index.funcs[cu].attrs & backend.ir.FATTR_NORETURN) != 0 &&
+               (index.funcs[cu].attrs & backend.ir.FATTR_RETURNS_TWICE) == 0 {
+                continue
+            }
+            if !cand[cu] { break false }
+            edges.push(cid)
+        } else {
+            true
+        }
+        if all_ok {
+            edge_start.push(estart.to_u32())
+            edge_len.push((edges.len() - estart).to_u32())
+        } else {
+            edges.truncate(estart)
+            edge_start.push(0)
+            edge_len.push(0)
+            cand[d] = false
+        }
+    }
+    let no_pin: Vec<bool> = []
+    callconv_propagate_no_vpr(
+        mut cand,
+        edge_start.view_of(),
+        edge_len.view_of(),
+        edges.view_of(),
+        no_pin.view_of(),
+    )
+
+    let choices: Vec<TlCcChoice> = Vec.with_capacity<TlCcChoice>(nd)
+    let any = false
+    for d in 0..nd {
+        if is_cold[d] {
+            choices.push(.Cold)
+            any = true
+        } else if cand[d] {
+            choices.push(.Internal)
+            any = true
+        } else {
+            choices.push(.Keep)
+        }
+    }
+    (move choices, any)
+}
+
+priv fn tl_set_func_cc(
+    mut m: backend.ir.Module,
+    fi: u64,
+    target_cc: backend.ir.CallConv,
+    mut sig_cache: Map<u64, u32>,
+) -> bool {
+    let sidx = m.funcs[fi].sig.idx()
+    if sidx >= m.sigs.len() || !tl_can_promote_cc(m.sigs[sidx]) { return false }
+    if m.sigs[sidx].cc == target_cc { return false }
+    if target_cc == .Internal && !callconv_sig_no_vpr(m.sigs[sidx]) { return false }
+    let tag: u64 = if target_cc == .Cold { 1 } else { 2 }
+    let key = (sidx << 2) | tag
+    // Clone and intern via `add_sig` so sibling declarations, definitions, and
+    // `CallIndirect` sites sharing the old `SigId` are never mutated.
+    let hit = sig_cache.lookup(key)
+    let nsid: backend.ir.SigId = if hit is .Some(cached) {
+        backend.ir.SigId.from_idx(cached.to_u64())
+    } else {
+        let nsig = cc_clone_sig_with(m, backend.ir.SigId.from_idx(sidx), target_cc)
+        let id = m.add_sig(move nsig)
+        sig_cache.insert(key, id.id)
+        id
+    }
+    m.funcs[fi].sig = nsid
+    fa_sync_body_sig(mut m, backend.ir.FuncId.from_idx(fi))
+    true
+}
+
+priv fn tl_apply_callconvs(
+    mut m: backend.ir.Module,
+    shard_idx: u32,
+    index: TlIndex,
+    choices: [TlCcChoice],
+) -> (u64, u64) {
+    let sig_cache: Map<u64, u32> = Map.new()
+    let cold_n: u64 = 0
+    let int_n: u64 = 0
+    for fi in 0..m.funcs.len() {
+        let l = m.funcs[fi].linkage
+        if l != .External && l != .Import && l != .ExternWeak && l != .AvailableExternally {
+            continue
+        }
+        if (m.funcs[fi].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0 { continue }
+        let .Some(id) = index.func_by_name.lookup(m.funcs[fi].name) else { continue }
+        let u = id.to_u64()
+        let target_cc: backend.ir.CallConv = match choices[u] {
+            .Keep => continue,
+            .Cold => .Cold,
+            .Internal => .Internal,
+        }
+        let is_def = l == .External && (m.funcs[fi].body is .Some(_))
+        if is_def {
+            let def = index.funcs[u]
+            if def.shard_idx != shard_idx || def.func_idx != fi.to_u32() { continue }
+        }
+        let changed = tl_set_func_cc(mut m, fi, target_cc, mut sig_cache)
+        if is_def && changed {
+            if target_cc == .Cold {
+                cold_n += 1
+            } else {
+                int_n += 1
+            }
+        }
+    }
+    (cold_n, int_n)
+}
+
+priv fn tl_run_home_closed_ipcp(
+    mut modules: Vec<backend.ir.Module>,
+    index: TlIndex,
+    home_closed: [u32],
+    mut attr_dirty: Vec<bool>,
+) {
+    let n = modules.len()
+    let by_shard: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0..n { by_shard.push([]) }
+    for i in 0..home_closed.len() {
+        let def = index.funcs[home_closed[i].to_u64()]
+        let s_u = def.shard_idx.to_u64()
+        if s_u < n { by_shard[s_u].push(def.func_idx) }
+    }
+    for s_u in 0..n {
+        if by_shard[s_u].is_empty() { continue }
+        let nf = modules[s_u].funcs.len()
+        let extra = Vec.filled<bool>(nf, false)
+        for k in 0..by_shard[s_u].len() {
+            let fi = by_shard[s_u][k].to_u64()
+            if fi < nf { extra[fi] = true }
+        }
+        if run_ipcp_closed(mut modules[s_u], extra.view_of(), 0) > 0 {
+            attr_dirty[s_u] = true
+        }
+    }
+}
+
+/// Apply deterministic cross-shard ThinLTO enrichment using precomputed
+/// per-shard summaries (e.g. produced in parallel after `Early` + `FnAttr`).
+/// Returns `(stats, attr_dirty)` where `attr_dirty[si]` is true if shard `si`
+/// imported any body, received any propagated function or parameter attribute,
+/// ran home-closed IPCP, or had a hidden function or global internalized.
+pub fn thinlto_apply_with_summaries(
+    mut modules: Vec<backend.ir.Module>,
+    summaries: [ThinShardSummary],
+    policy: ThinLtoPolicy,
+) -> (ThinLtoStats, Vec<bool>) fails { Error } {
+    let n = modules.len()
+    if summaries.len() != n {
+        fail Error { pass: "thinlto", func: "", msg: "summary count does not match module count" }
+    }
+    if n == 0 {
+        return (tl_empty_stats(), [])
+    }
+    for si in 0..n {
+        if summaries[si].shard_idx.to_u64() != si {
+            fail Error { pass: "thinlto", func: "", msg: "summary shard_idx does not match module index" }
+        }
+        if summaries[si].level != policy.level {
+            fail Error { pass: "thinlto", func: "", msg: "summary level does not match policy level" }
+        }
+    }
+
+    let index = tl_build_index(summaries)?
+    tl_mark_global_func_aliases(modules.view_of(), mut index)
+    let allow_imports = policy.max_shard_import_insts > 0 && policy.max_depth > 0
+    let do_internalize = policy.whole_program && policy.allow_internalize
+    if allow_imports || policy.propagate_attrs || policy.allow_custom_cc || do_internalize {
+        tl_restore_false_zero_pgo(mut modules, index)
+    }
+
+    let rej = tl_empty_rejects()
+    let plans: Vec<Vec<TlImportItem>> = Vec.with_capacity<Vec<TlImportItem>>(n)
+    for si in 0..n {
+        plans.push(tl_plan_shard(summaries, index, si, policy, mut rej))
+    }
+    let orig_ext_ref: Option<Vec<bool>> = if do_internalize && !index.funcs.is_empty() {
+        tl_collect_orig_ext_ref(modules.view_of(), summaries, index)
+    } else {
+        .None
+    }
+    tl_promote_import_deps(mut modules, plans.view_of(), mut index, policy.allow_custom_cc)?
+
+    let attr_dirty = Vec.filled<bool>(n, false)
+    let imported_funcs: u64 = 0
+    let imported_insts: u64 = 0
+    for si in 0..n {
+        let plen = plans[si].len()
+        if plen == 0 { continue }
+        let dst = std.mem.replace(mut modules[si], backend.ir.Module.new(""))
+        let dst_has_empty_dir: Option<bool> = .None
+        let pos: u64 = 0
+        while pos < plen {
+            let src_si = plans[si][pos].src_shard
+            let fis: Vec<u32> = []
+            let run_insts: u64 = 0
+            while pos < plen && plans[si][pos].src_shard == src_si {
+                fis.push(plans[si][pos].src_fi)
+                run_insts += plans[si][pos].inst_count.to_u64()
+                pos += 1
+            }
+            let src_u = src_si.to_u64()
+            if src_u != si && src_u < n {
+                let got = import_avail_extern_funcs(mut dst, modules[src_u], src_si, fis.view_of(), policy.whole_program, mut dst_has_empty_dir)
+                if got > 0 {
+                    attr_dirty[si] = true
+                }
+                imported_funcs += got
+                if got < fis.len() {
+                    rej.clone_fail += fis.len() - got
+                }
+                if got == fis.len() {
+                    imported_insts += run_insts
+                } else if got > 0 {
+                    for k in 0..fis.len() {
+                        let sfi = fis[k].to_u64()
+                        if dst.find_func(modules[src_u].funcs[sfi].name) is .Some(did) {
+                            if dst.funcs[did.idx()].linkage == .AvailableExternally && (dst.funcs[did.idx()].body is .Some(_)) {
+                                if index.func_by_name.lookup(modules[src_u].funcs[sfi].name) is .Some(def_id) {
+                                    imported_insts += index.funcs[def_id.to_u64()].raw_inst_count.to_u64()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        modules[si] = move dst
+    }
+
+    let propagated_funcs: u64 = 0
+    let propagated_params: u64 = 0
+    let propagated_globals: u64 = 0
+    if policy.propagate_attrs {
+        for si in 0..n {
+            let (pf, pp, pg) = tl_propagate_attrs(mut modules[si], si.to_u32(), summaries, index, policy.whole_program)
+            if pf > 0 || pp > 0 {
+                attr_dirty[si] = true
+            }
+            propagated_funcs += pf
+            propagated_params += pp
+            propagated_globals += pg
+        }
+    }
+
+    let promoted_cold: u64 = 0
+    let promoted_internal: u64 = 0
+    if policy.allow_custom_cc && !index.funcs.is_empty() {
+        let (choices, any_cc) = tl_select_callconvs(summaries, index, policy)
+        if any_cc {
+            for si in 0..n {
+                let (pc, pi) = tl_apply_callconvs(mut modules[si], si.to_u32(), index, choices.view_of())
+                promoted_cold += pc
+                promoted_internal += pi
+            }
+        }
+    }
+
+    let internalized_funcs: u64 = 0
+    if orig_ext_ref is .Some(oer) {
+        let (ic, home_closed, dirty_shards) = tl_internalize_hidden(mut modules, summaries, index, plans.view_of(), oer.view_of())
+        internalized_funcs = ic
+        for i in 0..dirty_shards.len() {
+            attr_dirty[dirty_shards[i].to_u64()] = true
+        }
+        if policy.allow_ipcp && !home_closed.is_empty() {
+            tl_run_home_closed_ipcp(mut modules, index, home_closed.view_of(), mut attr_dirty)
+        }
+    }
+    if do_internalize {
+        tl_internalize_hidden_globals(mut modules, mut attr_dirty)
+    }
+
+    let stats = ThinLtoStats {
+        imported_insts,
+        internalized_funcs,
+        rej_size: rej.size,
+        rej_budget: rej.budget,
+        rej_local_fn: rej.local_fn,
+        rej_local_glob: rej.local_glob,
+        rej_cold: rej.cold,
+        rej_other: rej.inelig + rej.orphan + rej.clone_fail,
+        rej_inelig: rej.inelig,
+        rej_orphan: rej.orphan,
+        rej_clone: rej.clone_fail,
+        shards: tl_sat_u32(n),
+        exported_funcs: tl_sat_u32(index.funcs.len()),
+        exported_globals: tl_sat_u32(index.globals.len()),
+        propagated_funcs: tl_sat_u32(propagated_funcs),
+        propagated_params: tl_sat_u32(propagated_params),
+        propagated_globals: tl_sat_u32(propagated_globals),
+        imported_funcs: tl_sat_u32(imported_funcs),
+        promoted_cold: tl_sat_u32(promoted_cold),
+        promoted_internal: tl_sat_u32(promoted_internal),
+    }
+    (move stats, move attr_dirty)
+}
+
+/// Apply deterministic cross-shard ThinLTO enrichment in place to `modules`.
+/// Each shard remains an independent, linkable module; imported bodies are
+/// marked `.AvailableExternally` + `FATTR_DSO_LOCAL` so `opt` may inline them
+/// and drop their bodies before object emission.
+pub fn thinlto_apply(mut modules: Vec<backend.ir.Module>, policy: ThinLtoPolicy) -> ThinLtoStats fails { Error } {
+    let n = modules.len()
+    if n == 0 {
+        return tl_empty_stats()
+    }
+
+    if policy.deduce_attrs {
+        for si in 0..n {
+            let _ = deduce_func_attrs(mut modules[si], policy.whole_program)
+        }
+    }
+
+    let summaries: Vec<ThinShardSummary> = Vec.with_capacity<ThinShardSummary>(n)
+    for si in 0..n {
+        summaries.push(thinlto_summarize(modules[si], si.to_u32(), policy.level))
+    }
+    let (stats, _dirty) = thinlto_apply_with_summaries(mut modules, summaries.view_of(), policy)?
+    stats
+}

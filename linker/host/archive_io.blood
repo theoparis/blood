@@ -1,0 +1,647 @@
+namespace linker.host
+
+// Archive I/O helpers:
+// - Lazy (`!<arch>\n`) and GNU thin (`!<thin>\n`) archive metadata and fetching
+// - Thin-archive member path resolution with `--sysroot` confinement when the
+//   archive resides inside `--sysroot` (lexical + `Fs.resolve` symlink check)
+// - Lazy-to-whole archive upgrade for `--whole-archive` and `-force_load`
+
+/// Compact, owned copy of the member-name byte span from a parsed GNU
+/// thin archive. Copies only `[min_name_off..max_name_end]` (skipping the
+/// leading symbol table) and indexes it with `(rel_off, len)` pairs so repeated
+/// references to one `//` entry cannot amplify memory.
+priv struct ThinArMeta {
+    priv names_buf: Vec<u8>,
+    priv spans: Vec<(u32, u32)>,
+    /// Non-empty normalized `--sysroot` when this thin archive resides inside
+    /// `--sysroot` (and `--sysroot` is not `/`); empty otherwise.
+    priv sysroot_norm: str,
+    /// Physically resolved `--sysroot` (via `Fs.resolve`), or empty if unavailable.
+    priv sysroot_real: str,
+    /// Normalized absolute parent directory of the archive (used when confined).
+    priv ar_abs_dir: str,
+    /// True when the archive's lexical path lies inside `sysroot_norm`.
+    priv ar_lex_in_sr: bool,
+    /// True when `--sysroot` was non-empty (recorded on observed `.AuxFile` entries).
+    priv has_sysroot: bool,
+}
+
+/// Pinned metadata for a lazy or GNU thin archive reopened on demand.
+priv struct LazyArMeta {
+    priv path: str,
+    priv file_len: u64,
+    priv mtime_ns: i64,
+    priv ctime_ns: i64,
+    priv file_id: Option<std.sys.FileId>,
+    priv base_off: u64,
+    priv slice_len: u64,
+    priv thin: Option<ThinArMeta>,
+}
+
+/// Record an observed ELF script-expanded auxiliary input in `sink.observed`.
+priv fn push_elf_script_aux(
+    path: str, st: std.sys.Stat, spec: ElfInputSpec, sysroot: str, mut sink: ElfInputSink,
+) {
+    let has_sysroot = !sysroot.is_empty()
+    let (role, sr_real): (SysrootRole, str) = if !has_sysroot {
+        (.Unconfined, "")
+    } else {
+        match spec.scope {
+            .SysrootConfined { sr_real: r } => (.InSysroot, r.clone()),
+            .TopLevel => (.Unconfined, ""),
+            .Unconfined => (.Unconfined, ""),
+        }
+    }
+    sink.observed.push(obs_aux(path, st, .AuxFile { role, sr_real, has_sysroot }, spec.as_needed))
+}
+
+priv fn lazy_ar_meta_new(path: str, st: std.sys.Stat, base_off: u64, slice_len: u64) -> LazyArMeta {
+    LazyArMeta {
+        path: path.clone(),
+        file_len: st.len,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        file_id: st.file_id(),
+        base_off,
+        slice_len,
+        thin: .None,
+    }
+}
+
+priv fn abs_lex_path(p: str, cwd_opt: Option<str>) -> str {
+    if p.starts_with("/") {
+        return lex_clean_path(p)
+    }
+    match cwd_opt {
+        .Some(cwd) => {
+            if cwd.is_empty() {
+                lex_clean_path(p)
+            } else if cwd == "/" {
+                lex_clean_path("/$p")
+            } else {
+                lex_clean_path("$cwd/$p")
+            }
+        }
+        .None => lex_clean_path(p),
+    }
+}
+
+priv fn join_thin_rel(dir: str, rel: str) -> str {
+    if dir == "." || dir.is_empty() {
+        rel.clone()
+    } else if dir == "/" {
+        "/$rel"
+    } else {
+        "$dir/$rel"
+    }
+}
+
+/// Build compact member-name metadata and classify the sysroot role of a GNU thin archive.
+priv fn thin_ar_meta(
+    path: str,
+    raw: [u8],
+    index: linker.ar.ThinArchive,
+    sysroot: str,
+    cwd_opt: Option<str>,
+    mut total_bytes: u64,
+) -> (ThinArMeta, SysrootRole) needs { std.sys.Fs } fails { Error } {
+    let n = index.members.len()
+    let names_buf: Vec<u8> = []
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(n)
+    if n > 0 {
+        let lo = std.u64.MAX
+        let hi: u64 = 0
+        for m in index.members.view_of() {
+            let nl = m.name_len.to_u64()
+            if nl == 0 || !linker.core.range_ok(raw.len(), m.name_off, nl) {
+                fail Error { kind: .Link, message: "MalformedArchive: $path: thin archive member name out of bounds" }
+            }
+            if m.name_off < lo { lo = m.name_off }
+            let end = m.name_off + nl
+            if end > hi { hi = end }
+        }
+        let span_len = hi - lo
+        if span_len > 0xFFFF_FFFF {
+            fail Error { kind: .Link, message: "LimitExceeded: $path: thin archive member name span exceeds limit" }
+        }
+        if span_len > MAX_TOTAL_INPUT_BYTES - total_bytes {
+            fail Error { kind: .Link, message: "LimitExceeded: $path: total input bytes exceed 1 GiB limit" }
+        }
+        total_bytes += span_len
+        names_buf.reserve(span_len)
+        names_buf.push_bytes(raw[lo..hi])
+        for m in index.members.view_of() {
+            spans.push(((m.name_off - lo).to_u32(), m.name_len))
+        }
+    }
+    let sr_norm: str = ""
+    let sr_real: str = ""
+    let ar_abs_dir: str = ""
+    let ar_lex_in_sr = false
+    // Lexically contained archives stay `.Unconfined` (callers already know
+    // path, `--sysroot`, and `cwd`); real-path-only and outside archives record
+    // their resolved sysroot role so callers can revalidate later.
+    let has_sysroot = !sysroot.is_empty()
+    let aux_tag: SysrootRole = .Unconfined
+    if has_sysroot {
+        let abs_sr = abs_lex_path(sysroot, cwd_opt)
+        if abs_sr != "/" {
+            let abs_ar = abs_lex_path(path, cwd_opt)
+            let lex_in = lex_in_norm_root(abs_ar, abs_sr)
+            let norm_sr = std.path.trim_dir_in(.Posix, sysroot)
+            let sr_lookup = match cwd_opt {
+                .Some(c) => if c.is_empty() { norm_sr } else { join_cwd_if_rel(c, norm_sr) },
+                .None => norm_sr,
+            }
+            let (r_sr, sr_missing): (str, bool) = match resolve_sysroot_state(sr_lookup) {
+                .Present { real } => (real, false),
+                .Missing => ("", true),
+                .Unresolved => ("", false),
+            }
+            let real_in = if !r_sr.is_empty() && r_sr != "/" {
+                match try std.sys.Fs.resolve(path) {
+                    .Ok(r_ar) => lex_in_norm_root(r_ar, r_sr),
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+            if lex_in || real_in {
+                sr_norm = abs_sr
+                sr_real = r_sr
+                ar_abs_dir = path_dirname(abs_ar)
+                ar_lex_in_sr = lex_in
+                aux_tag = if lex_in { .Unconfined } else { .ArchiveInSysroot }
+            } else {
+                aux_tag = if sr_missing { .SysrootMissing } else { .OutsideSysroot }
+            }
+        }
+    }
+    (ThinArMeta {
+        names_buf,
+        spans,
+        sysroot_norm: sr_norm,
+        sysroot_real: sr_real,
+        ar_abs_dir,
+        ar_lex_in_sr,
+        has_sysroot,
+    }, aux_tag)
+}
+
+/// Pure lexical resolution of one GNU thin-archive member path. Relative paths
+/// are joined onto `path_dirname(ar_path)` without collapsing `..` so POSIX
+/// symlink-parent traversal matches system linkers. When `sysroot_norm` is
+/// non-empty, absolute paths are confined to (or prefixed by) `sysroot_norm`
+/// and relative paths from a lexically-contained archive cannot climb out.
+priv fn resolve_thin_member_lex(ar_path: str, mpath: str, tm: ThinArMeta) -> str fails { Error } {
+    if mpath.is_empty() {
+        fail Error { kind: .Link, message: "MalformedArchive: $ar_path: empty thin archive member path" }
+    }
+    if mpath.len() > MAX_SEARCH_PATH_BYTES {
+        fail Error { kind: .Link, message: "LimitExceeded: $ar_path: thin archive member path exceeds $MAX_SEARCH_PATH_BYTES B" }
+    }
+    let cand = if tm.sysroot_norm.is_empty() {
+        if mpath.starts_with("/") {
+            mpath.clone()
+        } else {
+            join_thin_rel(path_dirname(ar_path), mpath)
+        }
+    } else if mpath.starts_with("/") {
+        if abs_path_climbs_above_root(mpath) {
+            fail Error { kind: .Link, message: "refusing thin archive member '$mpath' (from '$ar_path') escaping sysroot" }
+        }
+        let nm = lex_clean_path(mpath)
+        if lex_in_norm_root(nm, tm.sysroot_norm) || (!tm.sysroot_real.is_empty() && lex_in_norm_root(nm, tm.sysroot_real)) {
+            nm
+        } else {
+            "${tm.sysroot_norm}$nm"
+        }
+    } else {
+        if tm.ar_lex_in_sr {
+            let abs_cand = lex_clean_path(join_thin_rel(tm.ar_abs_dir, mpath))
+            if !lex_in_norm_root(abs_cand, tm.sysroot_norm) {
+                fail Error { kind: .Link, message: "refusing thin archive member '$mpath' (from '$ar_path') escaping sysroot" }
+            }
+        }
+        join_thin_rel(path_dirname(ar_path), mpath)
+    }
+    if cand.len() > MAX_SEARCH_PATH_BYTES {
+        fail Error { kind: .Link, message: "LimitExceeded: $ar_path: resolved thin archive member path exceeds $MAX_SEARCH_PATH_BYTES B" }
+    }
+    cand
+}
+
+/// Parse and append a GNU thin archive to `lazy_ars` and `sink`, recording observations.
+priv fn push_elf_thin_archive(
+    path: str,
+    move data: Vec<u8>,
+    fst: std.sys.Stat,
+    spec: ElfInputSpec,
+    sysroot: str,
+    cwd_opt: Option<str>,
+    skip_seen_insert: bool,
+    mut lazy_ars: Vec<LazyArMeta>,
+    mut sink: ElfInputSink,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let as_needed = spec.as_needed
+    let whole_archive = spec.whole_archive
+    let index = linker.ar.parse_thin(data.view_of()) catch {
+        e => fail Error { kind: .Link, message: "MalformedArchive: $path: ${e.message()}" }
+    }
+    let (tm, ar_aux_tag) = thin_ar_meta(
+        path, data.view_of(), index, sysroot, cwd_opt, mut sink.total_bytes,
+    )?
+    let has_sysroot = !sysroot.is_empty()
+    let (aux_role, aux_sr_real): (SysrootRole, str) = if spec.mode.observe == .Skip || !has_sysroot {
+        (.Unconfined, "")
+    } else if spec.depth > 0 {
+        match spec.scope {
+            .SysrootConfined { sr_real: r } => (.InSysroot, r.clone()),
+            .TopLevel => (ar_aux_tag, tm.sysroot_real.clone()),
+            .Unconfined => (ar_aux_tag, tm.sysroot_real.clone()),
+        }
+    } else {
+        (ar_aux_tag, tm.sysroot_real.clone())
+    }
+    let handle = lazy_ars.len().to_u32()
+    lazy_ars.push(LazyArMeta {
+        path: path.clone(),
+        file_len: fst.len,
+        mtime_ns: fst.modified.ns,
+        ctime_ns: fst.changed.ns,
+        file_id: fst.file_id(),
+        base_off: 0,
+        slice_len: fst.len,
+        thin: .Some(move tm),
+    })
+    let idx = sink.inputs.len()
+    sink.inputs.push(.ThinArchive {
+        label: path.clone(),
+        handle,
+        data: move data,
+        index: move index,
+        whole: whole_archive,
+    })
+    if !skip_seen_insert {
+        seen_libs_insert(mut sink.seen_libs, SeenLib {
+            path: path.clone(),
+            out_idx: idx,
+            st: fst,
+            file_id: fst.file_id(),
+            kind: .Archive,
+            is_weak: false,
+            saw_weak: false,
+            is_reexport: false,
+            is_whole: whole_archive,
+            as_needed,
+            install_name: "",
+        })
+    }
+    if spec.mode.observe != .Skip {
+        if spec.depth == 0 {
+            sink.observed.push(obs_top(path, fst, .Archive { whole_archive }, as_needed))
+            if ar_aux_tag != .Unconfined {
+                sink.observed.push(obs_aux(path, fst, .AuxFile { role: aux_role, sr_real: aux_sr_real, has_sysroot }, false))
+            }
+        } else {
+            sink.observed.push(obs_aux(path, fst, .AuxFile { role: aux_role, sr_real: aux_sr_real, has_sysroot }, as_needed))
+        }
+    }
+}
+
+priv fn verify_lazy_ar_stat(fd: std.os.Fd, meta: LazyArMeta) -> () needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail Error { kind: .Link, message: "cannot stat archive '${meta.path}'" }
+    }
+    if st.kind != .File || st.len != meta.file_len
+        || st.modified.ns != meta.mtime_ns || st.changed.ns != meta.ctime_ns {
+        fail Error { kind: .Link, message: "archive '${meta.path}' changed during link" }
+    }
+    let .Some(want_id) = meta.file_id else {
+        fail Error { kind: .Link, message: "archive '${meta.path}' lacks stable file identity" }
+    }
+    if st.file_id() != .Some(want_id) {
+        fail Error { kind: .Link, message: "archive '${meta.path}' was replaced during link" }
+    }
+}
+
+priv fn read_full_lazy_ar_slice(meta: LazyArMeta, already_charged: u64, mut total_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let extra = if meta.slice_len > already_charged { meta.slice_len - already_charged } else { 0 }
+    if extra > MAX_TOTAL_INPUT_BYTES - total_bytes {
+        fail Error { kind: .Link, message: "LimitExceeded: ${meta.path}: total input bytes exceed 1 GiB limit" }
+    }
+    let op = std.path.OsPath.from_str(meta.path)
+    precheck_regular(op, meta.path, .Link)?
+    let fd = std.sys.Fs.open_os(op, .ReadNonBlock) catch {
+        _ => fail Error { kind: .Link, message: "cannot reopen archive '${meta.path}'" }
+    }
+    let res = try {
+        verify_lazy_ar_stat(fd, meta)?
+        if meta.slice_len == 0 {
+            let empty: Vec<u8> = []
+            empty
+        } else {
+            std.sys.Fs.read_exact_at(fd, meta.base_off, meta.slice_len) catch {
+                _ => fail Error { kind: .Link, message: "failed reading archive '${meta.path}'" }
+            }
+        }
+    }
+    let cl = try std.sys.Fs.close(move fd)
+    let data = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if cl is .Err(_) {
+        fail Error { kind: .Link, message: "failed closing archive '${meta.path}'" }
+    }
+    total_bytes += extra
+    data
+}
+
+/// Upgrade an already-loaded archive input at `out[idx]` to whole-archive
+/// extraction (`--whole-archive` on ELF or `-force_load` on Mach-O).
+priv fn upgrade_archive_to_whole(
+    mut out: Vec<linker.driver.Input>,
+    idx: u64,
+    lazy_ars: [LazyArMeta],
+    mut total_bytes: u64,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let cur = std.mem.replace(mut out[idx], .Bytes { label: "", data: [], need: .Always })
+    let next = match move cur {
+        .Bytes { label, data, need: _ } => linker.driver.Input.WholeArchive { label, data },
+        .WholeArchive { label, data } => linker.driver.Input.WholeArchive { label, data },
+        .ThinArchive { label, handle, data, index, whole: _ } => linker.driver.Input.ThinArchive { label, handle, data, index, whole: true },
+        .LazyArchive { label, handle, prefix, index: _ } => {
+            let h = handle.to_u64()
+            if h >= lazy_ars.len() {
+                fail Error { kind: .Link, message: "internal error: invalid lazy archive handle" }
+            }
+            let data = read_full_lazy_ar_slice(lazy_ars[h], prefix.len(), mut total_bytes)?
+            linker.driver.Input.WholeArchive { label, data }
+        }
+        other => {
+            out[idx] = move other
+            fail Error { kind: .Link, message: "internal error: expected archive input when upgrading to whole-archive" }
+        }
+    }
+    out[idx] = move next
+}
+
+/// Handle a `seen_libs` hit during ELF input loading. Returns `true` when the
+/// input was satisfied (deduplicated or upgraded in place), or `false` when a
+/// second `--whole-archive` copy must be loaded (matching `ld.lld` duplicate
+/// symbol semantics on repeated `--whole-archive` of the same archive).
+priv fn handle_elf_seen_hit(
+    si: u64,
+    path: str,
+    st: std.sys.Stat,
+    is_alias: bool,
+    spec: ElfInputSpec,
+    sysroot: str,
+    lazy_ars: [LazyArMeta],
+    mut sink: ElfInputSink,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let as_needed = spec.as_needed
+    let whole_archive = spec.whole_archive
+    let out_idx = sink.seen_libs.items[si].out_idx
+    let sl_kind = sink.seen_libs.items[si].kind
+    if sl_kind == .Archive && whole_archive {
+        if sink.seen_libs.items[si].is_whole {
+            return false
+        }
+        upgrade_archive_to_whole(mut sink.inputs, out_idx, lazy_ars, mut sink.total_bytes)?
+        sink.seen_libs.items[si].is_whole = true
+    } else if !as_needed {
+        upgrade_elf_seen(mut sink.inputs, out_idx)
+    }
+    if spec.mode.observe != .Skip {
+        if spec.depth == 0 {
+            let okind: ObservedKind = if sl_kind == .Archive {
+                .Archive { whole_archive }
+            } else {
+                .SharedLib { weak: false, reexport: false }
+            }
+            sink.observed.push(obs_top(path, st, move okind, as_needed))
+        } else if is_alias || (!sysroot.is_empty() && (spec.scope is .SysrootConfined)) {
+            // Retain exact-path confined script hits so callers revalidate
+            // paths first recorded only as top-level or unconfined.
+            push_elf_script_aux(path, st, spec, sysroot, mut sink)
+        }
+    }
+    if is_alias {
+        seen_libs_add_path_alias(mut sink.seen_libs, path, si)
+    }
+    true
+}
+
+/// Resolve one GNU thin-archive member index to `(candidate_path, open_path)`.
+/// When the archive is confined to a sysroot, `open_path` is physically resolved
+/// and verified strictly inside the resolved sysroot.
+priv fn resolve_thin_member_path(
+    ar_path: str,
+    tm: ThinArMeta,
+    member_idx: u32,
+) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let nv = tm.names_buf.view_of()
+    let mi = member_idx.to_u64()
+    if mi >= tm.spans.len() {
+        fail Error { kind: .Link, message: "internal error: thin archive member index out of bounds for '$ar_path'" }
+    }
+    let (roff, rlen) = tm.spans[mi]
+    let raw_name = nv[roff.to_u64()..roff.to_u64() + rlen.to_u64()]
+    let mpath = std.text.from_utf8_slice(raw_name) catch {
+        _ => fail Error { kind: .Link, message: "MalformedArchive: $ar_path: thin archive member path is not valid UTF-8" }
+    }
+    let cand = resolve_thin_member_lex(ar_path, mpath, tm)?
+    let open_path = if tm.sysroot_norm.is_empty() {
+        cand.clone()
+    } else {
+        if tm.sysroot_real.is_empty() {
+            fail Error { kind: .Link, message: "cannot resolve sysroot for thin archive '$ar_path'" }
+        }
+        let rc = std.sys.Fs.resolve(cand) catch {
+            _ => fail Error { kind: .Link, message: "cannot open thin archive member '$cand' (from '$ar_path')" }
+        }
+        if !is_strict_in_real_root(rc, tm.sysroot_real) {
+            fail Error { kind: .Link, message: "refusing thin archive member '$mpath' (from '$ar_path') resolving outside sysroot" }
+        }
+        rc
+    }
+    (cand, open_path)
+}
+
+/// Fetch a sorted run of external GNU thin-archive members for one archive,
+/// running `check_thin(cand, open_path)` once before opening each member.
+priv fn fetch_thin_members(
+    ar_path: str,
+    tm: ThinArMeta,
+    run_ord: [u64],
+    requests: [linker.driver.MemberReq],
+    observe: ObserveMode,
+    mut total_bytes: u64,
+    mut observed: Vec<ObservedInput>,
+    mut fetched: Vec<linker.driver.MemberData>,
+    check_thin: (str, str) -> Option<Error>,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let record = observe != .Skip
+    let confined = tm.has_sysroot && !tm.sysroot_norm.is_empty() && !tm.sysroot_real.is_empty()
+    let aux_role: SysrootRole = if confined { .InSysroot } else { .Unconfined }
+    for key in run_ord {
+        let rq = requests[key & 0xFFFF_FFFF]
+        let (cand, open_path) = resolve_thin_member_path(ar_path, tm, rq.member_idx)?
+        if check_thin(cand, open_path) is .Some(e) {
+            fail e
+        }
+        let op = std.path.OsPath.from_str(open_path)
+        let pre_st = std.sys.Fs.stat_follow_os(op) catch {
+            _ => fail Error { kind: .Link, message: "cannot open thin archive member '$cand' (from '$ar_path')" }
+        }
+        if pre_st.kind != .File {
+            fail Error { kind: .Link, message: "thin archive member '$cand' (from '$ar_path') is not a regular file" }
+        }
+        let fd = std.sys.Fs.open_os(op, .ReadNonBlock) catch {
+            _ => fail Error { kind: .Link, message: "cannot read thin archive member '$cand' (from '$ar_path')" }
+        }
+        let rem = MAX_TOTAL_INPUT_BYTES - total_bytes
+        let res = try {
+            let st = std.sys.Fs.stat_fd(fd) catch {
+                _ => fail Error { kind: .Link, message: "cannot stat thin archive member '$cand' (from '$ar_path')" }
+            }
+            if st.kind != .File {
+                fail Error { kind: .Link, message: "thin archive member '$cand' (from '$ar_path') is not a regular file" }
+            }
+            if st.len > rem {
+                fail Error { kind: .Link, message: "LimitExceeded: $cand: total input bytes exceed 1 GiB limit" }
+            }
+            let body: Vec<u8> = if st.len == 0 {
+                []
+            } else {
+                std.sys.Fs.read_exact_at(fd, 0, st.len) catch {
+                    _ => fail Error { kind: .Link, message: "failed reading thin archive member '$cand' (from '$ar_path')" }
+                }
+            }
+            (st, body)
+        }
+        let cl = try std.sys.Fs.close(move fd)
+        let (fst, body) = match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if cl is .Err(_) {
+            fail Error { kind: .Link, message: "failed closing thin archive member '$cand'" }
+        }
+        total_bytes += body.len()
+        if record {
+            let sr_real = if confined { tm.sysroot_real.clone() } else { "" }
+            observed.push(obs_aux(cand, fst, .AuxFile { role: aux_role, sr_real, has_sysroot: tm.has_sysroot }, false))
+        }
+        fetched.push(linker.driver.MemberData { archive: rq.archive, member_idx: rq.member_idx, header: [], body: move body })
+    }
+}
+
+priv fn fetch_handle_members_fd(
+    fd: std.os.Fd,
+    meta: LazyArMeta,
+    run_ord: [u64],
+    requests: [linker.driver.MemberReq],
+    mut total_bytes: u64,
+    mut fetched: Vec<linker.driver.MemberData>,
+) -> () needs { std.sys.Fs } fails { Error } {
+    verify_lazy_ar_stat(fd, meta)?
+    for key in run_ord {
+        let rq = requests[key & 0xFFFF_FFFF]
+        if !linker.core.range_ok(meta.slice_len, rq.header_off, linker.ar.HEADER_LEN) {
+            fail Error { kind: .Link, message: "MalformedArchive: ${meta.path}: member header out of bounds" }
+        }
+        if linker.ar.HEADER_LEN > MAX_TOTAL_INPUT_BYTES - total_bytes {
+            fail Error { kind: .Link, message: "LimitExceeded: ${meta.path}: total input bytes exceed 1 GiB limit" }
+        }
+        let hdr = std.sys.Fs.read_exact_at(fd, meta.base_off + rq.header_off, linker.ar.HEADER_LEN) catch {
+            _ => fail Error { kind: .Link, message: "failed reading member header from '${meta.path}'" }
+        }
+        total_bytes += linker.ar.HEADER_LEN
+        let br = linker.ar.peek_member_body(hdr.view_of(), rq.header_off, rq.limit_off) catch {
+            e => fail Error { kind: .Link, message: "MalformedArchive: ${meta.path}: ${e.message()}" }
+        }
+        if !linker.core.range_ok(meta.slice_len, br.off, br.len) {
+            fail Error { kind: .Link, message: "MalformedArchive: ${meta.path}: member payload out of bounds" }
+        }
+        if br.len > MAX_TOTAL_INPUT_BYTES - total_bytes {
+            fail Error { kind: .Link, message: "LimitExceeded: ${meta.path}: total input bytes exceed 1 GiB limit" }
+        }
+        let body: Vec<u8> = if br.len == 0 {
+            []
+        } else {
+            std.sys.Fs.read_exact_at(fd, meta.base_off + br.off, br.len) catch {
+                _ => fail Error { kind: .Link, message: "failed reading member payload from '${meta.path}'" }
+            }
+        }
+        total_bytes += br.len
+        fetched.push(linker.driver.MemberData { archive: rq.archive, member_idx: rq.member_idx, header: move hdr, body: move body })
+    }
+}
+
+/// Fetch demanded members from lazy and GNU thin archives, batched per archive handle.
+priv fn fetch_members(
+    lazy_ars: [LazyArMeta],
+    requests: [linker.driver.MemberReq],
+    observe: ObserveMode,
+    mut total_bytes: u64,
+    mut observed: Vec<ObservedInput>,
+) -> Vec<linker.driver.MemberData> needs { std.sys.Fs } fails { Error } {
+    fetch_members_checked(lazy_ars, requests, observe, mut total_bytes, mut observed, { _, _ => .None })?
+}
+
+priv fn fetch_members_checked(
+    lazy_ars: [LazyArMeta],
+    requests: [linker.driver.MemberReq],
+    observe: ObserveMode,
+    mut total_bytes: u64,
+    mut observed: Vec<ObservedInput>,
+    check_thin: (str, str) -> Option<Error>,
+) -> Vec<linker.driver.MemberData> needs { std.sys.Fs } fails { Error } {
+    if requests.len() > 0xFFFF_FFFF {
+        fail Error { kind: .Link, message: "LimitExceeded: too many lazy archive member requests" }
+    }
+    let ord: Vec<u64> = Vec.with_capacity(requests.len())
+    for i in 0..requests.len() {
+        let h = requests[i].handle.to_u64()
+        if h >= lazy_ars.len() {
+            fail Error { kind: .Link, message: "internal error: invalid lazy archive handle" }
+        }
+        ord.push((h << 32) | i)
+    }
+    if ord.len() > 1 {
+        ord.sort()
+    }
+    let fetched: Vec<linker.driver.MemberData> = Vec.with_capacity(requests.len())
+    let ov = ord.view_of()
+    let lo: u64 = 0
+    while lo < ord.len() {
+        let h = ord[lo] >> 32
+        let hi = lo + 1
+        while hi < ord.len() && (ord[hi] >> 32) == h {
+            hi += 1
+        }
+        if lazy_ars[h].thin is .Some(tm) {
+            fetch_thin_members(lazy_ars[h].path, tm, ov[lo..hi], requests, observe, mut total_bytes, mut observed, mut fetched, check_thin)?
+            lo = hi
+            continue
+        }
+        let op = std.path.OsPath.from_str(lazy_ars[h].path)
+        precheck_regular(op, lazy_ars[h].path, .Link)?
+        let fd = std.sys.Fs.open_os(op, .ReadNonBlock) catch {
+            _ => fail Error { kind: .Link, message: "cannot reopen archive '${lazy_ars[h].path}'" }
+        }
+        let res = try fetch_handle_members_fd(fd, lazy_ars[h], ov[lo..hi], requests, mut total_bytes, mut fetched)
+        let cl = try std.sys.Fs.close(move fd)
+        if res is .Err(e) {
+            fail e
+        }
+        if cl is .Err(_) {
+            fail Error { kind: .Link, message: "failed closing archive '${lazy_ars[h].path}'" }
+        }
+        lo = hi
+    }
+    fetched
+}

@@ -5,7 +5,7 @@
 >
 > `grpc` uses TLS 1.3 via `pkg/http`, `pkg/tls/io`, and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
-`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`, `tls`. The app owns sockets, TLS identities and the accept loop.
+`grpc` implements gRPC over HTTP/2 (`http.client.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip/deflate/zstd compression, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `http.client`, `http.server`, `proto`, `tls`. The app owns sockets, TLS identities and the accept loop.
 
 ## Quickstart
 
@@ -64,7 +64,7 @@ while !conn.is_closed() {
 conn.close()
 ```
 
-The app owns listener, accept loop, TLS identity/config and connection table; the runtime starts no thread/accept loop. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.Tls.open_server(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.H2Socket.accept(fd, http.H2Config.streaming())`.
+The app owns listener, accept loop, TLS identity/config and connection table; the runtime starts no thread/accept loop. `ServerConnection.poll` caps wait at the earliest active call deadline, treats read timeout as non-terminal, never throws to the accept loop. TLS uses `tls.ServerIdentity.from_pem(cert, key, names)`, `tls.Tls.open_server(tls.ServerConfig { identities, fallback: ..., alpn: ["h2"] })`, `http.client.accept_tls(fd, server, http.H2Config.streaming(), deadline)`; h2c uses `http.client.H2Socket.accept(fd, http.H2Config.streaming())`.
 
 ## Configuration
 

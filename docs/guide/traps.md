@@ -15,10 +15,10 @@
 | `service_wiring` | Declare `fn f() needs { std.os.Libc }`. Use `provide` at the root or in a helper with the service. |
 
 ## Runtime traps
-Native `blood test` prints `blood trap: <code>` and exits 1. Built programs exit 101 on traps, 1 on uncaught failures.
+Native `blood test` prints `blood trap: <code>`, exits 1. Built programs exit 101 on traps (`--trap abort` traps at once), 1 on uncaught failures.
 - Checked: `+ - *` and unary `-` (`integer_overflow`), shift counts (`shift_out_of_bounds`), division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; `/ 0` and signed `MIN / -1` still trap.
 - Int conversions wrap (`(-4i64).to_u64()` is `std.u64.MAX - 3`); clamp first (`std.num.max`/`clamp`). Float-to-int saturates; NaN gives 0.
-- `utf8_boundary`: `s[a..b]` on a `str` cuts a character in two. `s.push_byte(b)` takes only ASCII (`requires_violation`). For text from outside, collect bytes in a `std.bytes.Bytes`, then `bytes.to_str()?`.
+- `utf8_boundary`: `s[a..b]` splits a UTF-8 char. `s.push_byte(b)` is ASCII-only (`requires_violation`). For external text, collect into `std.bytes.Bytes`, then `bytes.to_str()?`.
 - `bounds_check` (`v[i]`, `std.buf.get`; `Vec.get` fails `NotFound`); `requires_violation`/`ensures_violation`; `assertion_failed`; `use_after_free`, `double_free`.
 - `step_budget_exceeded`/`heap_budget_exceeded`/`buffer_copy_budget_exceeded` hit `max_steps`/`max_heap_allocs`/`max_buffer_copies`; put `@budget(max_heap_allocs: 0)` on a test wrapper, not a hot leaf.
 - No guaranteed tail calls; use `loop` + `continue(...)`. Unseeded `Map`/`Set`/`std.OrderedMap`: use `std.SecureMap<K, V>` for untrusted keys.

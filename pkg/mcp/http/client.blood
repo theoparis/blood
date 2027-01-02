@@ -2,7 +2,7 @@
 /// `std.sys.Clock`, driving the sans-I/O `mcp.client.Client` state machine.
 ///
 /// This module never opens sockets directly. Callers provide an `http.Client` layer (such as
-/// `http.Client.Live`, `http.ClientFetch`, `http.Client.Reactor`, or `http.Client.Stub` in tests)
+/// `http.client.Live`, `http.client.ClientFetch`, `http.client.Reactor`, or `http.Client.Stub` in tests)
 /// and `std.sys.Clock`, matching `pkg/otel/http`.
 namespace mcp.http
 
@@ -15,6 +15,10 @@ priv const MAX_ERROR_BODY_BYTES: u64 = 65_536
 /// Extra wire-byte headroom added to `http.ClientRequest.max_response_bytes` for SSE framing.
 /// `read_bounded_body` and `SseDecoder` still enforce exact `max_message_bytes` on JSON payloads.
 priv const SSE_RESPONSE_HEADROOM_BYTES: u64 = 4_096
+
+/// Fallback aggregate budget for best-effort outbound flushes when both `read_timeout` and the
+/// enclosing call deadline are `.None` (15 seconds).
+priv const DEFAULT_FLUSH_TIMEOUT_NS: u64 = 15_000_000_000
 
 /// Modern MCP protocol version string (`2026-07-28`) that uses SEP-2243 `Mcp-Method` headers.
 priv const MODERN_PROTOCOL_VERSION: str = "2026-07-28"
@@ -70,6 +74,15 @@ pub struct Client.Config {
     /// Maximum queued non-reply events retained for `Client.take_events`. Newest non-reply events
     /// are dropped when full; the active call's own reply is never dropped. Must be greater than 0.
     pub max_buffered_events: u64 = 1_024
+    /// Maximum total decoded payload bytes of queued non-reply events retained for
+    /// `Client.take_events` (default 16 MiB, matching `Server.Config.max_stream_buffer_bytes`).
+    /// Newest non-reply events that would exceed this cap are dropped; the active call's own reply
+    /// is never dropped. Must be greater than 0.
+    pub max_buffered_event_bytes: u64 = 16_777_216
+    /// Maximum total wire bytes read from a single `text/event-stream` response before failing with
+    /// `mcp.client.Error.Kind.LimitExceeded` and `Execution.MayHaveRun` (default 64 MiB). Must be
+    /// greater than 0.
+    pub max_sse_response_bytes: u64 = 67_108_864
 }
 
 impl std.Show for Client.Config {
@@ -111,6 +124,10 @@ impl std.Show for Client.Config {
         std.Show.show(x.max_retry_delay, mut s)
         s.push(", max_buffered_events: ")
         std.Show.show(x.max_buffered_events, mut s)
+        s.push(", max_buffered_event_bytes: ")
+        std.Show.show(x.max_buffered_event_bytes, mut s)
+        s.push(", max_sse_response_bytes: ")
+        std.Show.show(x.max_sse_response_bytes, mut s)
         s.push(" }")
     }
 }
@@ -130,18 +147,18 @@ pub fn Client.Config.effective_probe_timeout(config: Client.Config) -> std.time.
     std.time.nanos(ns)
 }
 
-/// Returns an `http.ClientFetchConfig` for `config.endpoint`.
+/// Returns an `http.client.ClientFetchConfig` for `config.endpoint`.
 ///
 /// Only a valid cleartext IPv4 loopback literal `http://127.0.0.1[:port]...` (without userinfo or
 /// fragment) enables `allow_http` and `allow_private_ips`; every other endpoint keeps the
 /// fail-closed default policy. Note that `ClientFetchConfig` applies scope-wide to its
-/// `http.ClientFetch` layer, so keep it dedicated to the MCP client.
-pub fn Client.Config.client_fetch_config(config: Client.Config) -> http.ClientFetchConfig {
+/// `http.client.ClientFetch` layer, so keep it dedicated to the MCP client.
+pub fn Client.Config.client_fetch_config(config: Client.Config) -> http.client.ClientFetchConfig {
     let is_loopback = validate_endpoint(config.endpoint) ?? false
     if is_loopback {
-        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        http.client.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     } else {
-        http.ClientFetchConfig.default()
+        http.client.ClientFetchConfig.default()
     }
 }
 
@@ -155,6 +172,7 @@ pub struct Client {
     priv session_id: Option<str>
     priv last_auth: Option<str>
     priv events: Vec<mcp.client.Event>
+    priv buffered_event_bytes: u64
     priv cacheable_prior: Option<mcp.client.Prior>
     priv closed: bool
 }
@@ -190,6 +208,7 @@ pub fn Client.new(move config: Client.Config) -> Client fails { Client.Error } {
         session_id: .None,
         last_auth: initial_auth,
         events: [],
+        buffered_event_bytes: 0,
         cacheable_prior: .None,
         closed: false,
     }
@@ -281,6 +300,7 @@ pub fn Client.cacheable_prior(c: Client) -> Option<mcp.client.Prior> {
 
 /// Drains inbound notifications and progress events buffered in strict receive order.
 pub fn Client.take_events(mut c: Client) -> Vec<mcp.client.Event> {
+    c.buffered_event_bytes = 0
     std.mem.replace(mut c.events, [])
 }
 
@@ -753,8 +773,14 @@ priv fn run_legacy_init(
             }
             flush_notifications(mut c, startup_dl)?
         }
-        .Failed { error } => fail wrap_err(move error),
-        _ => fail invalid_msg_err("unexpected event during legacy initialize", .MayHaveRun),
+        .Failed { error } => {
+            discard_outbound(mut c)
+            fail wrap_err(move error)
+        }
+        _ => {
+            discard_outbound(mut c)
+            fail invalid_msg_err("unexpected event during legacy initialize", .MayHaveRun)
+        }
     }
 }
 
@@ -775,20 +801,11 @@ priv fn run_call(
         idle,
         total_dl,
     )?
-    // Best-effort flush of queued replies/notifications without masking the settled call result.
+    // Best-effort flush of queued replies/notifications under one shared deadline without
+    // masking the settled call result (including JSON-RPC error replies).
     if c.core.has_outbound() {
         let items = c.core.take_outbound()
-        for i in 0..items.len() {
-            let now_ns = std.sys.Clock.now()
-            let dl = min_deadline(deadline_from(now_ns, c.config.read_timeout), total_dl)
-            if deadline_expired(now_ns, dl) { break }
-            let timeout = build_http_timeout(now_ns, .None, dl)
-            if (try build_post_request(mut c, items[i], timeout)) is .Ok(req) {
-                if (try http.Client.open(req)) is .Ok(opened) {
-                    opened.close_quiet()
-                }
-            }
-        }
+        flush_outbound_best_effort(mut c, items.view_of(), total_dl)
     }
     match move settled {
         .Response { response } => response,
@@ -818,6 +835,7 @@ priv fn send_call_with_retry(
         match move res {
             .Ok(settled) => return settled,
             .Err(mapped) => {
+                discard_outbound(mut c)
                 let can_retry = mapped.retryable
                     && (idempotent || mapped.error.inner.execution is .NotStarted)
                 if can_retry
@@ -913,14 +931,62 @@ priv fn send_call_once(
     .Err(map_http_status(mut c, status, resp_headers, body.view_of()))
 }
 
+priv fn shared_flush_deadline(
+    now_ns: u64,
+    read_timeout: Option<std.time.Duration>,
+    outer_dl: Option<u64>,
+) -> Option<u64> {
+    min_deadline(deadline_from(now_ns, read_timeout), outer_dl)
+}
+
+priv fn discard_outbound(mut c: Client) {
+    if c.core.has_outbound() {
+        let _ = c.core.take_outbound()
+    }
+}
+
+/// Flushes queued non-call outbound frames under a single shared deadline. Stops on the first
+/// deadline expiry or transport error so remaining items are dropped rather than stalling the call.
+priv fn flush_outbound_best_effort(
+    mut c: Client,
+    items: [mcp.client.Outbound],
+    outer_dl: Option<u64>,
+) needs { http.Client, std.sys.Clock } {
+    if items.is_empty() {
+        return
+    }
+    let start_ns = std.sys.Clock.now()
+    let dl: Option<u64> = match shared_flush_deadline(start_ns, c.config.read_timeout, outer_dl) {
+        .Some(limit) => .Some(limit),
+        .None => .Some(start_ns.saturating_add(DEFAULT_FLUSH_TIMEOUT_NS)),
+    }
+    for i in 0..items.len() {
+        let now_ns = std.sys.Clock.now()
+        if deadline_expired(now_ns, dl) {
+            break
+        }
+        let timeout = build_http_timeout(now_ns, .None, dl)
+        let .Ok(req) = try build_post_request(mut c, items[i], timeout) else {
+            break
+        }
+        match try http.Client.open(req) {
+            .Ok(opened) => opened.close_quiet(),
+            .Err(_) => break,
+        }
+    }
+}
+
 priv fn flush_notifications(
     mut c: Client,
     outer_dl: Option<u64>,
 ) needs { http.Client, std.sys.Clock } fails { Client.Error } {
     let items = c.core.take_outbound()
+    if items.is_empty() {
+        return
+    }
+    let dl = shared_flush_deadline(std.sys.Clock.now(), c.config.read_timeout, outer_dl)
     for i in 0..items.len() {
         let now_ns = std.sys.Clock.now()
-        let dl = min_deadline(deadline_from(now_ns, c.config.read_timeout), outer_dl)
         if deadline_expired(now_ns, dl) {
             fail transport_err("deadline exceeded while sending notification", .NotStarted)
         }
@@ -948,22 +1014,15 @@ priv fn take_call_outbound(
 ) -> mcp.client.Outbound needs { http.Client, std.sys.Clock } fails { Client.Error } {
     let items = c.core.take_outbound()
     let found: Option<mcp.client.Outbound> = .None
+    let extra: Vec<mcp.client.Outbound> = []
     for i in 0..items.len() {
         if items[i].context.call == .Some(call_id) && found is .None {
             found = .Some(items[i].clone())
         } else {
-            let now_ns = std.sys.Clock.now()
-            let dl = min_deadline(deadline_from(now_ns, c.config.read_timeout), outer_dl)
-            if !deadline_expired(now_ns, dl) {
-                let timeout = build_http_timeout(now_ns, .None, dl)
-                if (try build_post_request(mut c, items[i], timeout)) is .Ok(req) {
-                    if (try http.Client.open(req)) is .Ok(opened) {
-                        opened.close_quiet()
-                    }
-                }
-            }
+            extra.push(items[i].clone())
         }
     }
+    flush_outbound_best_effort(mut c, extra.view_of(), outer_dl)
     let .Some(out) = found else {
         let err = invalid_msg_err("missing queued outbound message for call", .NotStarted)
         let _ = c.core.fail_call(call_id, err.inner.clone())
@@ -1061,6 +1120,7 @@ priv fn read_sse_until_settled(
         }
     }
     let last_activity_ns = std.sys.Clock.now()
+    let total_wire_bytes: u64 = 0
     let settled: Option<Settled> = .None
     let stream_err: Option<MappedError> = .None
     loop {
@@ -1093,6 +1153,15 @@ priv fn read_sse_until_settled(
         }
         let http.ClientBodyChunk { data, done } = move chunk
         if !data.is_empty() {
+            total_wire_bytes = total_wire_bytes.saturating_add(data.len())
+            if total_wire_bytes > c.config.max_sse_response_bytes {
+                stream_err = .Some(non_retryable(wrap_err(mcp.client.Error {
+                    kind: .LimitExceeded,
+                    execution: .MayHaveRun,
+                    message: "SSE response exceeded max_sse_response_bytes",
+                })))
+                break
+            }
             last_activity_ns = std.sys.Clock.now()
             let sse_events = match try decoder.feed(data.view_of()) {
                 .Ok(evs) => evs,
@@ -1115,8 +1184,9 @@ priv fn read_sse_until_settled(
                 if sse_events[i].event != "message" || sse_events[i].data.is_empty() {
                     continue
                 }
+                let frame_bytes = sse_events[i].data.len()
                 if c.core.feed(sse_events[i].data) is .Some(ev) {
-                    if route_core_event(mut c, call_id, move ev) is .Some(s) {
+                    if route_core_event(mut c, call_id, move ev, frame_bytes) is .Some(s) {
                         settled = .Some(s)
                         break
                     }
@@ -1151,7 +1221,7 @@ priv fn feed_single_message(
             let _ = c.core.fail_call(call_id, error.clone())
             return .Failed { error: error.clone() }
         }
-        if route_core_event(mut c, call_id, move ev) is .Some(s) {
+        if route_core_event(mut c, call_id, move ev, body.len()) is .Some(s) {
             return s
         }
     }
@@ -1163,6 +1233,7 @@ priv fn route_core_event(
     mut c: Client,
     call_id: mcp.client.CallId,
     move ev: mcp.client.Event,
+    frame_bytes: u64,
 ) -> Option<Settled> {
     match move ev {
         .Ready { discover, .. } => .Some(.Ready { discover }),
@@ -1171,7 +1242,7 @@ priv fn route_core_event(
             if call == call_id {
                 .Some(.Response { response })
             } else {
-                push_buffered_event(mut c, .Response { call, response })
+                push_buffered_event(mut c, .Response { call, response }, frame_bytes)
                 .None
             }
         }
@@ -1179,20 +1250,24 @@ priv fn route_core_event(
             if call == call_id {
                 .Some(.Failed { error })
             } else {
-                push_buffered_event(mut c, .Failed { call, error })
+                push_buffered_event(mut c, .Failed { call, error }, frame_bytes)
                 .None
             }
         }
         other => {
-            push_buffered_event(mut c, move other)
+            push_buffered_event(mut c, move other, frame_bytes)
             .None
         }
     }
 }
 
-priv fn push_buffered_event(mut c: Client, move ev: mcp.client.Event) {
-    if c.events.len() < c.config.max_buffered_events {
+priv fn push_buffered_event(mut c: Client, move ev: mcp.client.Event, frame_bytes: u64) {
+    let next_bytes = c.buffered_event_bytes.saturating_add(frame_bytes)
+    if c.events.len() < c.config.max_buffered_events
+        && next_bytes <= c.config.max_buffered_event_bytes
+    {
         c.events.push(move ev)
+        c.buffered_event_bytes = next_bytes
     }
 }
 
@@ -1355,6 +1430,12 @@ priv fn validate_client_config(config: Client.Config) fails { Client.Error } {
     if config.max_buffered_events == 0 {
         fail invalid_cfg_err("max_buffered_events must be greater than 0")
     }
+    if config.max_buffered_event_bytes == 0 {
+        fail invalid_cfg_err("max_buffered_event_bytes must be greater than 0")
+    }
+    if config.max_sse_response_bytes == 0 {
+        fail invalid_cfg_err("max_sse_response_bytes must be greater than 0")
+    }
 }
 
 priv fn validate_opt_duration(d: Option<std.time.Duration>, field: str) fails { Client.Error } {
@@ -1510,6 +1591,10 @@ priv fn map_http_client_error(
                 error: transport_err("HTTP response body read error", .MayHaveRun),
                 retryable: true,
             },
+            .BodyWrite => MappedError {
+                error: transport_err("HTTP request body write error", .MayHaveRun),
+                retryable: false,
+            },
         },
         .Response { status, headers, body, kind, .. } => match kind {
             .BodyTooLarge => non_retryable(wrap_err(mcp.client.Error {
@@ -1619,7 +1704,7 @@ priv fn parse_retry_after_header(
     headers: http.ClientHeaders,
 ) -> Option<std.time.Duration> needs { std.sys.Clock } {
     let .Some(raw) = headers.get("Retry-After") else { return .None }
-    let .Some(ns) = http.parse_retry_after_ns(raw) else { return .None }
+    let .Some(ns) = http.client.parse_retry_after_ns(raw) else { return .None }
     .Some(std.time.nanos(ns))
 }
 

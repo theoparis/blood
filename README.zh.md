@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood 目前处于早期 pre-alpha 阶段，后续会有大量变动，在 1.0 之前不保证向后兼容。**
-> 所有权检查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
+> 密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
 
 Blood 是一门通用编程语言，可编译为原生代码和 WebAssembly。
 
@@ -200,7 +200,7 @@ layer Users.Live: Users {
 }
 
 test "get a user" {
-    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, http.Loopback.Memory, Users.Http.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }

@@ -115,7 +115,9 @@ when `capacity == 0`); consume it with `Queue.close`, or call `Queue.shutdown` t
 keeping `dropped()`, `failed()`, and `last_error()` readable.
 
 `LogSink(queue, min_level)` is a self-wrapping `std.Log` layer that queues log events and
-completed spans while forwarding every operation downstream. Spans are encoded with core
+completed sampled spans while forwarding every operation downstream. Unsampled spans (W3C sampled
+flag clear) stay tracked for child-span and log correlation and are skipped at enqueue without
+incrementing `Queue.dropped()`, matching `otel.BatchProcessor.on_end`. Spans are encoded with core
 `otel`'s Protobuf or JSON trace codec (mapping `std.Log.span_at`'s remote-parent flag to `parent_locality`);
 log events are encoded with core `otel.encode_export_logs_request` (and responses decoded with
 `otel.decode_export_logs_response`). Collector `partial_success`
@@ -142,7 +144,7 @@ inside a single `provide { ... }`, always provide `std.Log.Null` and `http.Clien
 logging `http.Client` cannot wire to `LogSink` and recurse:
 
 ```blood
-provide { std.sys.Host, std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.PoolTasks } {
+provide { std.sys.Host, std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.Tasks.Live } {
     otel.http.with_worker<u64>(queue, config, { =>
         provide { otel.http.LogSink(queue, config.min_level) } {
             std.Log.info("hello")

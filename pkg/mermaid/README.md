@@ -4,7 +4,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 ## Dependencies and capabilities
 
-- Depends on `pkg/color` and `pkg/xml`, both of which also use `caps: []`.
+- Depends on `pkg/color`, `pkg/graph`, and `pkg/xml`, all of which also use `caps: []`.
 - Does not depend on `pkg/ui`; a `pkg/ui` adapter is planned as a separate package. `pkg/ui` declares native OS FFI, so importing it requires `allow_ffi: true`, as `pkg/ui/web` does. Keeping `pkg/mermaid` at `caps: []` lets CLI tools, TUI renderers, and `pkg/verify` use it without linking AppKit, Metal, wgpu, or D3D12.
 
 ## Supported scope (flowcharts)
@@ -68,11 +68,39 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - Safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `click`, `link`, `callback`, `cssClass`, `classDef`, and `style`.
 - Compartment-box layout (header, plus non-empty attribute and method compartments separated by horizontal dividers) reusing the Sugiyama layered layout, edge router, and `Limits` bounds (`max_nodes` for classes, `max_edges` for relations, `max_subgraphs` for namespaces).
 
+## Supported scope (timelines)
+
+- `timeline` header (case-insensitive) with optional direction (`LR` horizontal default, `TD`/`TB` vertical; `RL` and `BT` fail with `Error.Syntax`), YAML front matter `title:`, lowercase body `title` / `title:`, `direction` (`LR`, `TD`, `TB`), `%%` comments, and `%%{...}%%` directives.
+- Line-oriented statements (semicolons in prose stay literal). Lowercase `section <name>` starts a new section; periods before the first `section` go into a leading untitled section (`title: .None`), and empty titled sections are preserved and rendered when at least one period exists.
+- Periods with zero or more inline colon-separated events (`2002 : Alpha`, `2004 : Beta : Gamma`) and continuation `: event` lines appending to the current section's latest period (orphan or blank continuation lines fail with `Error.Syntax`; empty inline event segments are skipped). Supports HTML/XML entities, Mermaid `#...;` escapes including `#colon;`, and `<br>` / `<br/>` / `<br />` line breaks.
+- Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`.
+- Deterministic horizontal (`LR`) and vertical (`TD`/`TB`) layout with optional title, section header bands, rounded period boxes, a spine axis with filled dot markers (cut cleanly around dots and vertical section bands), connectors, and stacked event boxes; works with `to_svg`, `to_svg_bare`, and `to_text`.
+- Enforces `Limits` (`max_input_bytes`, `max_nodes` for periods, `max_edges` for events, `max_subgraphs` for sections), label byte/line caps, and `MAX_CANVAS_DIM`.
+
+## Supported scope (mindmaps)
+
+- `mindmap` header (case-insensitive; unexpected trailing tokens fail with `Error.Syntax`), YAML front matter `title:`, `%%` comments, and `%%{...}%%` directives.
+- Indentation-based single-root tree (each leading tab counts as 4 columns; zero nodes or a second node at or left of the root's indent fail with `Error.Syntax`; dedents attach to the nearest strictly smaller ancestor indent). Line-oriented statements keep semicolons in prose literal.
+- Seven node shapes with an optional whitespace-free `id` prefix (defaults to the decoded label when omitted): plain text, `id[label]` (square), `id(label)` (rounded), `id((label))` (circle), `id))label((` (bang), `id)label(` (cloud), and `id{{label}}` (hexagon). Supports optional surrounding double quotes inside delimiters, HTML/XML entities, standard Mermaid `#...;` escapes, and `<br>` line breaks; empty labels and unclosed or malformed explicit delimiters fail with `Error.Syntax`.
+- Optional `::icon(...)` and `:::class1 class2` metadata lines attached to the preceding node (plus inline trailing `:::class1 class2` on a node line), validated and preserved on `Mindmap.Node` without drawing icon glyphs.
+- Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`.
+- Iterative validation of directly constructed `Mindmap` values (rejects empty trees, blank IDs/labels/icons/classes, out-of-bounds `NodeId`s, self-loops, cycles, shared children, and unreachable nodes) and deterministic balanced left/right tidy tree layout with curved `StrokeKind.QuadBezier` branches colored per top-level branch; works with `to_svg`, `to_svg_bare`, and `to_text`.
+- Enforces `Limits` (`max_input_bytes`, `max_nodes`, `max_edges` for child links, `max_depth` for 1-based tree depth), label/icon byte and wrapped-line caps, class caps (`MAX_CLASSES_PER_NODE`, `MAX_CLASS_NAME_BYTES`, `MAX_TOTAL_CLASS_BYTES`), and `MAX_CANVAS_DIM`.
+
+## Supported scope (git graphs)
+
+- `gitGraph` header (case-insensitive) with optional direction (`LR` default, `TB`/`TD`, `BT`; `RL` fails with `Error.Syntax`) and optional trailing `:`, YAML front matter `title:`, `%%` comments, and `%%{...}%%` directives.
+- Newline- or `;`-separated statements (preserving `%%` and `;` inside double-quoted strings), starting on the implicit `main` branch: `commit` (`id:`, `msg:`, `tag:`, `type: NORMAL|REVERSE|HIGHLIGHT`), `branch <name> [order: <int>]` (quoted or unquoted; creates at current `HEAD` and switches to it), `checkout <name>` / `switch <name>`, `merge <name>` (with optional commit attributes), and `cherry-pick id: "<id>" [parent: "<id>"] [tag: "..."] [msg: "..."]` (requires a matching `parent:` when picking a two-parent merge commit).
+- Omitted commit IDs and cherry-pick commits receive deterministic unique IDs (`c0`, `c1`, ...) assigned after parsing so they never collide with earlier or later explicit IDs; accordingly, `cherry-pick` `id:` and `parent:` must refer to explicit commit IDs. Merging or cherry-picking onto an unborn branch or the same head records a single parent `[other]`; otherwise `[current_head, other]`.
+- Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`. Empty graphs, duplicate/blank names or IDs, unknown branches/commits, self-merges, and cycles or out-of-bounds `NodeId` parents in directly constructed `GitGraph` values fail with `Error.Syntax`.
+- Deterministic lane layout for `LR`, `TB`/`TD`, and `BT` ordered by `(order, declaration_index)` (defaulting unordered `main` to `0`), with shared palette lane colors, branch pills, dashed lane guides, straight adjacent same-lane edges, gutter-routed skipping same-lane and cross-lane curves, distinct commit glyphs (circle, crossed circle, filled diamond), commit labels, and tag badges; works with `to_svg`, `to_svg_bare`, and `to_text`.
+- Enforces `Limits` (`max_input_bytes`, `max_nodes` for commits, `max_edges` for parent edges, `max_subgraphs` for branches), label byte/line caps, and `MAX_CANVAS_DIM`.
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), or `ClassDiagram` with structured `Error` values and bounded `Limits`. `parse_pie` and `parse_class` default `limits` to `Limits {}`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`, `parse_timeline`, `parse_mindmap`, `parse_git_graph`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), `ClassDiagram`, `Timeline` (with `Timeline.Section` and `Timeline.Period` entries), `Mindmap` (with `Mindmap.Node` and `Mindmap.Shape`), or `GitGraph` (with `GitGraph.Branch`, `GitGraph.Commit`, and `GitGraph.CommitKind`) with structured `Error` values and bounded `Limits`. `parse_pie`, `parse_class`, `parse_timeline`, `parse_mindmap`, and `parse_git_graph` default `limits` to `Limits {}`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`, `layout_timeline`, `layout_mindmap`, `layout_git_graph`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class` / `layout_timeline` / `layout_mindmap` / `layout_git_graph`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
@@ -137,6 +165,6 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 ## Limitations
 
-- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), and class diagrams (`classDiagram`, `classDiagram-v2`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), class diagrams (`classDiagram`, `classDiagram-v2`), timelines (`timeline`), mindmaps (`mindmap`), and git graphs (`gitGraph`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
 - Plain-text output carries no ANSI color escapes and crops scenes that exceed `TextOptions.max_cols` or `TextOptions.max_rows` (each capped at 1,024).

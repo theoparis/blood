@@ -1,0 +1,1340 @@
+namespace backend.opt
+
+// Cold inference, Wu-Larus branch probabilities, real-PGO switch plans, and hierarchical BFI.
+
+priv const LAY_FREQ_BASE: u64 = 1024
+// Extra fractional precision for loop-local BFI so large switches (e.g. 180-case
+// VM dispatch loops) do not lose backedge mass to integer truncation.
+priv const LAY_LOCAL_BASE: u64 = 1_048_576
+priv const LAY_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const LAY_FREQ_CAP: u64 = 1099511627776
+priv const LAY_EDGE_CAP: u64 = 281474976710656
+priv const LAY_NO_NODE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct LayExitFlow {
+    priv tgt: u32,
+    priv mass: u64,
+}
+
+@derive(Copy)
+priv enum LaySwitchEdge {
+    Invalid,
+    ExactZero,
+    Exact(u64),
+    Cold,
+    Shared(u64),
+    Unresolved,
+}
+
+@derive(Copy)
+priv struct LaySwitchPgo {
+    // `0` keeps static 16/18 for every warm edge; `1` uses resolved PGO weights
+    // without a source cap; `>= 2` reserves `src_w` for exact edges first.
+    priv src_w: u64,
+    // Weight assigned to each unresolved warm edge when `src_w >= 2`.
+    priv unk_rw: u64,
+    // Residual budget above the reserved per-edge floor of 1 and denominator for
+    // `.Shared` edges when `shared_den > 0`; `shared_den == 0` keeps the raw
+    // shared-join estimate when `src_w < 2` (no source cap).
+    priv shared_extra: u64,
+    priv shared_den: u64,
+    // Sole non-exact edge when it is unresolved and receives the exact residual.
+    priv sole_unk: backend.ir.EdgeId,
+}
+
+priv struct LayBfi {
+    priv block_freq: Vec<u64>,
+    priv edge_w: Vec<u64>,
+    priv pgo_w: Vec<u64>,
+    priv use_pgo: bool,
+}
+
+// Read-only IR, CFG, loop, and PGO slices established once per BFI solve.
+// `f`, `fg`, and `li` are still forwarded to `lay_bfi_push_block` only for
+// uncached `BrIf` probability and `Switch` PGO helpers.
+priv struct LayBfiView {
+    blocks: [backend.ir.Block],
+    insts: [backend.ir.Inst],
+    edges: [backend.ir.Edge],
+    rpo_pos: [u32],
+    bloop: [u32],
+    loops: [backend.ir.Loop],
+    hdr_of: [u32],
+    cold: [bool],
+    pgo_w: [u64],
+}
+
+@derive(Copy)
+priv struct LayBfiReg {
+    priv r: u64,
+    priv hdr: u64,
+    priv loop_id: u32,
+}
+
+// Mutable BFI propagation state, kept disjoint from `local_freq` (borrowed once
+// per solve as `mut [u64]`) and the read-only `hdr_of`/`pgo_w` slices in `LayBfiView`.
+priv struct LayBfiWork {
+    priv child_local_in: Vec<u64>,
+    priv loop_scale16: Vec<u64>,
+    priv loop_exits: Vec<Vec<LayExitFlow>>,
+    priv exit_pos: Vec<u32>,
+    priv brif_prob: Vec<u8>,
+    priv traits: Vec<u8>,
+    priv back_mass: u64,
+    priv exit_mass: u64,
+}
+
+@derive(Copy)
+priv struct LayLoopKey {
+    priv depth: u32,
+    priv idx: u32,
+}
+
+@inline(always)
+priv fn lay_block_loop(li: backend.ir.LoopInfo, bi: u64) -> u32 {
+    if bi < li.block_loop.len() { li.block_loop[bi] } else { backend.ir.NONE }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lay_add_cap(a: u64, b: u64, cap: u64) -> u64 {
+    if a >= cap || b >= cap { return cap }
+    if a >= cap - b { cap } else { a + b }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lay_mul_cap(a: u64, b: u64, cap: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a <= 0xFFFF_FFFF && b <= 0xFFFF_FFFF {
+        let p = a * b
+        return if p > cap { cap } else { p }
+    }
+    if a > cap / b { cap } else { a * b }
+}
+
+@overflow(wrap)
+priv fn lay_scale(val: u64, num: u64, den: u64, cap: u64) -> u64 {
+    if val == 0 || num == 0 || den == 0 { return 0 }
+    if (val <= 0xFFFF_FFFF && num <= 0xFFFF_FFFF) || val <= LAY_U64_MAX / num {
+        let v = (val * num) / den
+        return if v > cap { cap } else { v }
+    }
+    let q = val / den
+    let r = val % den
+    let hi = lay_mul_cap(q, num, cap)
+    let lo = if r <= LAY_U64_MAX / num {
+        (r * num) / den
+    } else {
+        lay_mul_cap(r, num / den, cap)
+    }
+    lay_add_cap(hi, lo, cap)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lay_scale_local(val: u64, num: u64) -> u64 {
+    if val <= LAY_FREQ_CAP && num <= LAY_LOCAL_BASE {
+        return (val * num) >> 20
+    }
+    lay_scale(val, num, LAY_LOCAL_BASE, LAY_FREQ_CAP)
+}
+
+@overflow(wrap)
+priv fn lay_block_is_cold(m: backend.ir.Module, f: backend.ir.Func, b: backend.ir.BlockId) -> bool {
+    let bi = b.idx()
+    if bi >= f.blocks.len() { return false }
+    if f.blocks[bi].cold { return true }
+    let pgo_warm = false
+    if backend.ir.pgo_is_real_live(f.attrs) {
+        let bw = f.blocks[bi].weight.or_zero()
+        let entry_w: u32 = if f.entry.is_some() && f.entry.idx() < f.blocks.len() {
+            f.blocks[f.entry.idx()].weight.or_zero()
+        } else {
+            0
+        }
+        if bw == backend.ir.PGO_WEIGHT_ZERO && b.id != f.entry.id && entry_w >= 64 {
+            return true
+        }
+        if bw >= 2 &&
+            (bw.to_u64() >= backend.ir.PGO_HOT_WEIGHT ||
+                (entry_w > 1 && bw > entry_w / 64)) {
+            pgo_warm = true
+        }
+    }
+    let binsts = f.blocks[bi].insts.view_of()
+    let ni = binsts.len()
+    if ni == 0 { return false }
+    let insts = f.insts.view_of()
+    let top = insts[binsts[ni - 1].idx()].op
+    if top == .Trap || top == .Unreachable { return true }
+    let call_cold_mask: u8 = if pgo_warm { backend.ir.CALL_NORETURN } else { backend.ir.CALL_COLD | backend.ir.CALL_NORETURN }
+    let fn_cold_mask: u64 = if pgo_warm { backend.ir.FATTR_NORETURN } else { backend.ir.FATTR_COLD | backend.ir.FATTR_NORETURN }
+    let nfuncs = m.funcs.len()
+    for ii in 0..ni {
+        let idx = binsts[ii].idx()
+        let op = insts[idx].op
+        if op == .Call || op == .CallIndirect {
+            let inst = insts[idx]
+            if (inst.flags & call_cold_mask) != 0 {
+                return true
+            }
+            if op == .Call {
+                let fi = inst.a.to_u64()
+                if fi < nfuncs && (m.funcs[fi].attrs & fn_cold_mask) != 0 {
+                    return true
+                }
+            }
+        } else if op == .Trap || op == .Unreachable {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn lay_compute_cold(m: backend.ir.Module, mut f: backend.ir.Func, fg: backend.ir.FlowGraph, mut cold: Vec<bool>) -> bool {
+    let nb = f.blocks.len()
+    if nb == 0 { return false }
+    backend.ir.fill_bool(mut cold, nb, false)
+    let cs: [bool] = cold.slice_mut(0, nb)
+    let rpo = fg.rpo.view_of()
+    let nr = rpo.len()
+    let any_cold = false
+    let changed = false
+    for bi in 0..nb {
+        if f.blocks[bi].cold {
+            cs[bi] = true
+            any_cold = true
+        }
+    }
+    let entry_id = f.entry.id
+    for ri in 0..nr {
+        let b = rpo[ri]
+        let bi = b.idx()
+        if b.id != entry_id && !cs[bi] && lay_block_is_cold(m, f, b) {
+            cs[bi] = true
+            f.blocks[bi].cold = true
+            any_cold = true
+            changed = true
+        }
+    }
+    // Propagate coldness backward to non-entry blocks whose successors are all cold.
+    if any_cold {
+        for _ in 0..2 {
+            let pchanged = false
+            let ri = nr
+            while ri > 0 {
+                ri -= 1
+                let b = rpo[ri]
+                let bi = b.idx()
+                if b.id == entry_id || cs[bi] { continue }
+                let ss = fg.succs(b)
+                let ns = ss.len()
+                if ns == 0 { continue }
+                let all_cold = for si in 0..ns {
+                    let s = ss[si]
+                    if s.is_none() || s.idx() >= nb || !cs[s.idx()] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_cold {
+                    cs[bi] = true
+                    f.blocks[bi].cold = true
+                    pchanged = true
+                    changed = true
+                }
+            }
+            if !pchanged { break }
+        }
+    }
+    if f.entry.is_some() && f.entry.idx() < nb {
+        cs[f.entry.idx()] = false
+    }
+    changed
+}
+
+priv fn lay_is_backedge(li: backend.ir.LoopInfo, src: backend.ir.BlockId, tgt: backend.ir.BlockId) -> bool {
+    let cur = lay_block_loop(li, src.idx())
+    let nl = li.loops.len()
+    while cur != backend.ir.NONE && cur.to_u64() < nl {
+        let ci = cur.to_u64()
+        if li.loops[ci].header.id == tgt.id { return true }
+        cur = li.loops[ci].parent
+    }
+    false
+}
+
+priv fn lay_is_zero_val(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    if f.as_iconst(v) == .Some(0) { return true }
+    if f.def_inst(v) is .Some(iid) {
+        let inst = f.insts[iid.idx()]
+        if inst.op == .IntToPtr {
+            return f.as_iconst(backend.ir.Val { id: inst.a }) == .Some(0)
+        }
+    }
+    false
+}
+
+priv fn lay_is_ptr_like(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    if v.is_none() || v.idx() >= f.val_ty.len() { return false }
+    if f.val_ty[v.idx()] == .Ptr { return true }
+    if f.def_inst(v) is .Some(iid) {
+        return f.insts[iid.idx()].op == .PtrToInt
+    }
+    false
+}
+
+priv fn lay_is_err_ret_val(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    if v.is_none() || v.idx() >= f.val_ty.len() { return false }
+    let ty = f.val_ty[v.idx()]
+    if !ty.is_int64_or_less() || ty == .I1 { return false }
+    if f.as_iconst(v) is .Some(cv) { cv != 0 } else { false }
+}
+
+priv fn lay_fwd_single_param(f: backend.ir.Func, ci: u64, v: backend.ir.Val, in_arg: backend.ir.Val) -> backend.ir.Val {
+    if in_arg.is_none() { return v }
+    let ps = f.blocks[ci].params.view_of()
+    if ps.len() == 1 && ps[0].id == v.id { in_arg } else { v }
+}
+
+/// Returns `(rank, is_err_const)`: rank 0 = non-ret, 1 = 1-2 unconditional jumps to ret, 2 = direct ret.
+@overflow(wrap)
+priv fn lay_block_ret(f: backend.ir.Func, li: backend.ir.LoopInfo, b: backend.ir.BlockId) -> (u8, bool) {
+    let nb = f.blocks.len()
+    let ne = f.edges.len()
+    let cur = b
+    let in_arg = backend.ir.Val.none()
+    for hop in 0..3 {
+        let ci = cur.idx()
+        if ci >= nb || lay_block_loop(li, ci) != backend.ir.NONE { return (0, false) }
+        let binsts = f.blocks[ci].insts.view_of()
+        let ni = binsts.len()
+        if ni == 0 { return (0, false) }
+        let term = f.insts[binsts[ni - 1].idx()]
+        if term.op == .Ret {
+            let err = term.b == 1 && term.a.to_u64() < f.pool.len() &&
+                lay_is_err_ret_val(f, lay_fwd_single_param(f, ci, backend.ir.Val { id: f.pool[term.a.to_u64()] }, in_arg))
+            let rank: u8 = if hop == 0 { 2 } else { 1 }
+            return (rank, err)
+        }
+        if hop == 2 || term.op != .Jump { return (0, false) }
+        let ei = term.a.to_u64()
+        if ei >= ne { return (0, false) }
+        let e = f.edges[ei]
+        let tgt = e.target
+        if tgt.is_none() || tgt.idx() >= nb || tgt.id == cur.id || tgt.id == b.id { return (0, false) }
+        in_arg = if e.args_len == 1 && e.args_start.to_u64() < f.pool.len() {
+            lay_fwd_single_param(f, ci, backend.ir.Val { id: f.pool[e.args_start.to_u64()] }, in_arg)
+        } else { backend.ir.Val.none() }
+        cur = tgt
+    }
+    (0, false)
+}
+
+/// Cached block-body traits bitmask: 0x01 has_call, 0x02 has_store, 0x08 is_call_only, 0x10 valid.
+@overflow(wrap)
+priv fn lay_block_traits_bits(f: backend.ir.Func, b: backend.ir.BlockId, mut traits: Vec<u8>) -> u8 {
+    if traits.is_empty() { traits = Vec.filled<u8>(f.blocks.len(), 0) }
+    let bi = b.idx()
+    let cached = traits[bi]
+    if cached != 0 { return cached }
+    let binsts = f.blocks[bi].insts.view_of()
+    let ni = binsts.len()
+    let bits: u8 = 0x10
+    if ni > 0 {
+        let insts = f.insts.view_of()
+        let has_call = false
+        let has_store = false
+        let live: u64 = 0
+        for ii in 0..ni {
+            let op = insts[binsts[ii].idx()].op
+            if op == .Nop { continue }
+            live += 1
+            if op == .Call || op == .CallIndirect { has_call = true }
+            if op == .Store { has_store = true }
+            if has_call && has_store && live > 2 { break }
+        }
+        if has_call { bits = bits | 0x01 }
+        if has_store { bits = bits | 0x02 }
+        if has_call && !has_store && live <= 2 { bits = bits | 0x08 }
+    }
+    traits[bi] = bits
+    bits
+}
+
+priv fn lay_ptr_null_prob(f: backend.ir.Func, cond: backend.ir.Val) -> Option<u32> {
+    let .Some(iid) = f.def_inst(cond) else { return .None }
+    let ci = f.insts[iid.idx()]
+    if ci.op != .ICmp { return .None }
+    let .Some(ic) = backend.ir.ICond.decode(ci.flags) else { return .None }
+    if ic != .Eq && ic != .Ne { return .None }
+    let lhs = backend.ir.Val { id: ci.a }
+    let rhs = backend.ir.Val { id: ci.b }
+    let is_null_cmp = (lay_is_ptr_like(f, lhs) && lay_is_zero_val(f, rhs)) ||
+                      (lay_is_ptr_like(f, rhs) && lay_is_zero_val(f, lhs))
+    if !is_null_cmp { return .None }
+    if ic == .Eq { .Some(56) } else { .Some(200) }
+}
+
+/// Returns `(then_prob, is_icmp_zero)` where `0` means no prediction (`1..=255` is `p/256`).
+priv fn lay_opcode_prob(f: backend.ir.Func, cond: backend.ir.Val) -> (u32, bool) {
+    let .Some(iid) = f.def_inst(cond) else { return (0, false) }
+    let ci = f.insts[iid.idx()]
+    if ci.op == .ICmp {
+        let .Some(ic0) = backend.ir.ICond.decode(ci.flags) else { return (0, false) }
+        let ic = ic0
+        let lhs = backend.ir.Val { id: ci.a }
+        let rhs = backend.ir.Val { id: ci.b }
+        let other = lhs
+        let cv_opt = f.as_iconst(rhs)
+        if cv_opt is .None {
+            let lc = f.as_iconst(lhs)
+            if lc is .Some(_) {
+                cv_opt = lc
+                other = rhs
+                ic = ic.swap()
+            }
+        }
+        let .Some(cv) = cv_opt else { return (0, false) }
+        let is_zero = cv == 0
+        if is_zero && (ic == .Eq || ic == .Ne) {
+            if f.def_inst(other) is .Some(did) {
+                let dop = f.insts[did.idx()].op
+                // Mildly prefer 0 (success) for non-i1 int call results.
+                if dop == .Call || dop == .CallIndirect {
+                    if other.idx() < f.val_ty.len() && (!f.val_ty[other.idx()].is_int() || f.val_ty[other.idx()] == .I1) {
+                        return (0, true)
+                    }
+                    let cp: u32 = if ic == .Eq { 152 } else { 104 }
+                    return (cp, true)
+                }
+            }
+        }
+        let p: u32 = match ic {
+            .Eq => 80,
+            .Ne => 176,
+            .Slt | .Sle => if is_zero { 64 } else { 0 },
+            .Sgt | .Sge => if is_zero { 192 } else { 0 },
+            _ => 0,
+        }
+        (p, is_zero)
+    } else if ci.op == .FCmp {
+        let .Some(fc) = backend.ir.FCond.decode(ci.flags) else { return (0, false) }
+        let p: u32 = match fc {
+            .Oeq | .Ueq => 64,
+            .One | .Une => 192,
+            .Uno => 16,
+            .Ord => 240,
+            _ => 0,
+        }
+        (p, false)
+    } else {
+        (0, false)
+    }
+}
+
+/// Deterministic Wu-Larus static probability (`1..=255` out of `256`) for `BrIf`'s then-edge.
+/// Explicit `term.extra != 0` (`__builtin_expect` / PGO) always wins.
+@overflow(wrap)
+priv fn lay_brif_then_prob(
+    f: backend.ir.Func,
+    li: backend.ir.LoopInfo,
+    cold: [bool],
+    b: backend.ir.BlockId,
+    term: backend.ir.Inst,
+    mut traits: Vec<u8>,
+) -> u32 {
+    if term.extra != 0 { return term.extra.to_u32() }
+    let ne = f.edges.len()
+    if term.b.to_u64() >= ne || term.c.to_u64() >= ne { return 128 }
+    let tb = f.edges[term.b.to_u64()].target
+    let eb = f.edges[term.c.to_u64()].target
+    let nb = f.blocks.len()
+    if tb.is_none() || eb.is_none() || tb.idx() >= nb || eb.idx() >= nb { return 128 }
+    if tb.id == eb.id { return 128 }
+
+    let tc = cold[tb.idx()]
+    let ec = cold[eb.idx()]
+    if tc && !ec { return 1 }
+    if ec && !tc { return 255 }
+
+    let bl = lay_block_loop(li, b.idx())
+    let both_in_loop = false
+    if bl != backend.ir.NONE && bl.to_u64() < li.loops.len() {
+        let bli = bl.to_u64()
+        let t_in = li.contains(bli, tb)
+        let e_in = li.contains(bli, eb)
+        if t_in && !e_in { return 230 }
+        if e_in && !t_in { return 26 }
+        both_in_loop = t_in
+        let t_back = lay_is_backedge(li, b, tb)
+        let e_back = lay_is_backedge(li, b, eb)
+        if t_back && !e_back { return 230 }
+        if e_back && !t_back { return 26 }
+    }
+    if li.has_irreducible && li.in_irreducible(b) {
+        let t_irr = li.in_irreducible(tb)
+        let e_irr = li.in_irreducible(eb)
+        if t_irr && !e_irr { return 230 }
+        if e_irr && !t_irr { return 26 }
+    }
+
+    let cond = backend.ir.Val { id: term.a }
+    if lay_ptr_null_prob(f, cond) is .Some(p) { return p }
+
+    if !both_in_loop {
+        let (tr, t_err) = lay_block_ret(f, li, tb)
+        let (er, e_err) = lay_block_ret(f, li, eb)
+        if tr > er && !e_err && (lay_block_traits_bits(f, eb, mut traits) & 0x08) == 0 { return if t_err { 48 } else { 76 } }
+        if er > tr && !t_err && (lay_block_traits_bits(f, tb, mut traits) & 0x08) == 0 { return if e_err { 208 } else { 180 } }
+    }
+
+    let (op_prob, cmp_zero) = lay_opcode_prob(f, cond)
+    if !cmp_zero && op_prob != 0 { return op_prob }
+
+    let tt = lay_block_traits_bits(f, tb, mut traits)
+    let et = lay_block_traits_bits(f, eb, mut traits)
+    let t_call = (tt & 0x01) != 0
+    let e_call = (et & 0x01) != 0
+    if t_call && !e_call { return 104 }
+    if e_call && !t_call { return 152 }
+    if op_prob != 0 { return op_prob }
+    let t_store = (tt & 0x02) != 0
+    let e_store = (et & 0x02) != 0
+    if t_store && !e_store { return 148 }
+    if e_store && !t_store { return 108 }
+
+    // Do not read `Block.weight` here: it is published from BFI below, so
+    // feeding it back into branch probabilities would break idempotence on
+    // triangles and merges.
+    128
+}
+
+priv fn lay_pgo_exec_w(w: backend.ir.Freq) -> u64 {
+    let v = w.or_zero().to_u64()
+    if v < 2 { 0 } else if v > backend.ir.PGO_WEIGHT_CAP { backend.ir.PGO_WEIGHT_CAP } else { v }
+}
+
+@overflow(wrap)
+priv fn lay_scale_pgo(val: u64, num: u64, den: u64, cap: u64) -> u64 {
+    if num <= 0xFFFF && val <= LAY_EDGE_CAP { return lay_scale(val, num, den, cap) }
+    let n = num
+    let d = den
+    while n > 0 && d > 1 && val > LAY_U64_MAX / n {
+        n = n >> 1
+        d = d >> 1
+    }
+    lay_scale(val, n, d, cap)
+}
+
+// Overflow-safe flooring scale: returns at most `floor(val * num / den)`, and
+// the exact floor whenever `val * num <= LAY_U64_MAX` (always true for
+// `<= ir.PGO_WEIGHT_CAP` operands). Rounding `d` up keeps `n / d <= num / den`.
+@overflow(wrap)
+priv fn lay_scale_floor(val: u64, num: u64, den: u64) -> u64 {
+    if val == 0 || num == 0 || den == 0 { return 0 }
+    if (val <= 0xFFFF_FFFF && num <= 0xFFFF_FFFF) || val <= LAY_U64_MAX / num {
+        return (val * num) / den
+    }
+    let n = num
+    let d = den
+    while n > 0 && d > 1 && val > LAY_U64_MAX / n {
+        n = n >> 1
+        d = (d >> 1) + (d & 1)
+    }
+    lay_scale(val, n, d, LAY_U64_MAX)
+}
+
+priv fn lay_jump_target(f: backend.ir.Func, b: backend.ir.BlockId) -> backend.ir.BlockId {
+    let .Some(tid) = f.block_term(b) else { return backend.ir.BlockId.none() }
+    let term = f.insts[tid.idx()]
+    if term.op != .Jump { return backend.ir.BlockId.none() }
+    let ei = term.a.to_u64()
+    if ei >= f.edges.len() { return backend.ir.BlockId.none() }
+    let tgt = f.edges[ei].target
+    if tgt.is_none() || tgt.idx() >= f.blocks.len() { backend.ir.BlockId.none() } else { tgt }
+}
+
+// Resolves unambiguous real-PGO block weights before BFI runs:
+// `0` = unresolved (default/unset, or heuristically cold without `weight == 1`),
+// `1` = measured zero-count (`Block.weight == 1` per `ir.pgo_scale_count`),
+// `2..=ir.PGO_WEIGHT_CAP` = measured execution weight. Propagates across
+// unconditional `.Jump` edges `p -> s` where `s` is not entry and has exactly
+// one incoming edge, in O(N) via a worklist (each block pushed at most once).
+@overflow(wrap)
+priv fn lay_resolve_pgo_weights(f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool]) -> Vec<u64> {
+    let nb = f.blocks.len()
+    let pgo_w: Vec<u64> = Vec.filled<u64>(nb, 0)
+    let rpo = fg.rpo.view_of()
+    let nr = rpo.len()
+    let any_unk = false
+    for ri in 0..nr {
+        let bi = rpo[ri].idx()
+        if bi >= nb { continue }
+        let bw = f.blocks[bi].weight
+        let kv: u64 = if bw.or_zero() == backend.ir.PGO_WEIGHT_ZERO { 1 } else if cold[bi] { 0 } else { lay_pgo_exec_w(bw) }
+        if kv > 0 {
+            pgo_w[bi] = kv
+        } else if !cold[bi] {
+            any_unk = true
+        }
+    }
+    if !any_unk { return pgo_w }
+    let wl: Vec<u32> = Vec.with_capacity<u32>(nr)
+    for ri in 0..nr {
+        let bi = rpo[ri].idx()
+        if bi < nb && pgo_w[bi] > 0 {
+            wl.push(bi.to_u32())
+        }
+    }
+    let entry_id = f.entry.id
+    let head: u64 = 0
+    while head < wl.len() {
+        let bi = wl[head].to_u64()
+        head += 1
+        let b = backend.ir.BlockId.from_idx(bi)
+        let kv = pgo_w[bi]
+        if b.id != entry_id {
+            let ps = fg.preds(b)
+            if ps.len() == 1 {
+                let p = ps[0].pred
+                if p.is_some() && p.idx() < nb {
+                    let pi = p.idx()
+                    if pgo_w[pi] == 0 && !cold[pi] && (kv >= 2 || p.id != entry_id) {
+                        if lay_jump_target(f, p).id == b.id {
+                            pgo_w[pi] = kv
+                            wl.push(pi.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let s = lay_jump_target(f, b)
+        if s.is_some() && s.id != entry_id {
+            let si = s.idx()
+            if si < nb && pgo_w[si] == 0 && !cold[si] && fg.preds(s).len() == 1 {
+                pgo_w[si] = kv
+                wl.push(si.to_u32())
+            }
+        }
+    }
+    pgo_w
+}
+
+priv fn lay_switch_static_plan() -> LaySwitchPgo {
+    LaySwitchPgo { src_w: 0, unk_rw: 0, shared_extra: 0, shared_den: 0, sole_unk: backend.ir.EdgeId.none() }
+}
+
+// Classifies a switch edge's real-PGO evidence, separating execution-budget
+// mass from minimum scoring weight: `.Invalid` (mass 0, score 0), `.ExactZero`
+// for unreachable or measured zero-count targets (`pgo_w == 1`; mass 0,
+// score 1), `.Exact(m)` for exclusive single-predecessor targets with `m >= 2`
+// (mass `m`, score `m`), `.Cold` for heuristically cold targets without
+// measured zero-count evidence (score 1; consumes no mass and blocks claiming
+// an exact residual), `.Shared(est)` for multi-predecessor (or entry) joins,
+// and `.Unresolved` for warm reachable targets with `pgo_w == 0`.
+@overflow(wrap)
+priv fn lay_switch_edge_kind(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool], eid: backend.ir.EdgeId, src_w: u64, pgo_w: [u64],
+) -> LaySwitchEdge {
+    if eid.is_none() || eid.idx() >= f.edges.len() { return .Invalid }
+    let tgt = f.edges[eid.idx()].target
+    if tgt.is_none() || tgt.idx() >= f.blocks.len() { return .Invalid }
+    let ti = tgt.idx()
+    if !fg.is_reachable(tgt) { return .ExactZero }
+    let raw: u64 = if ti < pgo_w.len() { pgo_w[ti] } else { 0 }
+    if raw == 1 { return .ExactZero }
+    if cold[ti] { return .Cold }
+    if raw == 0 { return .Unresolved }
+    let capped = if raw > backend.ir.PGO_WEIGHT_CAP { backend.ir.PGO_WEIGHT_CAP } else { raw }
+    let np = fg.preds(tgt).len()
+    if np <= 1 && tgt.id != f.entry.id { return .Exact(capped) }
+    let bound = if src_w >= 2 && capped > src_w { src_w } else { capped }
+    let share = if np == 0 { bound } else { bound / np }
+    .Shared(if share == 0 { 1 } else { share })
+}
+
+// Picks one consistent weight scale for all edges of `f.switches[swi]` so
+// dimensionless static 16/18 preferences are never mixed with measured counts.
+// When `src_w >= 2`, positive exact edges reserve `src_w` first (measured-zero
+// edges have execution mass 0 and scoring floor 1); a single remaining
+// non-exact edge receives the exact residual `src_w - exact_mass` (unless an
+// unmeasured heuristically cold edge is present), and multiple non-exact edges
+// split the residual (using shared-join estimates only to weight their portion,
+// never displacing exact edges). When `exact_mass >= sw_w` or the positive
+// residual is smaller than `n_rem`, exact weights stay intact and every
+// remaining non-exact edge takes the minimum scoring floor `1`.
+@overflow(wrap)
+priv fn lay_switch_pgo_plan(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool], swi: u64, bi: u64, pgo_w: [u64],
+) -> LaySwitchPgo {
+    if pgo_w.len() == 0 { return lay_switch_static_plan() }
+    let no_edge = backend.ir.EdgeId.none()
+    let sw_w: u64 = if bi < pgo_w.len() && pgo_w[bi] >= 2 { pgo_w[bi] } else { 0 }
+    let src_w: u64 = if sw_w > 0 { sw_w } else { 1 }
+    let cases = f.switches[swi].cases.view_of()
+    let def_eid = f.switches[swi].default_edge
+    let exact_mass: u64 = 0
+    let shared_sum: u64 = 0
+    let n_shared: u64 = 0
+    let n_unk: u64 = 0
+    let has_cold_unk = false
+    let last_unk = no_edge
+    let nc = cases.len()
+    for i in 0..(nc + 1) {
+        let eid = if i == 0 { def_eid } else { cases[i - 1].edge }
+        match lay_switch_edge_kind(f, fg, cold, eid, src_w, pgo_w) {
+            .Invalid => {}
+            .ExactZero => {}
+            .Exact(m) => { exact_mass = lay_add_cap(exact_mass, m, LAY_U64_MAX) }
+            .Cold => { has_cold_unk = true }
+            .Shared(est) => {
+                shared_sum = lay_add_cap(shared_sum, est, LAY_U64_MAX)
+                n_shared += 1
+            }
+            .Unresolved => {
+                n_unk += 1
+                last_unk = eid
+            }
+        }
+    }
+    let n_rem = n_shared + n_unk
+    if n_rem == 0 || (sw_w < 2 && n_unk == 0) {
+        return LaySwitchPgo { src_w, unk_rw: 0, shared_extra: 0, shared_den: 0, sole_unk: no_edge }
+    }
+    if sw_w < 2 { return lay_switch_static_plan() }
+    if exact_mass >= sw_w || sw_w - exact_mass < n_rem {
+        let unk_rw: u64 = if n_unk == 0 { 0 } else { 1 }
+        let sole_unk = if n_unk == 1 && n_shared == 0 && !has_cold_unk && exact_mass == sw_w { last_unk } else { no_edge }
+        return LaySwitchPgo { src_w, unk_rw, shared_extra: 0, shared_den: 1, sole_unk }
+    }
+    let rem = sw_w - exact_mass
+    if n_unk == 0 {
+        // `rem >= n_rem == n_shared`, so reserving the per-edge floor of 1 fits.
+        return LaySwitchPgo { src_w, unk_rw: 0, shared_extra: rem - n_shared, shared_den: shared_sum, sole_unk: no_edge }
+    }
+    let unk_rw = rem / n_rem
+    // `unk_rw >= 1` and `rem >= unk_rw * (n_shared + n_unk)`, so
+    // `rem - unk_rw * n_unk >= unk_rw * n_shared >= n_shared`.
+    let shared_extra = if n_shared == 0 { 0 } else { (rem - unk_rw * n_unk) - n_shared }
+    let sole_unk = if n_rem == 1 && !has_cold_unk { last_unk } else { no_edge }
+    LaySwitchPgo { src_w, unk_rw, shared_extra, shared_den: shared_sum, sole_unk }
+}
+
+@overflow(wrap)
+priv fn lay_switch_edge_rw(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool], eid: backend.ir.EdgeId, is_def: bool, plan: LaySwitchPgo, pgo_w: [u64],
+) -> u64 {
+    if plan.src_w == 0 {
+        if eid.is_none() || eid.idx() >= f.edges.len() { return 0 }
+        let tgt = f.edges[eid.idx()].target
+        if tgt.is_none() || tgt.idx() >= f.blocks.len() { return 0 }
+        let ti = tgt.idx()
+        if cold[ti] || !fg.is_reachable(tgt) || (ti < pgo_w.len() && pgo_w[ti] == 1) { return 1 }
+        return if is_def { 18 } else { 16 }
+    }
+    match lay_switch_edge_kind(f, fg, cold, eid, plan.src_w, pgo_w) {
+        .Invalid => 0,
+        .ExactZero => 1,
+        .Exact(m) => m,
+        .Cold => 1,
+        .Shared(est) => {
+            if plan.shared_den == 0 {
+                if plan.src_w < 2 { est } else { 1 }
+            } else if plan.shared_extra == 0 {
+                1
+            } else if est >= plan.shared_den {
+                lay_add_cap(1, plan.shared_extra, LAY_U64_MAX)
+            } else {
+                1 + lay_scale_floor(plan.shared_extra, est, plan.shared_den)
+            }
+        }
+        .Unresolved => plan.unk_rw,
+    }
+}
+
+// Execution-flow routing weight for a switch edge: matches `lay_switch_edge_rw`
+// except when PGO is active (`pgo_w.len() > 0`), where `.ExactZero` targets
+// (unreachable or resolved `pgo_w[ti] == 1`) return `0` so their scoring floor
+// of `1` does not divert BFI flow. Non-PGO (`pgo_w.len() == 0`) is unchanged.
+@overflow(wrap)
+priv fn lay_switch_edge_mass(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool], eid: backend.ir.EdgeId, is_def: bool, plan: LaySwitchPgo, pgo_w: [u64],
+) -> u64 {
+    if pgo_w.len() > 0 {
+        if eid.is_none() || eid.idx() >= f.edges.len() { return 0 }
+        let tgt = f.edges[eid.idx()].target
+        if tgt.is_none() || tgt.idx() >= f.blocks.len() { return 0 }
+        let ti = tgt.idx()
+        if !fg.is_reachable(tgt) || (ti < pgo_w.len() && pgo_w[ti] == 1) { return 0 }
+    }
+    lay_switch_edge_rw(f, fg, cold, eid, is_def, plan, pgo_w)
+}
+
+// Matches `ir.LoopInfo.contains` given an already-loaded `start = bloop[tgt_bi]`.
+@inline(always)
+@overflow(wrap)
+priv fn lay_loop_contains(loops: [backend.ir.Loop], loop_idx: u64, start: u32) -> bool {
+    let nl = loops.len()
+    if loop_idx >= nl { return false }
+    let cur = start
+    let steps: u64 = 0
+    let limit = nl + 1
+    while cur != backend.ir.NONE && steps < limit {
+        let ci = cur.to_u64()
+        if ci == loop_idx { return true }
+        if ci >= nl { return false }
+        cur = loops[ci].parent
+        steps += 1
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lay_bfi_route(
+    v: LayBfiView, reg: LayBfiReg, src_bi: u64, tgt_bi: u64, flow: u64,
+    mut lf: [u64], mut w: LayBfiWork,
+) {
+    if flow == 0 { return }
+    let nl = v.loops.len()
+    if nl == 0 {
+        if v.rpo_pos[tgt_bi] > v.rpo_pos[src_bi] { lf[tgt_bi] = lay_add_cap(lf[tgt_bi], flow, LAY_FREQ_CAP) }
+        return
+    }
+    if tgt_bi == reg.hdr {
+        w.back_mass = lay_add_cap(w.back_mass, flow, LAY_FREQ_CAP)
+        return
+    }
+    let tbl = if tgt_bi < v.bloop.len() { v.bloop[tgt_bi] } else { backend.ir.NONE }
+    if tbl == reg.loop_id {
+        if v.rpo_pos[tgt_bi] > v.rpo_pos[src_bi] { lf[tgt_bi] = lay_add_cap(lf[tgt_bi], flow, LAY_FREQ_CAP) }
+        return
+    }
+    let th = v.hdr_of[tgt_bi]
+    if th != backend.ir.NONE && th.to_u64() < nl && v.loops[th.to_u64()].parent == reg.loop_id {
+        if v.rpo_pos[tgt_bi] > v.rpo_pos[src_bi] {
+            let ci = th.to_u64()
+            w.child_local_in[ci] = lay_add_cap(w.child_local_in[ci], flow, LAY_FREQ_CAP)
+        }
+        return
+    }
+    if reg.r != nl && (tbl == backend.ir.NONE || !lay_loop_contains(v.loops, reg.r, tbl)) {
+        w.exit_mass = lay_add_cap(w.exit_mass, flow, LAY_FREQ_CAP)
+        let ep = w.exit_pos[tgt_bi]
+        if ep == LAY_NO_NODE {
+            w.exit_pos[tgt_bi] = w.loop_exits[reg.r].len().to_u32()
+            w.loop_exits[reg.r].push(LayExitFlow { tgt: tgt_bi.to_u32(), mass: flow })
+        } else {
+            let ei = ep.to_u64()
+            let cur = w.loop_exits[reg.r][ei]
+            w.loop_exits[reg.r][ei] = LayExitFlow { tgt: cur.tgt, mass: lay_add_cap(cur.mass, flow, LAY_FREQ_CAP) }
+        }
+    }
+}
+
+// Precondition: `bf != 0` and `bi < v.blocks.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn lay_bfi_push_block(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, li: backend.ir.LoopInfo, v: LayBfiView,
+    reg: LayBfiReg, bi: u64, bf: u64, mut lf: [u64], mut w: LayBfiWork,
+) {
+    let binsts = v.blocks[bi].insts.view_of()
+    let bn = binsts.len()
+    if bn == 0 { return }
+    let term = v.insts[binsts[bn - 1].idx()]
+    let nb = v.blocks.len()
+    let ne = v.edges.len()
+    match term.op {
+        .Jump => {
+            if term.a.to_u64() < ne {
+                let tgt = v.edges[term.a.to_u64()].target
+                if tgt.is_some() && tgt.idx() < nb {
+                    lay_bfi_route(v, reg, bi, tgt.idx(), bf, mut lf, mut w)
+                }
+            }
+        }
+        .BrIf => {
+            let cp = w.brif_prob[bi]
+            let p: u64 = if cp != 0 {
+                cp.to_u64()
+            } else {
+                let np = lay_brif_then_prob(f, li, v.cold, backend.ir.BlockId.from_idx(bi), term, mut w.traits)
+                w.brif_prob[bi] = np.to_u8()
+                np.to_u64()
+            }
+            // bf <= LAY_FREQ_CAP (2^40) and p in 1..=255, so bf * p < 2^48.
+            let tf = (bf * p) >> 8
+            let ef = (bf * (256 - p)) >> 8
+            if term.b.to_u64() < ne {
+                let tb = v.edges[term.b.to_u64()].target
+                if tb.is_some() && tb.idx() < nb {
+                    lay_bfi_route(v, reg, bi, tb.idx(), tf, mut lf, mut w)
+                }
+            }
+            if term.c.to_u64() < ne {
+                let eb = v.edges[term.c.to_u64()].target
+                if eb.is_some() && eb.idx() < nb {
+                    lay_bfi_route(v, reg, bi, eb.idx(), ef, mut lf, mut w)
+                }
+            }
+        }
+        .Switch => {
+            let swi = term.b.to_u64()
+            if swi >= f.switches.len() { return }
+            let cases = f.switches[swi].cases.view_of()
+            let nc = cases.len()
+            let def_eid = f.switches[swi].default_edge
+            let def_pref = !f.switches[swi].exhaustive
+            let plan = lay_switch_pgo_plan(f, fg, v.cold, swi, bi, v.pgo_w)
+            let total_mass = lay_switch_edge_mass(f, fg, v.cold, def_eid, def_pref, plan, v.pgo_w)
+            for ci in 0..nc {
+                total_mass = lay_add_cap(total_mass, lay_switch_edge_mass(f, fg, v.cold, cases[ci].edge, false, plan, v.pgo_w), LAY_U64_MAX)
+            }
+            // Fall back to scoring weights when every outgoing edge is measured-zero
+            // so BFI remains well-defined without dividing by zero.
+            let use_rw = total_mass == 0
+            if use_rw {
+                total_mass = lay_switch_edge_rw(f, fg, v.cold, def_eid, def_pref, plan, v.pgo_w)
+                for ci in 0..nc {
+                    total_mass = lay_add_cap(total_mass, lay_switch_edge_rw(f, fg, v.cold, cases[ci].edge, false, plan, v.pgo_w), LAY_U64_MAX)
+                }
+                if total_mass == 0 { return }
+            }
+            for ci in 0..nc {
+                let eid = cases[ci].edge
+                let mw = if use_rw {
+                    lay_switch_edge_rw(f, fg, v.cold, eid, false, plan, v.pgo_w)
+                } else {
+                    lay_switch_edge_mass(f, fg, v.cold, eid, false, plan, v.pgo_w)
+                }
+                if mw > 0 {
+                    let tgt = v.edges[eid.idx()].target
+                    let flow = lay_scale_pgo(bf, mw, total_mass, LAY_FREQ_CAP)
+                    lay_bfi_route(v, reg, bi, tgt.idx(), flow, mut lf, mut w)
+                }
+            }
+            let dmw = if use_rw {
+                lay_switch_edge_rw(f, fg, v.cold, def_eid, def_pref, plan, v.pgo_w)
+            } else {
+                lay_switch_edge_mass(f, fg, v.cold, def_eid, def_pref, plan, v.pgo_w)
+            }
+            if dmw > 0 {
+                let tgt = v.edges[def_eid.idx()].target
+                let flow = lay_scale_pgo(bf, dmw, total_mass, LAY_FREQ_CAP)
+                lay_bfi_route(v, reg, bi, tgt.idx(), flow, mut lf, mut w)
+            }
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn lay_bfi_solve_region(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, li: backend.ir.LoopInfo, v: LayBfiView,
+    items: [u32], r: u64, mut lf: [u64], mut w: LayBfiWork,
+) {
+    let nb = v.blocks.len()
+    let (nl, r_u32) = (v.loops.len(), r.to_u32())
+    let r_hdr: u64 = if r != nl { v.loops[r].header.idx() } else { LAY_U64_MAX }
+    let reg = LayBfiReg { r, hdr: r_hdr, loop_id: if r == nl { backend.ir.NONE } else { r_u32 } }
+    w.back_mass = 0
+    w.exit_mass = 0
+    if r == nl {
+        if f.entry.is_some() && f.entry.idx() < nb {
+            let ei = f.entry.idx()
+            let eh = v.hdr_of[ei]
+            if eh != backend.ir.NONE && eh.to_u64() < nl { w.child_local_in[eh.to_u64()] = LAY_FREQ_BASE } else { lf[ei] = LAY_FREQ_BASE }
+        }
+    } else if v.loops[r].header.is_some() && r_hdr < nb {
+        lf[r_hdr] = LAY_LOCAL_BASE
+    }
+    for ii in 0..items.len() {
+        let bi = items[ii].to_u64()
+        let h = v.hdr_of[bi]
+        if h != backend.ir.NONE && (r == nl || h != r_u32) {
+            let ci = h.to_u64()
+            let c_in = w.child_local_in[ci]
+            if c_in == 0 { continue }
+            let nex = w.loop_exits[ci].len()
+            for ei in 0..nex {
+                let ef = w.loop_exits[ci][ei]
+                let flow = lay_scale_local(c_in, ef.mass)
+                lay_bfi_route(v, reg, bi, ef.tgt.to_u64(), flow, mut lf, mut w)
+            }
+        } else {
+            let bf = lf[bi]
+            if bf != 0 {
+                lay_bfi_push_block(f, fg, li, v, reg, bi, bf, mut lf, mut w)
+            }
+        }
+    }
+
+    if r != nl {
+        let back_mass = w.back_mass
+        let exit_mass = w.exit_mass
+        let rem = if back_mass >= LAY_LOCAL_BASE { 0 } else { LAY_LOCAL_BASE - back_mass }
+        let s16: u64 = if rem == 0 {
+            1024
+        } else {
+            let raw = (LAY_LOCAL_BASE * 16) / rem
+            if raw < 16 { 16 } else if raw > 1024 { 1024 } else { raw }
+        }
+        w.loop_scale16[r] = s16
+        let nex = w.loop_exits[r].len()
+        for ei in 0..nex {
+            let ef = w.loop_exits[r][ei]
+            w.exit_pos[ef.tgt.to_u64()] = LAY_NO_NODE
+            if exit_mass > 0 {
+                let nm = lay_scale(ef.mass, LAY_LOCAL_BASE, exit_mass, LAY_LOCAL_BASE)
+                w.loop_exits[r][ei] = LayExitFlow { tgt: ef.tgt, mass: nm }
+            }
+        }
+    }
+}
+
+priv fn lay_loops_by_desc_depth(li: backend.ir.LoopInfo) -> Vec<u32> {
+    let nl = li.loops.len()
+    if nl == 0 { return [] }
+    if nl == 1 { return [0] }
+    let keys: Vec<LayLoopKey> = Vec.with_capacity<LayLoopKey>(nl)
+    for i in 0..nl {
+        keys.push(LayLoopKey { depth: li.loops[i].depth, idx: i.to_u32() })
+    }
+    keys.sort_by { a, b =>
+        if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater }
+        else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+    }
+    let order: Vec<u32> = Vec.with_capacity<u32>(nl)
+    for k in keys { order.push(k.idx) }
+    order
+}
+
+// Blocks at depth > 0 (both nested irreducible SCCs and inner natural loops
+// inside a top-level irreducible SCC) already carry natural-loop BFI scaling.
+// Multiplying inner natural loops by 8x again over-weights them against the
+// outer dispatch SCC and regressed runtime and code size on real-C benchmarks.
+@inline(always)
+priv fn lay_scale_irred(li: backend.ir.LoopInfo, b: backend.ir.BlockId, bf: u64) -> u64 {
+    if li.depth(b) == 0 { lay_mul_cap(bf, 8, LAY_FREQ_CAP) } else { bf }
+}
+
+@overflow(wrap)
+priv fn lay_compute_bfi(
+    f: backend.ir.Func,
+    fg: backend.ir.FlowGraph,
+    li: backend.ir.LoopInfo,
+    cold: [bool],
+    loops_desc: [u32],
+) -> LayBfi {
+    let nb = f.blocks.len()
+    let nl = li.loops.len()
+    let rpo = fg.rpo.view_of()
+    let nr = rpo.len()
+    let local_freq: Vec<u64> = Vec.filled<u64>(nb, 0)
+    let brif_prob: Vec<u8> = Vec.filled<u8>(nb, 0)
+    let traits: Vec<u8> = []
+    let exit_pos: Vec<u32> = []
+    let hdr_of: Vec<u32> = []
+    let child_local_in: Vec<u64> = []
+    let loop_scale16: Vec<u64> = []
+    let loop_exits: Vec<Vec<LayExitFlow>> = []
+    let reg_items: Vec<Vec<u32>> = []
+    if nl > 0 {
+        exit_pos = Vec.filled<u32>(nb, LAY_NO_NODE)
+        hdr_of = Vec.filled<u32>(nb, backend.ir.NONE)
+        child_local_in.reserve(nl)
+        loop_scale16.reserve(nl)
+        loop_exits.reserve(nl)
+        for lix in 0..nl {
+            child_local_in.push(0)
+            loop_scale16.push(16)
+            let ev: Vec<LayExitFlow> = []
+            loop_exits.push(move ev)
+            let h = li.loops[lix].header
+            if h.is_some() && h.idx() < nb {
+                hdr_of[h.idx()] = lix.to_u32()
+            }
+        }
+        reg_items.reserve(nl + 1)
+        for _ in 0..(nl + 1) {
+            let rv: Vec<u32> = []
+            reg_items.push(move rv)
+        }
+        let (bloop, loops) = (li.block_loop.view_of(), li.loops.view_of())
+        for ri in 0..nr {
+            let b = rpo[ri]
+            let bi = b.idx()
+            if bi >= nb { continue }
+            let bl = if bi < bloop.len() { bloop[bi] } else { backend.ir.NONE }
+            if bl == backend.ir.NONE || bl.to_u64() >= nl {
+                reg_items[nl].push(bi.to_u32())
+            } else {
+                let bli = bl.to_u64()
+                reg_items[bli].push(bi.to_u32())
+                if loops[bli].header.id == b.id {
+                    let par = loops[bli].parent
+                    let pr = if par != backend.ir.NONE && par.to_u64() < nl { par.to_u64() } else { nl }
+                    reg_items[pr].push(bi.to_u32())
+                }
+            }
+        }
+    }
+
+    let use_pgo = if !backend.ir.pgo_is_real_live(f.attrs) { false } else {
+        for ri in 0..nr {
+            let bi = rpo[ri].idx()
+            if bi < nb && !cold[bi] && lay_pgo_exec_w(f.blocks[bi].weight) > 0 { break true }
+        } else { false }
+    }
+    let pgo_w: Vec<u64> = if use_pgo { lay_resolve_pgo_weights(f, fg, cold) } else { [] }
+    let w = LayBfiWork {
+        child_local_in: move child_local_in,
+        loop_scale16: move loop_scale16,
+        loop_exits: move loop_exits,
+        exit_pos: move exit_pos,
+        brif_prob: move brif_prob,
+        traits: move traits,
+        back_mass: 0,
+        exit_mass: 0,
+    }
+
+    let block_freq: Vec<u64> = []
+    if nb > 0 {
+        let v = LayBfiView {
+            blocks: f.blocks.view_of(),
+            insts: f.insts.view_of(),
+            edges: f.edges.view_of(),
+            rpo_pos: fg.rpo_pos.view_of(),
+            bloop: li.block_loop.view_of(),
+            loops: li.loops.view_of(),
+            hdr_of: hdr_of.view_of(),
+            cold,
+            pgo_w: pgo_w.view_of(),
+        }
+        {
+            let lf: [u64] = local_freq.slice_mut(0, nb)
+            if nl == 0 {
+                if f.entry.is_some() && f.entry.idx() < nb {
+                    lf[f.entry.idx()] = LAY_FREQ_BASE
+                }
+                let reg = LayBfiReg { r: 0, hdr: LAY_U64_MAX, loop_id: backend.ir.NONE }
+                for ri in 0..nr {
+                    let bi = rpo[ri].idx()
+                    if bi >= nb { continue }
+                    let bf = lf[bi]
+                    if bf != 0 {
+                        lay_bfi_push_block(f, fg, li, v, reg, bi, bf, mut lf, mut w)
+                    }
+                }
+            } else {
+                for i in 0..loops_desc.len() {
+                    let r = loops_desc[i].to_u64()
+                    lay_bfi_solve_region(f, fg, li, v, reg_items[r].view_of(), r, mut lf, mut w)
+                }
+                lay_bfi_solve_region(f, fg, li, v, reg_items[nl].view_of(), nl, mut lf, mut w)
+            }
+        }
+        if nl == 0 {
+            block_freq = std.mem.replace(mut local_freq, [])
+        } else {
+            let in_place = !use_pgo && loops_desc.len() == nl
+            block_freq = if in_place { std.mem.replace(mut local_freq, []) } else { Vec.filled<u64>(nb, 0) }
+            let child_in: Vec<u64> = Vec.filled<u64>(nl, 0)
+            let bf_s: [u64] = block_freq.slice_mut(0, nb)
+            let ci_s: [u64] = child_in.slice_mut(0, nl)
+            let hdr_v = v.hdr_of
+            let cli_v = w.child_local_in.view_of()
+            let lf_v = local_freq.view_of()
+            let ls_v = w.loop_scale16.view_of()
+            let loops = v.loops
+            let root_items = reg_items[nl].view_of()
+            for ii in 0..root_items.len() {
+                let bi = root_items[ii].to_u64()
+                let h = hdr_v[bi]
+                if h != backend.ir.NONE && h.to_u64() < nl { ci_s[h.to_u64()] = cli_v[h.to_u64()] } else if !in_place { bf_s[bi] = lf_v[bi] }
+            }
+            let li_idx = loops_desc.len()
+            while li_idx > 0 {
+                li_idx -= 1
+                let l = loops_desc[li_idx].to_u64()
+                let hdr_f = lay_scale(ci_s[l], ls_v[l], 16, LAY_FREQ_CAP)
+                let hbi = loops[l].header.idx()
+                if hbi < nb { bf_s[hbi] = hdr_f }
+                let l_u32 = l.to_u32()
+                let items = reg_items[l].view_of()
+                for ii in 0..items.len() {
+                    let bi = items[ii].to_u64()
+                    let h = hdr_v[bi]
+                    if h != backend.ir.NONE && h != l_u32 && h.to_u64() < nl {
+                        let c = h.to_u64()
+                        ci_s[c] = lay_scale_local(hdr_f, cli_v[c])
+                    } else if bi != hbi {
+                        let lv = if in_place { bf_s[bi] } else { lf_v[bi] }
+                        bf_s[bi] = lay_scale_local(hdr_f, lv)
+                    }
+                }
+            }
+        }
+    }
+
+    let bp_own = std.mem.replace(mut w.brif_prob, [])
+    let ne = f.edges.len()
+    let edge_w: Vec<u64> = Vec.filled<u64>(ne, 0)
+    if nb > 0 {
+        let pw_v = pgo_w.view_of()
+        if use_pgo { lay_apply_pgo_freq(f, fg, li, cold, pw_v, local_freq.view_of(), mut block_freq) }
+        let bf_s: [u64] = block_freq.slice_mut(0, nb)
+        let ew_s: [u64] = edge_w.slice_mut(0, ne)
+        let (fblocks, insts, bp_v) = (f.blocks.view_of(), f.insts.view_of(), bp_own.view_of())
+        for ri in 0..nr {
+            let b = rpo[ri]
+            let bi = b.idx()
+            if bi >= nb { continue }
+            let raw_bf = bf_s[bi]
+            let bf = if raw_bf == 0 { 1 } else { raw_bf }
+            if !use_pgo && li.has_irreducible && li.in_irreducible(b) {
+                // Blocks entered only via non-dominating backedges receive 0 forward
+                // flow in RPO; give non-cold ones a sensible floor before scaling.
+                if raw_bf == 0 && !cold[bi] {
+                    bf = LAY_FREQ_BASE / 4
+                }
+                bf = lay_scale_irred(li, b, bf)
+            }
+            bf_s[bi] = bf
+            let binsts = fblocks[bi].insts.view_of()
+            let bn = binsts.len()
+            if bn == 0 { continue }
+            let term = insts[binsts[bn - 1].idx()]
+            // bf <= LAY_FREQ_CAP (2^40) and LAY_EDGE_CAP == 2^48, so bf * p (p <= 256) never overflows.
+            match term.op {
+                .Jump => {
+                    if term.a.to_u64() < ne {
+                        ew_s[term.a.to_u64()] = bf << 8
+                    }
+                }
+                .BrIf => {
+                    let cp = bp_v[bi]
+                    let p: u64 = if cp != 0 { cp.to_u64() } else { lay_brif_then_prob(f, li, cold, b, term, mut w.traits).to_u64() }
+                    if term.b.to_u64() < ne {
+                        ew_s[term.b.to_u64()] = bf * p
+                    }
+                    if term.c.to_u64() < ne {
+                        ew_s[term.c.to_u64()] = bf * (256 - p)
+                    }
+                }
+                .Switch => {
+                    let swi = term.b.to_u64()
+                    if swi >= f.switches.len() { continue }
+                    let cases = f.switches[swi].cases.view_of()
+                    let nc = cases.len()
+                    let def_eid = f.switches[swi].default_edge
+                    let def_pref = !f.switches[swi].exhaustive
+                    let plan = lay_switch_pgo_plan(f, fg, cold, swi, bi, pw_v)
+                    let total_rw = lay_switch_edge_rw(f, fg, cold, def_eid, def_pref, plan, pw_v)
+                    for ci in 0..nc {
+                        total_rw = lay_add_cap(total_rw, lay_switch_edge_rw(f, fg, cold, cases[ci].edge, false, plan, pw_v), LAY_U64_MAX)
+                    }
+                    if total_rw == 0 { continue }
+                    let scaled_bf = bf << 8
+                    for ci in 0..nc {
+                        let eid = cases[ci].edge
+                        let rw = lay_switch_edge_rw(f, fg, cold, eid, false, plan, pw_v)
+                        if rw > 0 {
+                            let ew = lay_scale_pgo(scaled_bf, rw, total_rw, LAY_EDGE_CAP)
+                            ew_s[eid.idx()] = if ew == 0 { 1 } else { ew }
+                        }
+                    }
+                    let drw = lay_switch_edge_rw(f, fg, cold, def_eid, def_pref, plan, pw_v)
+                    if drw > 0 {
+                        let ew = lay_scale_pgo(scaled_bf, drw, total_rw, LAY_EDGE_CAP)
+                        ew_s[def_eid.idx()] = if ew == 0 { 1 } else { ew }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    LayBfi { block_freq: move block_freq, edge_w: move edge_w, pgo_w: move pgo_w, use_pgo }
+}
+
+@overflow(wrap)
+priv fn lay_seed_switch_residual(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, cold: [bool], b: backend.ir.BlockId, pgo_w: [u64], mut res_w: Vec<u64>,
+) {
+    let .Some(tid) = f.block_term(b) else { return }
+    let term = f.insts[tid.idx()]
+    if term.op != .Switch { return }
+    let swi = term.b.to_u64()
+    if swi >= f.switches.len() { return }
+    let plan = lay_switch_pgo_plan(f, fg, cold, swi, b.idx(), pgo_w)
+    let eid = plan.sole_unk
+    if eid.is_none() || eid.idx() >= f.edges.len() { return }
+    let tgt = f.edges[eid.idx()].target
+    if tgt.is_none() || tgt.id == f.entry.id { return }
+    let ti = tgt.idx()
+    if ti >= res_w.len() || cold[ti] || ti >= pgo_w.len() || pgo_w[ti] != 0 || fg.preds(tgt).len() != 1 { return }
+    res_w[ti] = plan.unk_rw
+}
+
+@overflow(wrap)
+priv fn lay_apply_pgo_freq(
+    f: backend.ir.Func, fg: backend.ir.FlowGraph, li: backend.ir.LoopInfo, cold: [bool], pgo_w: [u64], local_freq: [u64], mut block_freq: Vec<u64>,
+) {
+    let nb = f.blocks.len()
+    let nr = fg.rpo.len()
+    let entry_id = f.entry.id
+    let ew: u64 = if f.entry.is_some() && f.entry.idx() < pgo_w.len() { pgo_w[f.entry.idx()] } else { 0 }
+    let pgo_base: u64 = if ew < 2 { LAY_FREQ_BASE } else if ew > backend.ir.PGO_WEIGHT_CAP { backend.ir.PGO_WEIGHT_CAP } else { ew }
+    let any_unk = for ri in 0..nr {
+        let bi = fg.rpo[ri].idx()
+        if bi < nb && !cold[bi] && bi < pgo_w.len() && pgo_w[bi] == 0 { break true }
+    } else { false }
+    // Layout-only exact switch residuals for exclusive unresolved split blocks
+    // and their unconditional single-pred chains; kept separate from `pgo_w` so
+    // they are never published as independently measured `Block.weight` values.
+    let res_w: Vec<u64> = if any_unk { Vec.filled<u64>(nb, 0) } else { [] }
+    let bf_s: [u64] = block_freq.slice_mut(0, nb)
+    for ri in 0..nr {
+        let b = fg.rpo[ri]
+        let bi = b.idx()
+        if bi >= nb { continue }
+        let pw: u64 = if bi < pgo_w.len() { pgo_w[bi] } else { 0 }
+        let cur = bf_s[bi]
+        if cold[bi] || pw == 1 {
+            bf_s[bi] = 1
+            continue
+        }
+        if pw >= 2 {
+            bf_s[bi] = pw
+            if any_unk { lay_seed_switch_residual(f, fg, cold, b, pgo_w, mut res_w) }
+            continue
+        }
+        let rw: u64 = if bi < res_w.len() { res_w[bi] } else { 0 }
+        if rw > 0 {
+            bf_s[bi] = rw
+            let s = lay_jump_target(f, b)
+            if s.is_some() && s.id != entry_id {
+                let si = s.idx()
+                if si < res_w.len() && !cold[si] && si < pgo_w.len() && pgo_w[si] == 0 && fg.preds(s).len() == 1 {
+                    res_w[si] = rw
+                }
+            }
+            continue
+        }
+        // Unresolved default/unset weight (ambiguous post-PGO split block):
+        // anchor inferred frequency to enclosing loop header or entry for layout only.
+        let bl = lay_block_loop(li, bi)
+        let hbi = if bl != backend.ir.NONE && bl.to_u64() < li.loops.len() { li.loops[bl.to_u64()].header.idx() } else { nb }
+        let lhw = if hbi < pgo_w.len() && hbi != bi && bi < local_freq.len() && pgo_w[hbi] >= 2 { pgo_w[hbi] } else { 0 }
+        let irr_base = if cur == 0 { LAY_FREQ_BASE / 4 } else { cur }
+        let rbf = if li.has_irreducible && li.in_irreducible(b) { lay_scale_irred(li, b, irr_base) } else { cur }
+        let sc = if lhw > 0 { lay_scale_local(lhw, local_freq[bi]) } else { lay_scale(rbf, pgo_base, LAY_FREQ_BASE, backend.ir.PGO_WEIGHT_CAP) }
+        bf_s[bi] = pgo_clamp_pos_weight(sc, backend.ir.PGO_WEIGHT_CAP)
+    }
+}

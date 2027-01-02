@@ -1,0 +1,996 @@
+namespace linker.core
+
+// Safe, deterministic, `.llvm_addrsig`-aware Identical Code Folding (`--icf=safe`).
+//
+// Soundness invariants:
+// - Only live, non-empty, non-retained, non-grouped, non-bounded `.Text` atoms
+//   from files carrying `.llvm_addrsig` are eligible.
+// - Any atom targeted by ANY `addr_sig` symbol (including symbols in files
+//   lacking `.llvm_addrsig`, and undefined references from other files), or
+//   defining `entry_gid`, a `keep_gids` root, or an `export_dyn` global, is
+//   strictly disqualified and never folded.
+// - Atoms with incompatible `.eh_frame` FDEs (or LSDA/personality/multiple FDEs,
+//   encoded as `(u64.MAX, u64.MAX)` in `eh_sigs`) are never folded together.
+// - Keyed SipHash-1-3 is used solely for bucketing; every merge is verified by
+//   exact byte-for-byte payload, relocation-target, and caller-supplied exact
+//   `eh_sigs` class-ID comparison (with an exact O(k log k) merge-sort fallback
+//   when a hash bucket exceeds `MAX_BUCKET_LEADERS` distinct leaders), and each
+//   equivalence class is keyed by its smallest `AtomId.raw` so output is
+//   unconditionally independent of `g.hash_seed`.
+// - Top-down iterative refinement handles chains and mutually recursive
+//   identical functions; if refinement does not converge within `MAX_ICF_ROUNDS`,
+//   no folds are applied (fail-safe).
+
+priv const MAX_ICF_ROUNDS: u64 = 32
+priv const MAX_BUCKET_LEADERS: u64 = 16
+priv const TIER_MASK: u16 = ATOM_TEXT_HOT | ATOM_TEXT_STARTUP | ATOM_TEXT_COLD
+
+@derive(Copy, Eq, Show)
+pub struct IcfResult {
+    pub folded: u64,
+    pub bytes_saved: u64,
+}
+
+/// Symbol-binding policy shared across ICF hashing and exact comparison (`<= 64` B).
+@derive(Copy, Eq)
+priv struct IcfPolicy {
+    priv is_shared: bool,
+    priv is_dyn: bool,
+    priv symbolic: SymbolicMode,
+}
+
+@derive(Copy, Eq)
+priv struct RelTgtKey {
+    tag: u8, // 0=none, 1=cand_class, 2=fixed_atom, 3=global_dyn_or_synth, 4=abs, 5=undef_weak_static, 6=unfoldable
+    is_tls: bool,
+    id: u64,
+    off: u64,
+    addend: i64,
+}
+
+@inline(always)
+priv fn icf_is_preemptible(g: Graph, gl: Global, is_shared: bool, symbolic: SymbolicMode) -> bool {
+    if g.two_level_dso {
+        gl.state == .DefWeak && gl.vis == .Default && (!is_shared || gl.export_dyn)
+    } else {
+        gl.is_preemptible(is_shared, symbolic)
+    }
+}
+
+@inline(always)
+priv fn rel_target_key(
+    g: Graph,
+    mt: MergeTable,
+    r: Reloc,
+    class_of: [u32],
+    policy: IcfPolicy,
+    use_class: bool,
+) -> RelTgtKey {
+    if r.code == 0 {
+        if r.sym.is_nil() {
+            return RelTgtKey { tag: 0, is_tls: false, id: 0, off: 0, addend: r.addend }
+        }
+        let nsy = g.symbols[r.sym.idx()]
+        let nid = if nsy.bind == .Local || nsy.global.is_nil() { 0u64 } else { nsy.global.raw.to_u64() + 1 }
+        return RelTgtKey { tag: 0, is_tls: false, id: nid, off: 0, addend: r.addend }
+    }
+    if r.sym.is_nil() {
+        return RelTgtKey { tag: 6, is_tls: false, id: 0, off: 0, addend: r.addend }
+    }
+    let sy = g.symbols[r.sym.idx()]
+    let dsid = r.sym
+    let ds = sy
+    let is_tls = false
+    let check_local_tls = false
+    if sy.bind == .Local {
+        if sy.place == .Abs {
+            return RelTgtKey { tag: 4, is_tls: false, id: sy.value, off: 0, addend: r.addend }
+        }
+        if sy.place != .Atom || sy.atom.is_nil() {
+            return RelTgtKey { tag: 6, is_tls: false, id: r.sym.raw.to_u64(), off: 0, addend: r.addend }
+        }
+        is_tls = sy.kind == .Tls
+        check_local_tls = !is_tls
+    } else {
+        let gid = sy.global
+        if gid.is_nil() {
+            return RelTgtKey { tag: 6, is_tls: false, id: r.sym.raw.to_u64(), off: 0, addend: r.addend }
+        }
+        let gl = g.globals[gid.idx()]
+        let g_tls = global_target_is_tls(g, gl)
+        match gl.state {
+            .DefGlobal | .DefWeak | .Common => {
+                if icf_is_preemptible(g, gl, policy.is_shared, policy.symbolic) {
+                    return RelTgtKey { tag: 3, is_tls: g_tls, id: gid.raw.to_u64(), off: 0, addend: r.addend }
+                }
+                if gl.def.is_nil() {
+                    return RelTgtKey { tag: 6, is_tls: false, id: gid.raw.to_u64(), off: 0, addend: r.addend }
+                }
+                ds = g.symbols[gl.def.idx()]
+                if gl.is_abs || ds.place == .Abs {
+                    return RelTgtKey { tag: 4, is_tls: false, id: ds.value, off: 0, addend: r.addend }
+                }
+                dsid = gl.def
+                is_tls = g_tls
+            }
+            .Synth | .Shared | .Undef => {
+                return RelTgtKey { tag: 3, is_tls: g_tls, id: gid.raw.to_u64(), off: 0, addend: r.addend }
+            }
+            .UndefWeak | .Lazy => {
+                if policy.is_dyn && gl.vis == .Default {
+                    return RelTgtKey { tag: 3, is_tls: g_tls, id: gid.raw.to_u64(), off: 0, addend: r.addend }
+                }
+                return RelTgtKey { tag: 5, is_tls: g_tls, id: 0, off: 0, addend: r.addend }
+            }
+        }
+    }
+    let ta = ds.atom
+    if ds.place != .Atom || ta.is_nil() {
+        return RelTgtKey { tag: 6, is_tls: false, id: dsid.raw.to_u64(), off: 0, addend: r.addend }
+    }
+    let toff = ds.value
+    let ea = r.addend
+    // Fast path: candidate atoms are live, non-merged-out, non-TLS `.Text` atoms.
+    let cls0 = class_of[ta.idx()]
+    if cls0 != NIL {
+        let cid = if use_class { cls0.to_u64() } else { 0 }
+        return RelTgtKey { tag: 1, is_tls, id: cid, off: toff, addend: ea }
+    }
+    // Non-section symbols in live merged pieces were already rewritten by
+    // `merge_sections`, so only `STT_SECTION` (or local TLS check) reads `g.atoms[ta]`.
+    if check_local_tls || ds.kind == .Section {
+        let afl = g.atoms[ta.idx()].flags
+        if check_local_tls && (afl & ATOM_TLS) != 0 {
+            is_tls = true
+        }
+        if (afl & ATOM_MERGED_OUT) != 0 {
+            if ds.kind == .Section && r.addend >= 0 {
+                if mt.translate(ta, r.addend.to_u64()) is .Some((ca, co)) {
+                    ta = ca
+                    toff = co
+                    ea = 0
+                }
+            } else if mt.translate(ta, ds.value) is .Some((ca, co)) {
+                ta = ca
+                toff = co
+            }
+        }
+    } else if mt.is_merged(ta) {
+        if mt.translate(ta, ds.value) is .Some((ca, co)) {
+            ta = ca
+            toff = co
+        }
+    }
+    RelTgtKey { tag: 2, is_tls, id: ta.raw.to_u64(), off: toff, addend: ea }
+}
+
+/// Return the target candidate `AtomId.raw` iff `r` resolves to a `tag == 1`
+/// candidate atom (i.e. `class_of[ta] != NIL`), else `NIL`.
+@inline(always)
+priv fn rel_cand_target(
+    g: Graph,
+    r: Reloc,
+    class_of: [u32],
+    is_shared: bool,
+    symbolic: SymbolicMode,
+) -> u32 {
+    if r.code == 0 || r.sym.is_nil() { return NIL }
+    let sy = g.symbols[r.sym.idx()]
+    let ta = if sy.bind == .Local {
+        if sy.place != .Atom { return NIL }
+        sy.atom
+    } else {
+        if sy.global.is_nil() { return NIL }
+        let gl = g.globals[sy.global.idx()]
+        if (gl.state != .DefGlobal && gl.state != .DefWeak && gl.state != .Common) || gl.is_abs || gl.def.is_nil() {
+            return NIL
+        }
+        if icf_is_preemptible(g, gl, is_shared, symbolic) { return NIL }
+        let ds = g.symbols[gl.def.idx()]
+        if ds.place != .Atom { return NIL }
+        ds.atom
+    }
+    if !ta.is_nil() && class_of[ta.idx()] != NIL { ta.raw } else { NIL }
+}
+
+priv fn eh_sig_of(eh_sigs: [(u64, u64)], ai: u64) -> (u64, u64) {
+    if ai < eh_sigs.len() { eh_sigs[ai] } else { (0, 0) }
+}
+
+priv fn atoms_exact_eq(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    ai: u64,
+    bi: u64,
+    policy: IcfPolicy,
+    use_class: bool,
+) -> bool {
+    let a = g.atoms[ai]
+    let b = g.atoms[bi]
+    if !use_class {
+        if a.size != b.size || a.rel_len != b.rel_len || (a.flags & TIER_MASK) != (b.flags & TIER_MASK) {
+            return false
+        }
+        if eh_sig_of(eh_sigs, ai) != eh_sig_of(eh_sigs, bi) {
+            return false
+        }
+        let ba = g.atom_bytes(AtomId { raw: ai.to_u32() })
+        let bb = g.atom_bytes(AtomId { raw: bi.to_u32() })
+        if !std.bytes.eq(ba, bb) {
+            return false
+        }
+    }
+    let rsa = a.rel_start.to_u64()
+    let rsb = b.rel_start.to_u64()
+    let n = a.rel_len.to_u64()
+    for k in 0..n {
+        let ra = g.relocs[rsa + k]
+        let rb = g.relocs[rsb + k]
+        if use_class {
+            // Round 0 already verified size, tier, eh_sig, bytes, offset, code,
+            // sub == nil, tag != 6, and equality of every non-`tag == 1` target.
+            if ra.sym == rb.sym && ra.addend == rb.addend {
+                continue
+            }
+            let ka = rel_target_key(g, mt, ra, class_of, policy, true)
+            if ka.tag != 1 {
+                continue
+            }
+            let kb = rel_target_key(g, mt, rb, class_of, policy, true)
+            if ka.id != kb.id {
+                return false
+            }
+        } else {
+            if ra.offset != rb.offset || ra.code != rb.code || !ra.sub.is_nil() || !rb.sub.is_nil() {
+                return false
+            }
+            if ra.sym == rb.sym && ra.addend == rb.addend {
+                continue
+            }
+            let ka = rel_target_key(g, mt, ra, class_of, policy, false)
+            let kb = rel_target_key(g, mt, rb, class_of, policy, false)
+            if ka.tag == 6 || kb.tag == 6 || ka != kb {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_atoms_exact(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    ai: u64,
+    bi: u64,
+    policy: IcfPolicy,
+    use_class: bool,
+) -> Ordering {
+    let a = g.atoms[ai]
+    let b = g.atoms[bi]
+    let c0 = cmp_u64(a.size, b.size)
+    if c0 != .Equal { return c0 }
+    let c1 = cmp_u64(a.rel_len.to_u64(), b.rel_len.to_u64())
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_u64((a.flags & TIER_MASK).to_u64(), (b.flags & TIER_MASK).to_u64())
+    if c2 != .Equal { return c2 }
+    let ea = eh_sig_of(eh_sigs, ai)
+    let eb = eh_sig_of(eh_sigs, bi)
+    let ce0 = cmp_u64(ea.0, eb.0)
+    if ce0 != .Equal { return ce0 }
+    let ce1 = cmp_u64(ea.1, eb.1)
+    if ce1 != .Equal { return ce1 }
+    if !use_class {
+        let ba = g.atom_bytes(AtomId { raw: ai.to_u32() })
+        let bb = g.atom_bytes(AtomId { raw: bi.to_u32() })
+        let cb = std.bytes.cmp(ba, bb)
+        if cb != .Equal { return cb }
+    }
+    let rsa = a.rel_start.to_u64()
+    let rsb = b.rel_start.to_u64()
+    for k in 0..a.rel_len.to_u64() {
+        let ra = g.relocs[rsa + k]
+        let rb = g.relocs[rsb + k]
+        let co = cmp_u64(ra.offset, rb.offset)
+        if co != .Equal { return co }
+        let cc = cmp_u64(ra.code.to_u64(), rb.code.to_u64())
+        if cc != .Equal { return cc }
+        let sa = if ra.sub.is_nil() { 0u64 } else { 1u64 }
+        let sb = if rb.sub.is_nil() { 0u64 } else { 1u64 }
+        if sa != sb { return cmp_u64(sa, sb) }
+        if sa != 0 { return cmp_u64(ai, bi) }
+        let ka = rel_target_key(g, mt, ra, class_of, policy, use_class)
+        let kb = rel_target_key(g, mt, rb, class_of, policy, use_class)
+        if ka.tag != kb.tag { return cmp_u64(ka.tag.to_u64(), kb.tag.to_u64()) }
+        if ka.tag == 6 && kb.tag == 6 { return cmp_u64(ai, bi) }
+        if ka.is_tls != kb.is_tls { return if ka.is_tls { .Greater } else { .Less } }
+        if ka.id != kb.id { return cmp_u64(ka.id, kb.id) }
+        if ka.off != kb.off { return cmp_u64(ka.off, kb.off) }
+        if ka.addend != kb.addend { return if ka.addend < kb.addend { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+/// Partition an ascending-`AtomId` hash run into exact equivalence classes.
+/// Returns `(atom, leader, is_multi)` for every member in `run`, unconditionally
+/// independent of the hash seed (O(k) fast path, O(k log k) exact merge-sort
+/// fallback when more than `MAX_BUCKET_LEADERS` distinct classes collide).
+priv fn partition_run_exact(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    run: [u32],
+    policy: IcfPolicy,
+    use_class: bool,
+) -> Vec<(u32, u32, bool)> {
+    let n = run.len()
+    let leaders: Vec<u32> = []
+    let leader_cnt: Vec<u32> = []
+    let assigned: Vec<u32> = Vec.with_capacity(n)
+    let overflowed = for au in run {
+        let found: u32 = NIL
+        for li in 0..leaders.len() {
+            if atoms_exact_eq(g, mt, eh_sigs, class_of, leaders[li].to_u64(), au.to_u64(), policy, use_class) {
+                found = leaders[li]
+                leader_cnt[li] += 1
+                break
+            }
+        }
+        if found != NIL {
+            assigned.push(found)
+        } else if leaders.len() < MAX_BUCKET_LEADERS {
+            leaders.push(au)
+            leader_cnt.push(1)
+            assigned.push(au)
+        } else {
+            break true
+        }
+    } else {
+        false
+    }
+    let out: Vec<(u32, u32, bool)> = Vec.with_capacity(n)
+    if !overflowed {
+        for k in 0..n {
+            let au = run[k]
+            let cl = assigned[k]
+            let is_multi = if cl != au {
+                true
+            } else {
+                for li in 0..leaders.len() {
+                    if leaders[li] == au && leader_cnt[li] > 1 { break true }
+                } else {
+                    false
+                }
+            }
+            out.push((au, cl, is_multi))
+        }
+        return out
+    }
+    // Stable sort by exact atom key (preserves ascending AtomId ties).
+    let ord: Vec<u32> = Vec.with_capacity(n)
+    for au in run { ord.push(au) }
+    ord.sort_by { a, b =>
+        cmp_atoms_exact(g, mt, eh_sigs, class_of, a.to_u64(), b.to_u64(), policy, use_class)
+    }
+    let i: u64 = 0
+    while i < n {
+        let lead = ord[i]
+        let j = i + 1
+        while j < n && atoms_exact_eq(g, mt, eh_sigs, class_of, lead.to_u64(), ord[j].to_u64(), policy, use_class) {
+            j += 1
+        }
+        let multi = j - i > 1
+        for k in i..j {
+            out.push((ord[k], lead, multi))
+        }
+        i = j
+    }
+    out
+}
+
+/// Compute the initial keyed SipHash-1-3 bucket hash for a surviving candidate
+/// atom, returning `.None` if any relocation is unfoldable (`sub != nil` or `tag == 6`).
+priv fn hash_atom_init(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    ai: u64,
+    k0: u64,
+    k1: u64,
+    policy: IcfPolicy,
+    mut scratch: Vec<u8>,
+) -> Option<u64> {
+    let a = g.atoms[ai]
+    let (e0, e1) = eh_sig_of(eh_sigs, ai)
+    scratch.clear()
+    scratch.push_u64_le(a.size)
+    scratch.push_u64_le(e0)
+    scratch.push_u64_le(e1)
+    scratch.push_u16_le(a.flags & TIER_MASK)
+    scratch.push_u32_le(a.rel_len)
+    let rs = a.rel_start.to_u64()
+    for k in 0..a.rel_len.to_u64() {
+        let r = g.relocs[rs + k]
+        if !r.sub.is_nil() {
+            return .None
+        }
+        let tk = rel_target_key(g, mt, r, class_of, policy, false)
+        if tk.tag == 6 {
+            return .None
+        }
+        scratch.push_u64_le(r.offset)
+        scratch.push_u32_le(r.code)
+        scratch.push(tk.tag)
+        scratch.push(if tk.is_tls { 1 } else { 0 })
+        scratch.push_u64_le(tk.id)
+        scratch.push_u64_le(tk.off)
+        scratch.push_u64_le(i64_to_bits(tk.addend))
+    }
+    let bh = std.crypto.siphash13(k0, k1, g.atom_bytes(AtomId { raw: ai.to_u32() }))
+    scratch.push_u64_le(bh)
+    .Some(std.crypto.siphash13(k0, k1, scratch.view_of()))
+}
+
+@inline(always)
+priv fn icf_sample_bytes(raw: [u8]) -> (u64, u64, u64) {
+    let n = raw.len()
+    if n >= 32 {
+        let h = std.bytes.load_u64_le(raw, 0)
+        let q1 = std.bytes.load_u64_le(raw, n >> 2)
+        let m = std.bytes.load_u64_le(raw, (n - 8) >> 1)
+        let q3 = std.bytes.load_u64_le(raw, (n >> 1) + (n >> 2) - 4)
+        let t = std.bytes.load_u64_le(raw, n - 8)
+        return (h, std.hash.mix64(q1 ^ m) ^ q3, t)
+    }
+    if n >= 16 {
+        let h = std.bytes.load_u64_le(raw, 0)
+        let m = std.bytes.load_u64_le(raw, (n - 8) >> 1)
+        let t = std.bytes.load_u64_le(raw, n - 8)
+        return (h, m, t)
+    }
+    if n >= 8 {
+        return (std.bytes.load_u64_le(raw, 0), 0, std.bytes.load_u64_le(raw, n - 8))
+    }
+    let w: u64 = 0
+    for i in 0..n {
+        w |= raw[i].to_u64() << (i * 8)
+    }
+    (w, 0, 0)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct HashItem {
+    hash: u64,
+    atom: u32,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ClassItem {
+    cls: u32,
+    hash: u64,
+    atom: u32,
+}
+
+priv fn block_global_atom(g: Graph, mut blocked: Vec<bool>, gid: GlobalId) {
+    if gid.is_nil() { return }
+    let gl = g.globals[gid.idx()]
+    if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && !gl.is_abs && !gl.def.is_nil() {
+        let ds = g.symbols[gl.def.idx()]
+        if ds.place == .Atom && !ds.atom.is_nil() {
+            blocked[ds.atom.idx()] = true
+        }
+    }
+}
+
+priv fn icf_collect_cands(
+    g: Graph,
+    entry_gid: GlobalId,
+    keep_gids: [GlobalId],
+    eh_sigs: [(u64, u64)],
+    is_dyn: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let na = g.atoms.len()
+    let nn = g.names.len()
+    let is_bounded: Vec<u8> = []
+    let blocked: Vec<bool> = Vec.filled(na, false)
+
+    for gi in 0..g.globals.len() {
+        let gl = g.globals[gi]
+        if gl.state == .Synth && (gl.synth == .SectionStart || gl.synth == .SectionStop) && !gl.synth_sec.is_nil() && gl.synth_sec.idx() < nn {
+            if is_bounded.is_empty() { is_bounded = Vec.filled(nn, 0) }
+            is_bounded[gl.synth_sec.idx()] = 1
+        }
+        if gl.export_dyn || (g.two_level_dso && is_dyn && gl.vis == .Default) {
+            block_global_atom(g, mut blocked, GlobalId { raw: gi.to_u32() })
+        }
+    }
+    block_global_atom(g, mut blocked, entry_gid)
+    for kg in keep_gids {
+        block_global_atom(g, mut blocked, kg)
+    }
+
+    let nf = g.files.len()
+    let file_no_as: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        file_no_as.push(!g.files[fi].has_addrsig)
+    }
+
+    // Disqualify any atom targeted by an address-significant symbol (in ANY file,
+    // including undefined references and any file lacking `.llvm_addrsig`).
+    for sy in g.symbols.view_of() {
+        if !sy.addr_sig && (sy.file.is_nil() || !file_no_as[sy.file.idx()]) {
+            continue
+        }
+        if sy.bind == .Local {
+            if sy.place == .Atom && !sy.atom.is_nil() {
+                blocked[sy.atom.idx()] = true
+            }
+        } else {
+            if sy.place == .Atom && !sy.atom.is_nil() {
+                blocked[sy.atom.idx()] = true
+            }
+            if sy.global.is_nil() {
+                if !sy.name.is_empty() {
+                    let fg = g.find_global(sy.name)
+                    block_global_atom(g, mut blocked, fg)
+                }
+            } else {
+                block_global_atom(g, mut blocked, sy.global)
+            }
+        }
+    }
+
+    // Stage 1: seed-independent metadata pre-filter (size, rel_len, tier, eh_sig)
+    // sorted in O(n log n) without touching atom payloads or relocations.
+    // Singletons can never fold with any other atom, so they stay `class_of = NIL`.
+    let has_bounded = !is_bounded.is_empty()
+    let pre1: Vec<HashItem> = []
+    let bad_fl = ATOM_DISCARDED | ATOM_MERGED_OUT | ATOM_RETAIN | ATOM_ADDR_SIG | ATOM_NOBITS | ATOM_TLS
+    for ai in 0..na {
+        if blocked[ai] { continue }
+        let a = g.atoms[ai]
+        if a.kind != .Text || a.size == 0 || (a.flags & ATOM_LIVE) == 0 || (a.flags & bad_fl) != 0 {
+            continue
+        }
+        if a.file.is_nil() || file_no_as[a.file.idx()] {
+            continue
+        }
+        if ai < g.atom_group.len() && g.atom_group[ai] != NIL {
+            continue
+        }
+        if has_bounded && a.name.idx() < nn && is_bounded[a.name.idx()] != 0 {
+            continue
+        }
+        let es = eh_sig_of(eh_sigs, ai)
+        if es.0 == std.u64.MAX && es.1 == std.u64.MAX {
+            continue
+        }
+        let h0 = std.hash.mix64(a.size ^ 0x9E37_79B9_7F4A_7C15)
+        let h1 = std.hash.mix64(h0 ^ (a.rel_len.to_u64() | ((a.flags & TIER_MASK).to_u64() << 32)))
+        let h2 = if es.0 == 0 && es.1 == 0 { h1 } else { std.hash.mix64(std.hash.mix64(h1 ^ es.0) ^ es.1) }
+        pre1.push(HashItem { hash: h2, atom: ai.to_u32() })
+    }
+    if pre1.len() < 2 {
+        return ([], [])
+    }
+    pre1.sort()
+
+    // Stage 2: sample head/mid/tail 8 payload bytes plus first/last reloc
+    // (offset, code) for non-singleton Stage 1 groups before running keyed
+    // SipHash-1-3 and `rel_target_key` on survivors.
+    let pre2: Vec<HashItem> = []
+    let p: u64 = 0
+    while p < pre1.len() {
+        let q = p + 1
+        while q < pre1.len() && pre1[q].hash == pre1[p].hash { q += 1 }
+        if q - p > 1 {
+            for k in p..q {
+                let au = pre1[k].atom
+                let a = g.atoms[au.to_u64()]
+                let (hb, mb, tb) = icf_sample_bytes(g.atom_bytes(AtomId { raw: au }))
+                let sh = std.hash.mix64(std.hash.mix64(std.hash.mix64(pre1[k].hash ^ hb) ^ mb) ^ tb)
+                if a.rel_len > 0 {
+                    let rs = a.rel_start.to_u64()
+                    let r0 = g.relocs[rs]
+                    let rl = g.relocs[rs + a.rel_len.to_u64() - 1]
+                    sh = std.hash.mix64(sh ^ r0.offset ^ (r0.code.to_u64() << 32))
+                    sh = std.hash.mix64(sh ^ rl.offset ^ (rl.code.to_u64() << 32))
+                }
+                pre2.push(HashItem { hash: sh, atom: au })
+            }
+        }
+        p = q
+    }
+    if pre2.len() < 2 {
+        return ([], [])
+    }
+    pre2.sort()
+
+    let class_of: Vec<u32> = Vec.filled(na, NIL)
+    let cands: Vec<u32> = []
+    let s: u64 = 0
+    while s < pre2.len() {
+        let e = s + 1
+        while e < pre2.len() && pre2[e].hash == pre2[s].hash { e += 1 }
+        if e - s > 1 {
+            for k in s..e {
+                let au = pre2[k].atom
+                // Temporarily mark as candidate (0) while computing initial hashes.
+                class_of[au.to_u64()] = 0
+                cands.push(au)
+            }
+        }
+        s = e
+    }
+    if cands.len() > 1 {
+        cands.sort()
+    }
+    (class_of, cands)
+}
+
+priv fn icf_hash_cands_slice(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    cands: [u32],
+    k0: u64,
+    k1: u64,
+    policy: IcfPolicy,
+) -> (Vec<HashItem>, Vec<u32>) {
+    let scratch: Vec<u8> = Vec.with_capacity(256)
+    let items: Vec<HashItem> = Vec.with_capacity(cands.len())
+    let bad: Vec<u32> = []
+    for cu in cands {
+        if hash_atom_init(g, mt, eh_sigs, class_of, cu.to_u64(), k0, k1, policy, mut scratch) is .Some(h) {
+            items.push(HashItem { hash: h, atom: cu })
+        } else {
+            bad.push(cu)
+        }
+    }
+    (items, bad)
+}
+
+priv fn icf_hash_cands_par(
+    g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    class_of: [u32],
+    cands: [u32],
+    policy: IcfPolicy,
+    w: u64,
+) -> (Vec<HashItem>, Vec<u32>) needs { std.tasks.Tasks } {
+    let k0 = std.bytes.load_u64_le(g.hash_seed, 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed, 8)
+    let n = cands.len()
+    let base = n / w
+    let rem = n % w
+    let chunks = std.tasks.run_workers<(Vec<HashItem>, Vec<u32>)>(w, |wi: u64| -> (Vec<HashItem>, Vec<u32>) {
+        let lo = wi * base + (if wi < rem { wi } else { rem })
+        let hi = lo + base + (if wi < rem { 1u64 } else { 0u64 })
+        icf_hash_cands_slice(g, mt, eh_sigs, class_of, cands[lo..hi], k0, k1, policy)
+    })
+    let items: Vec<HashItem> = Vec.with_capacity(n)
+    let bad: Vec<u32> = []
+    for ci in 0..chunks.len() {
+        for it in chunks[ci].0.view_of() {
+            items.push(it)
+        }
+        for bu in chunks[ci].1.view_of() {
+            bad.push(bu)
+        }
+    }
+    (items, bad)
+}
+
+priv fn icf_finish_with_items(
+    mut g: Graph,
+    mt: MergeTable,
+    eh_sigs: [(u64, u64)],
+    mut class_of: Vec<u32>,
+    cands: [u32],
+    mut items: Vec<HashItem>,
+    bad: [u32],
+    policy: IcfPolicy,
+) -> IcfResult {
+    // Disqualify atoms with unfoldable relocations before exact round-0
+    // partitioning: equal survivors still share their initial hash bucket
+    // (hashed against the same snapshot), and `partition_run_exact` splits any
+    // caller of a disqualified atom (`tag == 2`) from callers of live candidates.
+    for bu in bad {
+        class_of[bu.to_u64()] = NIL
+    }
+    if items.len() < 2 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    items.sort()
+
+    // Initial exact partition; within each hash run, `items` is sorted by ascending `atom`,
+    // so every class's leader is strictly its smallest `AtomId.raw`.
+    let active: Vec<u32> = []
+    let run: Vec<u32> = []
+    let p: u64 = 0
+    while p < items.len() {
+        let q = p + 1
+        while q < items.len() && items[q].hash == items[p].hash { q += 1 }
+        if q - p == 1 {
+            let a0 = items[p].atom
+            class_of[a0.to_u64()] = a0
+        } else {
+            run.clear()
+            for k in p..q { run.push(items[k].atom) }
+            let parts = partition_run_exact(g, mt, eh_sigs, class_of.view_of(), run.view_of(), policy, false)
+            for pt in parts.view_of() {
+                class_of[pt.0.to_u64()] = pt.1
+                if pt.2 { active.push(pt.0) }
+            }
+        }
+        p = q
+    }
+
+    if active.is_empty() {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+
+    let k0 = std.bytes.load_u64_le(g.hash_seed, 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed, 8)
+    let scratch: Vec<u8> = Vec.with_capacity(256)
+
+    // Extract each active atom's `tag == 1` (candidate-targeting) relocation
+    // targets once into a flat CSR. Atoms with zero candidate edges can never
+    // split further, so their round-0 `class_of` is already final.
+    let edge_start: Vec<u32> = Vec.filled(g.atoms.len(), 0)
+    let edge_len: Vec<u32> = Vec.filled(g.atoms.len(), 0)
+    let edges: Vec<u32> = []
+    let ref_active: Vec<u32> = Vec.with_capacity(active.len())
+    for au in active.view_of() {
+        let ai = au.to_u64()
+        let a = g.atoms[ai]
+        if a.rel_len == 0 { continue }
+        let es = edges.len()
+        let rs = a.rel_start.to_u64()
+        for k in 0..a.rel_len.to_u64() {
+            let ct = rel_cand_target(g, g.relocs[rs + k], class_of.view_of(), policy.is_shared, policy.symbolic)
+            if ct != NIL {
+                edges.push(ct)
+            }
+        }
+        let el = edges.len() - es
+        if el > 0 {
+            edge_start[ai] = es.to_u32()
+            edge_len[ai] = el.to_u32()
+            ref_active.push(au)
+        }
+    }
+    active = move ref_active
+
+    // Iterative top-down refinement using only cached `tag == 1` edges and `class_of`.
+    let converged = if active.is_empty() {
+        true
+    } else {
+        for _ in 0..MAX_ICF_ROUNDS {
+            let citems: Vec<ClassItem> = Vec.with_capacity(active.len())
+            for au in active.view_of() {
+                let ai = au.to_u64()
+                let es = edge_start[ai].to_u64()
+                let el = edge_len[ai].to_u64()
+                scratch.clear()
+                for k in 0..el {
+                    scratch.push_u32_le(class_of[edges[es + k].to_u64()])
+                }
+                let h = std.crypto.siphash13(k0, k1, scratch.view_of())
+                citems.push(ClassItem { cls: class_of[ai], hash: h, atom: au })
+            }
+            citems.sort()
+
+            let next_active: Vec<u32> = []
+            let updates: Vec<(u32, u32)> = []
+            let changed = false
+            let i: u64 = 0
+            while i < citems.len() {
+                let j = i + 1
+                while j < citems.len() && citems[j].cls == citems[i].cls { j += 1 }
+                let old_cls = citems[i].cls
+                let s = i
+                while s < j {
+                    let e = s + 1
+                    while e < j && citems[e].hash == citems[s].hash { e += 1 }
+                    if e - s == 1 {
+                        let au = citems[s].atom
+                        if au != old_cls {
+                            updates.push((au, au))
+                            changed = true
+                        }
+                    } else {
+                        // Fast exact check against the run's smallest AtomId using CSR edges.
+                        let lead = citems[s].atom
+                        let les = edge_start[lead.to_u64()].to_u64()
+                        let lel = edge_len[lead.to_u64()].to_u64()
+                        let all_eq = for k in (s + 1)..e {
+                            let bu = citems[k].atom.to_u64()
+                            if edge_len[bu].to_u64() != lel { break false }
+                            let bes = edge_start[bu].to_u64()
+                            let diff = for m in 0..lel {
+                                if class_of[edges[les + m].to_u64()] != class_of[edges[bes + m].to_u64()] {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if diff { break false }
+                        } else {
+                            true
+                        }
+                        if all_eq {
+                            for k in s..e {
+                                let au = citems[k].atom
+                                if lead != old_cls {
+                                    updates.push((au, lead))
+                                    changed = true
+                                }
+                                next_active.push(au)
+                            }
+                        } else {
+                            run.clear()
+                            for k in s..e { run.push(citems[k].atom) }
+                            let parts = partition_run_exact(g, mt, eh_sigs, class_of.view_of(), run.view_of(), policy, true)
+                            for pt in parts.view_of() {
+                                if pt.1 != old_cls {
+                                    updates.push((pt.0, pt.1))
+                                    changed = true
+                                }
+                                if pt.2 { next_active.push(pt.0) }
+                            }
+                        }
+                    }
+                    s = e
+                }
+                i = j
+            }
+            for up in updates.view_of() {
+                class_of[up.0.to_u64()] = up.1
+            }
+            active = move next_active
+            if !changed || active.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+
+    if !converged {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+
+    // Apply folds in deterministic AtomId order.
+    let folded: u64 = 0
+    let bytes_saved: u64 = 0
+    for cu in cands {
+        let ai = cu.to_u64()
+        let cl = class_of[ai]
+        if cl != NIL && cl != cu {
+            let ci = cl.to_u64()
+            if g.atoms[ai].align > g.atoms[ci].align {
+                g.atoms[ci].align = g.atoms[ai].align
+            }
+            g.atoms[ai].flags |= ATOM_MERGED_OUT
+            folded += 1
+            bytes_saved += g.atoms[ai].size
+        }
+    }
+    if folded == 0 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let rec_folded = g.debug.track_icf || !g.debug.secs.is_empty()
+    if rec_folded {
+        let need_w = bitset_words(g.symbols.len())
+        if g.debug.icf_folded_syms.is_empty() {
+            g.debug.icf_folded_syms = Vec.filled(need_w, 0)
+        } else if g.debug.icf_folded_syms.len() < need_w {
+            g.debug.icf_folded_syms.reserve(need_w - g.debug.icf_folded_syms.len())
+            while g.debug.icf_folded_syms.len() < need_w {
+                g.debug.icf_folded_syms.push(0)
+            }
+        }
+    }
+    for si in 0..g.symbols.len() {
+        let sy = g.symbols[si]
+        if sy.place == .Atom && !sy.atom.is_nil() {
+            let cl = class_of[sy.atom.idx()]
+            if cl != NIL && cl != sy.atom.raw {
+                let leader = AtomId { raw: cl }
+                g.symbols[si].atom = leader
+                if rec_folded {
+                    bitset_set(mut g.debug.icf_folded_syms, si)
+                }
+                if sy.bind != .Local && !sy.global.is_nil() && g.globals[sy.global.idx()].def.idx() == si {
+                    g.globals[sy.global.idx()].def_atom = leader
+                }
+            }
+        }
+    }
+    IcfResult { folded, bytes_saved }
+}
+
+/// Fold identical, non-address-significant `.Text` atoms in `g`.
+/// Rewrites every `Symbol.atom` pointing to a folded-out atom onto its
+/// canonical leader (smallest `AtomId`) and sets `ATOM_MERGED_OUT` on the
+/// folded-out atom.
+pub fn fold_identical_code(
+    mut g: Graph,
+    mt: MergeTable,
+    entry_gid: GlobalId,
+    keep_gids: [GlobalId],
+    eh_sigs: [(u64, u64)],
+    kind: OutputKind,
+    symbolic: SymbolicMode,
+) -> IcfResult {
+    if g.atoms.len() < 2 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let policy = IcfPolicy {
+        is_shared: kind == .SharedLib,
+        is_dyn: kind == .DynamicPie || kind == .SharedLib,
+        symbolic,
+    }
+    let (class_of, cands) = icf_collect_cands(g, entry_gid, keep_gids, eh_sigs, policy.is_dyn)
+    if cands.len() < 2 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let k0 = std.bytes.load_u64_le(g.hash_seed, 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed, 8)
+    let (items, bad) = icf_hash_cands_slice(g, mt, eh_sigs, class_of.view_of(), cands.view_of(), k0, k1, policy)
+    icf_finish_with_items(mut g, mt, eh_sigs, mut class_of, cands.view_of(), mut items, bad.view_of(), policy)
+}
+
+/// Parallel variant of `fold_identical_code` that hashes initial candidate
+/// atoms across up to `threads` workers via `std.tasks.Tasks`.
+/// Output is strictly identical to `fold_identical_code`.
+pub fn fold_identical_code_par(
+    mut g: Graph,
+    mt: MergeTable,
+    entry_gid: GlobalId,
+    keep_gids: [GlobalId],
+    eh_sigs: [(u64, u64)],
+    kind: OutputKind,
+    symbolic: SymbolicMode,
+    threads: u32,
+) -> IcfResult needs { std.tasks.Tasks } {
+    if threads <= 1 {
+        return fold_identical_code(mut g, mt, entry_gid, keep_gids, eh_sigs, kind, symbolic)
+    }
+    if g.atoms.len() < 2 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let policy = IcfPolicy {
+        is_shared: kind == .SharedLib,
+        is_dyn: kind == .DynamicPie || kind == .SharedLib,
+        symbolic,
+    }
+    let (class_of, cands) = icf_collect_cands(g, entry_gid, keep_gids, eh_sigs, policy.is_dyn)
+    if cands.len() < 2 {
+        return IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let (items, bad): (Vec<HashItem>, Vec<u32>) = if cands.len() < 256 {
+        let k0 = std.bytes.load_u64_le(g.hash_seed, 0)
+        let k1 = std.bytes.load_u64_le(g.hash_seed, 8)
+        icf_hash_cands_slice(g, mt, eh_sigs, class_of.view_of(), cands.view_of(), k0, k1, policy)
+    } else {
+        let by_len = cands.len() / 64
+        let cap = if by_len < 64 { by_len } else { 64 }
+        let tw = threads.to_u64()
+        let w = if tw < cap { tw } else { cap }
+        icf_hash_cands_par(g, mt, eh_sigs, class_of.view_of(), cands.view_of(), policy, w)
+    }
+    icf_finish_with_items(mut g, mt, eh_sigs, mut class_of, cands.view_of(), mut items, bad.view_of(), policy)
+}

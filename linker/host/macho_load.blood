@@ -1,0 +1,1214 @@
+namespace linker.host
+
+// Mach-O search-path construction, fat/universal slicing, minos peeking,
+// dylib/TBD/archive input loading, and non-incremental link entry points.
+
+/// Maximum number of `-syslibroot` entries accepted in a single Mach-O link.
+pub const MAX_SYSLIBROOTS: u64 = 64
+priv const MAX_FAT_PROBE_STEPS: u64 = 4
+priv const MAX_MINOS_PEEK_TOTAL_BYTES: u64 = 67_108_864 // 64 MiB
+priv const MAX_MINOS_PEEK_TOTAL_CMDS: u64 = 1_048_576
+priv const MINOS_PEEK_INLINE_CMDS: u64 = 65_536
+
+priv struct MachoObserver {
+    priv mode: ObserveMode,
+    priv overflowed: bool,
+    priv neg: NegSet,
+    priv observed: Vec<ObservedInput>,
+}
+
+priv fn macho_observe_push(
+    mut obs: MachoObserver,
+    move item: ObservedInput,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> () fails { Error } {
+    let .Record { max_observed } = obs.mode else { return }
+    let at_cap = match max_observed { .Some(cap) => obs.observed.len() >= cap, .None => false }
+    if obs.overflowed || at_cap {
+        obs.overflowed = true
+        obs.neg.overflowed = true
+        if on_overflow(item.path, item.st) is .Some(e) {
+            fail e
+        }
+        return
+    }
+    obs.observed.push(move item)
+}
+
+priv fn macho_observe_lib(
+    mut obs: MachoObserver,
+    path: str,
+    st: std.sys.Stat,
+    kind: SeenKind,
+    flags: MachoInputFlags,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> () fails { Error } {
+    if obs.mode == .Skip {
+        return
+    }
+    let eff_an = !flags.reexport && flags.as_needed
+    let okind: ObservedKind = if !flags.is_top {
+        .AuxFile { role: .Unconfined, sr_real: "", has_sysroot: false }
+    } else if kind == .Archive {
+        .Archive { whole_archive: flags.force_load }
+    } else {
+        .SharedLib { weak: flags.weak, reexport: flags.reexport }
+    }
+    let item = if flags.is_top { obs_top(path, st, move okind, eff_an) } else { obs_aux(path, st, move okind, eff_an) }
+    macho_observe_push(mut obs, move item, on_overflow)?
+}
+
+/// Lexically normalize and deduplicate `-syslibroot` entries, dropping `"/"`.
+pub fn normalize_syslibroots(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for r in raw {
+        let clean = lex_clean_path(r)
+        if clean == "/" {
+            continue
+        }
+        if seen.insert(clean.clone()) {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+/// Expand user and default Mach-O search directories against normalized `-syslibroot` roots.
+pub fn build_macho_search_dirs(
+    user_dirs: [str],
+    roots: [str],
+    defaults: [str],
+    no_std_dirs: bool,
+    seed: [u8; 16],
+    neg_rec: NegRecord,
+    mut neg: NegSet,
+    mut probe_rem: u64,
+) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let record_neg = neg_rec == .Record
+    let out = str_set_new(seed)
+    for dir in user_dirs {
+        if dir.is_empty() {
+            continue
+        }
+        if dir.starts_with("/") && !roots.is_empty() {
+            let matched = false
+            if dir.len() <= MAX_SEARCH_PATH_BYTES && !abs_path_climbs_above_root(dir) {
+                let nd = lex_clean_path(dir)
+                for r in roots {
+                    if r.len() > MAX_SEARCH_PATH_BYTES {
+                        continue
+                    }
+                    if nd == "/" {
+                        if !lex_in_norm_root(nd, r) && probe_exists_neg(r, record_neg, mut neg, mut probe_rem)? {
+                            let _ = str_set_insert(mut out, r)
+                            matched = true
+                        }
+                    } else if nd.len() <= MAX_SEARCH_PATH_BYTES - r.len() && !lex_in_norm_root(nd, r) {
+                        let cand = "$r$nd"
+                        if probe_exists_neg(cand, record_neg, mut neg, mut probe_rem)? {
+                            let _ = str_set_insert(mut out, cand)
+                            matched = true
+                        }
+                    }
+                }
+            }
+            if !matched {
+                let _ = str_set_insert(mut out, dir)
+            }
+        } else {
+            let _ = str_set_insert(mut out, dir)
+        }
+    }
+    if !no_std_dirs {
+        for d in defaults {
+            if !roots.is_empty() {
+                for r in roots {
+                    if r.len() > MAX_SEARCH_PATH_BYTES || d.len() > MAX_SEARCH_PATH_BYTES - r.len() {
+                        continue
+                    }
+                    let cand = "$r$d"
+                    if probe_exists_neg(cand, record_neg, mut neg, mut probe_rem)? {
+                        let _ = str_set_insert(mut out, cand)
+                    }
+                }
+            } else if probe_exists_neg(d, record_neg, mut neg, mut probe_rem)? {
+                let _ = str_set_insert(mut out, d)
+            }
+        }
+    }
+    out.seen.keys()
+}
+
+/// Search order and archive eligibility for `find_macho_library`.
+@derive(Copy, Eq)
+pub enum MachoLibSearch {
+    /// Probe `.tbd`, `.dylib`, then `.a` in each directory (`-search_paths_first`).
+    PathsFirst,
+    /// Probe `.tbd` and `.dylib` across all directories before `.a` (`-search_dylibs_first`).
+    DylibsFirst,
+    /// Probe only `.tbd` and `.dylib` (`-reexport-l`), never `.a`.
+    DylibOnly,
+}
+
+/// Search `lib_dirs` for a Mach-O `-l` library, caching hits and optionally recording misses.
+pub fn find_macho_library(
+    name: str,
+    lib_dirs: [str],
+    mode: MachoLibSearch,
+    neg_rec: NegRecord,
+    mut neg: NegSet,
+    mut cache: LookupCache,
+    mut probe_rem: u64,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() {
+        fail Error { kind: .Link, message: "empty -l library name" }
+    }
+    let record_neg = neg_rec == .Record
+    let dylib_only = mode == .DylibOnly
+    let tag: u8 = if dylib_only { 5 } else { 3 }
+    if lookup_cache_get(cache, tag, name) is .Some(hit) {
+        return hit
+    }
+    let tbd_name = "lib$name.tbd"
+    let dy_name = "lib$name.dylib"
+    let ar_name = "lib$name.a"
+    if mode == .DylibsFirst {
+        for dir in lib_dirs {
+            let p_tbd = std.path.join(dir, tbd_name)
+            if probe_exists_neg(p_tbd, record_neg, mut neg, mut probe_rem)? {
+                lookup_cache_put(mut cache, tag, name, p_tbd)
+                return p_tbd
+            }
+            let p_dy = std.path.join(dir, dy_name)
+            if probe_exists_neg(p_dy, record_neg, mut neg, mut probe_rem)? {
+                lookup_cache_put(mut cache, tag, name, p_dy)
+                return p_dy
+            }
+        }
+        for dir in lib_dirs {
+            let p_a = std.path.join(dir, ar_name)
+            if probe_exists_neg(p_a, record_neg, mut neg, mut probe_rem)? {
+                lookup_cache_put(mut cache, tag, name, p_a)
+                return p_a
+            }
+        }
+    } else {
+        for dir in lib_dirs {
+            let p_tbd = std.path.join(dir, tbd_name)
+            if probe_exists_neg(p_tbd, record_neg, mut neg, mut probe_rem)? {
+                lookup_cache_put(mut cache, tag, name, p_tbd)
+                return p_tbd
+            }
+            let p_dy = std.path.join(dir, dy_name)
+            if probe_exists_neg(p_dy, record_neg, mut neg, mut probe_rem)? {
+                lookup_cache_put(mut cache, tag, name, p_dy)
+                return p_dy
+            }
+            if !dylib_only {
+                let p_a = std.path.join(dir, ar_name)
+                if probe_exists_neg(p_a, record_neg, mut neg, mut probe_rem)? {
+                    lookup_cache_put(mut cache, tag, name, p_a)
+                    return p_a
+                }
+            }
+        }
+    }
+    fail Error { kind: .Link, message: "unable to find library -l$name" }
+}
+
+/// Search `fw_dirs` for a Mach-O `-framework`, caching hits and optionally recording misses.
+pub fn find_macho_framework(
+    name: str,
+    fw_dirs: [str],
+    neg_rec: NegRecord,
+    mut neg: NegSet,
+    mut cache: LookupCache,
+    mut probe_rem: u64,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let record_neg = neg_rec == .Record
+    if name.is_empty() {
+        fail Error { kind: .Link, message: "empty -framework name" }
+    }
+    let raw = std.bytes.of_str(name)
+    if std.bytes.find_byte_opt(raw.view_of(), '/') is .Some(_) || has_dotdot_component(name) {
+        fail Error { kind: .Link, message: "invalid framework name '$name'" }
+    }
+    if lookup_cache_get(cache, 4, name) is .Some(hit) {
+        return hit
+    }
+    let fw_sub = "$name.framework"
+    let tbd_name = "$name.tbd"
+    for dir in fw_dirs {
+        let fw = std.path.join(dir, fw_sub)
+        let p_tbd = std.path.join(fw, tbd_name)
+        if probe_exists_neg(p_tbd, record_neg, mut neg, mut probe_rem)? {
+            lookup_cache_put(mut cache, 4, name, p_tbd)
+            return p_tbd
+        }
+        let p_bin = std.path.join(fw, name)
+        if probe_exists_neg(p_bin, record_neg, mut neg, mut probe_rem)? {
+            lookup_cache_put(mut cache, 4, name, p_bin)
+            return p_bin
+        }
+    }
+    fail Error { kind: .Link, message: "unable to find framework -framework $name" }
+}
+
+/// True when `raw` begins with a 64-bit Mach-O dylib or dylib-stub header.
+pub fn is_macho_dylib_bytes(raw: [u8]) -> bool {
+    match linker.macho.peek_filetype(raw) {
+        .Some(ft) => ft == linker.macho.MH_DYLIB || ft == linker.macho.MH_DYLIB_STUB,
+        .None => false,
+    }
+}
+
+/// Extract the `arm64` (or dylib-only `arm64e`) slice from an in-memory fat Mach-O buffer.
+pub fn unwrap_macho_fat_full(raw: [u8], path: str) -> Vec<u8> fails { Error } {
+    let strict = try linker.macho.select_fat_arm64(raw, false, path)
+    let (off, len, used_e): (u64, u64, bool) = match strict {
+        .Ok((o, l)) => (o, l, false),
+        .Err(e) => {
+            if e.kind != .Unsupported {
+                fail Error { kind: .Link, message: e.message() }
+            }
+            let (o, l) = linker.macho.select_fat_arm64(raw, true, path) catch {
+                e2 => fail Error { kind: .Link, message: e2.message() }
+            }
+            (o, l, true)
+        }
+    }
+    let sl = raw[off..off + len]
+    if used_e && !is_macho_dylib_bytes(sl) {
+        fail Error { kind: .Link, message: "Unsupported: $path: fat/universal file contains only arm64e (allowed only for dylibs)" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(sl)
+    out
+}
+
+priv fn read_macho_fat_fd(
+    fd: std.os.Fd,
+    path: str,
+    st: std.sys.Stat,
+    rem_budget: u64,
+    eager_ar: bool,
+    move buf_in: std.bytes.Bytes,
+) -> ReadInput needs { std.sys.Fs } fails { Error } {
+    let buf = move buf_in
+    let used_e = false
+    let slice_off: u64 = 0
+    let slice_len: u64 = 0
+    let found = false
+    let steps: u64 = 0
+    while steps < MAX_FAT_PROBE_STEPS {
+        steps += 1
+        let pr_res = try linker.macho.probe_fat_arm64(buf.view_of(), st.len, used_e, path)
+        let pr = match pr_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                if !used_e && e.kind == .Unsupported {
+                    used_e = true
+                    linker.macho.probe_fat_arm64(buf.view_of(), st.len, true, path) catch {
+                        e2 => fail Error { kind: .Link, message: e2.message() }
+                    }
+                } else {
+                    fail Error { kind: .Link, message: e.message() }
+                }
+            }
+        }
+        match pr {
+            .NeedPrefix { len } => {
+                if len <= buf.len() || len > st.len {
+                    fail Error { kind: .Link, message: "MalformedObject: $path: invalid fat header prefix request" }
+                }
+                if len > rem_budget {
+                    fail Error { kind: .Link, message: "LimitExceeded: $path: total input bytes exceed 1 GiB limit" }
+                }
+                let have = buf.len()
+                append_exact_at(fd, have, len - have, mut buf, path)?
+            }
+            .Slice { off, len } => {
+                slice_off = off
+                slice_len = len
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        fail Error { kind: .Link, message: "MalformedObject: $path: fat header probe exceeded step limit" }
+    }
+    if !linker.core.range_ok(st.len, slice_off, slice_len) {
+        fail Error { kind: .Link, message: "MalformedObject: $path: fat slice out of bounds" }
+    }
+    if slice_len <= LAZY_AR_THRESHOLD {
+        if slice_len > rem_budget {
+            fail Error { kind: .Link, message: "LimitExceeded: $path: total input bytes exceed 1 GiB limit" }
+        }
+        let data: Vec<u8> = if slice_len == 0 {
+            []
+        } else {
+            std.sys.Fs.read_exact_at(fd, slice_off, slice_len) catch {
+                _ => fail Error { kind: .Link, message: "cannot read input '$path'" }
+            }
+        }
+        if linker.macho.is_fat(data.view_of()) {
+            fail Error { kind: .Link, message: "MalformedObject: $path: nested fat/universal slice is invalid" }
+        }
+        if used_e && !is_macho_dylib_bytes(data.view_of()) {
+            fail Error { kind: .Link, message: "Unsupported: $path: fat/universal file contains only arm64e (allowed only for dylibs)" }
+        }
+        return .Full { data, st }
+    }
+    if LAZY_AR_THRESHOLD > rem_budget {
+        fail Error { kind: .Link, message: "LimitExceeded: $path: total input bytes exceed 1 GiB limit" }
+    }
+    let sbuf = std.bytes.Bytes.with_capacity(LAZY_AR_THRESHOLD)
+    append_exact_at(fd, slice_off, LAZY_AR_THRESHOLD, mut sbuf, path)?
+    if linker.macho.is_fat(sbuf.view_of()) {
+        fail Error { kind: .Link, message: "MalformedObject: $path: nested fat/universal slice is invalid" }
+    }
+    if used_e && !is_macho_dylib_bytes(sbuf.view_of()) {
+        fail Error { kind: .Link, message: "Unsupported: $path: fat/universal file contains only arm64e (allowed only for dylibs)" }
+    }
+    if linker.ar.is_thin(sbuf.view_of()) {
+        fail Error { kind: .Link, message: "ThinArchiveRefused: $path: thin archives are not supported" }
+    }
+    if linker.ar.is_archive(sbuf.view_of()) && !eager_ar {
+        return probe_lazy_ar_fd(fd, path, st, slice_off, slice_len, rem_budget, move sbuf)?
+    }
+    if slice_len > rem_budget {
+        fail Error { kind: .Link, message: "LimitExceeded: $path: total input bytes exceed 1 GiB limit" }
+    }
+    let have = sbuf.len()
+    append_exact_at(fd, slice_off + have, slice_len - have, mut sbuf, path)?
+    .Full { data: std.bytes.Bytes.into_vec(move sbuf), st }
+}
+
+/// Per-dylib link attributes shared by seen-library upgrades and mode hashing (3 B).
+@derive(Copy, Eq)
+pub struct MachoLibMode {
+    pub weak: bool,
+    pub reexport: bool,
+    pub as_needed: bool,
+}
+
+priv fn upgrade_macho_seen(mut out: Vec<linker.driver.Input>, idx: u64, mode: MachoLibMode) {
+    let as_needed = mode.as_needed
+    let weak = mode.weak
+    let reexport = mode.reexport
+    if as_needed && weak && !reexport {
+        return
+    }
+    let cur = std.mem.replace(mut out[idx], .Bytes { label: "", data: [], need: .Always })
+    let next = match move cur {
+        .Bytes { label, data, need } => {
+            let nn: linker.core.NeedMode = if !as_needed || reexport { .Always } else { need }
+            linker.driver.Input.Bytes { label, data, need: nn }
+        }
+        .MachStub { label, stub, need } => {
+            let st = move stub
+            if !weak || reexport {
+                st.weak_dylib = false
+            }
+            if reexport {
+                st.reexport = true
+            }
+            let nn: linker.core.NeedMode = if !as_needed || reexport { .Always } else { need }
+            linker.driver.Input.MachStub { label, stub: move st, need: nn }
+        }
+        other => other,
+    }
+    out[idx] = move next
+}
+
+priv fn apply_macho_seen_hit(
+    mut seen_libs: SeenLibs,
+    si: u64,
+    path: str,
+    flags: MachoInputFlags,
+    lazy_ars: [LazyArMeta],
+    mut total_bytes: u64,
+    mut out: Vec<linker.driver.Input>,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let as_needed = flags.as_needed
+    let weak = flags.weak
+    let reexport = flags.reexport
+    let force_load = flags.force_load
+    let can_upgrade_out = flags.can_upgrade_out
+    let kind = seen_libs.items[si].kind
+    macho_check_input_flags(flags, kind, path)?
+    if kind == .Archive {
+        if force_load && !seen_libs.items[si].is_whole {
+            if !can_upgrade_out {
+                fail Error { kind: .Link, message: "internal error: cannot -force_load archive during auto-link" }
+            }
+            let out_idx = seen_libs.items[si].out_idx
+            upgrade_archive_to_whole(mut out, out_idx, lazy_ars, mut total_bytes)?
+            seen_libs.items[si].is_whole = true
+        }
+        return
+    }
+    let old_weak = seen_libs.items[si].is_weak
+    let old_saw_weak = seen_libs.items[si].saw_weak
+    let old_re = seen_libs.items[si].is_reexport
+    let old_an = seen_libs.items[si].as_needed
+    if ((old_weak || old_saw_weak) && reexport) || (old_re && weak) {
+        fail Error { kind: .Link, message: "cannot combine weak and re-export on the same dylib: '$path'" }
+    }
+    let new_re = old_re || reexport
+    let new_weak = if new_re { false } else { old_weak && weak }
+    let new_an = if new_re { false } else { old_an && as_needed }
+    seen_libs.items[si].saw_weak = old_saw_weak || weak
+    let mark_weak = !old_saw_weak && weak && !old_weak
+    if can_upgrade_out {
+        let out_idx = seen_libs.items[si].out_idx
+        upgrade_macho_seen(mut out, out_idx, MachoLibMode { weak, reexport, as_needed })
+        seen_libs.items[si].is_weak = new_weak
+        seen_libs.items[si].is_reexport = new_re
+        seen_libs.items[si].as_needed = new_an
+        // Forward sticky weak-request history so a distinct file sharing
+        // `install_name` with `-reexport_library` is rejected in every order.
+        if (old_weak && !new_weak) || mark_weak {
+            let iname = seen_libs.items[si].install_name.clone()
+            if !iname.is_empty() {
+                out.push(.MachStub {
+                    label: path.clone(),
+                    stub: linker.macho.DylibStub.upgrade_only(iname, true),
+                    need: .AsNeeded,
+                })
+            }
+        }
+        return
+    }
+    if (old_weak && !new_weak) || (old_an && !new_an) || mark_weak {
+        seen_libs.items[si].is_weak = new_weak
+        seen_libs.items[si].as_needed = new_an
+        let iname = seen_libs.items[si].install_name.clone()
+        if !iname.is_empty() {
+            let need: linker.core.NeedMode = if new_an { .AsNeeded } else { .Always }
+            let up_weak = if mark_weak { true } else { new_weak }
+            out.push(.MachStub {
+                label: path.clone(),
+                stub: linker.macho.DylibStub.upgrade_only(iname, up_weak),
+                need,
+            })
+        }
+    }
+}
+
+priv fn charge_peek_bytes(n: u64, mut bytes_rem: u64) -> () fails { Error } {
+    if n > bytes_rem {
+        fail Error { kind: .Link, message: "LimitExceeded: Mach-O minos header peek byte limit exceeded" }
+    }
+    bytes_rem -= n
+}
+
+priv fn peek_thin_obj_minos_fd(
+    fd: std.os.Fd,
+    base_off: u64,
+    avail: u64,
+    hdr: [u8],
+    mut bytes_rem: u64,
+    mut cmds_rem: u64,
+) -> u32 needs { std.sys.Fs } fails { Error } {
+    if avail < linker.macho.MHDR64_SIZE || hdr.len() < linker.macho.MHDR64_SIZE {
+        return 0
+    }
+    if std.bytes.load_u32_le(hdr, 0) != linker.macho.MH_MAGIC_64 {
+        return 0
+    }
+    if std.bytes.load_u32_le(hdr, 12) != linker.macho.MH_OBJECT {
+        return 0
+    }
+    let ncmds = std.bytes.load_u32_le(hdr, 16).to_u64()
+    let sizeofcmds = std.bytes.load_u32_le(hdr, 20).to_u64()
+    if sizeofcmds > avail - linker.macho.MHDR64_SIZE {
+        return 0
+    }
+    if ncmds > linker.macho.MAX_LOAD_CMDS || ncmds > sizeofcmds / 8 {
+        return 0
+    }
+    let cmds_end = linker.macho.MHDR64_SIZE + sizeofcmds
+    if sizeofcmds <= MINOS_PEEK_INLINE_CMDS {
+        if ncmds > cmds_rem {
+            fail Error { kind: .Link, message: "LimitExceeded: Mach-O minos load-command peek limit exceeded" }
+        }
+        cmds_rem -= ncmds
+        charge_peek_bytes(cmds_end, mut bytes_rem)?
+        let .Ok(buf) = try std.sys.Fs.read_exact_at(fd, base_off, cmds_end) else { return 0 }
+        return linker.macho.peek_object_minos(buf.view_of())
+    }
+    let pos = linker.macho.MHDR64_SIZE
+    let max_m: u32 = 0
+    for _ in 0..ncmds {
+        if cmds_rem == 0 {
+            fail Error { kind: .Link, message: "LimitExceeded: Mach-O minos load-command peek limit exceeded" }
+        }
+        cmds_rem -= 1
+        if cmds_end - pos < 8 {
+            return 0
+        }
+        charge_peek_bytes(8, mut bytes_rem)?
+        let .Ok(ch) = try std.sys.Fs.read_exact_at(fd, base_off + pos, 8) else { return 0 }
+        let cmd = std.bytes.load_u32_le(ch.view_of(), 0)
+        let cmdsize = std.bytes.load_u32_le(ch.view_of(), 4).to_u64()
+        if cmdsize < 8 || (cmdsize & 7) != 0 || cmdsize > cmds_end - pos {
+            return 0
+        }
+        if cmd == linker.macho.LC_BUILD_VERSION && cmdsize >= 24 {
+            charge_peek_bytes(16, mut bytes_rem)?
+            let .Ok(bv) = try std.sys.Fs.read_exact_at(fd, base_off + pos + 8, 16) else { return 0 }
+            let plat = std.bytes.load_u32_le(bv.view_of(), 0)
+            let m = std.bytes.load_u32_le(bv.view_of(), 4)
+            let ntools = std.bytes.load_u32_le(bv.view_of(), 12).to_u64()
+            if ntools <= (cmdsize - 24) / 8 && 24 + ntools * 8 == cmdsize {
+                if (plat == linker.macho.PLATFORM_MACOS || plat == linker.macho.PLATFORM_ANY) && m > max_m {
+                    max_m = m
+                }
+            }
+        } else if cmd == linker.macho.LC_VERSION_MIN_MACOSX && cmdsize == 16 {
+            charge_peek_bytes(8, mut bytes_rem)?
+            let .Ok(vm) = try std.sys.Fs.read_exact_at(fd, base_off + pos + 8, 8) else { return 0 }
+            let m = std.bytes.load_u32_le(vm.view_of(), 0)
+            if m > max_m {
+                max_m = m
+            }
+        }
+        pos += cmdsize
+    }
+    max_m
+}
+
+priv fn peek_file_minos_fd(
+    fd: std.os.Fd,
+    path: str,
+    mut bytes_rem: u64,
+    mut cmds_rem: u64,
+) -> u32 needs { std.sys.Fs } fails { Error } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return 0 }
+    if st.kind != .File || st.len < linker.macho.MHDR64_SIZE {
+        return 0
+    }
+    charge_peek_bytes(linker.macho.MHDR64_SIZE, mut bytes_rem)?
+    let .Ok(hdr) = try std.sys.Fs.read_exact_at(fd, 0, linker.macho.MHDR64_SIZE) else { return 0 }
+    if !linker.macho.is_fat(hdr.view_of()) {
+        return peek_thin_obj_minos_fd(fd, 0, st.len, hdr.view_of(), mut bytes_rem, mut cmds_rem)?
+    }
+    let pfx = move hdr
+    let steps: u64 = 0
+    while steps < MAX_FAT_PROBE_STEPS {
+        steps += 1
+        let .Ok(pr) = try linker.macho.probe_fat_arm64(pfx.view_of(), st.len, false, path) else { return 0 }
+        match pr {
+            .NeedPrefix { len } => {
+                if len <= pfx.len() || len > st.len {
+                    return 0
+                }
+                charge_peek_bytes(len, mut bytes_rem)?
+                let .Ok(next) = try std.sys.Fs.read_exact_at(fd, 0, len) else { return 0 }
+                pfx = move next
+            }
+            .Slice { off, len } => {
+                if len < linker.macho.MHDR64_SIZE || !linker.core.range_ok(st.len, off, len) {
+                    return 0
+                }
+                charge_peek_bytes(linker.macho.MHDR64_SIZE, mut bytes_rem)?
+                let .Ok(shdr) = try std.sys.Fs.read_exact_at(fd, off, linker.macho.MHDR64_SIZE) else { return 0 }
+                return peek_thin_obj_minos_fd(fd, off, len, shdr.view_of(), mut bytes_rem, mut cmds_rem)?
+            }
+        }
+    }
+    0
+}
+
+/// Infer the effective macOS minimum deployment version by peeking direct object inputs.
+pub fn resolve_macho_minos(pending: [PendingInput], seed: [u8; 16]) -> u32 needs { std.sys.Fs } fails { Error } {
+    if pending.len() > MAX_LOADED_INPUTS {
+        fail Error { kind: .Link, message: "LimitExceeded: total input count exceeds limit" }
+    }
+    let seen_paths = str_set_new(seed)
+    let seen_files = seen_libs_new(seed)
+    let bytes_rem = MAX_MINOS_PEEK_TOTAL_BYTES
+    let cmds_rem = MAX_MINOS_PEEK_TOTAL_CMDS
+    let max_m: u32 = 0
+    for p in pending {
+        if p.is_lib || p.is_framework {
+            continue
+        }
+        if !str_set_insert(mut seen_paths, p.spec) {
+            continue
+        }
+        let op = std.path.OsPath.from_str(p.spec)
+        let .Ok(pst) = try std.sys.Fs.stat_follow_os(op) else { continue }
+        if pst.kind != .File || pst.len < linker.macho.MHDR64_SIZE {
+            continue
+        }
+        if pst.file_id() is .Some(fid) {
+            if seen_libs_find_id(seen_files, fid) is .Some(_) {
+                continue
+            }
+            seen_libs_insert(mut seen_files, SeenLib {
+                path: p.spec.clone(),
+                out_idx: 0,
+                st: pst,
+                file_id: .Some(fid),
+                kind: .Object,
+                is_weak: false,
+                saw_weak: false,
+                is_reexport: false,
+                is_whole: false,
+                as_needed: false,
+                install_name: "",
+            })
+        }
+        let .Ok(fd) = try std.sys.Fs.open_os(op, .ReadNonBlock) else { continue }
+        let mres = try peek_file_minos_fd(fd, p.spec, mut bytes_rem, mut cmds_rem)
+        let cl = try std.sys.Fs.close(move fd)
+        let m = match mres {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if cl is .Err(_) {
+            continue
+        }
+        if m > max_m {
+            max_m = m
+        }
+    }
+    linker.macho.effective_minos(0, max_m)
+}
+
+/// Resolve a relative Mach-O object/archive path against CWD so `N_OSO` STABS
+/// stay valid when `dsymutil`, `atos`, or `lldb` run from another directory.
+/// Absolute paths are kept verbatim (matching `ld`) and symlink basenames are
+/// preserved for `--exclude-libs`.
+pub fn macho_oso_label(path: str, cwd_opt: Option<str>) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.starts_with("/") {
+        return path.clone()
+    }
+    // Resolve the parent directory physically when `..` appears so `sym/../a.o`
+    // follows `sym` like the OS while still keeping the input's basename for
+    // `--exclude-libs`.
+    let pb = std.bytes.of_str(path)
+    let has_dotdot = path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
+    if has_dotdot {
+        let last_slash: Option<u64> = .None
+        for i in 0..pb.len() {
+            if pb[i] == '/' { last_slash = .Some(i) }
+        }
+        if last_slash is .Some(pos) {
+            let dir = path[0..pos].clone()
+            let base = path[pos + 1..path.len()].clone()
+            if !dir.is_empty() && !base.is_empty() {
+                if (try std.sys.Fs.resolve(dir)) is .Ok(rd) {
+                    if rd == "/" { return "/$base" }
+                    if !rd.is_empty() { return "$rd/$base" }
+                }
+            }
+        }
+    }
+    match cwd_opt {
+        .Some(cwd) => {
+            if cwd.is_empty() {
+                path.clone()
+            } else {
+                let joined = if cwd == "/" { "/$path" } else { "$cwd/$path" }
+                if has_dotdot { joined } else { lex_clean_path(joined) }
+            }
+        }
+        .None => path.clone(),
+    }
+}
+
+/// Read-only search policy, deployment target, and hash seed for Mach-O loading (24 B).
+@derive(Copy)
+priv struct MachoLoadMode {
+    priv seed: [u8; 16],
+    priv minos: u32,
+    priv eager_ar: bool,
+    priv allow_id_dedup: bool,
+    priv dead_strip_dylibs: bool,
+    priv search_dylibs_first: bool,
+}
+
+/// Read-only search directories, re-export rules, and mode for Mach-O input loading.
+priv struct MachoLoadEnv {
+    priv rx_env: MachoReexportEnv,
+    priv lib_dirs: Vec<str>,
+    priv fw_dirs: Vec<str>,
+    priv mode: MachoLoadMode,
+}
+
+/// Per-input link attributes for a single Mach-O input file (6 B).
+@derive(Copy, Eq)
+pub struct MachoInputFlags {
+    pub as_needed: bool,
+    pub weak: bool,
+    pub reexport: bool,
+    pub force_load: bool,
+    pub can_upgrade_out: bool,
+    pub is_top: bool,
+}
+
+/// Mismatch reason prefix when `flags` conflict with `kind` (no allocation).
+pub fn macho_input_flag_mismatch(flags: MachoInputFlags, kind: SeenKind) -> Option<str> {
+    if kind != .SharedLib && flags.weak {
+        return .Some("-weak_library/-weak-l requires a dylib or .tbd stub")
+    }
+    if kind != .SharedLib && flags.reexport {
+        return .Some("-reexport_library/-reexport_framework/-reexport-l requires a dylib or .tbd stub")
+    }
+    if kind != .Archive && flags.force_load {
+        return .Some("-force_load requires a static archive")
+    }
+    .None
+}
+
+priv fn macho_check_input_flags(flags: MachoInputFlags, kind: SeenKind, path: str) -> () fails { Error } {
+    if macho_input_flag_mismatch(flags, kind) is .Some(msg) {
+        fail Error { kind: .Link, message: "$msg: '$path'" }
+    }
+}
+
+/// Mutable counters and library-dedup table shared across Mach-O input loads.
+priv struct MachoLoadCounters {
+    priv visits: u64,
+    priv total_bytes: u64,
+    priv probe_rem: u64,
+    priv seen_libs: SeenLibs,
+}
+
+priv fn load_macho_input(
+    path: str,
+    cwd_opt: Option<str>,
+    flags: MachoInputFlags,
+    env: MachoLoadEnv,
+    mut acc: MachoLoadCounters,
+    mut lazy_ars: Vec<LazyArMeta>,
+    mut obs: MachoObserver,
+    mut out: Vec<linker.driver.Input>,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let as_needed = flags.as_needed
+    let weak = flags.weak
+    let reexport = flags.reexport
+    let force_load = flags.force_load
+    let is_top = flags.is_top
+    let minos = env.mode.minos
+    if acc.visits >= MAX_LOADED_INPUTS || out.len() >= MAX_LOADED_INPUTS {
+        fail Error { kind: .Link, message: "LimitExceeded: $path: total input count exceeds limit" }
+    }
+    acc.visits += 1
+    let eff_an = if reexport { false } else { as_needed }
+    if seen_libs_find_path(acc.seen_libs, path) is .Some(si) {
+        let sl_st = acc.seen_libs.items[si].st
+        let sl_kind = acc.seen_libs.items[si].kind
+        apply_macho_seen_hit(mut acc.seen_libs, si, path, flags, lazy_ars.view_of(), mut acc.total_bytes, mut out)?
+        macho_observe_lib(mut obs, path, sl_st, sl_kind, flags, on_overflow)?
+        return
+    }
+    let op = std.path.OsPath.from_str(path)
+    let pre_st = std.sys.Fs.stat_follow_os(op) catch {
+        _ => fail Error { kind: .Link, message: "cannot open '$path'" }
+    }
+    if pre_st.kind != .File {
+        fail Error { kind: .Link, message: "input '$path' is not a regular file" }
+    }
+    // Deduplicate symlink aliases (e.g. libc.tbd/libm.tbd -> libSystem.B.tbd)
+    // unless --exclude-libs is set so archive-basename matching is preserved.
+    // Only reusable libraries are recorded in seen_libs; .o files are never skipped.
+    if env.mode.allow_id_dedup {
+        if pre_st.file_id() is .Some(fid) {
+            if seen_libs_find_id(acc.seen_libs, fid) is .Some(si) {
+                let sl_kind = acc.seen_libs.items[si].kind
+                seen_libs_add_path_alias(mut acc.seen_libs, path, si)
+                apply_macho_seen_hit(mut acc.seen_libs, si, path, flags, lazy_ars.view_of(), mut acc.total_bytes, mut out)?
+                macho_observe_lib(mut obs, path, pre_st, sl_kind, flags, on_overflow)?
+                return
+            }
+        }
+    }
+    let fd = std.sys.Fs.open_os(op, .ReadNonBlock) catch {
+        _ => fail Error { kind: .Link, message: "cannot read input '$path'" }
+    }
+    let rem = MAX_TOTAL_INPUT_BYTES - acc.total_bytes
+    let rres = try read_input_fd(fd, path, rem, InputReadMode { is_macho: true, eager_ar: env.mode.eager_ar || force_load })
+    let cl = try std.sys.Fs.close(move fd)
+    let ri = match rres {
+        .Ok(v) => {
+            if cl is .Err(_) { fail Error { kind: .Link, message: "failed closing '$path'" } }
+            v
+        }
+        .Err(e) => fail e,
+    }
+    let (data, fst): (Vec<u8>, std.sys.Stat) = match ri {
+        .LazyAr { prefix, index, st, base_off, slice_len } => {
+            macho_check_input_flags(flags, .Archive, path)?
+            acc.total_bytes += prefix.len()
+            let handle = lazy_ars.len().to_u32()
+            lazy_ars.push(lazy_ar_meta_new(path, st, base_off, slice_len))
+            let idx = out.len()
+            out.push(.LazyArchive { label: macho_oso_label(path, cwd_opt), handle, prefix: move prefix, index: move index })
+            seen_libs_insert(mut acc.seen_libs, SeenLib {
+                path: path.clone(), out_idx: idx, st, file_id: st.file_id(),
+                kind: .Archive, is_weak: false, saw_weak: false, is_reexport: false, is_whole: false, as_needed, install_name: "",
+            })
+            macho_observe_lib(mut obs, path, st, .Archive, flags, on_overflow)?
+            return
+        }
+        .Full { data: d, st } => (d, st),
+    }
+    acc.total_bytes += data.len()
+    let need: linker.core.NeedMode = if eff_an { .AsNeeded } else { .Always }
+    let is_tbd = linker.macho.is_tbd(data.view_of())
+    if is_tbd || is_macho_dylib_bytes(data.view_of()) {
+        macho_check_input_flags(flags, .SharedLib, path)?
+        let stub = if is_tbd {
+            linker.macho.parse_tbd(data.view_of(), minos, path) catch {
+                e => fail Error { kind: .Link, message: e.message() }
+            }
+        } else {
+            linker.macho.parse_dylib(data.view_of(), path) catch {
+                e => fail Error { kind: .Link, message: e.message() }
+            }
+        }
+        stub.weak_dylib = weak
+        stub.reexport = reexport
+        resolve_macho_reexports(mut stub, path, fst, env, mut acc.total_bytes, mut acc.probe_rem, mut obs, on_overflow)?
+        let iname = stub.install_name.clone()
+        let idx = out.len()
+        out.push(.MachStub { label: path.clone(), stub: move stub, need })
+        seen_libs_insert(mut acc.seen_libs, SeenLib {
+            path: path.clone(), out_idx: idx, st: fst, file_id: fst.file_id(),
+            kind: .SharedLib, is_weak: weak, saw_weak: weak, is_reexport: reexport, is_whole: false, as_needed: eff_an, install_name: iname,
+        })
+        macho_observe_lib(mut obs, path, fst, .SharedLib, flags, on_overflow)?
+        return
+    }
+    if linker.ar.is_thin(data.view_of()) {
+        macho_check_input_flags(flags, .Archive, path)?
+        fail Error { kind: .Link, message: "ThinArchiveRefused: $path: thin archives are not supported" }
+    }
+    // `read_input_fd` already unwraps fat/universal files to their arm64 slice,
+    // so `linker.ar.is_archive` handles both single-arch and fat static archives here.
+    let is_ar = linker.ar.is_archive(data.view_of())
+    let kind: SeenKind = if is_ar { .Archive } else { .Object }
+    macho_check_input_flags(flags, kind, path)?
+    let idx = out.len()
+    if is_ar {
+        macho_observe_lib(mut obs, path, fst, .Archive, flags, on_overflow)?
+    } else if obs.mode != .Skip {
+        let okind: ObservedKind = if is_top {
+            .Object { sha256: .Some(std.crypto.sha256(data.view_of())), input_idx: idx.to_u32() }
+        } else {
+            .AuxFile { role: .Unconfined, sr_real: "", has_sysroot: false }
+        }
+        let item = if is_top { obs_top(path, fst, move okind, eff_an) } else { obs_aux(path, fst, move okind, eff_an) }
+        macho_observe_push(mut obs, move item, on_overflow)?
+    }
+    let lbl = macho_oso_label(path, cwd_opt)
+    if force_load {
+        out.push(.WholeArchive { label: lbl, data: move data })
+    } else {
+        out.push(.Bytes { label: lbl, data: move data, need })
+    }
+    if is_ar {
+        seen_libs_insert(mut acc.seen_libs, SeenLib {
+            path: path.clone(), out_idx: idx, st: fst, file_id: fst.file_id(),
+            kind: .Archive, is_weak: false, saw_weak: false, is_reexport: false, is_whole: force_load, as_needed, install_name: "",
+        })
+    }
+}
+
+priv fn load_macho_autolink_libs(
+    requests: [linker.macho.LinkerOpt],
+    cwd_opt: Option<str>,
+    env: MachoLoadEnv,
+    mut acc: MachoLoadCounters,
+    mut cache: LookupCache,
+    mut lazy_ars: Vec<LazyArMeta>,
+    mut obs: MachoObserver,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> Vec<linker.driver.Input> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<linker.driver.Input> = []
+    let flags = MachoInputFlags {
+        as_needed: env.mode.dead_strip_dylibs,
+        weak: false,
+        reexport: false,
+        force_load: false,
+        can_upgrade_out: false,
+        is_top: false,
+    }
+    let lib_mode: MachoLibSearch = if env.mode.search_dylibs_first { .DylibsFirst } else { .PathsFirst }
+    for req in requests {
+        let neg_rec: NegRecord = if obs.mode != .Skip { .Record } else { .Skip }
+        let path = match req {
+            .Lib { name } => find_macho_library(name, env.lib_dirs.view_of(), lib_mode, neg_rec, mut obs.neg, mut cache, mut acc.probe_rem)?,
+            .Framework { name } => find_macho_framework(name, env.fw_dirs.view_of(), neg_rec, mut obs.neg, mut cache, mut acc.probe_rem)?,
+        }
+        load_macho_input(path, cwd_opt, flags, env, mut acc, mut lazy_ars, mut obs, mut out, on_overflow)?
+    }
+    out
+}
+
+/// Inputs and search configuration for a non-incremental Mach-O host link.
+pub struct MachoLinkRequest {
+    pub pending: Vec<PendingInput>,
+    pub lib_dirs: Vec<str>,
+    pub fw_dirs: Vec<str>,
+    pub syslibroots: Vec<str>,
+    pub cwd: Option<str>,
+    pub seed: [u8; 16],
+    /// Packed deployment target; `0` falls back to `options.macho.minos`, then infers via
+    /// `resolve_macho_minos`.
+    pub minos: u32,
+    pub allow_id_dedup: bool,
+    pub no_std_dirs: bool,
+    pub search_dylibs_first: bool,
+    pub dead_strip_dylibs: bool,
+    pub threads_all: bool,
+    pub observe: ObserveMode,
+}
+
+priv struct MachoPrepared {
+    priv env: MachoLoadEnv,
+    priv acc: MachoLoadCounters,
+    priv cache: LookupCache,
+    priv lazy_ars: Vec<LazyArMeta>,
+    priv obs: MachoObserver,
+    priv inputs: Vec<linker.driver.Input>,
+    priv load_done_ns: u64,
+}
+
+priv fn prepare_macho_link(
+    req: MachoLinkRequest,
+    options: linker.core.Options,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> MachoPrepared needs { std.sys.Fs } fails { Error } {
+    if req.syslibroots.len() > MAX_SYSLIBROOTS {
+        fail Error { kind: .Usage, message: "too many -syslibroot flags (limit $MAX_SYSLIBROOTS)" }
+    }
+    for r in req.syslibroots.view_of() {
+        if r.is_empty() {
+            fail Error { kind: .Usage, message: "-syslibroot directory must not be empty" }
+        }
+        if r.len() > MAX_SEARCH_PATH_BYTES {
+            fail Error { kind: .Usage, message: "-syslibroot directory exceeds $MAX_SEARCH_PATH_BYTES bytes" }
+        }
+    }
+    let minos = if req.minos != 0 {
+        req.minos
+    } else if options.macho.minos != 0 {
+        options.macho.minos
+    } else {
+        resolve_macho_minos(req.pending.view_of(), req.seed)?
+    }
+    let roots = normalize_syslibroots(req.syslibroots.view_of())
+    let dedup_lib = dedup_strs(req.lib_dirs.view_of(), req.seed)
+    let dedup_fw = dedup_strs(req.fw_dirs.view_of(), req.seed)
+    let obs = MachoObserver { mode: req.observe, overflowed: false, neg: NegSet.new(req.seed), observed: [] }
+    let neg_rec: NegRecord = if req.observe != .Skip { .Record } else { .Skip }
+    let probe_rem = MAX_SEARCH_PROBES
+    let def_libs: Vec<str> = ["/usr/lib", "/usr/local/lib"]
+    let def_fws: Vec<str> = ["/Library/Frameworks", "/System/Library/Frameworks"]
+    let lib_dirs = build_macho_search_dirs(
+        dedup_lib.view_of(), roots.view_of(), def_libs.view_of(),
+        req.no_std_dirs, req.seed, neg_rec, mut obs.neg, mut probe_rem,
+    )?
+    let fw_dirs = build_macho_search_dirs(
+        dedup_fw.view_of(), roots.view_of(), def_fws.view_of(),
+        req.no_std_dirs, req.seed, neg_rec, mut obs.neg, mut probe_rem,
+    )?
+    let rx_env = build_reexport_env(
+        roots.view_of(), lib_dirs.view_of(), fw_dirs.view_of(),
+        options.macho.rpaths.view_of(), req.seed,
+    )
+    let env = MachoLoadEnv {
+        rx_env: move rx_env,
+        lib_dirs: move lib_dirs,
+        fw_dirs: move fw_dirs,
+        mode: MachoLoadMode {
+            seed: req.seed,
+            minos,
+            eager_ar: options.macho.all_load || options.macho.objc,
+            allow_id_dedup: req.allow_id_dedup,
+            dead_strip_dylibs: req.dead_strip_dylibs,
+            search_dylibs_first: req.search_dylibs_first,
+        },
+    }
+    let acc = MachoLoadCounters {
+        visits: 0,
+        total_bytes: 0,
+        probe_rem,
+        seen_libs: seen_libs_new(req.seed),
+    }
+    let cache = LookupCache.new(req.seed)
+    let lazy_ars: Vec<LazyArMeta> = []
+    let inputs: Vec<linker.driver.Input> = Vec.with_capacity(req.pending.len())
+    for p in req.pending.view_of() {
+        let path = if p.is_framework {
+            find_macho_framework(
+                p.spec, env.fw_dirs.view_of(), neg_rec, mut obs.neg, mut cache, mut acc.probe_rem,
+            )?
+        } else if p.is_lib {
+            let lib_mode: MachoLibSearch = if p.reexport {
+                .DylibOnly
+            } else if req.search_dylibs_first {
+                .DylibsFirst
+            } else {
+                .PathsFirst
+            }
+            find_macho_library(
+                p.spec, env.lib_dirs.view_of(), lib_mode, neg_rec,
+                mut obs.neg, mut cache, mut acc.probe_rem,
+            )?
+        } else {
+            p.spec.clone()
+        }
+        let eff_an = !p.force_needed && !p.reexport && (p.as_needed || req.dead_strip_dylibs)
+        let flags = MachoInputFlags {
+            as_needed: eff_an,
+            weak: p.weak,
+            reexport: p.reexport,
+            force_load: p.whole_archive,
+            can_upgrade_out: true,
+            is_top: true,
+        }
+        load_macho_input(path, req.cwd, flags, env, mut acc, mut lazy_ars, mut obs, mut inputs, on_overflow)?
+    }
+    let load_done_ns = std.perf.now_ns()
+    MachoPrepared { env, acc, cache, lazy_ars, obs, inputs, load_done_ns }
+}
+
+priv fn finish_macho_result(
+    move output: linker.driver.Output,
+    move obs: MachoObserver,
+    read_bytes: u64,
+    load_done_ns: u64,
+    fetch_ns: u64,
+) -> LinkResult {
+    let MachoObserver { mode, overflowed, neg, observed } = move obs
+    let neg_overflowed = neg.overflowed
+    let neg_paths: Vec<str> = if mode != .Skip && !neg_overflowed { neg.keys() } else { [] }
+    LinkResult {
+        output, unmap_warnings: 0, observed, observed_overflowed: overflowed,
+        neg_paths, neg_overflowed, read_bytes, load_done_ns, fetch_ns,
+    }
+}
+
+/// Load inputs and run a single-threaded non-incremental Mach-O link.
+pub fn link_macho(
+    req: MachoLinkRequest,
+    move options: linker.core.Options,
+) -> LinkResult needs { std.sys.Fs } fails { Error } {
+    link_macho_with(req, move options, { _, _ => .None })?
+}
+
+/// Load inputs and run a single-threaded non-incremental Mach-O link, invoking
+/// `on_overflow(path, stat)` immediately for each observed input dropped past
+/// `ObserveMode.Record.max_observed`.
+pub fn link_macho_with(
+    req: MachoLinkRequest,
+    move options: linker.core.Options,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> LinkResult needs { std.sys.Fs } fails { Error } {
+    let prep = prepare_macho_link(req, options, on_overflow)?
+    let MachoPrepared { env, acc, cache, lazy_ars, obs, inputs, load_done_ns } = move prep
+    let fetch_ns: u64 = 0
+    let out_opt: Option<linker.driver.Output> = .None
+    let step = linker.driver.link_begin(move inputs, move options) catch {
+        e => fail Error { kind: .Link, message: e.message() }
+    }
+    while true {
+        match move step {
+            .Done { output } => { out_opt = .Some(move output); break }
+            .NeedMembers { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let fetched = fetch_members(
+                    lazy_ars.view_of(), requests.view_of(), .Skip,
+                    mut acc.total_bytes, mut obs.observed,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume(move session, move fetched) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+            .NeedLibs { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let new_inputs = load_macho_autolink_libs(
+                    requests.view_of(), req.cwd, env, mut acc, mut cache, mut lazy_ars, mut obs, on_overflow,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume_libs(move session, move new_inputs) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+        }
+    }
+    let .Some(output) = out_opt else {
+        fail Error { kind: .Link, message: "internal error: missing link output" }
+    }
+    finish_macho_result(move output, move obs, acc.total_bytes, load_done_ns, fetch_ns)
+}
+
+/// Load inputs and run a parallel non-incremental Mach-O link using `std.tasks.Tasks`.
+pub fn link_macho_par(
+    req: MachoLinkRequest,
+    move options: linker.core.Options,
+) -> LinkResult needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    link_macho_par_with(req, move options, { _, _ => .None })?
+}
+
+/// Load inputs and run a parallel non-incremental Mach-O link using `std.tasks.Tasks`,
+/// invoking `on_overflow(path, stat)` immediately for each observed input dropped past
+/// `ObserveMode.Record.max_observed`.
+pub fn link_macho_par_with(
+    req: MachoLinkRequest,
+    move options: linker.core.Options,
+    on_overflow: (str, std.sys.Stat) -> Option<Error>,
+) -> LinkResult needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if !req.threads_all && options.threads <= 1 {
+        return link_macho_with(req, move options, on_overflow)?
+    }
+    let prep = prepare_macho_link(req, options, on_overflow)?
+    let MachoPrepared { env, acc, cache, lazy_ars, obs, inputs, load_done_ns } = move prep
+    let link_options = move options
+    link_options.threads = resolve_par_threads(req.threads_all, link_options.threads)
+    let fetch_ns: u64 = 0
+    let out_opt: Option<linker.driver.Output> = .None
+    let step = linker.driver.link_begin_par(move inputs, move link_options) catch {
+        e => fail Error { kind: .Link, message: e.message() }
+    }
+    while true {
+        match move step {
+            .Done { output } => { out_opt = .Some(move output); break }
+            .NeedMembers { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let fetched = fetch_members(
+                    lazy_ars.view_of(), requests.view_of(), .Skip,
+                    mut acc.total_bytes, mut obs.observed,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume_par(move session, move fetched) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+            .NeedLibs { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let new_inputs = load_macho_autolink_libs(
+                    requests.view_of(), req.cwd, env, mut acc, mut cache, mut lazy_ars, mut obs, on_overflow,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume_libs_par(move session, move new_inputs) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+        }
+    }
+    let .Some(output) = out_opt else {
+        fail Error { kind: .Link, message: "internal error: missing link output" }
+    }
+    finish_macho_result(move output, move obs, acc.total_bytes, load_done_ns, fetch_ns)
+}

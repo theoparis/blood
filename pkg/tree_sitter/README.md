@@ -2,7 +2,7 @@
 
 An incremental GLR parser runtime for Tree-sitter ABI 13/14/15 `.bstb` v2 tables, building full concrete syntax trees for navigation, folding, structural editing, and syntax highlighting. Complements `pkg/syntax`, which is a lightweight, zero-allocation, line-oriented lexer for fast coloring without a tree.
 
-**Status:** `alpha` · `deps: []` · zero `unsafe` · zero FFI · parsing and `query_new*_with_key` are pure; `query_new` / `query_new_bytes` need `std.sys.Random`
+**Status:** `alpha` · `deps: []` · zero `unsafe` · zero FFI · parsing and `query_new_with_key` are pure; `query_new` needs `std.sys.Random`
 
 ## Quick start
 
@@ -29,7 +29,7 @@ fn parse_and_edit(table_bytes: [u8], old_src: [u8], new_src: [u8]) -> std.bytes.
     let new_root = tree_sitter.parse_incremental_from(mut p, mut tree, lang, new_src, edited)
 
     let out = std.bytes.Bytes.with_capacity(256)
-    tree_sitter.write_sexp_root(tree, new_root, lang, mut out)
+    tree_sitter.write_sexp(tree, lang, mut out, .Some(new_root))
     out
 }
 ```
@@ -47,7 +47,7 @@ fn parse_and_edit(table_bytes: [u8], old_src: [u8], new_src: [u8]) -> std.bytes.
 | Persistent COW edits & reuse | Supported | `parser_edit_tree` clones only the edited spine; `parse_incremental_from` preserves prior roots, while `parse_incremental` compacts live suffixes. Day-Stout-Warren balancing keeps repetition spines balanced. |
 | External scanner interface | Supported | `ExtScanner` dispatch with per-node serialized state across GLR forks, reuse, and compaction. |
 | Upstream grammar parity | Supported | Verified byte-identical S-expressions against `libtree-sitter` on JSON (ABI 14), regex (ABI 15), C (ABI 15), and JavaScript (ABI 15). |
-| `TSQuery` engine | Supported | Iterative `.scm` query compiler (`query_new` / `query_new_bytes` keyed via `std.sys.Random`, plus pure deterministic `query_new_with_key` / `query_new_bytes_with_key` taking a `std.crypto.SipKey`) and lazy `QueryCursor` matcher (`query_cursor_next_match` / `query_cursor_next_capture`) with explicit depth/table/match limits, byte/point/containing ranges, `query_disable_pattern` / `query_disable_capture`, and zero-dep predicate evaluation (`query_eval_predicates`, with caller-supplied `TextMatcher` and `PropertyProvider` hooks for regex and property predicates). |
+| `TSQuery` engine | Supported | Iterative `.scm` query compiler (`query_new` keyed via `std.sys.Random`, plus pure deterministic `query_new_with_key` taking a `std.crypto.SipKey`) and lazy `QueryCursor` matcher (`query_cursor_next_match` / `query_cursor_next_capture`) with explicit depth/table/match limits, byte/point/containing ranges, `query_disable_pattern` / `query_disable_capture`, and zero-dep predicate evaluation (`query_eval_predicates`, with caller-supplied `TextMatcher` and `PropertyProvider` hooks for regex and property predicates). |
 | Minimum-cost error recovery | Missing | Uses deterministic panic-mode fallback rather than full minimum-cost repair. |
 | Non-contiguous included ranges | Missing | Parses a single contiguous byte slice (`[u8]`). |
 | UTF-16 input | Missing | Expects UTF-8 byte slices. |

@@ -600,6 +600,194 @@ priv fn push_zero_padding(
     if st.rows.len() > 0 { fe.traps.allocs.append_move(move st.rows) }
 }
 
+/// Minimum struct byte size before `MakeStruct` replaces default fields with one `memset` or
+/// shared constant-global template `memcpy`.
+priv const STRUCT_TPL_MIN_BYTES: u64 = 32u64
+
+/// Maximum struct byte size for a constant-global default template (all-zero `memset` has no cap).
+priv const STRUCT_TPL_MAX_BYTES: u64 = 4096u64
+
+/// Minimum number of non-ZST default fields skipped before emitting a bulk struct initializer.
+priv const STRUCT_TPL_MIN_DEFAULT_FIELDS: u64 = 4u64
+
+priv const STRUCT_TPL_PREFIX: str = "@.stpl_"
+
+/// Content-keyed constant-global symbol for `def`'s canonical default template. `Unit` mode reads
+/// only `memo.syms.nominal_layouts` (never a `m.refs` placeholder or local `d<idx>` fallback) so
+/// units merged into one shard always deduplicate to a byte-identical definition.
+priv fn struct_tpl_sym(m: BirModule, memo: EmitMemo, def: u32) -> Option<str> {
+    if memo.mode is LlvmEmitMode.Unit {
+        let .Some(h) = memo.syms.nominal_layouts.get_cloned(def) else { return .None }
+        .Some("${STRUCT_TPL_PREFIX}${layout_hex(h, 64)}")
+    } else {
+        .Some("${STRUCT_TPL_PREFIX}${nominal_hex(m, def, 64)}")
+    }
+}
+
+/// Whether `reg`'s nearest earlier definition in `fe.at`'s block is a `0..0` `StrSlice` of a `str`
+/// register in a private scratch cell whose nearest earlier same-block definition (before the slice,
+/// with no later redefinition before `fe.at`) is `StrConst ""`. Both lookups query
+/// [[lane_prior_def_cached]] at `fe.at` so the cache stays forward-only (`O(B + L)`), and reading
+/// the reaching `StrConst` directly avoids trusting `str_lits`'s first-wins entry if a register is
+/// redefined in unverified BIR.
+priv fn is_empty_str_view_reg(mut fe: FnEmitter, c: FnCtx, m: BirModule, reg: u32) -> bool {
+    let .Some(slice_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, reg) else { return false }
+    let insts = c.f.blocks[slice_pos.block.to_u64()].insts
+    let sinst = insts[slice_pos.index]
+    if sinst.ownership is .Some(_) { return false }
+    let BirOp.StrSlice { dst, src, start, end, .. } = sinst.op else { return false }
+    if dst != reg || reg_ssa(fe, start) != "0" || reg_ssa(fe, end) != "0" { return false }
+    let sty = body_reg_ty(c, src).to_u64()
+    if sty >= m.types.len() || !(m.types[sty] is BirTypeNode.Str) { return false }
+    let su = src.to_u64()
+    if su >= fe.frame.homes.len() || !(fe.frame.homes[su] is RegHome.ScratchAlloca) { return false }
+    let .Some(src_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) else { return false }
+    if src_pos.index >= slice_pos.index { return false }
+    let cinst = insts[src_pos.index]
+    if cinst.ownership is .Some(_) { return false }
+    cinst.op is BirOp.StrConst { dst: cdst, value } && cdst == src && value.len() == 0u64
+}
+
+/// Ensures no field was pre-emplaced into `dst` (H6 `DestField`) and no cell-backed field register
+/// can alias `dst` before a whole-struct `memset` or `memcpy` overwrites `dst`.
+priv fn struct_default_fields_disjoint(
+    fe: FnEmitter, c: FnCtx, m: BirModule, mut abi: AbiMemo, dst: u32, fields: Vec<u32>,
+) -> bool {
+    let du = dst.to_u64()
+    let dst_scratch = du < fe.frame.homes.len() && fe.frame.homes[du] is RegHome.ScratchAlloca
+    for i in 0..fields.len() {
+        let r = fields[i]
+        if reg_is_dest_field(fe, r, dst, i) { return false }
+        if uses_reg_cell(m, mut abi, body_reg_ty(c, r)) {
+            let ru = r.to_u64()
+            if r == dst || ru >= fe.frame.homes.len() { return false }
+            let rh = fe.frame.homes[ru]
+            if rh is RegHome.DestField { return false }
+            if !dst_scratch && !(rh is RegHome.ScratchAlloca) { return false }
+        }
+    }
+    true
+}
+
+/// Emits (or reuses) `def`'s canonical constant-global default template: every `view str` field holds
+/// `{ empty_sym, 0 }` and every other byte (including padding) is zero, so all `MakeStruct` sites
+/// of `def` share one global regardless of which subset of fields each site overrides.
+priv fn ensure_struct_default_tpl(
+    mut fe: FnEmitter, m: BirModule, memo: EmitMemo, def: u32,
+    total_size: u64, src_align: u64, mut view_offs: Vec<u64>, empty_sym: str,
+) -> Option<str> {
+    let sym = struct_tpl_sym(m, memo, def) ?? return .None
+    if !trap_has_site_key(mut fe.traps, sym) {
+        view_offs.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+        let blob = zero_blob_at(total_size, memo.abi.ptr)
+        for off in view_offs { blob.ptrs.push((off, empty_sym.clone())) }
+        let (gty, ginit) = render_blob(blob)
+        let line = const_global_def_line(
+            ConstGlobalDef { sym, linkage: "private unnamed_addr", ty: gty, init: ginit },
+            src_align,
+        )
+        trap_push_site(mut fe.traps, global_row(sym, move line, true))
+    }
+    .Some(sym)
+}
+
+/// When a non-union `MakeStruct` of at least [[STRUCT_TPL_MIN_BYTES]] initializes at least
+/// [[STRUCT_TPL_MIN_DEFAULT_FIELDS]] non-ZST fields (and at least half of both its non-ZST fields
+/// and total bytes) to canonical zero/empty defaults (`0`, `+0.0`, `false`, zero-tag fieldless
+/// enum, or `""` `view str`), writes the whole cell with one `llvm.memset` (all-zero) or one
+/// `llvm.memcpy` from a shared per-type constant-global template and returns the per-field skip mask.
+/// Every skipped field is non-owning (`!owns_buf`), so skipping its store also skips no glue, and
+/// both bulk writes zero all padding holes (subsuming [[struct_prezero_layout]]).
+priv fn try_push_struct_default_init(
+    mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo,
+    dst: u32, dty: u32, def: u32, fields: Vec<u32>,
+) -> Option<Vec<bool>> {
+    let nf = fields.len()
+    if nf < STRUCT_TPL_MIN_DEFAULT_FIELDS { return .None }
+    let m = ctx.m
+    let c = ctx.c
+    let row = (memo_struct_row(memo.abi, def) ?? return .None).to_u64()
+    if m.structs[row].fields.len() != nf { return .None }
+    let pidx = ensure_struct_plan(m, mut memo.abi, def) ?? return .None
+    let total = memo.abi.struct_plans.values_view()[pidx].plan.total
+    if total.size < STRUCT_TPL_MIN_BYTES { return .None }
+    if memo.abi.struct_plans.values_view()[pidx].plan.offsets.len() != nf { return .None }
+    let pw_bytes = ptr_bytes(memo.abi.ptr)
+    let view_offs: Vec<u64> = Vec.new()
+    for i in 0..nf {
+        let fty = m.structs[row].fields[i].ty
+        if fty.to_u64() < m.types.len() && compact_field(m, memo.abi, dty, fty) is .None && is_view_str(m, fty) {
+            let off = memo.abi.struct_plans.values_view()[pidx].plan.offsets[i]
+            if off > total.size || pw_bytes > total.size - off { return .None }
+            view_offs.push(off)
+        }
+    }
+    if !struct_default_fields_disjoint(fe, c, m, mut memo.abi, dst, fields) { return .None }
+
+    let empty_sym: Option<str> = match string_row(c.strings, "") {
+        .Some(at) => .Some(c.strings.syms[at].clone())
+        .None => .None
+    }
+    let skip: Vec<bool> = Vec.filled(nf, false)
+    let nonzero_fields: u64 = 0u64
+    let default_fields: u64 = 0u64
+    let default_bytes: u64 = 0u64
+    let empty_views: u64 = 0u64
+
+    for i in 0..nf {
+        let fty = m.structs[row].fields[i].ty
+        let fsa = type_size_align(m, mut memo.abi, fty)
+        if fsa.size == 0u64 { continue }
+        nonzero_fields = nonzero_fields + 1u64
+        if fty.to_u64() >= m.types.len() { continue }
+        let is_compact = compact_field(m, memo.abi, dty, fty) is .Some
+        let is_vstr = !is_compact && is_view_str(m, fty)
+        if is_vstr && fsa.size != 16u64 { return .None }
+        let r = fields[i]
+        if is_compact || body_reg_ty(c, r) != fty || owns_buf(m, fty, mut memo.abi) { continue }
+        if is_vstr {
+            if empty_sym is .Some && is_empty_str_view_reg(mut fe, c, m, r) {
+                skip[i] = true
+                empty_views = empty_views + 1u64
+                default_fields = default_fields + 1u64
+                default_bytes = default_bytes + fsa.size
+            }
+            continue
+        }
+        let is_zero = match m.types[fty.to_u64()] {
+            BirTypeNode.Bool | BirTypeNode.Scalar { .. } =>
+                fill_zero(m, fty, reg_ssa(fe, r), reg_const(fe, r)) is FillZero.Literal
+            BirTypeNode.Enum { def: edef } =>
+                !uses_reg_cell(m, mut memo.abi, fty)
+                    && reg_ssa(fe, r) == "0"
+                    && enum_layout(m, mut memo.abi, edef) is .Some(el)
+                    && el.encoding is EnumEncoding.Fieldless
+            _ => false
+        }
+        if is_zero {
+            skip[i] = true
+            default_fields = default_fields + 1u64
+            default_bytes = default_bytes + fsa.size
+        }
+    }
+
+    if default_fields < STRUCT_TPL_MIN_DEFAULT_FIELDS { return .None }
+    if nonzero_fields - default_fields > default_fields { return .None }
+    if default_bytes < total.size && total.size - default_bytes > default_bytes { return .None }
+
+    let (dst_align, src_align) = vec_lit_aligns(total.align)
+    let dst_cell = reg_cell(fe, dst)
+    if empty_views == 0u64 {
+        push_ir_memset_zero(mut out, fe, dst_cell, dst_align, total.size)
+    } else {
+        if total.size > STRUCT_TPL_MAX_BYTES { return .None }
+        let .Some(es) = empty_sym else { return .None }
+        let sym = ensure_struct_default_tpl(mut fe, m, memo, def, total.size, src_align, mut view_offs, es) ?? return .None
+        push_memcpy(mut out, fe, dst_cell, dst_align, sym, src_align, total.size)
+    }
+    .Some(skip)
+}
+
 priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, fields: Vec<u32>) fails { BodyGap } {
     let dty = body_reg_ty(ctx.c, dst)
     let is_union = ty_is_union(ctx.m, memo.abi, dty)
@@ -610,10 +798,18 @@ priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
         }
         sa.align
     } else {
-        if ctx.m.types[dty.to_u64()] is BirTypeNode.Struct { def }
-            && struct_prezero_layout(ctx.m, mut memo.abi, def) is .Some(sa)
-        {
-            push_ir_memset_zero(mut out, fe, reg_cell(fe, dst), sa.align, sa.size)
+        if ctx.m.types[dty.to_u64()] is BirTypeNode.Struct { def } {
+            if try_push_struct_default_init(mut out, mut fe, ctx, mut memo, dst, dty, def, fields) is .Some(skip) {
+                for i in 0..fields.len() {
+                    if !skip[i] {
+                        push_field_at(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, dty, i, fields[i], "msf")?
+                    }
+                }
+                return
+            }
+            if struct_prezero_layout(ctx.m, mut memo.abi, def) is .Some(sa) {
+                push_ir_memset_zero(mut out, fe, reg_cell(fe, dst), sa.align, sa.size)
+            }
         }
         1u64
     }

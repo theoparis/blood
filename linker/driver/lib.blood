@@ -1,0 +1,1568 @@
+namespace linker.driver
+
+// Pure, capability-free in-process linker facade.
+// Embedders pass structured in-memory `ldcore.Object` values (zero `.o`
+// serialization round-trip), raw `.o` / `.a` / `.so` / `.dylib` / `.tbd` byte
+// buffers, pre-resolved `MachStub` dylib interfaces, or two-phase `LazyArchive`
+// indices (resolved via `link_begin` / `link_resume` so callers with `pread`
+// read only demanded member byte ranges).
+
+/// True when `raw` is a static archive, ELF64 shared object, or Mach-O dylib/TBD
+/// stub (idempotent under global-lazy resolution when the same file is passed
+/// multiple times).
+pub fn is_reusable_lib(raw: [u8]) -> bool {
+    if linker.ar.is_archive(raw) || linker.elf.peek_type(raw) == .Some(linker.elf.ET_DYN) || linker.macho.is_tbd(raw) {
+        return true
+    }
+    match linker.macho.peek_filetype(raw) {
+        .Some(ft) => ft == linker.macho.MH_DYLIB || ft == linker.macho.MH_DYLIB_STUB,
+        .None => false,
+    }
+}
+
+/// Cache-key recipe version tag (bump whenever output layout or semantics change).
+pub const RECIPE: str = "16"
+
+priv const MAX_AUTOLINK_WAVES: u64 = 64
+priv const MAX_SEEN_LINKER_OPTS: u64 = 65_536
+priv const MAX_THREADS: u32 = 64
+
+/// One linker input with a diagnostic/fallback label.
+pub enum Input {
+    /// Structured in-memory relocatable object (zero `.o` round-trip).
+    Object { obj: linker.core.Object },
+    /// Raw bytes of a relocatable object (`.o`), archive (`.a`), shared library
+    /// (`.so` / `.dylib`), `.tbd` v4 stub, or (on `MachArm64`) fat/universal file.
+    Bytes { label: str, data: Vec<u8>, need: linker.core.NeedMode },
+    /// Zero-copy borrowed input indexing `views[view_idx]` passed to
+    /// `link_begin_with_views` / `link_begin_with_views_par` (e.g. `mmap` slices).
+    View { label: str, view_idx: u32, need: linker.core.NeedMode },
+    /// Two-phase lazy archive index (leading prefix + `ldar.probe_index` result).
+    /// Requires driving via `link_begin` / `link_resume`.
+    LazyArchive { label: str, handle: u32, prefix: Vec<u8>, index: linker.ar.LazyIndex },
+    /// Full static archive (`!<arch>\n`, or fat/universal arm64 archive on
+    /// `MachArm64`) whose members are all extracted eagerly in archive order
+    /// (`--whole-archive` / `-force_load`). Does not require a symbol table.
+    WholeArchive { label: str, data: Vec<u8> },
+    /// GNU thin archive (`!<thin>\n`, ELF-only) whose external member files are
+    /// fetched by the caller via `LinkStep.NeedMembers` (`member_idx` indexes
+    /// `index.members`, `MemberReq.limit_off == 0`, `MemberData.header` empty).
+    /// When `whole` is true, every member is extracted eagerly in archive order
+    /// without requiring a symbol table.
+    ThinArchive { label: str, handle: u32, data: Vec<u8>, index: linker.ar.ThinArchive, whole: bool },
+    /// Pre-parsed Mach-O dylib interface (`.tbd` v4 or `MH_DYLIB`) with external
+    /// re-exports already merged under the parent `install_name`.
+    MachStub { label: str, stub: linker.macho.DylibStub, need: linker.core.NeedMode },
+}
+
+/// Request for the caller to fetch one lazy-archive member's 60-byte header
+/// (at `header_off`) and raw body (bounded by `limit_off`, via `ldar.peek_member_body`).
+@derive(Copy, Eq, Show)
+pub struct MemberReq {
+    pub handle: u32,
+    pub archive: u32,
+    pub member_idx: u32,
+    pub header_off: u64,
+    pub limit_off: u64,
+}
+
+/// Fetched 60-byte header and raw body answering a `MemberReq`.
+pub struct MemberData {
+    pub archive: u32,
+    pub member_idx: u32,
+    pub header: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// Completed link output.
+pub struct Output {
+    pub bytes: Vec<u8>,
+    pub stats: linker.core.Stats,
+    /// Populated when `incr_ineligible_reason(options)` is `.None` and the output
+    /// has no branch veneers or emitted debug info (and, on `MachArm64`, passes
+    /// the header-size and Mach-O incremental-state limit checks).
+    pub incr_state: Option<linker.incr.State>,
+    /// Assigned `FileId.raw` for each initial input passed to `link_begin`
+    /// (in input order), or `ldcore.NIL` for archives and shared libraries.
+    pub input_file_ids: Vec<u32>,
+}
+
+priv struct LoadedArchive {
+    label: str,
+    handle: u32,
+    blob: linker.core.BlobId,
+    eager: Option<linker.ar.Archive>,
+    lazy: Option<linker.ar.LazyIndex>,
+    thin: Option<linker.ar.ThinArchive>,
+    extracted: Vec<bool>,
+    /// Index into `LinkSession.staged`, or `ldcore.NIL` if not yet fetched.
+    staged_slot: Vec<u32>,
+    /// Scratch dedup flag used while collecting one `NeedMembers` wave.
+    queued_req: Vec<bool>,
+    /// True when matched by `options.exclude_libs`.
+    excluded: bool,
+}
+
+@inline
+priv fn is_remote_archive(ar: LoadedArchive) -> bool {
+    (ar.lazy is .Some(_)) || (ar.thin is .Some(_))
+}
+
+@inline
+priv fn req_still_needed(g: linker.core.Graph, req: linker.core.ExtractReq) -> bool {
+    req.sym.is_nil() || g.globals[req.sym.idx()].state == .Undef
+}
+
+/// Suspended, capability-free link state awaiting lazy-archive member bytes
+/// or Mach-O `LC_LINKER_OPTION` auto-linked libraries.
+pub struct LinkSession {
+    priv g: linker.core.Graph,
+    priv macho: linker.macho.MachContext,
+    priv wasm: linker.wasm.Context,
+    priv options: linker.core.Options,
+    priv archives: Vec<LoadedArchive>,
+    priv staged: Vec<Option<MemberData>>,
+    priv q_head: u64,
+    priv pending_rev: Vec<Input>,
+    priv record_file_ids: bool,
+    priv demanded_roots: bool,
+    priv linker_opt_head: u64,
+    priv seen_linker_opts: Vec<linker.macho.LinkerOpt>,
+    priv seen_lopt_slots: Vec<u32>,
+    priv autolink_waves: u64,
+    priv awaiting_libs: bool,
+    priv entry_gid: linker.core.GlobalId,
+    priv keep_gids: Vec<linker.core.GlobalId>,
+    priv allow_shared: bool,
+    priv minos_inferred: bool,
+    priv input_file_ids: Vec<u32>,
+    priv excluded_files: Vec<bool>,
+}
+
+/// One step of a resumable link.
+pub enum LinkStep {
+    NeedMembers { session: LinkSession, requests: Vec<MemberReq> },
+    NeedLibs { session: LinkSession, requests: Vec<linker.macho.LinkerOpt> },
+    Done { output: Output },
+}
+
+priv fn map_ar_error(label: str, e: linker.ar.Error) -> linker.core.Error {
+    if e.kind == .ThinUnsupported {
+        linker.core.Error.of(.ThinArchiveRefused, label, e.message())
+    } else if e.kind == .LimitExceeded {
+        linker.core.Error.limit(label, e.message())
+    } else {
+        linker.core.Error.of(.MalformedArchive, label, e.message())
+    }
+}
+
+priv fn record_input_fid(mut s: LinkSession, fid: u32) {
+    if s.record_file_ids {
+        s.input_file_ids.push(fid)
+    }
+}
+
+priv fn ingest_obj_for_target(
+    mut s: LinkSession,
+    blob: linker.core.BlobId,
+    off: u64,
+    len: u64,
+    label: str,
+    from_archive: bool,
+) -> linker.core.FileId fails { linker.core.Error } {
+    if s.options.target == .MachArm64 {
+        linker.macho.ingest_object_slice(mut s.g, mut s.macho, blob, off, len, label, from_archive)?
+    } else if s.options.target == .Wasm32 {
+        {
+            let bb = s.g.blob_bytes(blob)
+            if linker.core.range_ok(bb.len(), off, len) && linker.elf.is_bitcode(bb[off..off + len]) {
+                fail linker.core.Error.of(.BitcodeRefused, label, "LLVM bitcode input requires an LTO-capable compiler stage")
+            }
+        }
+        linker.wasm.ingest_object_slice(mut s.g, mut s.wasm, blob, off, len, label, from_archive)?
+    } else {
+        linker.elf.ingest_object_slice(mut s.g, blob, off, len, label, from_archive, s.options.target)?
+    }
+}
+
+priv fn register_ar_symbols(
+    mut g: linker.core.Graph,
+    blob: linker.core.BlobId,
+    aid: linker.core.ArchiveId,
+    syms: [linker.ar.SymEntry],
+    label: str,
+) -> () fails { linker.core.Error } {
+    g.reserve_globals(syms.len())
+    let st = g.detach_state()
+    let res = try register_ar_symbols_raw(mut st, g.blob_bytes(blob), aid, syms, label)
+    let snap = st.into_state()
+    g.restore_state(move snap)
+    res?
+}
+
+priv fn register_ar_symbols_raw(
+    mut g: linker.core.Graph,
+    raw: [u8],
+    aid: linker.core.ArchiveId,
+    syms: [linker.ar.SymEntry],
+    label: str,
+) -> () fails { linker.core.Error } {
+    let blen = raw.len()
+    for se in syms {
+        let nl = se.name_len.to_u64()
+        if !linker.core.range_ok(blen, se.name_off, nl) {
+            fail linker.core.Error.of(.MalformedArchive, label, "archive symbol name span out of bounds")
+        }
+        if nl > 0 {
+            g.add_lazy_symbol(raw[se.name_off..se.name_off + nl], aid, se.member_idx)?
+        }
+    }
+}
+
+priv fn queue_forced_members(mut g: linker.core.Graph, aid: linker.core.ArchiveId, n_mem: u64) {
+    g.extract_queue.reserve(n_mem)
+    for mi in 0..n_mem {
+        g.extract_queue.push(linker.core.ExtractReq {
+            sym: linker.core.GlobalId.nil(),
+            target: linker.core.LazyRef { archive: aid, member_idx: mi.to_u32() },
+        })
+    }
+}
+
+priv fn register_eager_archive_blob(mut s: LinkSession, label: str, blob: linker.core.BlobId, move idx: linker.ar.Archive, whole: bool) -> () fails { linker.core.Error } {
+    let n_mem = idx.members.len()
+    let force_all = whole || (s.options.target == .MachArm64 && s.options.macho.all_load)
+    let load_objc = !force_all && s.options.target == .MachArm64 && s.options.macho.objc
+    if s.archives.len() >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit(label, "too many archive inputs")
+    }
+    let .Some(aid) = linker.core.ArchiveId.new(s.archives.len().to_u32()) else {
+        fail linker.core.Error.limit(label, "too many archive inputs")
+    }
+    if force_all {
+        queue_forced_members(mut s.g, aid, n_mem)
+    } else if load_objc {
+        let objc_mems: Vec<u32> = []
+        for mi in 0..n_mem {
+            let m = idx.members[mi]
+            let raw = s.g.blob_bytes(blob)
+            let mname = linker.core.escape_bytes(raw[m.name_off..m.name_off + m.name_len.to_u64()])
+            let mlabel = "$label($mname)"
+            if linker.macho.object_has_objc(raw[m.data_off..m.data_off + m.data_len], mlabel)? {
+                objc_mems.push(mi.to_u32())
+            }
+        }
+        if !idx.has_symtab && objc_mems.len() < n_mem {
+            fail linker.core.Error.of(.MalformedArchive, label, "archive has no symbol table index (run ranlib / ar s)")
+        }
+        s.g.extract_queue.reserve(objc_mems.len())
+        for mi in objc_mems.view_of() {
+            s.g.extract_queue.push(linker.core.ExtractReq {
+                sym: linker.core.GlobalId.nil(),
+                target: linker.core.LazyRef { archive: aid, member_idx: mi },
+            })
+        }
+        if idx.has_symtab {
+            register_ar_symbols(mut s.g, blob, aid, idx.symbols.view_of(), label)?
+        }
+    } else {
+        if !idx.has_symtab && n_mem > 0 {
+            fail linker.core.Error.of(.MalformedArchive, label, "archive has no symbol table index (run ranlib / ar s)")
+        }
+        register_ar_symbols(mut s.g, blob, aid, idx.symbols.view_of(), label)?
+    }
+    let excluded = is_excluded_archive(label, s.options.exclude_libs.view_of())
+    s.archives.push(LoadedArchive {
+        label: label.clone(),
+        handle: linker.core.NIL,
+        blob,
+        eager: .Some(move idx),
+        lazy: .None,
+        thin: .None,
+        extracted: Vec.filled(n_mem, false),
+        staged_slot: Vec.filled(n_mem, linker.core.NIL),
+        queued_req: Vec.filled(n_mem, false),
+        excluded,
+    })
+    record_input_fid(mut s, linker.core.NIL)
+}
+
+priv fn register_eager_archive(mut s: LinkSession, label: str, move data: Vec<u8>, whole: bool) -> () fails { linker.core.Error } {
+    let idx = linker.ar.parse(data.view_of()) catch { e => fail map_ar_error(label, e) }
+    let blob = s.g.add_blob(move data)?
+    register_eager_archive_blob(mut s, label, blob, move idx, whole)?
+}
+
+priv fn register_thin_archive(
+    mut s: LinkSession,
+    label: str,
+    handle: u32,
+    move data: Vec<u8>,
+    move index: linker.ar.ThinArchive,
+    whole: bool,
+) -> () fails { linker.core.Error } {
+    if s.options.target == .MachArm64 || s.options.target == .Wasm32 {
+        fail linker.core.Error.of(.ThinArchiveRefused, label, "thin archives are only supported on ELF targets")
+    }
+    if !linker.ar.is_thin(data.view_of()) {
+        fail linker.core.Error.of(.MalformedArchive, label, "Input.ThinArchive buffer is missing !<thin>\\n magic")
+    }
+    let n_mem = index.members.len()
+    if !whole && !index.has_symtab && n_mem > 0 {
+        fail linker.core.Error.of(.MalformedArchive, label, "thin archive has no symbol table index (run ranlib / ar s)")
+    }
+    if s.archives.len() >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit(label, "too many archive inputs")
+    }
+    if n_mem > linker.ar.MAX_MEMBERS {
+        fail linker.core.Error.limit(label, "thin archive member count exceeds limit")
+    }
+    let dlen = data.len()
+    for m in index.members.view_of() {
+        if m.name_len == 0 || !linker.core.range_ok(dlen, m.name_off, m.name_len.to_u64())
+            || !linker.core.range_ok(dlen, m.header_off, linker.ar.HEADER_LEN) {
+            fail linker.core.Error.of(.MalformedArchive, label, "thin archive member span out of bounds")
+        }
+    }
+    for se in index.symbols.view_of() {
+        if se.member_idx.to_u64() >= n_mem {
+            fail linker.core.Error.of(.MalformedArchive, label, "thin archive symbol member index out of bounds")
+        }
+    }
+    let blob = s.g.add_blob(move data)?
+    let .Some(aid) = linker.core.ArchiveId.new(s.archives.len().to_u32()) else {
+        fail linker.core.Error.limit(label, "too many archive inputs")
+    }
+    if whole {
+        queue_forced_members(mut s.g, aid, n_mem)
+    } else {
+        register_ar_symbols(mut s.g, blob, aid, index.symbols.view_of(), label)?
+    }
+    let excluded = is_excluded_archive(label, s.options.exclude_libs.view_of())
+    s.archives.push(LoadedArchive {
+        label: label.clone(),
+        handle,
+        blob,
+        eager: .None,
+        lazy: .None,
+        thin: .Some(move index),
+        extracted: Vec.filled(n_mem, false),
+        staged_slot: Vec.filled(n_mem, linker.core.NIL),
+        queued_req: Vec.filled(n_mem, false),
+        excluded,
+    })
+    record_input_fid(mut s, linker.core.NIL)
+}
+
+/// Drain `s.g.extract_queue` in strict FIFO order (matching eager extraction
+/// byte-for-byte). Unconditional extractions (`--whole-archive`, `-all_load`,
+/// `-force_load`, `-ObjC`) carry `sym == GlobalId.nil()`. If a lazy or thin
+/// member is not yet staged, returns the deduplicated batch of currently-queued
+/// unfetched members without advancing `q_head`.
+priv fn drain_extractions(mut s: LinkSession) -> Vec<MemberReq> fails { linker.core.Error } {
+    while s.q_head < s.g.extract_queue.len() {
+        let req = s.g.extract_queue[s.q_head]
+        // Skip if an earlier extraction in this wave already satisfied the symbol.
+        if !req_still_needed(s.g, req) {
+            s.q_head += 1
+            continue
+        }
+        let ai = req.target.archive.idx()
+        let mi = req.target.member_idx.to_u64()
+        if s.archives[ai].extracted[mi] {
+            s.q_head += 1
+            continue
+        }
+        if s.archives[ai].eager is .Some(idx) {
+            let m = idx.members[mi]
+            let blob = s.archives[ai].blob
+            let mname = linker.core.escape_bytes(s.g.blob_bytes(blob)[m.name_off..m.name_off + m.name_len.to_u64()])
+            let mlabel = "${s.archives[ai].label}($mname)"
+            s.archives[ai].extracted[mi] = true
+            s.q_head += 1
+            let fid = ingest_obj_for_target(mut s, blob, m.data_off, m.data_len, mlabel, true)?
+            if s.archives[ai].excluded {
+                while s.excluded_files.len() <= fid.idx() { s.excluded_files.push(false) }
+                s.excluded_files[fid.idx()] = true
+            }
+            s.g.archive_members_extracted += 1
+            continue
+        }
+        let slot = s.archives[ai].staged_slot[mi]
+        if slot != linker.core.NIL {
+            let taken = std.mem.replace(mut s.staged[slot.to_u64()], .None)
+            s.archives[ai].staged_slot[mi] = linker.core.NIL
+            let .Some(md) = taken else {
+                fail linker.core.Error.of(.Internal, s.archives[ai].label, "staged archive member already consumed")
+            }
+            let pblob = s.archives[ai].blob
+            let lbl = s.archives[ai].label.clone()
+            let (mlabel, doff, dlen): (str, u64, u64) = if s.archives[ai].lazy is .Some(lidx) {
+                let dec = lidx.decode_member(
+                    s.g.blob_bytes(pblob),
+                    req.target.member_idx,
+                    md.header.view_of(),
+                    md.body.view_of(),
+                ) catch { e => fail map_ar_error(lbl, e) }
+                let mname = linker.core.escape_bytes(dec.name.view_of())
+                ("$lbl($mname)", dec.data_off, dec.data_len)
+            } else if s.archives[ai].thin is .Some(tidx) {
+                if !md.header.is_empty() {
+                    fail linker.core.Error.of(.BadOptions, lbl, "thin archive MemberData.header must be empty")
+                }
+                let m = tidx.members[mi]
+                let mname = linker.core.escape_bytes(s.g.blob_bytes(pblob)[m.name_off..m.name_off + m.name_len.to_u64()])
+                let ml = "$lbl($mname)"
+                if linker.elf.is_bitcode(md.body.view_of()) {
+                    fail linker.core.Error.of(.BitcodeRefused, ml, "LLVM bitcode input requires an LTO-capable compiler stage")
+                }
+                if linker.ar.is_archive(md.body.view_of()) || linker.ar.is_thin(md.body.view_of()) {
+                    fail linker.core.Error.of(.MalformedArchive, ml, "nested archive inside thin archive is not supported")
+                }
+                (ml, 0, md.body.len())
+            } else {
+                fail linker.core.Error.of(.Internal, lbl, "missing lazy archive index")
+            }
+            let mblob = s.g.add_blob(move md.body)?
+            s.archives[ai].extracted[mi] = true
+            s.q_head += 1
+            let fid = ingest_obj_for_target(mut s, mblob, doff, dlen, mlabel, true)?
+            if s.archives[ai].excluded {
+                while s.excluded_files.len() <= fid.idx() { s.excluded_files.push(false) }
+                s.excluded_files[fid.idx()] = true
+            }
+            s.g.archive_members_extracted += 1
+            continue
+        }
+
+        // Batch all currently queued, unfetched lazy/thin members for this wave.
+        let reqs: Vec<MemberReq> = []
+        let qlen = s.g.extract_queue.len()
+        for k in s.q_head..qlen {
+            let r2 = s.g.extract_queue[k]
+            if !req_still_needed(s.g, r2) {
+                continue
+            }
+            let a2 = r2.target.archive.idx()
+            let m2 = r2.target.member_idx.to_u64()
+            if s.archives[a2].extracted[m2] || s.archives[a2].staged_slot[m2] != linker.core.NIL || s.archives[a2].queued_req[m2] {
+                continue
+            }
+            if s.archives[a2].lazy is .Some(lidx) {
+                let hdr_off = lidx.member_offs[m2]
+                let lim_off = lidx.member_limit(r2.target.member_idx)
+                s.archives[a2].queued_req[m2] = true
+                reqs.push(MemberReq {
+                    handle: s.archives[a2].handle,
+                    archive: a2.to_u32(),
+                    member_idx: r2.target.member_idx,
+                    header_off: hdr_off,
+                    limit_off: lim_off,
+                })
+            } else if s.archives[a2].thin is .Some(tidx) {
+                let hdr_off = tidx.members[m2].header_off
+                s.archives[a2].queued_req[m2] = true
+                reqs.push(MemberReq {
+                    handle: s.archives[a2].handle,
+                    archive: a2.to_u32(),
+                    member_idx: r2.target.member_idx,
+                    header_off: hdr_off,
+                    limit_off: 0,
+                })
+            }
+        }
+        for rq in reqs.view_of() {
+            s.archives[rq.archive.to_u64()].queued_req[rq.member_idx.to_u64()] = false
+        }
+        return reqs
+    }
+    []
+}
+
+priv fn unwrap_macho_fat(move data: Vec<u8>, label: str) -> Vec<u8> fails { linker.core.Error } {
+    if !linker.macho.is_fat(data.view_of()) {
+        return data
+    }
+    let strict = try linker.macho.select_fat_arm64(data.view_of(), false, label)
+    let (off, len, used_e): (u64, u64, bool) = match strict {
+        .Ok((o, l)) => (o, l, false),
+        .Err(e) => {
+            if e.kind != .Unsupported { fail e }
+            let (o, l) = linker.macho.select_fat_arm64(data.view_of(), true, label)?
+            (o, l, true)
+        }
+    }
+    let sl = data[off..off + len]
+    if used_e {
+        let ok_dy = match linker.macho.peek_filetype(sl) {
+            .Some(ft) => ft == linker.macho.MH_DYLIB || ft == linker.macho.MH_DYLIB_STUB,
+            .None => false,
+        }
+        if !ok_dy {
+            fail linker.core.Error.of(.Unsupported, label, "fat/universal file contains only arm64e (allowed only for dylibs)")
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(sl)
+    out
+}
+
+priv enum MachoInput {
+    Archive { index: linker.ar.Archive },
+    Stub { stub: linker.macho.DylibStub, kind: str },
+    Object,
+}
+
+priv fn classify_macho_input(
+    raw: [u8],
+    minos: u32,
+    label: str,
+) -> MachoInput fails { linker.core.Error } {
+    if linker.macho.is_bitcode(raw) {
+        let msg = "LLVM bitcode input requires an LTO-capable compiler stage"
+        fail linker.core.Error.of(.BitcodeRefused, label, msg)
+    }
+    if linker.ar.is_thin(raw) {
+        fail linker.core.Error.of(.ThinArchiveRefused, label, "thin archives are not supported")
+    }
+    if linker.ar.is_archive(raw) {
+        let index = linker.ar.parse(raw) catch { e => fail map_ar_error(label, e) }
+        return .Archive { index }
+    }
+    if linker.macho.is_tbd(raw) {
+        let stub = linker.macho.parse_tbd(raw, minos, label)?
+        return .Stub { stub, kind: "tbd stub" }
+    }
+    if linker.macho.peek_filetype(raw) is .Some(ft) {
+        if ft == linker.macho.MH_DYLIB || ft == linker.macho.MH_DYLIB_STUB {
+            let stub = linker.macho.parse_dylib(raw, label)?
+            return .Stub { stub, kind: "dylib" }
+        }
+    }
+    .Object
+}
+
+priv fn ingest_macho_stub(
+    mut s: LinkSession,
+    stub: linker.macho.DylibStub,
+    kind: str,
+    label: str,
+    need: linker.core.NeedMode,
+) -> () fails { linker.core.Error } {
+    if !stub.missing_reexports.is_empty() {
+        let hint = "pass Input.MachStub after resolving re-exports"
+        let msg = "$kind has unresolved external re-export '${stub.missing_reexports[0]}'; $hint"
+        fail linker.core.Error.of(.Unsupported, label, msg)
+    }
+    linker.macho.check_allowable_clients(stub, label, s.options)?
+    let _ = linker.macho.ingest_dylib_stub(mut s.g, mut s.macho, stub, label, need)?
+    record_input_fid(mut s, linker.core.NIL)
+}
+
+priv fn ingest_macho_bytes(
+    mut s: LinkSession,
+    label: str,
+    move raw_data: Vec<u8>,
+    need: linker.core.NeedMode,
+) -> () fails { linker.core.Error } {
+    let data = unwrap_macho_fat(move raw_data, label)?
+    let parsed = classify_macho_input(data.view_of(), s.options.macho.minos, label)?
+    match parsed {
+        .Archive { index } => {
+            let blob = s.g.add_blob(move data)?
+            register_eager_archive_blob(mut s, label, blob, move index, false)?
+        }
+        .Stub { stub, kind } => {
+            ingest_macho_stub(mut s, stub, kind, label, need)?
+        }
+        .Object => {
+            let dlen = data.len()
+            let blob = s.g.add_blob(move data)?
+            let fid = linker.macho.ingest_object_slice(
+                mut s.g, mut s.macho, blob, 0, dlen, label, false,
+            )?
+            record_input_fid(mut s, fid.raw)
+        }
+    }
+}
+
+priv fn ingest_one_input(mut s: LinkSession, move inp: Input) -> () fails { linker.core.Error } {
+    match inp {
+        .Object { obj } => {
+            if s.options.target == .Wasm32 {
+                fail linker.core.Error.of(.Unsupported, obj.label, "structured Input.Object is not yet supported for Wasm32 (pass relocatable .wasm bytes)")
+            }
+            let fid = s.g.ingest_object(move obj, s.options.target, false)?
+            record_input_fid(mut s, fid.raw)
+        }
+        .MachStub { label, stub, need } => {
+            if s.options.target != .MachArm64 {
+                fail linker.core.Error.of(.BadOptions, label, "Input.MachStub is only valid for MachArm64")
+            }
+            if !stub.missing_reexports.is_empty() {
+                fail linker.core.Error.of(.Unsupported, label, "MachStub has unresolved external re-export '${stub.missing_reexports[0]}'")
+            }
+            if stub.reexport && s.options.kind != .SharedLib {
+                fail linker.core.Error.of(.BadOptions, label, "re-exported dylibs are only supported for SharedLib (MH_DYLIB) output")
+            }
+            if stub.has_os_directives && (stub.parsed_minos == 0 || stub.parsed_minos != s.options.macho.minos) {
+                fail linker.core.Error.of(.BadOptions, label, "Mach-O TBD stub was parsed for a different macOS deployment target than the link")
+            }
+            linker.macho.check_allowable_clients(stub, label, s.options)?
+            let _ = linker.macho.ingest_dylib_stub(mut s.g, mut s.macho, stub, label, need)?
+            record_input_fid(mut s, linker.core.NIL)
+        }
+        .LazyArchive { label, handle, prefix, index } => {
+            if s.options.target == .MachArm64 && (s.options.macho.all_load || s.options.macho.objc) {
+                fail linker.core.Error.of(.BadOptions, label, "Mach-O -all_load and -ObjC require a full archive input, not Input.LazyArchive")
+            }
+            let n_mem = index.member_offs.len()
+            if !index.has_symtab && index.has_members {
+                fail linker.core.Error.of(.MalformedArchive, label, "archive has no symbol table index (run ranlib / ar s)")
+            }
+            if s.archives.len() >= linker.core.NIL.to_u64() {
+                fail linker.core.Error.limit(label, "too many archive inputs")
+            }
+            if index.prefix_len > prefix.len() {
+                fail linker.core.Error.of(.MalformedArchive, label, "lazy archive prefix shorter than index")
+            }
+            for se in index.symbols.view_of() {
+                if se.member_idx.to_u64() >= n_mem {
+                    fail linker.core.Error.of(.MalformedArchive, label, "lazy archive symbol member index out of bounds")
+                }
+            }
+            let blob = s.g.add_blob(move prefix)?
+            let .Some(aid) = linker.core.ArchiveId.new(s.archives.len().to_u32()) else {
+                fail linker.core.Error.limit(label, "too many archive inputs")
+            }
+            register_ar_symbols(mut s.g, blob, aid, index.symbols.view_of(), label)?
+            let excluded = is_excluded_archive(label, s.options.exclude_libs.view_of())
+            s.archives.push(LoadedArchive {
+                label,
+                handle,
+                blob,
+                eager: .None,
+                lazy: .Some(move index),
+                thin: .None,
+                extracted: Vec.filled(n_mem, false),
+                staged_slot: Vec.filled(n_mem, linker.core.NIL),
+                queued_req: Vec.filled(n_mem, false),
+                excluded,
+            })
+            record_input_fid(mut s, linker.core.NIL)
+        }
+        .WholeArchive { label, data: raw_data } => {
+            let data = if s.options.target == .MachArm64 {
+                unwrap_macho_fat(move raw_data, label)?
+            } else {
+                move raw_data
+            }
+            if linker.elf.is_bitcode(data.view_of()) || (s.options.target == .MachArm64 && linker.macho.is_bitcode(data.view_of())) {
+                fail linker.core.Error.of(.BitcodeRefused, label, "LLVM bitcode input requires an LTO-capable compiler stage")
+            }
+            if linker.ar.is_thin(data.view_of()) {
+                fail linker.core.Error.of(.ThinArchiveRefused, label, "pass Input.ThinArchive with whole: true for thin archives")
+            }
+            if !linker.ar.is_archive(data.view_of()) {
+                fail linker.core.Error.of(.MalformedArchive, label, "Input.WholeArchive requires a static archive")
+            }
+            register_eager_archive(mut s, label, move data, true)?
+        }
+        .ThinArchive { label, handle, data, index, whole } => {
+            register_thin_archive(mut s, label, handle, move data, move index, whole)?
+        }
+        .Bytes { label, data, need } => {
+            if s.options.target == .MachArm64 {
+                ingest_macho_bytes(mut s, label, move data, need)?
+                return
+            }
+            if linker.elf.is_bitcode(data.view_of()) {
+                fail linker.core.Error.of(.BitcodeRefused, label, "LLVM bitcode input requires an LTO-capable compiler stage")
+            }
+            if linker.ar.is_thin(data.view_of()) {
+                fail linker.core.Error.of(.ThinArchiveRefused, label, "thin archives require Input.ThinArchive via link_begin/link_resume")
+            }
+            if linker.ar.is_archive(data.view_of()) {
+                register_eager_archive(mut s, label, move data, false)?
+            } else if s.options.target == .Wasm32 {
+                let dlen = data.len()
+                let blob = s.g.add_blob(move data)?
+                let fid = linker.wasm.ingest_object_slice(mut s.g, mut s.wasm, blob, 0, dlen, label, false)?
+                record_input_fid(mut s, fid.raw)
+            } else if linker.elf.peek_type(data.view_of()) == .Some(linker.elf.ET_DYN) {
+                if !s.allow_shared {
+                    fail linker.core.Error.of(.Unsupported, label, "shared library cannot be linked in static mode")
+                }
+                let _ = linker.elf.ingest_dso(mut s.g, data.view_of(), label, need, s.options.target)?
+                record_input_fid(mut s, linker.core.NIL)
+            } else {
+                let dlen = data.len()
+                let blob = s.g.add_blob(move data)?
+                let fid = linker.elf.ingest_object_slice(mut s.g, blob, 0, dlen, label, false, s.options.target)?
+                record_input_fid(mut s, fid.raw)
+            }
+        }
+        .View { label, view_idx, need } => {
+            let .Some(blob) = s.g.ext_blob_id(view_idx) else {
+                fail linker.core.Error.of(.BadOptions, label, "Input.View index $view_idx out of bounds")
+            }
+            let .Some(ext_v) = s.g.ext_blobs else {
+                fail linker.core.Error.of(.BadOptions, label, "Input.View index $view_idx out of bounds")
+            }
+            let raw = ext_v[view_idx.to_u64()]
+            let raw_len = raw.len()
+            if s.options.target == .MachArm64 {
+                if linker.macho.is_fat(raw) {
+                    let owned = std.slice.to_vec(raw)
+                    ingest_macho_bytes(mut s, label, move owned, need)?
+                    return
+                }
+                let parsed = classify_macho_input(raw, s.options.macho.minos, label)?
+                match parsed {
+                    .Archive { index } => {
+                        register_eager_archive_blob(mut s, label, blob, move index, false)?
+                    }
+                    .Stub { stub, kind } => {
+                        ingest_macho_stub(mut s, stub, kind, label, need)?
+                    }
+                    .Object => {
+                        let fid = linker.macho.ingest_object_slice(
+                            mut s.g, mut s.macho, blob, 0, raw_len, label, false,
+                        )?
+                        record_input_fid(mut s, fid.raw)
+                    }
+                }
+                return
+            }
+            if linker.elf.is_bitcode(raw) {
+                fail linker.core.Error.of(.BitcodeRefused, label, "LLVM bitcode input requires an LTO-capable compiler stage")
+            }
+            if linker.ar.is_thin(raw) {
+                fail linker.core.Error.of(.ThinArchiveRefused, label, "thin archives are not supported")
+            }
+            if linker.ar.is_archive(raw) {
+                let idx = linker.ar.parse(raw) catch { e => fail map_ar_error(label, e) }
+                register_eager_archive_blob(mut s, label, blob, move idx, false)?
+            } else if s.options.target == .Wasm32 {
+                let fid = linker.wasm.ingest_object_slice(mut s.g, mut s.wasm, blob, 0, raw_len, label, false)?
+                record_input_fid(mut s, fid.raw)
+            } else if linker.elf.peek_type(raw) == .Some(linker.elf.ET_DYN) {
+                if !s.allow_shared {
+                    fail linker.core.Error.of(.Unsupported, label, "shared library cannot be linked in static mode")
+                }
+                let tgt = s.options.target
+                let st = s.g.detach_state()
+                let dres = try linker.elf.ingest_dso(mut st, s.g.blob_bytes(blob), label, need, tgt)
+                let snap = st.into_state()
+                s.g.restore_state(move snap)
+                let _ = dres?
+                record_input_fid(mut s, linker.core.NIL)
+            } else {
+                let fid = linker.elf.ingest_object_slice(mut s.g, blob, 0, raw_len, label, false, s.options.target)?
+                record_input_fid(mut s, fid.raw)
+            }
+        }
+    }
+}
+
+priv fn hash_linker_opt(k0: u64, k1: u64, opt: linker.macho.LinkerOpt) -> u64 {
+    match opt {
+        .Lib { name } => {
+            let nb = std.bytes.of_str(name)
+            std.crypto.siphash13(k0 ^ 1, k1, nb.view_of())
+        }
+        .Framework { name } => {
+            let nb = std.bytes.of_str(name)
+            std.crypto.siphash13(k0 ^ 2, k1, nb.view_of())
+        }
+    }
+}
+
+priv fn clone_linker_opt(opt: linker.macho.LinkerOpt) -> linker.macho.LinkerOpt {
+    match opt {
+        .Lib { name } => .Lib { name: name.clone() },
+        .Framework { name } => .Framework { name: name.clone() },
+    }
+}
+
+/// Insert `opt` into `s.seen_linker_opts` in first-seen order; returns `true` if new.
+priv fn record_linker_opt(mut s: LinkSession, k0: u64, k1: u64, opt: linker.macho.LinkerOpt) -> bool fails { linker.core.Error } {
+    let h = hash_linker_opt(k0, k1, opt)
+    if !s.seen_lopt_slots.is_empty() {
+        let mask = s.seen_lopt_slots.len() - 1
+        let pos = h & mask
+        while s.seen_lopt_slots[pos] != linker.core.NIL {
+            let idx = s.seen_lopt_slots[pos].to_u64()
+            if s.seen_linker_opts[idx] == opt {
+                return false
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    if s.seen_linker_opts.len() >= MAX_SEEN_LINKER_OPTS {
+        fail linker.core.Error.limit("LC_LINKER_OPTION", "unique auto-link directive limit exceeded")
+    }
+    if s.seen_lopt_slots.is_empty() || (s.seen_linker_opts.len() + 1) * 2 > s.seen_lopt_slots.len() {
+        let ncap = if s.seen_lopt_slots.is_empty() { 16u64 } else { s.seen_lopt_slots.len() * 2 }
+        let nmask = ncap - 1
+        let fresh: Vec<u32> = Vec.filled(ncap, linker.core.NIL)
+        for i in 0..s.seen_linker_opts.len() {
+            let ih = hash_linker_opt(k0, k1, s.seen_linker_opts[i])
+            let ip = ih & nmask
+            while fresh[ip] != linker.core.NIL {
+                ip = (ip + 1) & nmask
+            }
+            fresh[ip] = i.to_u32()
+        }
+        s.seen_lopt_slots = move fresh
+    }
+    let mask = s.seen_lopt_slots.len() - 1
+    let pos = h & mask
+    while s.seen_lopt_slots[pos] != linker.core.NIL {
+        pos = (pos + 1) & mask
+    }
+    s.seen_lopt_slots[pos] = s.seen_linker_opts.len().to_u32()
+    s.seen_linker_opts.push(clone_linker_opt(opt))
+    true
+}
+
+priv fn collect_new_linker_opts(mut s: LinkSession) -> Vec<linker.macho.LinkerOpt> fails { linker.core.Error } {
+    let out: Vec<linker.macho.LinkerOpt> = []
+    let k0 = std.bytes.load_u64_le(s.g.hash_seed[0..16], 0)
+    let k1 = std.bytes.load_u64_le(s.g.hash_seed[0..16], 8)
+    let n = s.macho.linker_opts.len()
+    while s.linker_opt_head < n {
+        let opt = clone_linker_opt(s.macho.linker_opts[s.linker_opt_head])
+        s.linker_opt_head += 1
+        if record_linker_opt(mut s, k0, k1, opt)? {
+            out.push(move opt)
+        }
+    }
+    out
+}
+
+
+priv struct MachPrep {
+    atoms_total: u64,
+    atoms_live: u64,
+    merged_saved: u64,
+    mt: linker.core.MergeTable,
+    uw_deps: Vec<linker.core.EhDep>,
+    pre_export: Vec<bool>,
+}
+
+priv fn prep_macho(mut cur: LinkSession) -> MachPrep fails { linker.core.Error } {
+    if cur.minos_inferred {
+        let final_m = linker.macho.effective_minos(0, if cur.macho.has_obj_platform { cur.macho.max_obj_minos } else { 0 })
+        if final_m != cur.options.macho.minos {
+            if cur.macho.saw_tbd_os_directives {
+                fail linker.core.Error.of(.BadOptions, "minos", "inferred macOS deployment target changed after archive extraction while linking version-conditional TBD stubs; pass an explicit minimum OS version")
+            }
+            cur.options.macho.minos = final_m
+        }
+    }
+    cur.g.materialize_commons()?
+    let keep = std.mem.take(mut cur.keep_gids)
+    linker.macho.finalize_resolution_with_roots(mut cur.g, mut cur.macho, cur.options.kind, cur.entry_gid, keep.view_of())?
+    let excl = std.mem.take(mut cur.excluded_files)
+    let opts_snap = cur.options.clone()
+    apply_export_policy(mut cur.g, excl.view_of(), opts_snap)?
+    cur.excluded_files = move excl
+
+    let uw_deps = linker.macho.unwind_gc_deps(cur.g, cur.macho)?
+    let pre_export: Vec<bool> = if cur.options.pad == .Incremental && cur.options.gc == .Sections {
+        let pe: Vec<bool> = Vec.with_capacity(cur.g.globals.len())
+        for gl in cur.g.globals.view_of() { pe.push(gl.export_dyn) }
+        pe
+    } else {
+        []
+    }
+    let atoms_total = cur.g.atoms.len()
+    let atoms_live = linker.core.mark_live(mut cur.g, cur.entry_gid, keep.view_of(), uw_deps.view_of(), cur.options.gc)
+    let uw_refs = linker.macho.unwind_live_refs(cur.g, cur.macho)?
+    cur.g.validate_live_refs(cur.entry_gid, .SharedAllowUndef, uw_refs.view_of())?
+    linker.macho.check_macho_undefs(cur.g, cur.options)?
+
+    // Disable section merging, literal-pointer dedup, and ICF in incremental
+    // padding mode so atom identity stays pinned.
+    let (mt, merged_saved): (linker.core.MergeTable, u64) = if cur.options.merge == .Exact && cur.options.pad == .Compact {
+        linker.macho.guard_macho_merge_atoms(mut cur.g, mut cur.macho)?
+        let m = linker.core.merge_sections(
+            mut cur.g, linker.macho.macho_is_abs_reloc, cur.options.gc, keep.view_of(),
+        )?
+        let sel_saved = linker.macho.dedup_literal_pointers(mut cur.g, cur.macho, m)
+        let saved = m.bytes_saved + sel_saved
+        (m, saved)
+    } else {
+        (linker.core.MergeTable.empty(), 0)
+    }
+    cur.keep_gids = move keep
+    MachPrep { atoms_total, atoms_live, merged_saved, mt, uw_deps, pre_export }
+}
+
+priv fn pack_macho_output(
+    move cur: LinkSession,
+    move prep: MachPrep,
+    icf_res: linker.core.IcfResult,
+    move em: linker.macho.MachEmit,
+) -> LinkStep fails { linker.core.Error } {
+    let out_len = em.bytes.len()
+    let incr_state: Option<linker.incr.State> = if em.incr_info is .Some(info) {
+        let opts_for_hash = cur.options.clone()
+        if cur.minos_inferred {
+            opts_for_hash.macho.minos = 0
+        }
+        match try build_macho_incr_state(cur.g, cur.macho, em.bytes.view_of(), info, cur.entry_gid, cur.keep_gids.view_of(), prep.uw_deps.view_of(), prep.pre_export.view_of(), opts_for_hash) {
+            .Ok(st) => .Some(st),
+            .Err(e) => if e.kind == .LimitExceeded { .None } else { fail e },
+        }
+    } else {
+        .None
+    }
+    let stats = linker.core.Stats {
+        objects: cur.g.files.len(),
+        archive_members_extracted: cur.g.archive_members_extracted,
+        atoms_total: prep.atoms_total,
+        atoms_live: prep.atoms_live,
+        globals: cur.g.globals.len(),
+        relocs_applied: em.relocs_applied,
+        relocs_relaxed: em.relocs_relaxed,
+        got_slots: em.got_slots,
+        plt_stubs: em.plt_stubs,
+        dyn_relocs: em.dyn_relocs,
+        merged_bytes_saved: prep.merged_saved,
+        icf_folded: icf_res.folded,
+        icf_bytes_saved: icf_res.bytes_saved,
+        relr_bytes: 0,
+        output_bytes: out_len,
+    }
+    .Done { output: Output { bytes: em.bytes, stats, incr_state, input_file_ids: cur.input_file_ids } }
+}
+
+priv fn finish_macho(move s: LinkSession) -> LinkStep fails { linker.core.Error } {
+    let cur = move s
+    let prep = prep_macho(mut cur)?
+    let icf_res = if cur.options.icf == .Safe && cur.options.pad == .Compact {
+        let uw_sigs = linker.macho.unwind_icf_sigs(cur.g, cur.macho)
+        linker.core.fold_identical_code(mut cur.g, prep.mt, cur.entry_gid, cur.keep_gids.view_of(), uw_sigs.view_of(), cur.options.kind, cur.options.symbolic)
+    } else {
+        linker.core.IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let em = linker.macho.emit_macho(cur.g, cur.macho, prep.mt, cur.entry_gid, cur.options)?
+    pack_macho_output(move cur, move prep, icf_res, move em)?
+}
+
+priv fn finish_macho_par(move s: LinkSession) -> LinkStep needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if s.options.threads <= 1 {
+        return finish_macho(move s)?
+    }
+    let cur = move s
+    let threads = cur.options.threads
+    let prep = prep_macho(mut cur)?
+    let icf_res = if cur.options.icf == .Safe && cur.options.pad == .Compact {
+        let uw_sigs = linker.macho.unwind_icf_sigs(cur.g, cur.macho)
+        linker.core.fold_identical_code_par(mut cur.g, prep.mt, cur.entry_gid, cur.keep_gids.view_of(), uw_sigs.view_of(), cur.options.kind, cur.options.symbolic, threads)
+    } else {
+        linker.core.IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let em = linker.macho.emit_macho_par(cur.g, cur.macho, prep.mt, cur.entry_gid, cur.options, threads)?
+    pack_macho_output(move cur, move prep, icf_res, move em)?
+}
+
+priv struct ElfPrep {
+    tls_plan: linker.elf.TlsRelaxPlan,
+    eh: linker.elf.EhParsed,
+    eh_deps: Vec<linker.core.EhDep>,
+    pre_export: Vec<bool>,
+    atoms_total: u64,
+    atoms_live: u64,
+    mt: linker.core.MergeTable,
+}
+
+priv fn prep_elf_head(mut cur: LinkSession) -> (linker.elf.TlsRelaxPlan, linker.elf.EhParsed, Vec<linker.core.EhDep>, Vec<bool>) fails { linker.core.Error } {
+    let has_dynamic = cur.options.kind != .StaticExec
+    cur.g.finalize_resolution(has_dynamic)?
+    cur.g.materialize_commons()?
+    let excl = std.mem.take(mut cur.excluded_files)
+    apply_export_policy(mut cur.g, excl.view_of(), cur.options)?
+    cur.excluded_files = move excl
+    let tls_plan = if cur.options.target == .ElfX64 {
+        linker.elf.pre_relax_tls_x64(mut cur.g, cur.options.kind)
+    } else {
+        linker.elf.TlsRelaxPlan.empty()
+    }
+    let eh = linker.elf.parse_eh_frames(cur.g, cur.options.target)?
+    let eh_deps = eh.gc_deps(cur.g)
+    let pre_export: Vec<bool> = if linker.elf.incr_ineligible_reason(cur.options) is .None && cur.options.gc == .Sections {
+        let pe: Vec<bool> = Vec.with_capacity(cur.g.globals.len())
+        for gl in cur.g.globals.view_of() { pe.push(gl.export_dyn) }
+        pe
+    } else {
+        []
+    }
+    (tls_plan, eh, eh_deps, pre_export)
+}
+
+priv fn elf_ref_policy(cur: LinkSession) -> linker.core.RefPolicy {
+    if !cur.allow_shared {
+        .Static
+    } else if cur.options.kind == .SharedLib && !cur.options.no_undefined {
+        .SharedAllowUndef
+    } else {
+        .DynamicStrict
+    }
+}
+
+priv fn prep_elf_merge(mut cur: LinkSession, keep: [linker.core.GlobalId]) -> linker.core.MergeTable fails { linker.core.Error } {
+    // Disable SHF_MERGE and ICF in incremental padding mode so atom identity stays pinned.
+    if cur.options.merge == .Exact && cur.options.pad == .Compact {
+        if cur.options.target == .ElfArm64 {
+            linker.core.merge_sections(
+                mut cur.g, linker.elf.arm64_is_abs_reloc, cur.options.gc, keep,
+            )?
+        } else {
+            linker.core.merge_sections(
+                mut cur.g, linker.elf.x64_is_abs_reloc, cur.options.gc, keep,
+            )?
+        }
+    } else {
+        linker.core.MergeTable.empty()
+    }
+}
+
+priv fn prep_elf(mut cur: LinkSession) -> ElfPrep fails { linker.core.Error } {
+    let (tls_plan, eh, eh_deps, pre_export) = prep_elf_head(mut cur)?
+    let atoms_total = cur.g.atoms.len()
+    let keep = std.mem.take(mut cur.keep_gids)
+    let atoms_live0 = linker.core.mark_live(mut cur.g, cur.entry_gid, keep.view_of(), eh_deps.view_of(), cur.options.gc)
+    let (eh_live, eh_refs) = eh.mark_live_and_collect_refs(mut cur.g, cur.options.target, cur.options.gc)
+    let atoms_live = atoms_live0 + eh_live
+    let ref_policy = elf_ref_policy(cur)
+    cur.g.validate_live_refs(cur.entry_gid, ref_policy, eh_refs.view_of())?
+    let mt = prep_elf_merge(mut cur, keep.view_of())?
+    cur.keep_gids = move keep
+    ElfPrep { tls_plan, eh, eh_deps, pre_export, atoms_total, atoms_live, mt }
+}
+
+priv fn pack_elf_output(move cur: LinkSession, move prep: ElfPrep, icf_res: linker.core.IcfResult, move em: linker.elf.Emitted) -> LinkStep fails { linker.core.Error } {
+    let merged_saved = prep.mt.bytes_saved
+    let out_len = em.bytes.len()
+    let incr_state: Option<linker.incr.State> = if em.incr_info is .Some(info) {
+        let st = build_incr_state(cur.g, em.bytes.view_of(), em.slots.view_of(), info, prep.eh, prep.eh_deps.view_of(), cur.entry_gid, cur.keep_gids.view_of(), prep.pre_export.view_of(), cur.options)?
+        .Some(st)
+    } else {
+        .None
+    }
+    let stats = linker.core.Stats {
+        objects: cur.g.files.len(),
+        archive_members_extracted: cur.g.archive_members_extracted,
+        atoms_total: prep.atoms_total,
+        atoms_live: prep.atoms_live,
+        globals: cur.g.globals.len(),
+        relocs_applied: em.relocs_applied,
+        relocs_relaxed: em.relocs_relaxed,
+        got_slots: em.got_slots,
+        plt_stubs: em.plt_stubs,
+        dyn_relocs: em.dyn_relocs,
+        merged_bytes_saved: merged_saved,
+        icf_folded: icf_res.folded,
+        icf_bytes_saved: icf_res.bytes_saved,
+        relr_bytes: em.relr_bytes,
+        output_bytes: out_len,
+    }
+    .Done { output: Output { bytes: em.bytes, stats, incr_state, input_file_ids: cur.input_file_ids } }
+}
+
+priv fn finish_elf(move s: LinkSession) -> LinkStep fails { linker.core.Error } {
+    let cur = move s
+    let prep = prep_elf(mut cur)?
+    let icf_res = if cur.options.icf == .Safe && cur.options.pad == .Compact {
+        let eh_sigs = prep.eh.icf_sigs(cur.g)
+        prep.tls_plan.disqualify_icf(mut eh_sigs, cur.g.atoms.len())
+        linker.core.fold_identical_code(mut cur.g, prep.mt, cur.entry_gid, cur.keep_gids.view_of(), eh_sigs.view_of(), cur.options.kind, cur.options.symbolic)
+    } else {
+        linker.core.IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let em = linker.elf.emit_elf(cur.g, prep.mt, prep.eh, prep.tls_plan, cur.entry_gid, cur.options)?
+    pack_elf_output(move cur, move prep, icf_res, move em)?
+}
+
+priv fn finish_elf_par(move s: LinkSession) -> LinkStep needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if s.options.threads <= 1 {
+        return finish_elf(move s)?
+    }
+    let cur = move s
+    let threads = cur.options.threads
+    let prep = prep_elf_par(mut cur, threads)?
+    let icf_res = if cur.options.icf == .Safe && cur.options.pad == .Compact {
+        let eh_sigs = prep.eh.icf_sigs(cur.g)
+        prep.tls_plan.disqualify_icf(mut eh_sigs, cur.g.atoms.len())
+        linker.core.fold_identical_code_par(mut cur.g, prep.mt, cur.entry_gid, cur.keep_gids.view_of(), eh_sigs.view_of(), cur.options.kind, cur.options.symbolic, threads)
+    } else {
+        linker.core.IcfResult { folded: 0, bytes_saved: 0 }
+    }
+    let em = linker.elf.emit_elf_par(cur.g, prep.mt, prep.eh, prep.tls_plan, cur.entry_gid, cur.options, threads)?
+    pack_elf_output(move cur, move prep, icf_res, move em)?
+}
+
+priv enum PumpResult {
+    NeedMembers { session: LinkSession, requests: Vec<MemberReq> },
+    NeedLibs { session: LinkSession, requests: Vec<linker.macho.LinkerOpt> },
+    Ready { session: LinkSession },
+}
+
+priv fn pump_inputs(move s: LinkSession) -> PumpResult from { s } fails { linker.core.Error } {
+    let cur = move s
+    let reqs0 = drain_extractions(mut cur)?
+    if !reqs0.is_empty() {
+        return .NeedMembers { session: move cur, requests: reqs0 }
+    }
+    while !cur.pending_rev.is_empty() {
+        let inp = cur.pending_rev.pop() catch {
+            _ => fail linker.core.Error.of(.Internal, "link", "pending input underflow")
+        }
+        ingest_one_input(mut cur, move inp)?
+        let reqs = drain_extractions(mut cur)?
+        if !reqs.is_empty() {
+            return .NeedMembers { session: move cur, requests: reqs }
+        }
+    }
+    cur.record_file_ids = false
+    if !cur.demanded_roots {
+        cur.demanded_roots = true
+        if !cur.options.entry.is_empty() {
+            let entry_name = cur.g.names.intern_str(cur.options.entry)?
+            cur.entry_gid = cur.g.demand_symbol(entry_name)?
+        }
+        cur.keep_gids.reserve(cur.options.keep_symbols.len())
+        for ks in cur.options.keep_symbols.view_of() {
+            let kn = cur.g.names.intern_str(ks)?
+            let kg = cur.g.demand_symbol(kn)?
+            cur.keep_gids.push(kg)
+        }
+        if cur.options.target == .Wasm32 {
+            // Demand explicit `--export` symbols so they can extract lazy archive members.
+            for ex in cur.options.wasm.exports.view_of() {
+                let en = cur.g.names.intern_str(ex)?
+                let _ = cur.g.demand_symbol_exact(en)?
+            }
+        }
+        let reqs = drain_extractions(mut cur)?
+        if !reqs.is_empty() {
+            return .NeedMembers { session: move cur, requests: reqs }
+        }
+    }
+    if cur.options.target == .MachArm64 {
+        while true {
+            if cur.linker_opt_head < cur.macho.linker_opts.len() {
+                let new_opts = collect_new_linker_opts(mut cur)?
+                if !new_opts.is_empty() {
+                    if cur.autolink_waves >= MAX_AUTOLINK_WAVES {
+                        fail linker.core.Error.limit("LC_LINKER_OPTION", "auto-link resolution wave limit exceeded")
+                    }
+                    cur.autolink_waves += 1
+                    cur.awaiting_libs = true
+                    return .NeedLibs { session: move cur, requests: new_opts }
+                }
+            }
+            let keep_tmp = std.mem.take(mut cur.keep_gids)
+            let queued_ms = linker.macho.demand_objc_msg_send_if_lazy(mut cur.g, cur.macho, cur.entry_gid, keep_tmp.view_of())?
+            cur.keep_gids = move keep_tmp
+            if !queued_ms {
+                break
+            }
+            let reqs = drain_extractions(mut cur)?
+            if !reqs.is_empty() {
+                return .NeedMembers { session: move cur, requests: reqs }
+            }
+        }
+    }
+
+    // Release any unused speculatively-fetched members before layout/emit.
+    cur.staged.clear()
+    .Ready { session: move cur }
+}
+
+priv fn finish_wasm(move s: LinkSession) -> LinkStep fails { linker.core.Error } {
+    let cur = move s
+    let keep_tmp = std.mem.take(mut cur.keep_gids)
+    let em = linker.wasm.emit_wasm(mut cur.g, mut cur.wasm, cur.entry_gid, keep_tmp.view_of(), cur.options)?
+    let out_len = em.bytes.len()
+    let stats = linker.core.Stats {
+        objects: cur.g.files.len(),
+        archive_members_extracted: cur.g.archive_members_extracted,
+        atoms_total: cur.g.atoms.len(),
+        atoms_live: em.atoms_live,
+        globals: cur.g.globals.len(),
+        relocs_applied: em.relocs_applied,
+        relocs_relaxed: 0,
+        got_slots: 0,
+        plt_stubs: 0,
+        dyn_relocs: 0,
+        merged_bytes_saved: 0,
+        icf_folded: 0,
+        icf_bytes_saved: 0,
+        relr_bytes: 0,
+        output_bytes: out_len,
+    }
+    .Done { output: Output { bytes: em.bytes, stats, incr_state: .None, input_file_ids: cur.input_file_ids } }
+}
+
+priv fn advance_session(move s: LinkSession) -> LinkStep from { s } fails { linker.core.Error } {
+    match pump_inputs(move s)? {
+        .NeedMembers { session, requests } => .NeedMembers { session, requests },
+        .NeedLibs { session, requests } => .NeedLibs { session, requests },
+        .Ready { session } => {
+            if session.options.target == .MachArm64 {
+                finish_macho(move session)?
+            } else if session.options.target == .Wasm32 {
+                finish_wasm(move session)?
+            } else {
+                finish_elf(move session)?
+            }
+        }
+    }
+}
+
+priv fn advance_session_par(move s: LinkSession) -> LinkStep from { s } needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if s.options.threads <= 1 || s.options.target == .Wasm32 {
+        return advance_session(move s)?
+    }
+    let pumped = if s.options.target == .MachArm64 {
+        pump_inputs(move s)?
+    } else {
+        pump_inputs_elf_par(move s)?
+    }
+    match move pumped {
+        .NeedMembers { session, requests } => .NeedMembers { session, requests },
+        .NeedLibs { session, requests } => .NeedLibs { session, requests },
+        .Ready { session } => {
+            if session.options.target == .MachArm64 {
+                finish_macho_par(move session)?
+            } else {
+                finish_elf_par(move session)?
+            }
+        }
+    }
+}
+
+priv fn has_foreign_wasm_options(options: linker.core.Options) -> bool {
+    options.target != .Wasm32 && options.wasm != linker.core.WasmOptions.defaults()
+}
+
+priv fn limits_in_bounds(lim: linker.core.Limits) -> bool {
+    let nil_idx = linker.core.NIL.to_u64()
+    lim.max_sections_per_obj < nil_idx
+        && lim.max_total_atoms < nil_idx
+        && lim.max_total_symbols < nil_idx
+        && lim.max_total_relocs < nil_idx
+        && lim.max_align != 0
+        && lim.max_align <= linker.core.MAX_ALIGN
+}
+
+priv fn init_session(move inputs: Vec<Input>, move options: linker.core.Options) -> LinkSession from {} fails { linker.core.Error } {
+    let opts = move options
+    if opts.threads < 1 {
+        fail linker.core.Error.of(.BadOptions, "threads", "threads must be >= 1")
+    }
+    if opts.threads > MAX_THREADS {
+        opts.threads = MAX_THREADS
+    }
+    if opts.target != .ElfX64 && opts.target != .ElfArm64 && opts.target != .MachArm64 && opts.target != .Wasm32 {
+        fail linker.core.Error.of(.Unsupported, "target", "only ElfX64, ElfArm64, MachArm64, and Wasm32 are implemented")
+    }
+    if opts.target != .ElfX64 && opts.isa != .Baseline {
+        fail linker.core.Error.of(.BadOptions, "isa", "x86-64 ISA level is only valid for ElfX64")
+    }
+    if opts.target == .MachArm64 {
+        if opts.kind != .DynamicPie && opts.kind != .SharedLib {
+            fail linker.core.Error.of(.Unsupported, "kind", "MachArm64 supports only DynamicPie (MH_EXECUTE) and SharedLib (MH_DYLIB)")
+        }
+        if opts.page_size != linker.macho.MACHO_PAGE_SIZE {
+            fail linker.core.Error.of(.BadOptions, "page_size", "MachArm64 requires 16 KiB (0x4000) page_size")
+        }
+        if opts.relr != .Off {
+            fail linker.core.Error.of(.BadOptions, "relr", "RELR is an ELF-only option")
+        }
+        if opts.eh_frame_hdr {
+            fail linker.core.Error.of(.BadOptions, "eh_frame_hdr", "eh_frame_hdr is an ELF-only option")
+        }
+        if !(opts.build_id is .Off) {
+            fail linker.core.Error.of(.BadOptions, "build_id", "build_id is an ELF-only option (MachArm64 emits LC_UUID)")
+        }
+        if !opts.rpaths.is_empty() {
+            fail linker.core.Error.of(.BadOptions, "rpaths", "Options.rpaths is ELF-only (use Options.macho.rpaths for MachArm64)")
+        }
+        if !opts.new_dtags {
+            fail linker.core.Error.of(.BadOptions, "new_dtags", "new_dtags is an ELF-only option")
+        }
+        if opts.nodelete {
+            fail linker.core.Error.of(.BadOptions, "nodelete", "nodelete is an ELF-only option")
+        }
+    } else if opts.target == .Wasm32 {
+        linker.wasm.validate_options(opts)?
+    } else {
+        if opts.macho.objc {
+            fail linker.core.Error.of(.BadOptions, "macho.objc", "Options.macho.objc is only valid for MachArm64")
+        }
+        if opts.macho.all_load {
+            fail linker.core.Error.of(.BadOptions, "macho.all_load", "Options.macho.all_load is only valid for MachArm64")
+        }
+        linker.elf.validate_rpaths(opts.rpaths.view_of())?
+    }
+    if has_foreign_wasm_options(opts) {
+        fail linker.core.Error.of(.BadOptions, "wasm", "Options.wasm is only valid for Wasm32")
+    }
+    // Normalize unspecified entry and interpreter once against target and kind.
+    opts.entry = opts.effective_entry()
+    opts.interp = opts.effective_interp()
+    if inputs.is_empty() {
+        fail linker.core.Error.of(.BadOptions, "inputs", "no input files")
+    }
+    let lim = opts.limits
+    if !limits_in_bounds(lim) {
+        fail linker.core.Error.of(.BadOptions, "limits", "configured limits exceed supported u32 index or alignment bounds")
+    }
+    if !linker.core.is_pow2(opts.page_size) || opts.page_size < 0x1000 || opts.page_size > lim.max_align {
+        fail linker.core.Error.of(.BadOptions, "page_size", "page_size must be a power of two >= 4096 and <= max_align")
+    }
+    if opts.target != .Wasm32 && opts.kind == .StaticExec && (opts.image_base == 0 || (opts.image_base % opts.page_size) != 0 || opts.image_base > (std.u64.MAX >> 1)) {
+        fail linker.core.Error.of(.BadOptions, "image_base", "static image_base must be non-zero, page-aligned, and <= 0x7fffffffffffffff")
+    }
+
+    let g_seed = opts.hash_seed
+    let g_lim = opts.limits.clone()
+    let g = linker.core.Graph.new(g_seed, g_lim)
+    g.keep_atom_names = opts.target == .MachArm64 || linker.elf.incr_ineligible_reason(opts) is .None
+    g.two_level_dso = opts.target == .MachArm64
+    g.debug.skip = opts.strip == .All || opts.strip_debug
+    g.debug.track_icf = opts.target == .MachArm64 && !g.debug.skip
+    let wraps_n = opts.wraps.len()
+    for wi in 0..wraps_n {
+        let w = opts.wraps[wi].clone()
+        g.register_wrap(w)?
+    }
+
+    let src = move inputs
+    let pending_rev: Vec<Input> = Vec.with_capacity(src.len())
+    while !src.is_empty() {
+        let item = src.pop() catch {
+            _ => fail linker.core.Error.of(.Internal, "link", "input pop underflow")
+        }
+        pending_rev.push(move item)
+    }
+    let minos_inferred = opts.target == .MachArm64 && opts.macho.minos == 0
+    let allow_shared = opts.target != .Wasm32 && (opts.kind == .DynamicPie || opts.kind == .SharedLib)
+    let wasm_ctx = if opts.target == .Wasm32 { linker.wasm.Context.with_seed(g_seed) } else { linker.wasm.Context.empty() }
+    LinkSession {
+        g,
+        macho: linker.macho.MachContext.empty(),
+        wasm: wasm_ctx,
+        options: move opts,
+        archives: [],
+        staged: [],
+        q_head: 0,
+        pending_rev,
+        record_file_ids: true,
+        demanded_roots: false,
+        linker_opt_head: 0,
+        seen_linker_opts: [],
+        seen_lopt_slots: [],
+        autolink_waves: 0,
+        awaiting_libs: false,
+        entry_gid: linker.core.GlobalId.nil(),
+        keep_gids: [],
+        allow_shared,
+        minos_inferred,
+        input_file_ids: [],
+        excluded_files: [],
+    }
+}
+
+priv fn stage_fetched(mut cur: LinkSession, move fetched: Vec<MemberData>) -> () fails { linker.core.Error } {
+    if cur.awaiting_libs {
+        fail linker.core.Error.of(.BadOptions, "link_resume", "session is awaiting LC_LINKER_OPTION libraries (call link_resume_libs)")
+    }
+    if fetched.is_empty() {
+        fail linker.core.Error.of(.BadOptions, "link_resume", "no archive members supplied")
+    }
+    for md in move fetched {
+        let ai = md.archive.to_u64()
+        let mi = md.member_idx.to_u64()
+        if ai >= cur.archives.len() || !is_remote_archive(cur.archives[ai]) || mi >= cur.archives[ai].extracted.len() {
+            fail linker.core.Error.of(.BadOptions, "link_resume", "invalid archive or member index")
+        }
+        if cur.archives[ai].extracted[mi] || cur.archives[ai].staged_slot[mi] != linker.core.NIL {
+            continue
+        }
+        if cur.staged.len() >= linker.core.NIL.to_u64() {
+            fail linker.core.Error.limit("link_resume", "too many staged archive members")
+        }
+        let slot = cur.staged.len().to_u32()
+        cur.staged.push(.Some(move md))
+        cur.archives[ai].staged_slot[mi] = slot
+    }
+    // Require the head pending request to be satisfied so callers cannot spin.
+    if cur.q_head < cur.g.extract_queue.len() {
+        let h = cur.g.extract_queue[cur.q_head]
+        if req_still_needed(cur.g, h) {
+            let ai = h.target.archive.idx()
+            let mi = h.target.member_idx.to_u64()
+            if is_remote_archive(cur.archives[ai]) && !cur.archives[ai].extracted[mi] && cur.archives[ai].staged_slot[mi] == linker.core.NIL {
+                fail linker.core.Error.of(.BadOptions, "link_resume", "missing required head archive member")
+            }
+        }
+    }
+}
+
+priv fn stage_libs(mut cur: LinkSession, move libs: Vec<Input>) -> () fails { linker.core.Error } {
+    if !cur.awaiting_libs {
+        fail linker.core.Error.of(.BadOptions, "link_resume_libs", "session is not awaiting LC_LINKER_OPTION libraries")
+    }
+    cur.awaiting_libs = false
+    let src = move libs
+    cur.pending_rev.reserve(src.len())
+    while !src.is_empty() {
+        let item = src.pop() catch {
+            _ => fail linker.core.Error.of(.Internal, "link_resume_libs", "input pop underflow")
+        }
+        cur.pending_rev.push(move item)
+    }
+}
+
+/// Begin a capability-free link that may suspend on `Input.LazyArchive` members
+/// or Mach-O `LC_LINKER_OPTION` auto-linked libraries.
+/// Output bytes are strictly deterministic and independent of `options.hash_seed`.
+priv fn input_peek_bytes(s: LinkSession, i: u64) -> [u8] {
+    match s.pending_rev[i] {
+        .Bytes { data, .. } => data.view_of(),
+        .View { view_idx, .. } => match s.g.ext_blobs {
+            .Some(vv) => if view_idx.to_u64() < vv.len() { vv[view_idx.to_u64()] } else { b"" },
+            .None => b"",
+        },
+        _ => b"",
+    }
+}
+
+priv fn finalize_init_session(mut s: LinkSession, par: bool) {
+    if s.options.target == .Wasm32 {
+        return
+    }
+    if s.options.target != .MachArm64 {
+        let et_rel_bytes: u64 = 0
+        for i in 0..s.pending_rev.len() {
+            let b = input_peek_bytes(s, i)
+            if linker.elf.peek_type(b) == .Some(linker.elf.ET_REL) {
+                et_rel_bytes = if b.len() > std.u64.MAX - et_rel_bytes { std.u64.MAX } else { et_rel_bytes + b.len() }
+            }
+        }
+        if !par || s.options.threads <= 1 || !s.g.can_bulk_commit_initial() {
+            s.g.reserve_for_elf_bytes(et_rel_bytes, !par || s.options.threads <= 1)
+        }
+    } else if s.minos_inferred {
+        let max_m: u32 = 0
+        for i in 0..s.pending_rev.len() {
+            let b = input_peek_bytes(s, i)
+            if !b.is_empty() {
+                let m = linker.macho.peek_object_minos(b)
+                if m > max_m { max_m = m }
+            }
+        }
+        s.options.macho.minos = linker.macho.effective_minos(0, max_m)
+    }
+}
+
+pub fn link_begin(move inputs: Vec<Input>, move options: linker.core.Options) -> LinkStep from {} fails { linker.core.Error } {
+    let session = init_session(move inputs, move options)?
+    finalize_init_session(mut session, false)
+    advance_session(move session)?
+}
+
+/// Begin a capability-free link with caller-owned borrowed read-only `views`
+/// referenced by `Input.View { view_idx, .. }`. `views` must outlive the
+/// returned `LinkSession` (the final `Output` is fully owned).
+pub fn link_begin_with_views(move inputs: Vec<Input>, views: [[u8]], move options: linker.core.Options) -> LinkStep from { views } fails { linker.core.Error } {
+    if views.len() >= 0x7FFF_FFFF {
+        fail linker.core.Error.limit("views", "too many borrowed input views")
+    }
+    let session = init_session(move inputs, move options)?
+    session.g.ext_blobs = .Some(views)
+    finalize_init_session(mut session, false)
+    advance_session(move session)?
+}
+
+/// Supply fetched lazy-archive members and resume a suspended `LinkSession`.
+pub fn link_resume(move session: LinkSession, move fetched: Vec<MemberData>) -> LinkStep from { session } fails { linker.core.Error } {
+    let cur = move session
+    stage_fetched(mut cur, move fetched)?
+    advance_session(move cur)?
+}
+
+/// Supply resolved `LC_LINKER_OPTION` auto-linked library inputs (may be empty
+/// when every requested library was already supplied) and resume `session`.
+pub fn link_resume_libs(move session: LinkSession, move libs: Vec<Input>) -> LinkStep from { session } fails { linker.core.Error } {
+    let cur = move session
+    stage_libs(mut cur, move libs)?
+    advance_session(move cur)?
+}
+
+/// Link `inputs` according to `options` completely in memory (`caps: []`).
+/// Fails with `BadOptions` if `inputs` contains an `Input.LazyArchive` that
+/// needs fetching or a Mach-O object with `LC_LINKER_OPTION` directives.
+pub fn link(move inputs: Vec<Input>, options: linker.core.Options) -> Output fails { linker.core.Error } {
+    let step = link_begin(move inputs, options.clone())?
+    match step {
+        .Done { output } => output,
+        .NeedMembers => fail linker.core.Error.of(.BadOptions, "link", "Input.LazyArchive and Input.ThinArchive require link_begin/link_resume"),
+        .NeedLibs => fail linker.core.Error.of(.BadOptions, "link", "LC_LINKER_OPTION requires link_begin/link_resume_libs"),
+    }
+}
+
+/// Parallel variant of `link_begin` using up to `options.threads` workers via
+/// `std.tasks.Tasks`. Output bytes are strictly identical to `link_begin`.
+pub fn link_begin_par(move inputs: Vec<Input>, move options: linker.core.Options) -> LinkStep from {} needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let s = init_session(move inputs, move options)?
+    finalize_init_session(mut s, true)
+    advance_session_par(move s)?
+}
+
+/// Parallel variant of `link_begin_with_views` using up to `options.threads`
+/// workers via `std.tasks.Tasks`. Output bytes are strictly identical to
+/// `link_begin_with_views`.
+pub fn link_begin_with_views_par(move inputs: Vec<Input>, views: [[u8]], move options: linker.core.Options) -> LinkStep from { views } needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if views.len() >= 0x7FFF_FFFF {
+        fail linker.core.Error.limit("views", "too many borrowed input views")
+    }
+    let s = init_session(move inputs, move options)?
+    s.g.ext_blobs = .Some(views)
+    finalize_init_session(mut s, true)
+    advance_session_par(move s)?
+}
+
+/// Parallel variant of `link_resume` using `std.tasks.Tasks`.
+pub fn link_resume_par(move session: LinkSession, move fetched: Vec<MemberData>) -> LinkStep from { session } needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let cur = move session
+    stage_fetched(mut cur, move fetched)?
+    advance_session_par(move cur)?
+}
+
+/// Parallel variant of `link_resume_libs` using `std.tasks.Tasks`.
+pub fn link_resume_libs_par(move session: LinkSession, move libs: Vec<Input>) -> LinkStep from { session } needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let cur = move session
+    stage_libs(mut cur, move libs)?
+    advance_session_par(move cur)?
+}
+
+/// Parallel variant of `link` using up to `options.threads` workers via
+/// `std.tasks.Tasks`. Output bytes are strictly identical to `link`.
+pub fn link_par(move inputs: Vec<Input>, options: linker.core.Options) -> Output needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if options.threads == 1 {
+        return link(move inputs, options)?
+    }
+    let step = link_begin_par(move inputs, options.clone())?
+    match step {
+        .Done { output } => output,
+        .NeedMembers => fail linker.core.Error.of(.BadOptions, "link_par", "Input.LazyArchive and Input.ThinArchive require link_begin_par/link_resume_par"),
+        .NeedLibs => fail linker.core.Error.of(.BadOptions, "link_par", "LC_LINKER_OPTION requires link_begin_par/link_resume_libs_par"),
+    }
+}

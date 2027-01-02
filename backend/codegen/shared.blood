@@ -1,0 +1,1024 @@
+namespace backend.codegen
+
+// Shared helpers for register allocators, parallel move resolution, allocation
+// checking, and target-agnostic ABI/register-set operations.
+
+/// Stack-probe guard page size in bytes (4 KiB).
+pub const STACK_PROBE_PAGE: u64 = 4096
+
+/// Physical location assigned to a single function parameter or call argument.
+@derive(Copy, Eq, Hash, Show)
+pub enum ArgLoc {
+    /// Passed in a GPR or FP/SIMD physical register.
+    Reg(PReg),
+    /// Passed on the stack at `off` bytes above the outgoing stack pointer.
+    Stack { off: u32, size: u32 },
+    /// Aggregate copied by value onto the stack at `off` bytes above the outgoing stack pointer.
+    ByVal { off: u32, size: u32 },
+}
+
+/// Return `a` with all registers in `b` removed.
+@inline(always)
+pub fn PRegSet.without(a: PRegSet, b: PRegSet) -> PRegSet {
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    PRegSet { lo: a.lo & (b.lo ^ all), hi: a.hi & (b.hi ^ all) }
+}
+
+/// Return true when `a` contains every physical register in `b`.
+@inline(always)
+pub fn PRegSet.contains_all(a: PRegSet, b: PRegSet) -> bool {
+    (a.lo & b.lo) == b.lo && (a.hi & b.hi) == b.hi
+}
+
+/// Return the register class for a non-void, non-i128 IR type.
+@inline(always)
+pub fn ty_reg_class(ty: backend.ir.Ty) -> RegClass {
+    if ty.is_float() || ty.is_vec() { .Float } else { .Int }
+}
+
+/// Return the spill width in 8-byte units (1 = <=8B, 2 = 16B, 4 = 32B).
+@inline(always)
+pub fn ty_units(ty: backend.ir.Ty) -> u8 {
+    let b = ty.bytes()
+    if b <= 8 { 1 } else if b <= 16 { 2 } else { 4 }
+}
+
+/// Return true if `callee` preserves every register (and width) preserved by `caller`.
+@inline(always)
+pub fn cc_preserves_superset(callee: backend.ir.CallConv, caller: backend.ir.CallConv) -> bool {
+    if callee == .PtxKernel || caller == .PtxKernel { return false }
+    match caller {
+        .C | .Fast => true,
+        .Cold => callee == .Cold,
+        .Internal => callee == .Internal,
+        .PtxKernel => false,
+    }
+}
+
+/// Reject NVPTX-only IR constructs on CPU backends with target-prefixed diagnostics.
+pub fn check_no_nvptx_ir(m: backend.ir.Module, item: str, prefix: str) fails { Error } {
+    for si in 0..m.sigs.len() {
+        if m.sigs[si].cc == .PtxKernel {
+            fail .Unsupported { item: item.clone(), what: "${prefix}CallConv.PtxKernel is unsupported" }
+        }
+    }
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].addr_space != backend.ir.ADDR_SPACE_GENERIC {
+            fail .Unsupported { item: m.globals[gi].name.clone(), what: "${prefix}nonzero global address space is unsupported" }
+        }
+    }
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].inline_asm is .Some(_) {
+            fail .Unsupported { item: m.funcs[fi].name.clone(), what: "${prefix}inline asm is unsupported" }
+        }
+        if m.funcs[fi].kernel is .Some(_) {
+            fail .Unsupported { item: m.funcs[fi].name.clone(), what: "${prefix}NVPTX kernel metadata is unsupported" }
+        }
+        if m.intrinsic_of(backend.ir.FuncId.from_idx(fi)) is .Some(kind) && kind.arch() == .Some(.Nvptx64) {
+            fail .Unsupported { item: m.funcs[fi].name.clone(), what: "${prefix}NVVM intrinsics are unsupported" }
+        }
+        if m.funcs[fi].body is .Some(body) {
+            for inst in body.insts {
+                if inst.op.info().flags_kind == .Mem && (inst.flags & backend.ir.MEM_AS_MASK) != 0 {
+                    fail .Unsupported { item: m.funcs[fi].name.clone(), what: "${prefix}memory address-space flags are unsupported" }
+                }
+            }
+        }
+    }
+}
+
+/// Reject `i128` and `void` ABI argument types with target-prefixed diagnostics.
+@inline(always)
+pub fn check_abi_arg_ty(ty: backend.ir.Ty, item: str, prefix: str) fails { Error } {
+    if ty == .I128 {
+        fail .Unsupported { item: item.clone(), what: "${prefix}i128 argument is not yet supported" }
+    }
+    if ty == .Void {
+        fail .Internal { item: item.clone(), what: "${prefix}void argument is invalid" }
+    }
+}
+
+/// Validate a call-site argument list whose length differs from `sig.params`
+/// and return the combined parameter list including variadic arguments.
+pub fn expand_variadic_params(sig: backend.ir.Sig, arg_tys: [backend.ir.Ty], item: str, prefix: str) -> Vec<backend.ir.Param> fails { Error } {
+    let fixed = sig.params.len()
+    if !sig.variadic && arg_tys.len() != fixed {
+        fail .Internal { item: item.clone(), what: "${prefix}call argument count mismatch" }
+    }
+    if sig.variadic && arg_tys.len() < fixed {
+        fail .Internal { item: item.clone(), what: "${prefix}variadic call missing fixed arguments" }
+    }
+    let ps: Vec<backend.ir.Param> = Vec.with_capacity<backend.ir.Param>(arg_tys.len())
+    for i in 0..fixed {
+        ps.push(sig.params[i])
+    }
+    for i in fixed..arg_tys.len() {
+        ps.push(backend.ir.Param.plain(arg_tys[i]))
+    }
+    ps
+}
+
+@derive(Copy, Eq)
+priv struct RaVRegLoc {
+    vreg: u32,
+    loc: Loc,
+}
+
+@derive(Copy)
+priv struct RaEditStats {
+    spills: u32,
+    reloads: u32,
+    moves: u32,
+    remats: u32,
+    used_scratch: bool,
+}
+
+@derive(Copy)
+priv struct RaBusy {
+    use_busy: PRegSet,
+    def_busy: PRegSet,
+    early_busy: PRegSet,
+}
+
+priv struct RaPools {
+    int_regs: Vec<PReg>,
+    float_regs: Vec<PReg>,
+}
+
+@inline(always)
+priv fn ra_busy_empty() -> RaBusy {
+    RaBusy {
+        use_busy: PRegSet.empty(),
+        def_busy: PRegSet.empty(),
+        early_busy: PRegSet.empty(),
+    }
+}
+
+@inline(always)
+priv fn ra_norm_units(u: u8) -> u8 {
+    if u >= 4 {
+        4
+    } else if u >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Return true when a call instruction clobbers the upper bits (beyond 1 unit)
+/// of `RegEnv.low64_preserved`.
+@inline(always)
+priv fn ra_call_kills_wide(flags: u8) -> bool {
+    (flags & (RA_INST_CALL | RA_INST_CALL_FULL_VEC)) == RA_INST_CALL
+}
+
+/// Return `env.low64_preserved` when `flags` is a call that clobbers upper
+/// bits (beyond 1 unit), or an empty set otherwise.
+@inline(always)
+priv fn ra_call_wide_clobber(env: RegEnv, flags: u8) -> PRegSet {
+    if !env.low64_preserved.is_empty() && ra_call_kills_wide(flags) {
+        env.low64_preserved
+    } else {
+        PRegSet.empty()
+    }
+}
+
+/// Return true when any vreg in `vreg_units` is wider than 1 unit (64 bits).
+priv fn ra_has_wide_vreg(vreg_units: [u8]) -> bool {
+    for u in vreg_units {
+        if u > 1 { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn ra_is_scratch(env: RegEnv, p: PReg) -> bool {
+    if env.int_scratch.is_some() && p == env.int_scratch { return true }
+    if env.float_scratch.is_some() && p == env.float_scratch { return true }
+    false
+}
+
+@inline(always)
+priv fn ra_class_scratch(env: RegEnv, cls: RegClass) -> PReg {
+    if cls == .Int { env.int_scratch } else { env.float_scratch }
+}
+
+@derive(Copy, Eq)
+priv struct RaDfsFrame {
+    blk: u32,
+    next_succ: u32,
+}
+
+// Iterative DFS postorder from block 0 into caller-owned buffers (reusing
+// capacity). `reachable` is high-water filled to at least `f.blocks.len()`.
+// Callers must index only `0..f.blocks.len()`.
+priv fn ra_compute_postorder(
+    f: RaFunc,
+    mut reachable: Vec<bool>,
+    mut postorder: Vec<u32>,
+    mut stack: Vec<RaDfsFrame>,
+) {
+    let blocks = f.blocks.view_of()
+    let n_blocks = blocks.len()
+    backend.ir.fill_prefix_bool(mut reachable, n_blocks, false)
+    postorder.clear()
+    postorder.reserve(n_blocks)
+    stack.clear()
+    if n_blocks == 0 { return }
+    let reach_s: [bool] = reachable.slice_mut(0, n_blocks)
+    reach_s[0] = true
+    stack.push(RaDfsFrame { blk: 0, next_succ: 0 })
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1
+        let frame = stack[top_idx]
+        let b = frame.blk.to_u64()
+        let ns = frame.next_succ.to_u64()
+        if ns < blocks[b].succs.len() {
+            stack[top_idx] = RaDfsFrame { blk: frame.blk, next_succ: frame.next_succ + 1 }
+            let s = blocks[b].succs[ns]
+            let si = s.to_u64()
+            if !reach_s[si] {
+                reach_s[si] = true
+                stack.push(RaDfsFrame { blk: s, next_succ: 0 })
+            }
+        } else {
+            let _ = stack.try_pop()
+            postorder.push(frame.blk)
+        }
+    }
+}
+
+// Build the reachable predecessor CSR (`pred_start`, `pred_list`) from
+// `postorder` into caller-owned buffers (reusing capacity). Counts every
+// `(pred, succ_idx)` edge in `postorder` order. `cur` and `pred_list` are
+// high-water sized; read only `pred_list[pred_start[b]..pred_start[b + 1]]`.
+priv fn ra_build_preds(
+    f: RaFunc,
+    postorder: [u32],
+    mut cur: Vec<u32>,
+    mut pred_start: Vec<u32>,
+    mut pred_list: Vec<u32>,
+) {
+    let blocks = f.blocks.view_of()
+    let n_blocks = blocks.len()
+    pred_start.clear()
+    pred_start.reserve(n_blocks + 1)
+    if n_blocks == 0 {
+        pred_start.push(0)
+        return
+    }
+    backend.ir.fill_prefix_u32(mut cur, n_blocks, 0)
+    let cur_s: [u32] = cur.slice_mut(0, n_blocks)
+    for b32 in postorder {
+        for s in blocks[b32.to_u64()].succs.view_of() {
+            let si = s.to_u64()
+            cur_s[si] = cur_s[si] + 1
+        }
+    }
+    let total: u32 = 0
+    for b in 0..n_blocks {
+        let c = cur_s[b]
+        pred_start.push(total)
+        cur_s[b] = total
+        total += c
+    }
+    pred_start.push(total)
+    let total_u64 = total.to_u64()
+    if total_u64 == 0 { return }
+    if pred_list.len() < total_u64 {
+        backend.ir.fill_prefix_u32(mut pred_list, total_u64, 0)
+    }
+    let list_s: [u32] = pred_list.slice_mut(0, total_u64)
+    for b32 in postorder {
+        for s in blocks[b32.to_u64()].succs.view_of() {
+            let si = s.to_u64()
+            let pos = cur_s[si].to_u64()
+            list_s[pos] = b32
+            cur_s[si] = cur_s[si] + 1
+        }
+    }
+}
+
+priv const RA_BFI_MAX_BW: u64 = 16_000_000
+
+@inline(always)
+@overflow(wrap)
+priv fn ra_sat_add(a: u64, b: u64, cap: u64) -> u64 {
+    if a >= cap { return cap }
+    if b >= cap - a { return cap }
+    a + b
+}
+
+@derive(Copy, Eq)
+priv struct RaBlockWeightInfo {
+    has_warm_block: bool,
+    has_bfi: bool,
+    real_pgo: bool,
+    scale_base: u64,
+    entry_weight: u64,
+}
+
+priv fn ra_loop_block_weight(ld: u8) -> u64 {
+    if ld == 0 { return 16 }
+    if ld == 1 { return 160 }
+    if ld == 2 { return 1_600 }
+    if ld == 3 { return 16_000 }
+    if ld == 4 { return 160_000 }
+    1_600_000
+}
+
+priv fn ra_bfi_block_weight(raw_w: u32, scale_base: u64, ld: u8, real_pgo: bool) -> u64 {
+    let entry_scale: u64 = if real_pgo { 4_096 } else { 256 }
+    if raw_w == 0 {
+        let fb = ra_loop_block_weight(ld) * (entry_scale / 16)
+        return if fb > RA_BFI_MAX_BW { RA_BFI_MAX_BW } else { fb }
+    }
+    let base: u64 = if scale_base == 0 { 1 } else { scale_base }
+    // raw_w < 2^32 and entry_scale <= 2^12, so raw_w * entry_scale < 2^44;
+    // adding base / 2 (<= 2^63 - 1) cannot overflow u64.
+    let scaled = (raw_w.to_u64() * entry_scale + base / 2) / base
+    if real_pgo {
+        let floor: u64 = if raw_w >= 2 { 2 } else { 1 }
+        return if scaled < floor { floor } else if scaled > RA_BFI_MAX_BW { RA_BFI_MAX_BW } else { scaled }
+    }
+    // Static BFI decays exponentially across long 50/50 guard chains (for
+    // example, 12 sequential byte compares drop 4096x), starving non-cold
+    // nested loops of registers. Floor non-cold loop blocks gently by depth
+    // while keeping wide-switch dispatch headers far above individual arms.
+    let floor: u64 = if ld == 0 {
+        2
+    } else if ld == 1 {
+        64
+    } else if ld == 2 {
+        256
+    } else if ld == 3 {
+        1_024
+    } else {
+        4_096
+    }
+    if scaled < floor { floor } else if scaled > RA_BFI_MAX_BW { RA_BFI_MAX_BW } else { scaled }
+}
+
+priv fn ra_compute_cold_blocks(f: RaFunc, postorder: [u32], mut is_cold: Vec<bool>) {
+    let n_blocks = f.blocks.len()
+    is_cold.clear()
+    is_cold.reserve(n_blocks)
+    let any_cold = false
+    for b in 0..n_blocks {
+        let c = f.blocks[b].cold
+        if c { any_cold = true }
+        is_cold.push(c)
+    }
+    if f.real_pgo && n_blocks > 0 {
+        let entry_rw = f.blocks[0].weight
+        let entry_set = entry_rw != 0
+        let rare_cap: u32 = if entry_set { entry_rw / 256 } else { 0 }
+        for b in 1..n_blocks {
+            if is_cold[b] { continue }
+            let rw = f.blocks[b].weight
+            if rw == 1 && entry_rw != 1 {
+                is_cold[b] = true
+                any_cold = true
+            } else if rw != 0 && entry_set && rw.to_u64() < backend.ir.PGO_HOT_WEIGHT && rw <= rare_cap {
+                is_cold[b] = true
+                any_cold = true
+            }
+        }
+    }
+    // Mark reachable non-entry blocks with no successors whose terminator does
+    // not return (e.g. Trap/Unreachable) as cold.
+    for pi_ord in 0..postorder.len() {
+        let b = postorder[pi_ord].to_u64()
+        if b == 0 || is_cold[b] { continue }
+        if !f.blocks[b].succs.is_empty() { continue }
+        let is_ = f.blocks[b].inst_start.to_u64()
+        let ie_ = f.blocks[b].inst_end.to_u64()
+        if ie_ > is_ && (f.insts[ie_ - 1].flags & RA_INST_RET) == 0 {
+            is_cold[b] = true
+            any_cold = true
+        }
+    }
+    if !any_cold { return }
+    // Propagate coldness backward to the least fixed point in O(V + E):
+    // every reachable non-entry block with at least one successor becomes cold
+    // once all of its outgoing edges target cold blocks. Count remaining warm
+    // outgoing edges with multiplicity (matching `ra_build_preds`) before
+    // marking newly cold blocks so no edge is both skipped and decremented.
+    let warm_succs: Vec<u32> = []
+    backend.ir.fill_prefix_u32(mut warm_succs, n_blocks, 0)
+    let work: Vec<u32> = []
+    for b32 in postorder {
+        let b = b32.to_u64()
+        if b == 0 || is_cold[b] { continue }
+        let succs = f.blocks[b].succs.view_of()
+        if succs.is_empty() { continue }
+        let rem: u32 = 0
+        for s in succs {
+            if !is_cold[s.to_u64()] { rem += 1 }
+        }
+        if rem == 0 {
+            work.push(b32)
+        } else {
+            warm_succs[b] = rem
+        }
+    }
+    if work.is_empty() { return }
+    for wi in 0..work.len() {
+        is_cold[work[wi].to_u64()] = true
+    }
+    let pred_cur: Vec<u32> = []
+    let pred_start: Vec<u32> = []
+    let pred_list: Vec<u32> = []
+    ra_build_preds(f, postorder, mut pred_cur, mut pred_start, mut pred_list)
+    let head: u64 = 0
+    while head < work.len() {
+        let s = work[head].to_u64()
+        head += 1
+        let ps = pred_start[s].to_u64()
+        let pe = pred_start[s + 1].to_u64()
+        for pi in ps..pe {
+            let p32 = pred_list[pi]
+            let p = p32.to_u64()
+            if p == 0 || is_cold[p] { continue }
+            let rem = warm_succs[p] - 1
+            warm_succs[p] = rem
+            if rem == 0 {
+                is_cold[p] = true
+                work.push(p32)
+            }
+        }
+    }
+}
+
+// Derive cold blocks and select warm/BFI scaling over reachable blocks in
+// `postorder` so RA liveness and spill-slot ordering share one weight policy.
+priv fn ra_select_block_weights(
+    f: RaFunc,
+    postorder: [u32],
+    mut is_cold: Vec<bool>,
+) -> RaBlockWeightInfo {
+    ra_compute_cold_blocks(f, postorder, mut is_cold)
+    // Only demote cold blocks when the function also has warm reachable blocks;
+    // an all-cold function has no hot prologue to protect, so it must still use
+    // callee-saved registers and loop-depth weights.
+    let has_warm_block = for pi_ord in 0..postorder.len() {
+        if !is_cold[postorder[pi_ord].to_u64()] {
+            break true
+        }
+    } else { false }
+    let has_bfi = for pi_ord in 0..postorder.len() {
+        if f.blocks[postorder[pi_ord].to_u64()].weight != 0 {
+            break true
+        }
+    } else { false }
+    let real_pgo = f.real_pgo
+    let entry_rw = if f.blocks.is_empty() { 0 } else { f.blocks[0].weight }
+    let scale_base: u64 = if entry_rw == 0 { 1024 } else { entry_rw.to_u64() }
+    let entry_weight: u64 = if has_bfi { if real_pgo { 4_096 } else { 256 } } else { 16 }
+    RaBlockWeightInfo { has_warm_block, has_bfi, real_pgo, scale_base, entry_weight }
+}
+
+@inline(always)
+priv fn ra_block_weight(raw_w: u32, ld: u8, is_cold: bool, info: RaBlockWeightInfo) -> u64 {
+    if info.has_warm_block && is_cold { return 1 }
+    if info.has_bfi {
+        ra_bfi_block_weight(raw_w, info.scale_base, ld, info.real_pgo)
+    } else {
+        ra_loop_block_weight(ld)
+    }
+}
+
+@inline(always)
+priv fn ra_can_stack_to_stack(env: RegEnv, cls: RegClass, units: u8) -> bool {
+    ra_class_scratch(env, cls).is_some() ||
+        (env.int_via_float.allows_stack() && cls == .Int && ra_norm_units(units) == 1 && env.float_scratch.is_some())
+}
+
+@inline(always)
+priv fn ra_can_remat_to_stack(env: RegEnv, cls: RegClass, units: u8) -> bool {
+    ra_class_scratch(env, cls).is_some() ||
+        (env.int_via_float.allows_remat() && cls == .Int && ra_norm_units(units) == 1 && env.float_scratch.is_some())
+}
+
+// Shared rematerialization-eligibility predicate for Fast and Ion RA.
+@inline(always)
+priv fn ra_can_remat_vreg(
+    f: RaFunc,
+    env: RegEnv,
+    v: u64,
+    def_inst: u32,
+    needs_stack_remat: bool,
+) -> bool {
+    if !f.vreg_remat[v].is_some() || def_inst == NO_REG { return false }
+    let inst = f.insts[def_inst.to_u64()]
+    if (inst.flags & RA_INST_SAFE_REMAT) == 0 { return false }
+    if (inst.flags & (RA_INST_BRANCH | RA_INST_RET | RA_INST_CALL)) != 0 { return false }
+    if inst.op_len != 1 { return false }
+    if !f.clobbers[inst.clobber.to_u64()].is_empty() { return false }
+    let op = f.operands[inst.op_start.to_u64()]
+    if (op.kind != .Def && op.kind != .EarlyDef) || op.vreg.idx() != v || op.constraint == .Any {
+        return false
+    }
+    !needs_stack_remat || ra_can_remat_to_stack(env, f.vreg_class[v], f.vreg_units[v])
+}
+
+@inline(always)
+priv fn ra_bit_has(bits: [u64], base: u64, v: u64) -> bool {
+    let wi = base + (v >> 6)
+    let bi = v & 63
+    ((bits[wi] >> bi) & 1) != 0
+}
+
+priv fn ra_filter_regs_into(src: [PReg], env: RegEnv, mut out: Vec<PReg>) -> PRegSet {
+    out.clear()
+    let seen = PRegSet.empty()
+    for p in src {
+        if p.is_none() || p.id >= 128 { continue }
+        if ra_is_scratch(env, p) { continue }
+        if seen.has(p) { continue }
+        seen.add(p)
+        out.push(p)
+    }
+    seen
+}
+
+priv fn ra_filter_regs(src: [PReg], env: RegEnv) -> Vec<PReg> {
+    let out: Vec<PReg> = []
+    let _ = ra_filter_regs_into(src, env, mut out)
+    out
+}
+
+@inline(always)
+priv fn ra_loc_spilled(l: Loc) -> bool {
+    match l {
+        .Stack(_) | .Remat(_) => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn ra_stack_slot(l: Loc) -> u32 {
+    match l {
+        .Stack(s) => s,
+        _ => 0,
+    }
+}
+
+priv fn ra_use_owner(f: RaFunc, allocs: [Loc], op_start: u64, op_len: u64, p: PReg) -> u32 {
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind == .Use && allocs[op_start + k] == .Reg(p) {
+            return op.vreg.id
+        }
+    }
+    NO_REG
+}
+
+priv fn ra_find_same_use_reg(
+    f: RaFunc,
+    allocs: [Loc],
+    op_start: u64,
+    op_len: u64,
+    v: VReg,
+    early_busy: PRegSet,
+) -> PReg {
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind == .Use && op.vreg == v {
+            if allocs[op_start + k] is .Reg(p) {
+                if !early_busy.has(p) {
+                    return p
+                }
+            }
+        }
+    }
+    PReg.none()
+}
+
+priv fn ra_find_cache_reg(
+    cache_vreg: [u32],
+    regs: [PReg],
+    live_reg: [u32],
+    early_busy: PRegSet,
+    use_busy: PRegSet,
+    f: RaFunc,
+    allocs: [Loc],
+    op_start: u64,
+    op_len: u64,
+    v: VReg,
+) -> PReg {
+    for p in regs {
+        let pi = p.idx()
+        if cache_vreg[pi] != v.id { continue }
+        if live_reg[pi] != NO_REG { continue }
+        if early_busy.has(p) { continue }
+        if use_busy.has(p) {
+            if ra_use_owner(f, allocs, op_start, op_len, p) != v.id { continue }
+        }
+        return p
+    }
+    PReg.none()
+}
+
+priv fn ra_pick_dummy_reg(regs: [PReg], env: RegEnv, hint_used: PRegSet) -> PReg {
+    for r in regs {
+        if hint_used.has(r) { return r }
+    }
+    for r in regs {
+        if !env.callee_saved.has(r) { return r }
+    }
+    if regs.len() > 0 { return regs[0] }
+    PReg.none()
+}
+
+priv fn ra_find_vreg_loc(items: [RaVRegLoc], v: u32, fallback: Loc) -> Loc {
+    for item in items {
+        if item.vreg == v { return item.loc }
+    }
+    fallback
+}
+
+priv fn ra_record_edit(
+    e: Edit,
+    scratch_slot: u32,
+    max_u: u32,
+    mut stats: RaEditStats,
+) {
+    if e.from is .Stack(s) {
+        if s >= scratch_slot && s < scratch_slot + max_u {
+            stats.used_scratch = true
+        }
+    }
+    if e.to is .Stack(s) {
+        if s >= scratch_slot && s < scratch_slot + max_u {
+            stats.used_scratch = true
+        }
+    }
+    match e.from {
+        .Remat(_) => { stats.remats += 1 },
+        .Reg(_) => {
+            match e.to {
+                .Stack(_) => { stats.spills += 1 },
+                .Reg(_) => { stats.moves += 1 },
+                _ => {},
+            }
+        },
+        .Stack(_) => {
+            match e.to {
+                .Reg(_) => { stats.reloads += 1 },
+                .Stack(_) => {
+                    stats.reloads += 1
+                    stats.spills += 1
+                },
+                _ => {},
+            }
+        },
+        .Unassigned => {},
+    }
+}
+
+@inline(always)
+priv fn ra_mark_vreg_def(mut inline_bits: u64, mut def_bits: Vec<u64>, vi: u64) -> bool {
+    let one: u64 = 1
+    let mask = one << (vi & 63)
+    if def_bits.is_empty() {
+        if (inline_bits & mask) != 0 { return false }
+        inline_bits = inline_bits | mask
+        return true
+    }
+    let wi = vi >> 6
+    let cur = def_bits[wi]
+    if (cur & mask) != 0 { return false }
+    def_bits[wi] = cur | mask
+    true
+}
+
+priv fn ra_validate_func(f: RaFunc, item: str) fails { Error } {
+    let n_vregs = f.vreg_class.len()
+    if f.vreg_units.len() != n_vregs || f.vreg_remat.len() != n_vregs {
+        fail .Internal { item: item.clone(), what: "mismatched vreg metadata lengths" }
+    }
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let operands = f.operands.view_of()
+    let n_blocks = blocks.len()
+    if n_blocks == 0 { return }
+    let n_insts = insts.len()
+    let n_ops = operands.len()
+    let n_clobbers = f.clobbers.len()
+
+    // Track defined vregs in one inline word for <= 64 vregs, or one bitset
+    // allocation per function otherwise. Dead/aliased vregs may have 0 defs.
+    let inline_bits: u64 = 0
+    let def_bits: Vec<u64> = if n_vregs > 64 { Vec.filled<u64>((n_vregs + 63) >> 6, 0) } else { [] }
+
+    // Validate block/instruction/operand bounds, terminators, and single-def SSA up front.
+    for b in 0..n_blocks {
+        let is_ = blocks[b].inst_start.to_u64()
+        let ie_ = blocks[b].inst_end.to_u64()
+        if is_ > ie_ || ie_ > n_insts {
+            fail .Internal { item: item.clone(), what: "block instruction range out of bounds" }
+        }
+        if is_ == ie_ {
+            fail .Internal { item: item.clone(), what: "block is empty" }
+        }
+        if (insts[ie_ - 1].flags & (RA_INST_BRANCH | RA_INST_RET)) == 0 {
+            fail .Internal { item: item.clone(), what: "block does not end with a terminator" }
+        }
+        let succs = blocks[b].succs.view_of()
+        let succ_args = blocks[b].succ_args.view_of()
+        let has_sa = !succ_args.is_empty()
+        if has_sa && succ_args.len() != succs.len() {
+            fail .Internal { item: item.clone(), what: "succ_args length does not match succs length" }
+        }
+        let params = blocks[b].params.view_of()
+        for pi in 0..params.len() {
+            let vi = params[pi].idx()
+            if vi >= n_vregs {
+                fail .Internal { item: item.clone(), what: "block param vreg out of bounds" }
+            }
+            if !ra_mark_vreg_def(mut inline_bits, mut def_bits, vi) {
+                fail .Internal { item: item.clone(), what: "vreg defined more than once" }
+            }
+        }
+        for si in 0..succs.len() {
+            let s = succs[si].to_u64()
+            if s >= n_blocks {
+                fail .Internal { item: item.clone(), what: "successor block index out of bounds" }
+            }
+            if has_sa {
+                let args = succ_args[si].view_of()
+                if args.len() != blocks[s].params.len() {
+                    fail .Internal { item: item.clone(), what: "edge arg count does not match successor params" }
+                }
+                for ai in 0..args.len() {
+                    if args[ai].idx() >= n_vregs {
+                        fail .Internal { item: item.clone(), what: "edge arg vreg out of bounds" }
+                    }
+                }
+            } else if !blocks[s].params.is_empty() {
+                fail .Internal { item: item.clone(), what: "edge arg count does not match successor params" }
+            }
+        }
+        for i in is_..ie_ {
+            let inst = insts[i]
+            let os = inst.op_start.to_u64()
+            let ol = inst.op_len.to_u64()
+            if os + ol > n_ops {
+                fail .Internal { item: item.clone(), what: "instruction operand range out of bounds" }
+            }
+            if inst.clobber.to_u64() >= n_clobbers {
+                fail .Internal { item: item.clone(), what: "clobber index out of bounds" }
+            }
+            for k in 0..ol {
+                let op = operands[os + k]
+                let vi = op.vreg.idx()
+                if vi >= n_vregs {
+                    fail .Internal { item: item.clone(), what: "operand vreg out of bounds" }
+                }
+                if op.kind == .Def || op.kind == .EarlyDef {
+                    if !ra_mark_vreg_def(mut inline_bits, mut def_bits, vi) {
+                        fail .Internal { item: item.clone(), what: "vreg defined more than once" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ra_empty_result(n_insts: u64, n_ops: u64) -> RaResult {
+    let allocs: Vec<Loc> = []
+    for _ in 0..n_ops { allocs.push(.Unassigned) }
+    let be: Vec<Vec<Edit>> = []
+    let ae: Vec<Vec<Edit>> = []
+    let di: Vec<bool> = []
+    for _ in 0..n_insts {
+        be.push([])
+        ae.push([])
+        di.push(false)
+    }
+    RaResult {
+        allocs: move allocs,
+        param_allocs: [],
+        before_edits: move be,
+        after_edits: move ae,
+        edge_edits: [],
+        spill_units: 0,
+        used_regs: PRegSet.empty(),
+        dead_insts: move di,
+        num_spills: 0,
+        num_reloads: 0,
+        num_moves: 0,
+        num_remats: 0,
+    }
+}
+
+priv fn ra_init_result(f: RaFunc, home: [Loc], move dead_insts: Vec<bool>, item: str) -> RaResult fails { Error } {
+    let n_vregs = f.vreg_class.len()
+    let n_ops = f.operands.len()
+    let n_insts = f.insts.len()
+    let n_blocks = f.blocks.len()
+
+    let allocs: Vec<Loc> = Vec.with_capacity<Loc>(n_ops)
+    for _ in 0..n_ops { allocs.push(.Unassigned) }
+
+    let before_edits: Vec<Vec<Edit>> = Vec.with_capacity<Vec<Edit>>(n_insts)
+    let after_edits: Vec<Vec<Edit>> = Vec.with_capacity<Vec<Edit>>(n_insts)
+    for _ in 0..n_insts {
+        before_edits.push([])
+        after_edits.push([])
+    }
+
+    let param_allocs: Vec<Vec<Loc>> = Vec.with_capacity<Vec<Loc>>(n_blocks)
+    let edge_edits: Vec<Vec<Vec<Edit>>> = Vec.with_capacity<Vec<Vec<Edit>>>(n_blocks)
+    for b in 0..n_blocks {
+        let ps: Vec<Loc> = Vec.with_capacity<Loc>(f.blocks[b].params.len())
+        for pi in 0..f.blocks[b].params.len() {
+            let pv = f.blocks[b].params[pi]
+            if pv.idx() >= n_vregs {
+                fail .Internal { item: item.clone(), what: "block param vreg out of bounds" }
+            }
+            ps.push(home[pv.idx()])
+        }
+        param_allocs.push(move ps)
+        edge_edits.push([])
+    }
+
+    RaResult {
+        allocs: move allocs,
+        param_allocs: move param_allocs,
+        before_edits: move before_edits,
+        after_edits: move after_edits,
+        edge_edits: move edge_edits,
+        spill_units: 0,
+        used_regs: PRegSet.empty(),
+        dead_insts: move dead_insts,
+        num_spills: 0,
+        num_reloads: 0,
+        num_moves: 0,
+        num_remats: 0,
+    }
+}
+
+// Lazily populate `edge_edits[b]` with `ns` empty per-successor lists on first edit.
+@inline(always)
+priv fn ra_ensure_edge_edits(mut row: Vec<Vec<Edit>>, ns: u64) {
+    if row.is_empty() {
+        row.reserve(ns)
+        for _ in 0..ns { row.push([]) }
+    }
+}
+
+// Validate a `.Reuse(u_idx)` constraint (Def kind, index bound, Use target,
+// and matching register class) and return `(target_idx, target_vreg, class)`.
+@inline(always)
+priv fn ra_check_reuse(
+    f: RaFunc,
+    op: Operand,
+    u_idx: u8,
+    op_start: u64,
+    op_len: u64,
+    item: str,
+) -> (u64, VReg, RegClass) fails { Error } {
+    if op.kind != .Def {
+        fail .Internal { item: item.clone(), what: "Reuse constraint is only valid on Def" }
+    }
+    let uk = u_idx.to_u64()
+    if uk >= op_len {
+        fail .Internal { item: item.clone(), what: "Reuse operand index out of bounds" }
+    }
+    let uop = f.operands[op_start + uk]
+    if uop.kind != .Use {
+        fail .Internal { item: item.clone(), what: "Reuse target must be a Use operand" }
+    }
+    let cls = f.vreg_class[op.vreg.idx()]
+    if f.vreg_class[uop.vreg.idx()] != cls {
+        fail .Internal { item: item.clone(), what: "Reuse register class mismatch" }
+    }
+    (uk, uop.vreg, cls)
+}
+
+// Fixed-constraint pass. Returns whether any non-Fixed EarlyDef is present.
+priv fn ra_assign_fixed(
+    f: RaFunc,
+    env: RegEnv,
+    op_start: u64,
+    op_len: u64,
+    clob: PRegSet,
+    wide_clob: PRegSet,
+    item: str,
+    mut allocs: Vec<Loc>,
+    mut busy: RaBusy,
+) -> bool fails { Error } {
+    let has_free_early = false
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.vreg.idx() >= f.vreg_class.len() {
+            fail .Internal { item: item.clone(), what: "operand vreg out of bounds" }
+        }
+        if op.kind == .EarlyDef {
+            match op.constraint {
+                .Fixed(_) => {},
+                _ => { has_free_early = true },
+            }
+        }
+        if op.constraint is .Fixed(p) {
+            if p.is_none() || p.id >= 128 || ra_is_scratch(env, p) {
+                fail .Internal { item: item.clone(), what: "invalid or scratch Fixed register" }
+            }
+            match op.kind {
+                .Use => {
+                    if busy.early_busy.has(p) {
+                        fail .Internal { item: item.clone(), what: "Fixed Use conflicts with EarlyDef" }
+                    }
+                    if busy.use_busy.has(p) {
+                        let owner = ra_use_owner(f, allocs.view_of(), op_start, op_len, p)
+                        if owner != op.vreg.id {
+                            fail .Internal { item: item.clone(), what: "conflicting Fixed Uses on same register" }
+                        }
+                    }
+                    allocs[op_start + k] = .Reg(p)
+                    busy.use_busy.add(p)
+                },
+                .EarlyDef => {
+                    if busy.use_busy.has(p) || busy.def_busy.has(p) {
+                        fail .Internal { item: item.clone(), what: "Fixed EarlyDef conflicts with Use or Def" }
+                    }
+                    if clob.has(p) || (!wide_clob.is_empty() && wide_clob.has(p) && f.vreg_units[op.vreg.idx()] > 1) {
+                        fail .Internal { item: item.clone(), what: "Fixed EarlyDef is in clobber set" }
+                    }
+                    allocs[op_start + k] = .Reg(p)
+                    busy.def_busy.add(p)
+                    busy.early_busy.add(p)
+                },
+                .Def => {
+                    if busy.def_busy.has(p) {
+                        fail .Internal { item: item.clone(), what: "conflicting Fixed Defs on same register" }
+                    }
+                    allocs[op_start + k] = .Reg(p)
+                    busy.def_busy.add(p)
+                },
+            }
+        }
+    }
+    has_free_early
+}
+
+// Collect exact `used_regs`: every non-scratch PReg written by
+// Def/EarlyDef, Edit.to, or param_allocs.
+priv fn ra_collect_used_regs(
+    f: RaFunc,
+    env: RegEnv,
+    allocs: [Loc],
+    param_allocs: [Vec<Loc>],
+    before_edits: [Vec<Edit>],
+    after_edits: [Vec<Edit>],
+    edge_edits: [Vec<Vec<Edit>>],
+) -> PRegSet {
+    let used_regs = PRegSet.empty()
+    for oi in 0..f.operands.len() {
+        let op = f.operands[oi]
+        if op.kind == .Def || op.kind == .EarlyDef {
+            if allocs[oi] is .Reg(p) {
+                if p.is_some() && !ra_is_scratch(env, p) {
+                    used_regs.add(p)
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for pi in 0..param_allocs[b].len() {
+            if param_allocs[b][pi] is .Reg(p) {
+                if p.is_some() && !ra_is_scratch(env, p) {
+                    used_regs.add(p)
+                }
+            }
+        }
+        for si in 0..edge_edits[b].len() {
+            for ei in 0..edge_edits[b][si].len() {
+                if edge_edits[b][si][ei].to is .Reg(p) {
+                    if p.is_some() && !ra_is_scratch(env, p) {
+                        used_regs.add(p)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..f.insts.len() {
+        for ei in 0..before_edits[i].len() {
+            if before_edits[i][ei].to is .Reg(p) {
+                if p.is_some() && !ra_is_scratch(env, p) {
+                    used_regs.add(p)
+                }
+            }
+        }
+        for ei in 0..after_edits[i].len() {
+            if after_edits[i][ei].to is .Reg(p) {
+                if p.is_some() && !ra_is_scratch(env, p) {
+                    used_regs.add(p)
+                }
+            }
+        }
+    }
+    used_regs
+}

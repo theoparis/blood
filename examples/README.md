@@ -28,7 +28,7 @@ its own build steps.
 |---|---|
 | [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
 | [`c-host/`](c-host/README.md) | Calling a Blood library from a C program: buffers, callbacks, threads and traps |
-| [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
+| [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.Tasks.Live` and `pkg/http` |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 
 CI does not build this folder. Use the steps in each README to try it.
@@ -39,7 +39,7 @@ Three complete workspace-member apps live in [`bench/everyday/`](../bench/everyd
 
 | Folder | What it shows |
 |---|---|
-| [`bench/everyday/todobackend/`](../bench/everyday/todobackend/) | Todo-Backend REST API, HTMX fragments, and offline dark-mode browser UI on `http.App` and `bsqlite` |
+| [`bench/everyday/todobackend/`](../bench/everyday/todobackend/) | Todo-Backend REST API, HTMX fragments, and offline dark-mode browser UI on `http.Routes` and `bsqlite` |
 | [`bench/everyday/etl/`](../bench/everyday/etl/) | Paginated HTTP fetch with retries, streaming RFC 4180 CSV, SQLite load, and atomic outputs |
 | [`bench/everyday/webhook-hub/`](../bench/everyday/webhook-hub/) | HMAC-SHA256 webhook ingress, idempotent SQLite queue, and signed outbound delivery |
 

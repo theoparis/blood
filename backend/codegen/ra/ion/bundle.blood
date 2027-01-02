@@ -1,0 +1,1761 @@
+namespace backend.codegen
+
+// Ion bundle construction, rematerialization weighting, spawning, and SSA coalescing.
+
+@derive(Copy, Eq)
+priv enum IonRematKind {
+    Plain,
+    Cheap,
+    CheapZeroVec,
+    FpOrVecPool,
+    SymLocal,
+    JumpTable,
+    Other,
+}
+
+priv fn ion_classify_remat(ri: Remat) -> IonRematKind {
+    match ri.cost_kind() {
+        .Zero => if ri.reg_class() == .Float { .CheapZeroVec } else { .Cheap },
+        .FConstBits => if ri.is_cheap() { .CheapZeroVec } else { .FpOrVecPool },
+        .ConstPool => .FpOrVecPool,
+        .SymLocal => .SymLocal,
+        .SymGot => .Other,
+        .JumpTable => .JumpTable,
+        .Plain => if ri.is_cheap() { .Cheap } else { .Other },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_remat_raw_weight(kind: IonRematKind, raw0: u64, total_op_uses: u32, max_t: u8, crosses: bool, clob: PRegSet) -> u64 {
+    match kind {
+        .Plain => raw0,
+        .Cheap | .CheapZeroVec => {
+            if total_op_uses == 0 {
+                raw0 >> 6
+            } else if crosses || !clob.is_empty() {
+                if max_t <= 1 { raw0 >> 7 } else { raw0 >> 5 }
+            } else if kind == .CheapZeroVec && max_t > 1 && total_op_uses >= 2 {
+                // Keep frequently reused 0.0 / zero vectors in a spare register
+                // inside loops while still letting real values evict them.
+                raw0 >> 1
+            } else {
+                raw0 >> 2
+            }
+        }
+        .SymLocal => {
+            if max_t <= 1 {
+                if crosses {
+                    raw0 >> 2
+                } else if total_op_uses <= 2 {
+                    raw0 >> 1
+                } else {
+                    raw0 - (raw0 >> 3)
+                }
+            } else if total_op_uses <= 1 && crosses {
+                raw0 >> 2
+            } else {
+                raw0
+            }
+        }
+        .JumpTable => {
+            if max_t > 1 {
+                // Keep full spill weight inside loops even for a single dispatch
+                // use crossing calls in loop arms; eviction still remats via lea.
+                raw0
+            } else if crosses {
+                raw0 >> 2
+            } else {
+                raw0 >> 1
+            }
+        }
+        .FpOrVecPool => {
+            if crosses && max_t <= 1 {
+                // Non-zero FP/vector constant-pool loads crossing a call outside
+                // loops are cheaper to remat from rodata than spilling a real value
+                // (no store, no stack slot, and foldable into consumers).
+                raw0 >> 2
+            } else if max_t > 1 {
+                raw0
+            } else {
+                raw0 - (raw0 >> 3)
+            }
+        }
+        .Other => {
+            if max_t > 1 {
+                // 64-bit movabs / GOT symbol addresses used inside a loop are
+                // expensive to remat: keep full spill weight so hot loop uses
+                // claim a register (rematerialized once on the preheader edge).
+                raw0
+            } else {
+                raw0 - (raw0 >> 3)
+            }
+        }
+    }
+}
+
+// Frequency-weighted span length for BFI-enabled spill-weight density.
+// Blocks much colder than the bundle's hottest used block (e.g. 1-of-180
+// switch arms or rare error tails) are scaled by `bw / max_use_bw` (1/64
+// floor) so they do not dilute hot-dispatch density. Zero-use spans crossing
+// a >4x hotter inner loop are doubled so inner-loop values can evict/split.
+@overflow(wrap)
+priv fn ion_bfi_span_len(
+    b_lrs: [u32],
+    lrs: [IonLr],
+    bfi_bw: [u64],
+    max_use_bw: u64,
+) -> u64 {
+    if max_use_bw == 0 { return 0 }
+    let w_len: u64 = 0
+    let hot_bw = max_use_bw * 4
+    let low_bw = max_use_bw >> 6
+    for lid in b_lrs {
+        let lri = lid.to_u64()
+        let lr_from = lrs[lri].from
+        let lr_to = lrs[lri].to
+        if lr_to <= lr_from { continue }
+        let dl = (lr_to - lr_from).to_u64()
+        let bw = bfi_bw[lrs[lri].block.to_u64()]
+        // For `max_use_bw > 0`, `low_bw = max_use_bw >> 6 < max_use_bw`, and
+        // `bw > low_bw` implies `floor(dl * bw / max_use_bw) >= floor(dl / 64)`.
+        if bw <= low_bw {
+            w_len += dl >> 6
+        } else if bw < max_use_bw {
+            w_len += (dl * bw) / max_use_bw
+        } else if bw > hot_bw && lrs[lri].op_uses == 0 {
+            w_len += dl * 2
+        } else {
+            w_len += dl
+        }
+    }
+    w_len
+}
+
+// Single-pass BFI span length as a delta from `total_len`, plus exact `min_bw`
+// and uniformity. Requires `0 < max_use_bw <= RA_BFI_MAX_BW` present in `b_lrs`
+// and `total_len == sum(max(0, to - from))`; LRs with `bw` in
+// `[max_use_bw, 4 * max_use_bw]` have zero delta and skip `from`/`to`/`op_uses`.
+@overflow(wrap)
+priv fn ion_bfi_span_delta(b_lrs: [u32], lrs: [IonLr], bfi_bw: [u64], max_use_bw: u64, total_len: u64) -> (u64, u64, bool) {
+    if max_use_bw == 0 { return (0, RA_BFI_MAX_BW, false) }
+    let w_len = total_len
+    let min_bw = max_use_bw
+    let has_hi = false
+    let hot_bw = max_use_bw * 4
+    let low_bw = max_use_bw >> 6
+    for lid in b_lrs {
+        let lri = lid.to_u64()
+        let bw = bfi_bw[lrs[lri].block.to_u64()]
+        if bw == max_use_bw { continue }
+        if bw < max_use_bw {
+            if bw < min_bw { min_bw = bw }
+            let lf = lrs[lri].from
+            let lt = lrs[lri].to
+            if lt <= lf { continue }
+            let dl = (lt - lf).to_u64()
+            let scaled = if bw <= low_bw { dl >> 6 } else { (dl * bw) / max_use_bw }
+            w_len = w_len - dl + scaled
+        } else {
+            has_hi = true
+            if bw > hot_bw && lrs[lri].op_uses == 0 {
+                let lf = lrs[lri].from
+                let lt = lrs[lri].to
+                if lt > lf { w_len += (lt - lf).to_u64() }
+            }
+        }
+    }
+    (w_len, min_bw, !has_hi && min_bw == max_use_bw)
+}
+
+// Delta scan over parallel `vlr.ids`/`vlr.blks` so LRs with `bw` in
+// `[max_use_bw, 4 * max_use_bw]` never touch `b_ids` or `lrs`. Requires
+// `b_ids.len() == b_blks.len()`, `b_blks[i] == lrs[b_ids[i]].block`, `to >= from`.
+@overflow(wrap)
+priv fn ion_bfi_span_delta_blks(
+    b_ids: [u32], b_blks: [u32], lrs: [IonLr], bfi_bw: [u64], max_use_bw: u64, total_len: u64,
+) -> (u64, u64, bool) {
+    if max_use_bw == 0 { return (0, RA_BFI_MAX_BW, false) }
+    let n = if b_ids.len() < b_blks.len() { b_ids.len() } else { b_blks.len() }
+    let w_len = total_len
+    let min_bw = max_use_bw
+    let has_hi = false
+    let hot_bw = max_use_bw * 4
+    let low_bw = max_use_bw >> 6
+    for i in 0..n {
+        let bw = bfi_bw[b_blks[i].to_u64()]
+        if bw == max_use_bw { continue }
+        if bw < max_use_bw {
+            if bw < min_bw { min_bw = bw }
+            let lri = b_ids[i].to_u64()
+            let dl = (lrs[lri].to - lrs[lri].from).to_u64()
+            let scaled = if bw <= low_bw { dl >> 6 } else { (dl * bw) / max_use_bw }
+            w_len = w_len - dl + scaled
+        } else {
+            has_hi = true
+            if bw > hot_bw {
+                let lri = b_ids[i].to_u64()
+                if lrs[lri].op_uses == 0 {
+                    w_len += (lrs[lri].to - lrs[lri].from).to_u64()
+                }
+            }
+        }
+    }
+    (w_len, min_bw, !has_hi && min_bw == max_use_bw)
+}
+
+@overflow(wrap)
+priv fn ion_bfi_has_low_block(b_lrs: [u32], lrs: [IonLr], bfi_bw: [u64], max_op_bw: u64) -> bool {
+    if RA_BFI_MAX_BW * 8 < max_op_bw { return true }
+    for lid in b_lrs {
+        let bw = bfi_bw[lrs[lid.to_u64()].block.to_u64()]
+        if bw < RA_BFI_MAX_BW && bw * 8 < max_op_bw {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct IonUseAccum {
+    total_w: u64,
+    max_op_bw: u64,
+    max_uc_bw: u64,
+    total_uses: u32,
+    total_op_uses: u32,
+    freq: PReg,
+    fconf: bool,
+    has_def: bool,
+}
+
+@derive(Copy)
+priv struct IonBundleScan {
+    clob: PRegSet,
+    avoid: PRegSet,
+    total_len: u64,
+    cold_len: u64,
+    first_v: u32,
+    min_t: u8,
+    max_t: u8,
+    crosses: bool,
+    multi: bool,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a + b
+    if s < a { 0xFFFF_FFFF } else { s }
+}
+
+@overflow(wrap)
+priv fn ion_accum_lr_use(lr: IonLr, uc: u32, bfi_bw: [u64], mut acc: IonUseAccum) {
+    let ou = lr.op_uses
+    if !bfi_bw.is_empty() {
+        let bw = bfi_bw[lr.block.to_u64()]
+        if bw > acc.max_uc_bw { acc.max_uc_bw = bw }
+        if ou > 0 && bw > acc.max_op_bw { acc.max_op_bw = bw }
+    }
+    acc.total_uses = ion_sat_add_u32(acc.total_uses, uc)
+    acc.total_op_uses = ion_sat_add_u32(acc.total_op_uses, ou)
+    let uw = lr.use_weight
+    if uw != 0 {
+        let nw = acc.total_w + uw
+        acc.total_w = if nw > ION_MAX_WEIGHT || nw < acc.total_w { ION_MAX_WEIGHT } else { nw }
+    }
+    if lr.has_def { acc.has_def = true }
+    if !acc.fconf {
+        let lr_fc = lr.fixed_conflict
+        let lr_fr = lr.fixed_req
+        if lr_fc || lr_fr.is_some() {
+            let mh = ion_merge_fixed(FixedHint { reg: acc.freq, conflict: false }, FixedHint { reg: lr_fr, conflict: lr_fc })
+            acc.freq = mh.reg
+            acc.fconf = mh.conflict
+        }
+    }
+}
+
+@inline(always)
+priv fn ion_bundle_remat_info(f: RaFunc, can_remat: [bool], first_v: u32, multi: bool) -> (bool, bool, IonRematKind) {
+    if multi || first_v == NO_REG || !can_remat[first_v.to_u64()] {
+        return (false, false, .Plain)
+    }
+    if f.vreg_remat[first_v.to_u64()] is .Some(ri) {
+        let rk = ion_classify_remat(ri)
+        let cheap = rk == .Cheap || rk == .CheapZeroVec
+        return (true, cheap, rk)
+    }
+    (true, false, .Plain)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_spill_density(raw: u64, base_len: u64, total_w: u64, multi: bool) -> u64 {
+    let eff_len = if !multi && base_len > 256 { 256 + ((base_len - 256) >> 3) } else { base_len }
+    let sw0 = raw / (eff_len + 8)
+    if total_w > 0 && sw0 == 0 { 1 } else { sw0 }
+}
+
+@overflow(wrap)
+priv fn ion_build_single_bundle(
+    class: RegClass,
+    lri0: u64,
+    lrs: [IonLr],
+    f: RaFunc,
+    can_remat: [bool],
+) -> IonBundle {
+    let clob = lrs[lri0].clobbers
+    let avoid = lrs[lri0].fixed_avoid
+    let fconf = lrs[lri0].fixed_conflict
+    let freq = if fconf { PReg.none() } else { lrs[lri0].fixed_req }
+    let f0 = lrs[lri0].from
+    let t0 = lrs[lri0].to
+    let total_len: u64 = if t0 > f0 { (t0 - f0).to_u64() } else { 0 }
+    let tier = lrs[lri0].tier
+    let w0 = lrs[lri0].use_weight
+    let total_w = if w0 > ION_MAX_WEIGHT { ION_MAX_WEIGHT } else { w0 }
+    let total_uses = lrs[lri0].use_count
+    let total_op_uses = lrs[lri0].op_uses
+    let first_v = lrs[lri0].vreg
+    let crosses = lrs[lri0].crosses_call
+    let has_def = lrs[lri0].has_def
+    let (is_remat, is_cheap, rkind) = ion_bundle_remat_info(f, can_remat, first_v, false)
+    let is_zero_use = total_uses == 0 || (is_remat && has_def && total_uses <= 1 && tier <= 1)
+    let sw = if is_zero_use {
+        0
+    } else {
+        let raw0 = total_w * 1024
+        let raw = if rkind == .Plain { raw0 } else { ion_remat_raw_weight(rkind, raw0, total_op_uses, tier, crosses, clob) }
+        if raw == 0 {
+            if total_w > 0 { 1 } else { 0 }
+        } else {
+            ion_spill_density(raw, total_len, total_w, false)
+        }
+    }
+    let prio = if is_zero_use {
+        0
+    } else if is_cheap && (crosses || !clob.is_empty() || total_op_uses == 0) {
+        1
+    } else if total_len == 0 {
+        1
+    } else {
+        total_len
+    }
+    IonBundle {
+        class,
+        clobbers: clob,
+        fixed_avoid: avoid,
+        fixed_req: freq,
+        fixed_conflict: fconf,
+        total_len,
+        total_weight: total_w,
+        total_uses,
+        total_op_uses,
+        spill_weight: sw,
+        prio,
+        reg: PReg.none(),
+        spilled: false,
+        active: true,
+        multi_vreg: false,
+        first_vreg: first_v,
+        crosses_call: crosses,
+        has_def,
+        is_remat,
+        is_cheap_remat: is_cheap,
+        min_tier: tier,
+        max_tier: tier,
+        evict_count: 0,
+        sum: ion_empty_split_summary(),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_init_use_accum(lr: IonLr, bfi_bw: [u64]) -> IonUseAccum {
+    let w0 = lr.use_weight
+    let total_w = if w0 > ION_MAX_WEIGHT { ION_MAX_WEIGHT } else { w0 }
+    let uc = lr.use_count
+    let ou = lr.op_uses
+    let max_op_bw: u64 = 0
+    let max_uc_bw: u64 = 0
+    if !bfi_bw.is_empty() && (uc > 0 || ou > 0) {
+        let bw0 = bfi_bw[lr.block.to_u64()]
+        if ou > 0 { max_op_bw = bw0 }
+        if uc > 0 { max_uc_bw = bw0 }
+    }
+    let fconf = lr.fixed_conflict
+    let freq = if fconf { PReg.none() } else { lr.fixed_req }
+    IonUseAccum {
+        total_w,
+        max_op_bw,
+        max_uc_bw,
+        total_uses: uc,
+        total_op_uses: ou,
+        freq,
+        fconf,
+        has_def: lr.has_def,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_finish_bfi_weight(base_len: u64, min_bw: u64, raw: u64, total_w: u64, max_op_bw: u64, multi: bool) -> (u64, u32) {
+    let sw = ion_spill_density(raw, base_len, total_w, multi)
+    let bfi_max: u32 = if !multi && max_op_bw > 0 && min_bw * 8 < max_op_bw && max_op_bw <= 0xFFFF_FFFF {
+        max_op_bw.to_u32()
+    } else {
+        0
+    }
+    (sw, bfi_max)
+}
+
+priv fn ion_resolve_bfi_weight(
+    b_lrs: [u32],
+    lrs: [IonLr],
+    bfi_bw: [u64],
+    raw: u64,
+    raw_base_len: u64,
+    total_w: u64,
+    max_use_bw: u64,
+    max_op_bw: u64,
+    multi: bool,
+) -> (u64, u32, bool) {
+    let w_len = ion_bfi_span_len(b_lrs, lrs, bfi_bw, max_use_bw)
+    let min_bw: u64 = RA_BFI_MAX_BW
+    let max_bw: u64 = 0
+    if max_use_bw > 0 {
+        for lid in b_lrs {
+            let bw = bfi_bw[lrs[lid.to_u64()].block.to_u64()]
+            if bw < min_bw { min_bw = bw }
+            if bw > max_bw { max_bw = bw }
+        }
+    }
+    let uniform = min_bw == max_bw
+    let base_len = if uniform { raw_base_len } else { w_len }
+    let (sw, bfi_max) = ion_finish_bfi_weight(base_len, min_bw, raw, total_w, max_op_bw, multi)
+    (sw, bfi_max, uniform)
+}
+
+@overflow(wrap)
+priv fn ion_finish_bundle(
+    class: RegClass,
+    b_lrs: [u32],
+    lrs: [IonLr],
+    f: RaFunc,
+    can_remat: [bool],
+    bfi_bw: [u64],
+    scan: IonBundleScan,
+    acc: IonUseAccum,
+    defer_bid: u32,
+) -> (IonBundle, Option<IonPendingBfi>) {
+    let (is_remat, is_cheap, rkind) = ion_bundle_remat_info(f, can_remat, scan.first_v, scan.multi)
+    // Every tier-0 block has uniform weight 1, so all-cold bundles never vary in BFI.
+    let has_bfi = !bfi_bw.is_empty() && b_lrs.len() > 1 && scan.max_t > 0
+    // Keep spill-weight density linear across normal single-block spans (up to
+    // 128 instructions = 256 half-steps) and for coalesced multi-vreg bundles
+    // (whose total_w sums across all member vregs and which can split back into
+    // per-vreg bundles on eviction), so short/dense temps cleanly evict long
+    // sparse chains in high-pressure blocks. Compress only very long single-vreg
+    // spans above 256 so huge loop-invariant ranges still hold weight.
+    // Discount cold-block spans (1/8) on bundles that also cover warm/hot
+    // blocks so huge error/trap tails do not dilute hot spill-weight density.
+    let raw_base_len = if scan.max_t > 0 && scan.cold_len > 0 {
+        (scan.total_len - scan.cold_len) + (scan.cold_len >> 3)
+    } else {
+        scan.total_len
+    }
+    let is_zero_use = !scan.multi && (acc.total_uses == 0 || (is_remat && acc.has_def && acc.total_uses <= 1 && scan.max_t <= 1))
+    let sw: u64 = 0
+    let bfi_max_use_bw: u32 = 0
+    let sum_flags: u8 = 0
+    let pending: Option<IonPendingBfi> = .None
+    if is_zero_use {
+        if has_bfi && acc.max_op_bw > 0 && acc.max_op_bw <= 0xFFFF_FFFF &&
+           ion_bfi_has_low_block(b_lrs, lrs, bfi_bw, acc.max_op_bw) {
+            bfi_max_use_bw = acc.max_op_bw.to_u32()
+        }
+    } else {
+        let raw0 = acc.total_w * 1024
+        let raw = if rkind == .Plain {
+            raw0
+        } else {
+            ion_remat_raw_weight(rkind, raw0, acc.total_op_uses, scan.max_t, scan.crosses, scan.clob)
+        }
+        if raw == 0 {
+            sw = if acc.total_w > 0 { 1 } else { 0 }
+            if !scan.multi && has_bfi && acc.max_op_bw > 0 && acc.max_op_bw <= 0xFFFF_FFFF &&
+               ion_bfi_has_low_block(b_lrs, lrs, bfi_bw, acc.max_op_bw) {
+                bfi_max_use_bw = acc.max_op_bw.to_u32()
+            }
+        } else if has_bfi {
+            let max_use_bw = if acc.total_op_uses > 0 { acc.max_op_bw } else { acc.max_uc_bw }
+            if max_use_bw > 0 {
+                if defer_bid != NO_REG {
+                    pending = .Some(IonPendingBfi {
+                        raw,
+                        raw_base_len,
+                        max_op_bw: acc.max_op_bw,
+                        max_uc_bw: acc.max_uc_bw,
+                        bid: defer_bid,
+                    })
+                } else {
+                    let (rsw, rbm, r_unif) = if max_use_bw <= RA_BFI_MAX_BW {
+                        let (w_len, min_bw, unif) = ion_bfi_span_delta(b_lrs, lrs, bfi_bw, max_use_bw, scan.total_len)
+                        let base_len = if unif { raw_base_len } else { w_len }
+                        let (fsw, fbm) = ion_finish_bfi_weight(base_len, min_bw, raw, acc.total_w, acc.max_op_bw, scan.multi)
+                        (fsw, fbm, unif)
+                    } else {
+                        ion_resolve_bfi_weight(
+                            b_lrs, lrs, bfi_bw, raw, raw_base_len, acc.total_w,
+                            max_use_bw, acc.max_op_bw, scan.multi,
+                        )
+                    }
+                    sw = rsw
+                    bfi_max_use_bw = rbm
+                    if r_unif { sum_flags = ION_SPLIT_UNIFORM_BFI }
+                }
+            } else {
+                sw = ion_spill_density(raw, raw_base_len, acc.total_w, scan.multi)
+            }
+        } else {
+            sw = ion_spill_density(raw, raw_base_len, acc.total_w, scan.multi)
+        }
+    }
+    // Defer zero-use live-through bundles until after real-use siblings pick
+    // their registers, and defer cheap call-crossing remats behind real values.
+    let prio = if is_zero_use {
+        0
+    } else if is_cheap && (scan.crosses || !scan.clob.is_empty() || acc.total_op_uses == 0) {
+        1
+    } else if raw_base_len == 0 {
+        1
+    } else {
+        raw_base_len
+    }
+
+    let bnd = IonBundle {
+        class,
+        clobbers: scan.clob,
+        fixed_avoid: scan.avoid,
+        fixed_req: acc.freq,
+        fixed_conflict: acc.fconf,
+        total_len: scan.total_len,
+        total_weight: acc.total_w,
+        total_uses: acc.total_uses,
+        total_op_uses: acc.total_op_uses,
+        spill_weight: sw,
+        prio,
+        reg: PReg.none(),
+        spilled: false,
+        active: true,
+        multi_vreg: scan.multi,
+        first_vreg: scan.first_v,
+        crosses_call: scan.crosses,
+        has_def: acc.has_def,
+        is_remat,
+        is_cheap_remat: is_cheap,
+        min_tier: scan.min_t,
+        max_tier: scan.max_t,
+        evict_count: 0,
+        sum: IonSplitSummary { bfi_max_use_bw, flags: sum_flags, max_done_tier: 0 },
+    }
+    (bnd, pending)
+}
+
+@derive(Copy, Eq)
+priv enum IonScanMode {
+    SingleLo,
+    Full,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_init_bundle_scan(lr: IonLr, mode: IonScanMode) -> IonBundleScan {
+    let full = mode == .Full
+    let f0 = lr.from
+    let t0 = lr.to
+    let total_len: u64 = if !full || t0 > f0 { (t0 - f0).to_u64() } else { 0 }
+    let tier = lr.tier
+    IonBundleScan {
+        clob: PRegSet { lo: lr.clobbers.lo, hi: if full { lr.clobbers.hi } else { 0 } },
+        avoid: PRegSet { lo: lr.fixed_avoid.lo, hi: if full { lr.fixed_avoid.hi } else { 0 } },
+        total_len,
+        cold_len: if tier == 0 { total_len } else { 0 },
+        first_v: lr.vreg,
+        min_t: tier,
+        max_t: tier,
+        crosses: lr.crosses_call,
+        multi: false,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_step_bundle_scan(
+    lr: IonLr,
+    bfi_bw: [u64],
+    mode: IonScanMode,
+    mut scan: IonBundleScan,
+    mut acc: IonUseAccum,
+) {
+    let full = mode == .Full
+    scan.clob.lo = scan.clob.lo | lr.clobbers.lo
+    scan.avoid.lo = scan.avoid.lo | lr.fixed_avoid.lo
+    if full {
+        scan.clob.hi = scan.clob.hi | lr.clobbers.hi
+        scan.avoid.hi = scan.avoid.hi | lr.fixed_avoid.hi
+        if lr.vreg != scan.first_v { scan.multi = true }
+    }
+    let lr_tier = lr.tier
+    let lr_from = lr.from
+    let lr_to = lr.to
+    let dl: u64 = if !full || lr_to > lr_from { (lr_to - lr_from).to_u64() } else { 0 }
+    scan.total_len += dl
+    if lr_tier == 0 {
+        scan.cold_len += dl
+        scan.min_t = 0
+    } else if lr_tier < scan.min_t {
+        scan.min_t = lr_tier
+    } else if lr_tier > scan.max_t {
+        scan.max_t = lr_tier
+    }
+    if lr.crosses_call { scan.crosses = true }
+    let uc = lr.use_count
+    if uc != 0 {
+        ion_accum_lr_use(lr, uc, bfi_bw, mut acc)
+    }
+}
+
+// Scan a non-empty single-vreg LR slice (from `ion_build_lrs_into`, so every
+// LR satisfies `to >= from` and `use_count == 0` implies `op_uses == 0`,
+// `use_weight == 0`, `!has_def`, `fixed_req.is_none()`, `!fixed_conflict`).
+// `bfi_bw` is read only for `use_count != 0` LRs; `min_bw` and uniformity are
+// fused into `ion_bfi_span_delta` so zero-use spans stay lean in registers.
+@overflow(wrap)
+priv fn ion_scan_bundle_single_lo(
+    b_lrs: [u32],
+    lrs: [IonLr],
+    bfi_bw: [u64],
+) -> (IonBundleScan, IonUseAccum) {
+    let lri0 = b_lrs[0].to_u64()
+    let scan = ion_init_bundle_scan(lrs[lri0], .SingleLo)
+    let acc = ion_init_use_accum(lrs[lri0], bfi_bw)
+    for k in 1..b_lrs.len() {
+        ion_step_bundle_scan(lrs[b_lrs[k].to_u64()], bfi_bw, .SingleLo, mut scan, mut acc)
+    }
+    (scan, acc)
+}
+
+// Fused ownership stamp and single-vreg `lo_only` summary scan for newly
+// spawned split children (avoids a second pass over `lrs`).
+@overflow(wrap)
+priv fn ion_stamp_and_scan_single_lo(
+    b_lrs: [u32],
+    nid: u32,
+    bfi_bw: [u64],
+    mut lrs: Vec<IonLr>,
+) -> (IonBundleScan, IonUseAccum) {
+    let n_all = lrs.len()
+    let lrs_s: [IonLr] = lrs.slice_mut(0, n_all)
+    let lri0 = b_lrs[0].to_u64()
+    lrs_s[lri0].bundle = nid
+    let scan = ion_init_bundle_scan(lrs_s[lri0], .SingleLo)
+    let acc = ion_init_use_accum(lrs_s[lri0], bfi_bw)
+    for k in 1..b_lrs.len() {
+        let lri = b_lrs[k].to_u64()
+        lrs_s[lri].bundle = nid
+        ion_step_bundle_scan(lrs_s[lri], bfi_bw, .SingleLo, mut scan, mut acc)
+    }
+    (scan, acc)
+}
+
+@overflow(wrap)
+priv fn ion_new_bundle(
+    class: RegClass,
+    b_lrs: [u32],
+    lrs: [IonLr],
+    f: RaFunc,
+    can_remat: [bool],
+    bfi_bw: [u64],
+) -> IonBundle {
+    let n_lrs = b_lrs.len()
+    if n_lrs == 1 {
+        return ion_build_single_bundle(class, b_lrs[0].to_u64(), lrs, f, can_remat)
+    }
+    if n_lrs == 0 {
+        let scan0 = IonBundleScan {
+            clob: PRegSet.empty(),
+            avoid: PRegSet.empty(),
+            total_len: 0,
+            cold_len: 0,
+            first_v: NO_REG,
+            min_t: 0,
+            max_t: 0,
+            crosses: false,
+            multi: false,
+        }
+        let acc0 = IonUseAccum {
+            total_w: 0,
+            max_op_bw: 0,
+            max_uc_bw: 0,
+            total_uses: 0,
+            total_op_uses: 0,
+            freq: PReg.none(),
+            fconf: false,
+            has_def: false,
+        }
+        let (bnd0, _) = ion_finish_bundle(class, b_lrs, lrs, f, can_remat, bfi_bw, scan0, acc0, NO_REG)
+        return bnd0
+    }
+    let lri0 = b_lrs[0].to_u64()
+    let scan = ion_init_bundle_scan(lrs[lri0], .Full)
+    let acc = ion_init_use_accum(lrs[lri0], bfi_bw)
+    for k in 1..n_lrs {
+        ion_step_bundle_scan(lrs[b_lrs[k].to_u64()], bfi_bw, .Full, mut scan, mut acc)
+    }
+    let (bnd, _) = ion_finish_bundle(class, b_lrs, lrs, f, can_remat, bfi_bw, scan, acc, NO_REG)
+    bnd
+}
+
+@inline(always)
+priv fn ion_build_zero_use_bundle(
+    class: RegClass,
+    scan: IonBundleScan,
+    f: RaFunc,
+    can_remat: [bool],
+) -> IonBundle {
+    let (is_remat, is_cheap, _) = ion_bundle_remat_info(f, can_remat, scan.first_v, false)
+    IonBundle {
+        class,
+        clobbers: scan.clob,
+        fixed_avoid: scan.avoid,
+        fixed_req: PReg.none(),
+        fixed_conflict: false,
+        total_len: scan.total_len,
+        total_weight: 0,
+        total_uses: 0,
+        total_op_uses: 0,
+        spill_weight: 0,
+        prio: 0,
+        reg: PReg.none(),
+        spilled: false,
+        active: true,
+        multi_vreg: false,
+        first_vreg: scan.first_v,
+        crosses_call: scan.crosses,
+        has_def: false,
+        is_remat,
+        is_cheap_remat: is_cheap,
+        min_tier: scan.min_t,
+        max_tier: scan.max_t,
+        evict_count: 0,
+        sum: ion_empty_split_summary(),
+    }
+}
+
+// Single-pass ownership stamp and summary reduction for a non-empty single-vreg
+// child whose LRs all have `use_count == 0`.
+@overflow(wrap)
+priv fn ion_stamp_zero_use_scan(child_lrs: [u32], nid: u32, lo_only: bool, mut lrs: Vec<IonLr>) -> IonBundleScan {
+    let n_child = child_lrs.len()
+    let n_all = lrs.len()
+    let lrs_s: [IonLr] = lrs.slice_mut(0, n_all)
+    let lri0 = child_lrs[0].to_u64()
+    lrs_s[lri0].bundle = nid
+    let clob_lo = lrs_s[lri0].clobbers.lo
+    let avoid_lo = lrs_s[lri0].fixed_avoid.lo
+    let clob_hi: u64 = if lo_only { 0 } else { lrs_s[lri0].clobbers.hi }
+    let avoid_hi: u64 = if lo_only { 0 } else { lrs_s[lri0].fixed_avoid.hi }
+    let total_len: u64 = (lrs_s[lri0].to - lrs_s[lri0].from).to_u64()
+    let min_t = lrs_s[lri0].tier
+    let max_t = min_t
+    let crosses = lrs_s[lri0].crosses_call
+    let first_v = lrs_s[lri0].vreg
+    for k in 1..n_child {
+        let lri = child_lrs[k].to_u64()
+        lrs_s[lri].bundle = nid
+        clob_lo = clob_lo | lrs_s[lri].clobbers.lo
+        avoid_lo = avoid_lo | lrs_s[lri].fixed_avoid.lo
+        if !lo_only {
+            clob_hi = clob_hi | lrs_s[lri].clobbers.hi
+            avoid_hi = avoid_hi | lrs_s[lri].fixed_avoid.hi
+        }
+        total_len += (lrs_s[lri].to - lrs_s[lri].from).to_u64()
+        let t = lrs_s[lri].tier
+        if t < min_t { min_t = t } else if t > max_t { max_t = t }
+        if lrs_s[lri].crosses_call { crosses = true }
+    }
+    IonBundleScan {
+        clob: PRegSet { lo: clob_lo, hi: clob_hi },
+        avoid: PRegSet { lo: avoid_lo, hi: avoid_hi },
+        total_len,
+        cold_len: 0,
+        first_v,
+        min_t,
+        max_t,
+        crosses,
+        multi: false,
+    }
+}
+
+priv fn ion_spawn_zero_use_bundle(
+    class: RegClass,
+    child_lrs: [u32],
+    mut lrs: Vec<IonLr>,
+    f: RaFunc,
+    can_remat: [bool],
+    mut bs: IonBundles,
+    mut stamps: Vec<u32>,
+) {
+    let n_child = child_lrs.len()
+    if n_child == 0 { return }
+    let nid = bs.bundles.len().to_u32()
+    let scan = ion_stamp_zero_use_scan(child_lrs, nid, bs.lo_only, mut lrs)
+    let nb = ion_build_zero_use_bundle(class, scan, f, can_remat)
+    bs.bundles.push(move nb)
+    ion_bundle_push_lrs(mut bs, child_lrs)
+    stamps.push(0)
+    ion_heap_push(mut bs.heap, IonHeapEntry { prio: 0, weight: 0, id: nid })
+}
+
+@overflow(wrap)
+priv fn ion_spawn_zero_use_span(
+    class: RegClass,
+    start: u32,
+    len: u32,
+    mut lrs: Vec<IonLr>,
+    f: RaFunc,
+    can_remat: [bool],
+    mut bs: IonBundles,
+    mut stamps: Vec<u32>,
+) {
+    if len == 0 { return }
+    let nid = bs.bundles.len().to_u32()
+    let s = start.to_u64()
+    let e = s + len.to_u64()
+    let scan = ion_stamp_zero_use_scan(bs.lr_pool[s..e], nid, bs.lo_only, mut lrs)
+    let nb = ion_build_zero_use_bundle(class, scan, f, can_remat)
+    bs.bundles.push(move nb)
+    bs.lr_start.push(start)
+    bs.lr_len.push(len)
+    stamps.push(0)
+    ion_heap_push(mut bs.heap, IonHeapEntry { prio: 0, weight: 0, id: nid })
+}
+
+@overflow(wrap)
+priv fn ion_spawn_bundle(
+    class: RegClass,
+    child_lrs: [u32],
+    mut lrs: Vec<IonLr>,
+    f: RaFunc,
+    can_remat: [bool],
+    bfi_bw: [u64],
+    mut bs: IonBundles,
+    mut stamps: Vec<u32>,
+) {
+    let n_child = child_lrs.len()
+    if n_child == 0 { return }
+    let nid = bs.bundles.len().to_u32()
+    if n_child == 1 {
+        let lid0 = child_lrs[0]
+        let lri0 = lid0.to_u64()
+        lrs[lri0].bundle = nid
+        let nb = ion_build_single_bundle(class, lri0, lrs.view_of(), f, can_remat)
+        let entry = IonHeapEntry { prio: nb.prio, weight: nb.spill_weight, id: nid }
+        bs.bundles.push(move nb)
+        ion_bundle_push_lrs(mut bs, child_lrs)
+        stamps.push(0)
+        ion_heap_push(mut bs.heap, entry)
+        return
+    }
+    let nb = if bs.lo_only {
+        let (scan, acc) = ion_stamp_and_scan_single_lo(child_lrs, nid, bfi_bw, mut lrs)
+        if acc.total_uses == 0 {
+            ion_build_zero_use_bundle(class, scan, f, can_remat)
+        } else {
+            let (bnd, _) = ion_finish_bundle(class, child_lrs, lrs.view_of(), f, can_remat, bfi_bw, scan, acc, NO_REG)
+            bnd
+        }
+    } else {
+        {
+            let n_all = lrs.len()
+            let lrs_s: [IonLr] = lrs.slice_mut(0, n_all)
+            for lid in child_lrs {
+                lrs_s[lid.to_u64()].bundle = nid
+            }
+        }
+        ion_new_bundle(class, child_lrs, lrs.view_of(), f, can_remat, bfi_bw)
+    }
+    let entry = IonHeapEntry { prio: nb.prio, weight: nb.spill_weight, id: nid }
+    bs.bundles.push(move nb)
+    ion_bundle_push_lrs(mut bs, child_lrs)
+    stamps.push(0)
+    ion_heap_push(mut bs.heap, entry)
+}
+
+@overflow(wrap)
+priv fn ion_spawn_bundle_span(
+    class: RegClass,
+    start: u32,
+    len: u32,
+    mut lrs: Vec<IonLr>,
+    f: RaFunc,
+    can_remat: [bool],
+    bfi_bw: [u64],
+    mut bs: IonBundles,
+    mut stamps: Vec<u32>,
+) {
+    if len == 0 { return }
+    let nid = bs.bundles.len().to_u32()
+    let s = start.to_u64()
+    let e = s + len.to_u64()
+    let nb = if len == 1 {
+        let lri0 = bs.lr_pool[s].to_u64()
+        lrs[lri0].bundle = nid
+        ion_build_single_bundle(class, lri0, lrs.view_of(), f, can_remat)
+    } else if bs.lo_only {
+        let (scan, acc) = ion_stamp_and_scan_single_lo(bs.lr_pool[s..e], nid, bfi_bw, mut lrs)
+        if acc.total_uses == 0 {
+            ion_build_zero_use_bundle(class, scan, f, can_remat)
+        } else {
+            let (bnd, _) = ion_finish_bundle(class, bs.lr_pool[s..e], lrs.view_of(), f, can_remat, bfi_bw, scan, acc, NO_REG)
+            bnd
+        }
+    } else {
+        {
+            let n_all = lrs.len()
+            let lrs_s: [IonLr] = lrs.slice_mut(0, n_all)
+            let pool_v = bs.lr_pool.view_of()
+            for k in s..e {
+                lrs_s[pool_v[k].to_u64()].bundle = nid
+            }
+        }
+        ion_new_bundle(class, bs.lr_pool[s..e], lrs.view_of(), f, can_remat, bfi_bw)
+    }
+    let entry = IonHeapEntry { prio: nb.prio, weight: nb.spill_weight, id: nid }
+    bs.bundles.push(move nb)
+    bs.lr_start.push(start)
+    bs.lr_len.push(len)
+    stamps.push(0)
+    ion_heap_push(mut bs.heap, entry)
+}
+
+@overflow(wrap)
+priv fn ion_sort_vreg_lrs_fallback(
+    s: u64,
+    e: u64,
+    lrs: [IonLr],
+    mut lr_pool: Vec<u32>,
+    mut vlr_ids: Vec<u32>,
+    mut vlr_blks: Vec<u32>,
+    mut sort_keys: Vec<IonLrKey>,
+) {
+    let vlen = e - s
+    if vlen == 1 {
+        lr_pool.push(vlr_ids[s])
+        return
+    }
+    let pstart = lr_pool.len()
+    sort_keys.clear()
+    for k in s..e {
+        let lid = vlr_ids[k]
+        let lri = lid.to_u64()
+        sort_keys.push(IonLrKey { k1: lrs[lri].from, k2: lrs[lri].to, id: lid })
+    }
+    ion_sort_lr_keys(mut sort_keys)
+    for i in 0..vlen {
+        lr_pool.push(sort_keys[i].id)
+    }
+    sort_keys.clear()
+    for i in 0..vlen {
+        let lid = lr_pool[pstart + i]
+        sort_keys.push(IonLrKey { k1: lrs[lid.to_u64()].block, k2: i.to_u32(), id: lid })
+    }
+    ion_sort_lr_keys(mut sort_keys)
+    for i in 0..vlen {
+        vlr_ids[s + i] = sort_keys[i].id
+        vlr_blks[s + i] = sort_keys[i].k1
+    }
+}
+
+@overflow(wrap)
+priv fn ion_count_vreg_lrs(lrs: [IonLr], mut vlr_start: Vec<u32>) {
+    let vs_n = vlr_start.len()
+    let vs: [u32] = vlr_start.slice_mut(0, vs_n)
+    for lid in 0..lrs.len() {
+        let vi = lrs[lid].vreg.to_u64() + 1
+        vs[vi] = vs[vi] + 1
+    }
+}
+
+@overflow(wrap)
+priv fn ion_prefix_vreg_lrs(
+    n_vregs: u64,
+    mut vlr_start: Vec<u32>,
+    mut vlr_cur: Vec<u32>,
+    mut vreg_init_bundle: Vec<u32>,
+    mut uf: Vec<u32>,
+) {
+    let vs: [u32] = vlr_start.slice_mut(0, n_vregs + 1)
+    let cur: [u32] = vlr_cur.slice_mut(0, n_vregs)
+    let init_b: [u32] = vreg_init_bundle.slice_mut(0, n_vregs)
+    let uf_s: [u32] = uf.slice_mut(0, n_vregs)
+    let acc: u32 = 0
+    let next_bid: u32 = 0
+    for v in 0..n_vregs {
+        cur[v] = acc
+        let cnt = vs[v + 1]
+        acc += cnt
+        vs[v + 1] = acc
+        if cnt == 0 {
+            init_b[v] = NO_REG
+        } else {
+            init_b[v] = next_bid
+            uf_s[next_bid.to_u64()] = next_bid
+            next_bid += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ion_scatter_vreg_lrs(
+    n_blocks: u64,
+    blk_lr_start: [u32],
+    blk_livein_start: [u32],
+    blk_lr_end: [u32],
+    init_b: [u32],
+    vlr_start: [u32],
+    blk_mono_in: bool,
+    mut lrs: Vec<IonLr>,
+    mut vlr_cur: Vec<u32>,
+    mut vlr_ids: Vec<u32>,
+    mut vlr_blks: Vec<u32>,
+) -> bool {
+    let n_lrs = lrs.len()
+    let n_cur = vlr_cur.len()
+    let lrs_s: [IonLr] = lrs.slice_mut(0, n_lrs)
+    let cur_s: [u32] = vlr_cur.slice_mut(0, n_cur)
+    let ids_s: [u32] = vlr_ids.slice_mut(0, n_lrs)
+    let blks_s: [u32] = vlr_blks.slice_mut(0, n_lrs)
+    let blk_mono = blk_mono_in
+    for b in 0..n_blocks {
+        let bs_ = blk_lr_start[b].to_u64()
+        let be_ = blk_lr_end[b].to_u64()
+        if bs_ == be_ { continue }
+        let bls_ = blk_livein_start[b].to_u64()
+        if be_ > n_lrs || bls_ > be_ || bs_ > bls_ {
+            // `ion_build_lrs_into` guarantees `bs_ <= bls_ <= be_ <= n_lrs`;
+            // if violated, scatter `0..n_lrs` directly and force the sorting
+            // fallback so recycled `vlr_ids`/`vlr_blks` slots are all written.
+            let n_v = if vlr_start.len() < n_cur { vlr_start.len() } else { n_cur }
+            for v in 0..n_v { cur_s[v] = vlr_start[v] }
+            for lid in 0..n_lrs {
+                let vi = lrs_s[lid].vreg.to_u64()
+                lrs_s[lid].bundle = init_b[vi]
+                let dst = cur_s[vi].to_u64()
+                cur_s[vi] = (dst + 1).to_u32()
+                ids_s[dst] = lid.to_u32()
+                blks_s[dst] = lrs_s[lid].block
+            }
+            return false
+        }
+        let b32 = b.to_u32()
+        // Live-in LRs in `bls_..be_` have pairwise-distinct vregs because
+        // `ion_close_livein_bits` clears `entries[vi].end` on first emit.
+        // Scattering them before `bs_..bls_` avoids the duplicate-block check
+        // on the live-in majority while still catching any duplicate via `bs_..bls_`.
+        for lid in bls_..be_ {
+            let vi = lrs_s[lid].vreg.to_u64()
+            lrs_s[lid].bundle = init_b[vi]
+            let dst = cur_s[vi].to_u64()
+            cur_s[vi] = (dst + 1).to_u32()
+            ids_s[dst] = lid.to_u32()
+            blks_s[dst] = b32
+        }
+        for lid in bs_..bls_ {
+            let vi = lrs_s[lid].vreg.to_u64()
+            lrs_s[lid].bundle = init_b[vi]
+            let dst = cur_s[vi].to_u64()
+            if blk_mono && dst > vlr_start[vi].to_u64() && blks_s[dst - 1] == b32 {
+                blk_mono = false
+            }
+            cur_s[vi] = (dst + 1).to_u32()
+            ids_s[dst] = lid.to_u32()
+            blks_s[dst] = b32
+        }
+    }
+    blk_mono
+}
+
+@overflow(wrap)
+priv fn ion_init_vreg_bundles(
+    f: RaFunc,
+    mut lrs: Vec<IonLr>,
+    vmeta: IonVregMeta,
+    bfi_bw: [u64],
+    defer_bfi: bool,
+    mut bsc: IonBundleScratch,
+    mut sort_keys: Vec<IonLrKey>,
+) -> (IonBundles, IonVlrIndex) {
+    let vreg_class = f.vreg_class.view_of()
+    let blocks = f.blocks.view_of()
+    let blk_lr_start = vmeta.blk_lr_start.view_of()
+    let blk_livein_start = vmeta.blk_livein_start.view_of()
+    let blk_lr_end = vmeta.blk_lr_end.view_of()
+    let n_vregs = vreg_class.len()
+    let n_blocks = blocks.len()
+    let n_lrs = lrs.len()
+    let can_remat = vmeta.can_remat.view_of()
+    let lo_only = !vmeta.has_hi_preg
+
+    let eb: Vec<IonBundle> = []
+    let bundles = std.mem.replace(mut bsc.bundles, move eb)
+    bundles.clear()
+    bundles.reserve(n_vregs)
+    let elp: Vec<u32> = []
+    let lr_pool = std.mem.replace(mut bsc.lr_pool, move elp)
+    let els: Vec<u32> = []
+    let lr_start = std.mem.replace(mut bsc.lr_start, move els)
+    lr_start.clear()
+    lr_start.reserve(n_vregs)
+    let ell: Vec<u32> = []
+    let lr_len = std.mem.replace(mut bsc.lr_len, move ell)
+    lr_len.clear()
+    lr_len.reserve(n_vregs)
+    let evs: Vec<u32> = []
+    let vlr_start = std.mem.replace(mut bsc.vlr_start, move evs)
+    let evi: Vec<u32> = []
+    let vlr_ids = std.mem.replace(mut bsc.vlr_ids, move evi)
+    let evb: Vec<u32> = []
+    let vlr_blks = std.mem.replace(mut bsc.vlr_blks, move evb)
+
+    backend.ir.grow_u32(mut bsc.vreg_init_bundle, n_vregs, 0)
+    backend.ir.grow_u32(mut bsc.uf, n_vregs, 0)
+    bsc.pending_bfi.clear()
+    sort_keys.clear()
+
+    // 2-pass counting sort by vreg, scattering in ascending block order so
+    // every vreg's LRs are already sorted by both `block` and `from` when
+    // block instruction ranges are monotonically non-overlapping.
+    backend.ir.fill_prefix_u32(mut vlr_start, n_vregs + 1, 0)
+    ion_count_vreg_lrs(lrs.view_of(), mut vlr_start)
+    backend.ir.grow_u32(mut bsc.vlr_cur, n_vregs, 0)
+    ion_prefix_vreg_lrs(n_vregs, mut vlr_start, mut bsc.vlr_cur, mut bsc.vreg_init_bundle, mut bsc.uf)
+    // Every index in `0..n_lrs` is written exactly once by the scatter below.
+    backend.ir.grow_u32(mut vlr_ids, n_lrs, 0)
+    backend.ir.grow_u32(mut vlr_blks, n_lrs, 0)
+
+    let blk_mono = true
+    let have_prev = false
+    let prev_end: u32 = 0
+    for b in 0..n_blocks {
+        if blk_lr_start[b] == blk_lr_end[b] { continue }
+        let is_ = blocks[b].inst_start
+        let ie_ = blocks[b].inst_end
+        if (have_prev && is_ < prev_end) || is_ >= ie_ {
+            blk_mono = false
+            break
+        }
+        prev_end = ie_
+        have_prev = true
+    }
+
+    blk_mono = ion_scatter_vreg_lrs(
+        n_blocks,
+        blk_lr_start,
+        blk_livein_start,
+        blk_lr_end,
+        bsc.vreg_init_bundle.view_of(),
+        vlr_start.view_of(),
+        blk_mono,
+        mut lrs,
+        mut bsc.vlr_cur,
+        mut vlr_ids,
+        mut vlr_blks,
+    )
+
+    let lrs_view = lrs.view_of()
+    if blk_mono {
+        // Sequential copy avoids a fourth random-write stream inside the scatter;
+        // overwrite existing prefix and append the tail directly (no zero-fill pass).
+        let ids_v = vlr_ids[0..n_lrs]
+        let old_lp = lr_pool.len()
+        let pre_lp = if old_lp < n_lrs { old_lp } else { n_lrs }
+        if pre_lp > 0 {
+            let lp_s: [u32] = lr_pool.slice_mut(0, pre_lp)
+            let ids_pre = ids_v[0..pre_lp]
+            for i in 0..pre_lp { lp_s[i] = ids_pre[i] }
+        }
+        if old_lp >= n_lrs {
+            if old_lp > n_lrs { lr_pool.truncate(n_lrs) }
+            lr_pool.reserve(n_lrs >> 1)
+        } else {
+            lr_pool.reserve((n_lrs - old_lp) + (n_lrs >> 1))
+            for i in old_lp..n_lrs { lr_pool.push(ids_v[i]) }
+        }
+        let vs_v = vlr_start[0..(n_vregs + 1)]
+        let prev_e = vs_v[0].to_u64()
+        for v in 0..n_vregs {
+            let s = prev_e
+            let e = vs_v[v + 1].to_u64()
+            prev_e = e
+            let vlen = e - s
+            if vlen == 0 { continue }
+            if vlen == 1 {
+                let bnd = ion_build_single_bundle(vreg_class[v], ids_v[s].to_u64(), lrs_view, f, can_remat)
+                bundles.push(move bnd)
+            } else if lo_only {
+                let slice = ids_v[s..e]
+                let (scan, uacc) = ion_scan_bundle_single_lo(slice, lrs_view, bfi_bw)
+                let dbid = if defer_bfi { bundles.len().to_u32() } else { NO_REG }
+                let (bnd, pend) = ion_finish_bundle(vreg_class[v], slice, lrs_view, f, can_remat, bfi_bw, scan, uacc, dbid)
+                if pend is .Some(pb) { bsc.pending_bfi.push(pb) }
+                bundles.push(move bnd)
+            } else {
+                let bnd = ion_new_bundle(vreg_class[v], ids_v[s..e], lrs_view, f, can_remat, bfi_bw)
+                bundles.push(move bnd)
+            }
+            lr_start.push(s.to_u32())
+            lr_len.push(vlen.to_u32())
+        }
+    } else {
+        lr_pool.clear()
+        lr_pool.reserve(n_lrs + (n_lrs >> 1))
+        let vs_v = vlr_start.view_of()
+        let prev_e = vs_v[0].to_u64()
+        for v in 0..n_vregs {
+            let s = prev_e
+            let e = vs_v[v + 1].to_u64()
+            prev_e = e
+            let vlen = e - s
+            if vlen == 0 { continue }
+            let ps = lr_pool.len()
+            ion_sort_vreg_lrs_fallback(s, e, lrs_view, mut lr_pool, mut vlr_ids, mut vlr_blks, mut sort_keys)
+            let pe = ps + vlen
+            if vlen == 1 {
+                let bnd = ion_build_single_bundle(vreg_class[v], lr_pool[ps].to_u64(), lrs_view, f, can_remat)
+                bundles.push(move bnd)
+            } else if lo_only {
+                let slice = lr_pool[ps..pe]
+                let (scan, uacc) = ion_scan_bundle_single_lo(slice, lrs_view, bfi_bw)
+                let dbid = if defer_bfi { bundles.len().to_u32() } else { NO_REG }
+                let (bnd, pend) = ion_finish_bundle(vreg_class[v], slice, lrs_view, f, can_remat, bfi_bw, scan, uacc, dbid)
+                if pend is .Some(pb) { bsc.pending_bfi.push(pb) }
+                bundles.push(move bnd)
+            } else {
+                let bnd = ion_new_bundle(vreg_class[v], lr_pool[ps..pe], lrs_view, f, can_remat, bfi_bw)
+                bundles.push(move bnd)
+            }
+            lr_start.push(ps.to_u32())
+            lr_len.push(vlen.to_u32())
+        }
+    }
+
+    let bs = IonBundles {
+        bundles: move bundles,
+        lr_pool: move lr_pool,
+        lr_start: move lr_start,
+        lr_len: move lr_len,
+        heap: [],
+        lo_only,
+    }
+    let vlr = IonVlrIndex { start: move vlr_start, ids: move vlr_ids, blks: move vlr_blks }
+    (bs, vlr)
+}
+
+priv const ION_COALESCE_MAX_MERGE_LRS: u64 = 2048
+priv const ION_COALESCE_STEP_BUDGET: u64 = 8_000_000
+priv const ION_COALESCE_SMALL_RESERVE: u64 = 1_000_000
+priv const ION_COALESCE_SMALL_LRS: u64 = 16
+priv const ION_COALESCE_RUN_MIN_LRS: u64 = 64
+priv const ION_MAX_EVICTIONS_CAP: u64 = 200_000
+priv const ION_MAX_BUNDLE_EVICTS: u32 = 16
+// Temporary bit in `IonBundle.sum.flags` during `ion_coalesce_bundles` so a
+// non-loop remat merged with a call-free bundle is not transitively merged
+// into a non-loop call-crossing bundle. Cleared in `ion_finalize_bundles_and_heap`.
+priv const ION_COALESCE_HAS_REMAT: u8 = 32
+// Temporary bit in `IonBundle.sum.flags` during `ion_coalesce_bundles` keeping
+// single-vreg remat defs with strictly colder uses unmerged so allocation can
+// rematerialize them instead of pinning them in their def block. Cleared in
+// `ion_finalize_bundles_and_heap` (or `ion_resolve_pending_bfi`).
+priv const ION_COALESCE_SKIP_REMAT: u8 = 128
+
+priv fn ion_mark_colder_remats(
+    f: RaFunc,
+    live: IonLiveness,
+    lrs: [IonLr],
+    vreg_def_lr: [u32],
+    mut bs: IonBundles,
+) {
+    let nb = bs.bundles.len()
+    for bi in 0..nb {
+        if !bs.bundles[bi].is_remat || !bs.bundles[bi].has_def || bs.lr_len[bi] <= 1 { continue }
+        let fv = bs.bundles[bi].first_vreg
+        let def_lr = vreg_def_lr[fv.to_u64()]
+        let colder = (bs.bundles[bi].total_uses <= 9 &&
+            ion_remat_def_colder(f, live, bs.bundles[bi], def_lr, ion_bundle_lrs(bs, bi), lrs)) ||
+            (live.has_bfi && bs.bundles[bi].class == .Int && bs.bundles[bi].is_cheap_remat &&
+                bs.bundles[bi].max_tier <= 1 && ion_is_zero_remat(f, fv) &&
+                ion_zero_remat_colder(live, def_lr, ion_bundle_lrs(bs, bi), lrs, bs.bundles[bi].total_weight))
+        if colder {
+            bs.bundles[bi].sum.flags = bs.bundles[bi].sum.flags | ION_COALESCE_SKIP_REMAT
+        }
+    }
+}
+
+// Sorted LR span inside `IonBundles.lr_pool`. Large coalesced bundles keep
+// pairwise-disjoint runs whose lengths differ by at least 2x (at most
+// log2(N) + 1 runs) so repeated small merges stay O(N log N), then flatten
+// smallest-first in O(N) before `ion_coalesce_bundles` returns.
+@derive(Copy)
+priv struct IonLrRun {
+    start: u32,
+    len: u32,
+}
+
+@overflow(wrap)
+priv fn ion_runs_overlap(
+    a_one: IonLrRun, slot_a: u32, b_one: IonLrRun, slot_b: u32,
+    run_lists: [Vec<IonLrRun>], pool: [u32], lrs: [IonLr], mut steps: u64,
+) -> bool {
+    let na: u64 = if slot_a == NO_REG { 1 } else { run_lists[slot_a.to_u64()].len() }
+    let nb: u64 = if slot_b == NO_REG { 1 } else { run_lists[slot_b.to_u64()].len() }
+    let multi = slot_a != NO_REG || slot_b != NO_REG
+    for ia in 0..na {
+        let ra = if slot_a == NO_REG { a_one } else { run_lists[slot_a.to_u64()][ia] }
+        let la = ra.len.to_u64()
+        if la == 0 { continue }
+        let sa = ra.start.to_u64()
+        let a_lo = lrs[pool[sa].to_u64()].from
+        let a_hi = lrs[pool[sa + la - 1].to_u64()].to
+        for ib in 0..nb {
+            let rb = if slot_b == NO_REG { b_one } else { run_lists[slot_b.to_u64()][ib] }
+            let lb = rb.len.to_u64()
+            if lb == 0 { continue }
+            let sb = rb.start.to_u64()
+            if a_hi <= lrs[pool[sb].to_u64()].from || lrs[pool[sb + lb - 1].to_u64()].to <= a_lo {
+                if multi { steps += 1 }
+                continue
+            }
+            let mn = if la < lb { la } else { lb }
+            let mx = if la < lb { lb } else { la }
+            steps += if mn * 8 < mx { mn * 16 } else { la + lb }
+            if ion_lrs_overlap(pool[sa..(sa + la)], pool[sb..(sb + lb)], lrs) { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ion_run_take(mut runs: Vec<IonLrRun>, idx: u64) -> IonLrRun {
+    let out = runs[idx]
+    let last = runs.len() - 1
+    if idx != last {
+        let tail = runs[last]
+        runs[idx] = tail
+    }
+    runs.truncate(last)
+    out
+}
+
+@overflow(wrap)
+priv fn ion_run_insert(mut runs: Vec<IonLrRun>, mut pool: Vec<u32>, lrs: [IonLr], run_in: IonLrRun, mut steps: u64) {
+    if run_in.len == 0 { return }
+    let cur = run_in
+    while true {
+        let cl = cur.len.to_u64()
+        let n = runs.len()
+        let hit = for i in 0..n {
+            let rl = runs[i].len.to_u64()
+            if rl < cl * 2 && cl < rl * 2 { break i }
+        } else { n }
+        if hit == n {
+            runs.push(cur)
+            steps += 1
+            return
+        }
+        let other = ion_run_take(mut runs, hit)
+        let ol = other.len.to_u64()
+        let ns = ion_lrs_merge_into_pool(mut pool, other.start.to_u64(), ol, cur.start.to_u64(), cl, lrs)
+        steps += ol + cl
+        cur = IonLrRun { start: ns, len: (ol + cl).to_u32() }
+    }
+}
+
+@overflow(wrap)
+priv fn ion_run_pop_min(mut runs: Vec<IonLrRun>) -> IonLrRun {
+    let best: u64 = 0
+    for i in 1..runs.len() {
+        if runs[i].len < runs[best].len { best = i }
+    }
+    ion_run_take(mut runs, best)
+}
+
+@overflow(wrap)
+priv fn ion_coalesce_bundles(
+    lrs: [IonLr],
+    vreg_init_bundle: [u32],
+    max_merge_lrs: u64,
+    mut affs: Vec<IonAff>,
+    mut uf: Vec<u32>,
+    mut bs: IonBundles,
+) {
+    if affs.len() > 1 {
+        ion_sort_affs(mut affs)
+    }
+
+    let affs_v = affs.view_of()
+    let run_slot: Vec<u32> = []
+    let run_bids: Vec<u32> = []
+    let run_lists: Vec<Vec<IonLrRun>> = []
+    let steps: u64 = 0
+    let hard_budget = ION_COALESCE_STEP_BUDGET + ION_COALESCE_SMALL_RESERVE
+    for aff in affs_v {
+        if steps >= hard_budget { break }
+        let ia = vreg_init_bundle[aff.a.to_u64()]
+        let ib = vreg_init_bundle[aff.b.to_u64()]
+        if ia == NO_REG || ib == NO_REG { continue }
+        let ba = ion_uf_find(mut uf, ia)
+        let bb = ion_uf_find(mut uf, ib)
+        if ba == bb { continue }
+        let bai = ba.to_u64()
+        let bbi = bb.to_u64()
+        if bs.bundles[bai].class != bs.bundles[bbi].class { continue }
+        let pair_flags = bs.bundles[bai].sum.flags | bs.bundles[bbi].sum.flags
+        if (pair_flags & ION_COALESCE_SKIP_REMAT) != 0 { continue }
+        let direct_remat = bs.bundles[bai].is_remat || bs.bundles[bbi].is_remat
+        let inherited_remat = (pair_flags & ION_COALESCE_HAS_REMAT) != 0
+        let merged_call = bs.bundles[bai].crosses_call || bs.bundles[bbi].crosses_call
+        let a_max = bs.bundles[bai].max_tier
+        let b_max = bs.bundles[bbi].max_tier
+        let merged_max = if a_max > b_max { a_max } else { b_max }
+        if merged_call && (direct_remat || (inherited_remat && merged_max <= 1)) { continue }
+        let sa = bs.lr_start[bai].to_u64()
+        let la = bs.lr_len[bai].to_u64()
+        let sb = bs.lr_start[bbi].to_u64()
+        let lb = bs.lr_len[bbi].to_u64()
+        let pair_len = la + lb
+        if pair_len > max_merge_lrs { continue }
+        if steps + pair_len > ION_COALESCE_STEP_BUDGET && pair_len > ION_COALESCE_SMALL_LRS {
+            continue
+        }
+        let a_freq = bs.bundles[bai].fixed_req
+        let b_freq = bs.bundles[bbi].fixed_req
+        if a_freq.is_some() && b_freq.is_some() && a_freq != b_freq {
+            continue
+        }
+        if a_freq.is_some() && (bs.bundles[bbi].clobbers.has(a_freq) || bs.bundles[bbi].fixed_avoid.has(a_freq)) { continue }
+        if b_freq.is_some() && (bs.bundles[bai].clobbers.has(b_freq) || bs.bundles[bai].fixed_avoid.has(b_freq)) { continue }
+        let slot_a = if run_slot.is_empty() { NO_REG } else { run_slot[bai] }
+        let slot_b = if run_slot.is_empty() { NO_REG } else { run_slot[bbi] }
+        let ra = IonLrRun { start: sa.to_u32(), len: la.to_u32() }
+        let rb = IonLrRun { start: sb.to_u32(), len: lb.to_u32() }
+        if ion_runs_overlap(ra, slot_a, rb, slot_b, run_lists.view_of(), bs.lr_pool.view_of(), lrs, mut steps) {
+            continue
+        }
+        let keep_a = la >= lb
+        let keep = if keep_a { ba } else { bb }
+        let drop = if keep_a { bb } else { ba }
+        let ki = keep.to_u64()
+        let di = drop.to_u64()
+        let rk = if keep_a { ra } else { rb }
+        let rd = if keep_a { rb } else { ra }
+        let slot_k = if keep_a { slot_a } else { slot_b }
+        let slot_d = if keep_a { slot_b } else { slot_a }
+        let lk = rk.len.to_u64()
+        let ld = rd.len.to_u64()
+        if slot_k == NO_REG && slot_d == NO_REG && (lk < ION_COALESCE_RUN_MIN_LRS || ld * 2 > lk) {
+            steps += pair_len
+            bs.lr_start[ki] = ion_lrs_merge_into_pool(mut bs.lr_pool, sa, la, sb, lb, lrs)
+        } else {
+            if run_slot.is_empty() { backend.ir.fill_u32(mut run_slot, bs.bundles.len(), NO_REG) }
+            let ski = if slot_k != NO_REG {
+                slot_k.to_u64()
+            } else {
+                let idx = run_lists.len()
+                let list: Vec<IonLrRun> = [rk]
+                run_slot[ki] = idx.to_u32()
+                run_bids.push(keep)
+                run_lists.push(move list)
+                idx
+            }
+            if slot_d == NO_REG {
+                ion_run_insert(mut run_lists[ski], mut bs.lr_pool, lrs, rd, mut steps)
+            } else {
+                let sdi = slot_d.to_u64()
+                let empty_runs: Vec<IonLrRun> = []
+                let d_runs = std.mem.replace(mut run_lists[sdi], move empty_runs)
+                run_slot[di] = NO_REG
+                for dr in d_runs.view_of() {
+                    ion_run_insert(mut run_lists[ski], mut bs.lr_pool, lrs, dr, mut steps)
+                }
+            }
+        }
+        let mh = ion_merge_fixed(
+            FixedHint { reg: a_freq, conflict: bs.bundles[bai].fixed_conflict },
+            FixedHint { reg: b_freq, conflict: bs.bundles[bbi].fixed_conflict },
+        )
+        let merged_clob = bs.bundles[bai].clobbers.union(bs.bundles[bbi].clobbers)
+        let merged_avoid = bs.bundles[bai].fixed_avoid.union(bs.bundles[bbi].fixed_avoid)
+        let merged_def = bs.bundles[bai].has_def || bs.bundles[bbi].has_def
+        let merged_len = bs.bundles[bai].total_len + bs.bundles[bbi].total_len
+        let merged_w = ra_sat_add(bs.bundles[bai].total_weight, bs.bundles[bbi].total_weight, ION_MAX_WEIGHT)
+        let merged_uses = ion_sat_add_u32(bs.bundles[bai].total_uses, bs.bundles[bbi].total_uses)
+        let merged_op_uses = ion_sat_add_u32(bs.bundles[bai].total_op_uses, bs.bundles[bbi].total_op_uses)
+        let a_min = bs.bundles[bai].min_tier
+        let b_min = bs.bundles[bbi].min_tier
+        bs.bundles[ki].clobbers = merged_clob
+        bs.bundles[ki].fixed_avoid = merged_avoid
+        bs.bundles[ki].fixed_req = mh.reg
+        bs.bundles[ki].fixed_conflict = mh.conflict
+        bs.bundles[ki].crosses_call = merged_call
+        bs.bundles[ki].has_def = merged_def
+        bs.bundles[ki].total_len = merged_len
+        bs.bundles[ki].total_weight = merged_w
+        bs.bundles[ki].total_uses = merged_uses
+        bs.bundles[ki].total_op_uses = merged_op_uses
+        bs.bundles[ki].min_tier = if a_min < b_min { a_min } else { b_min }
+        bs.bundles[ki].max_tier = merged_max
+        bs.bundles[ki].multi_vreg = true
+        bs.bundles[ki].is_remat = false
+        bs.bundles[ki].is_cheap_remat = false
+        bs.bundles[ki].sum.flags = if (direct_remat || inherited_remat) && merged_max <= 1 { ION_COALESCE_HAS_REMAT } else { 0 }
+        bs.bundles[di].active = false
+        bs.lr_len[ki] = pair_len.to_u32()
+        bs.lr_len[di] = 0
+        uf[di] = keep
+    }
+
+    let n_bags = run_lists.len()
+    for si in 0..n_bags {
+        if run_lists[si].is_empty() { continue }
+        let bi = run_bids[si].to_u64()
+        if !bs.bundles[bi].active { continue }
+        let empty_runs: Vec<IonLrRun> = []
+        let runs = std.mem.replace(mut run_lists[si], move empty_runs)
+        let acc = ion_run_pop_min(mut runs)
+        while !runs.is_empty() {
+            let nxt = ion_run_pop_min(mut runs)
+            let al = acc.len.to_u64()
+            let nl = nxt.len.to_u64()
+            let ns = ion_lrs_merge_into_pool(mut bs.lr_pool, acc.start.to_u64(), al, nxt.start.to_u64(), nl, lrs)
+            acc = IonLrRun { start: ns, len: (al + nl).to_u32() }
+        }
+        bs.lr_start[bi] = acc.start
+    }
+}
+
+@overflow(wrap)
+priv fn ion_multi_bundle_weights(
+    b_lrs: [u32],
+    lrs: [IonLr],
+    bfi_bw: [u64],
+    total_len: u64,
+    total_w: u64,
+    total_op_uses: u32,
+    min_t: u8,
+    max_t: u8,
+) -> (u64, u64) {
+    let raw = total_w * 1024
+    let need_cold = min_t == 0 && max_t > 0
+    let need_bfi = !bfi_bw.is_empty() && b_lrs.len() > 1 && raw > 0 && max_t > 0
+    let cold_len: u64 = 0
+    let min_bw: u64 = RA_BFI_MAX_BW
+    let max_bw: u64 = 0
+    let max_use_bw: u64 = 0
+    if need_cold || need_bfi {
+        let use_op = total_op_uses > 0
+        for lid in b_lrs {
+            let lri = lid.to_u64()
+            if need_cold && lrs[lri].tier == 0 {
+                let lf = lrs[lri].from
+                let lt = lrs[lri].to
+                if lt > lf { cold_len += (lt - lf).to_u64() }
+            }
+            if need_bfi {
+                let bw = bfi_bw[lrs[lri].block.to_u64()]
+                if bw < min_bw { min_bw = bw }
+                if bw > max_bw { max_bw = bw }
+                if bw > max_use_bw {
+                    let has_u = if use_op { lrs[lri].op_uses > 0 } else { lrs[lri].use_count > 0 }
+                    if has_u { max_use_bw = bw }
+                }
+            }
+        }
+    }
+    let raw_base_len = if need_cold && cold_len > 0 {
+        (total_len - cold_len) + (cold_len >> 3)
+    } else {
+        total_len
+    }
+    let sw = if raw == 0 {
+        if total_w > 0 { 1 } else { 0 }
+    } else {
+        let base_len = if need_bfi && min_bw != max_bw && max_use_bw > 0 {
+            if min_bw >= max_use_bw && max_bw <= max_use_bw * 4 {
+                total_len
+            } else {
+                ion_bfi_span_len(b_lrs, lrs, bfi_bw, max_use_bw)
+            }
+        } else {
+            raw_base_len
+        }
+        ion_spill_density(raw, base_len, total_w, true)
+    }
+    let prio = if raw_base_len == 0 { 1 } else { raw_base_len }
+    (sw, prio)
+}
+
+@overflow(wrap)
+priv fn ion_init_and_coalesce_bundles(
+    f: RaFunc,
+    live: IonLiveness,
+    mut lrs: Vec<IonLr>,
+    vmeta: IonVregMeta,
+    mut affs: Vec<IonAff>,
+    mut bsc: IonBundleScratch,
+    mut sort_keys: Vec<IonLrKey>,
+) -> (IonBundles, IonVlrIndex, Vec<u32>) {
+    let max_merge_lrs: u64 = ION_COALESCE_MAX_MERGE_LRS
+    let bfi_bw = ion_bfi_weights(live)
+    let defer_bfi = !bfi_bw.is_empty() && !affs.is_empty()
+    let (bs, vlr) = ion_init_vreg_bundles(
+        f,
+        mut lrs,
+        vmeta,
+        bfi_bw,
+        defer_bfi,
+        mut bsc,
+        mut sort_keys,
+    )
+    if !affs.is_empty() {
+        ion_mark_colder_remats(f, live, lrs.view_of(), vmeta.vreg_def_lr.view_of(), mut bs)
+    }
+    ion_coalesce_bundles(
+        lrs.view_of(),
+        bsc.vreg_init_bundle.view_of(),
+        max_merge_lrs,
+        mut affs,
+        mut bsc.uf,
+        mut bs,
+    )
+
+    // Resolve deferred BFI span lengths only for single-vreg bundles that
+    // survived coalescing; merged/dropped bundles skip this pass completely.
+    let n_bundles = bs.bundles.len()
+    if !bsc.pending_bfi.is_empty() {
+        ion_resolve_pending_bfi(
+            bsc.pending_bfi.view_of(),
+            lrs.view_of(),
+            bfi_bw,
+            vlr.start.view_of(),
+            vlr.ids.view_of(),
+            vlr.blks.view_of(),
+            mut bs.bundles,
+        )
+        bsc.pending_bfi.clear()
+    }
+
+    // Finalize active bundle stats (only coalesced multi-vreg bundles changed),
+    // stamp LR ownership, and seed the max-heap.
+    let eh: Vec<IonHeapEntry> = []
+    let heap = std.mem.replace(mut bsc.heap, move eh)
+    heap.clear()
+    heap.reserve(n_bundles)
+    let est: Vec<u32> = []
+    let stamps = std.mem.replace(mut bsc.stamps, move est)
+    backend.ir.fill_u32(mut stamps, n_bundles, 0)
+    ion_finalize_bundles_and_heap(
+        n_bundles,
+        bfi_bw,
+        bs.lr_start.view_of(),
+        bs.lr_len.view_of(),
+        bs.lr_pool.view_of(),
+        mut lrs,
+        mut bs.bundles,
+        mut heap,
+    )
+    ion_heap_build(mut heap)
+    bs.heap = move heap
+    (bs, vlr, stamps)
+}
+
+@overflow(wrap)
+priv fn ion_resolve_pending_bfi(
+    pending: [IonPendingBfi],
+    lrs_v: [IonLr],
+    bfi_bw: [u64],
+    vlr_start: [u32],
+    vlr_ids: [u32],
+    vlr_blks: [u32],
+    mut bundles: Vec<IonBundle>,
+) {
+    let nb = bundles.len()
+    let bnds_s: [IonBundle] = bundles.slice_mut(0, nb)
+    for pb in pending {
+        let bi = pb.bid.to_u64()
+        if !bnds_s[bi].active || bnds_s[bi].multi_vreg { continue }
+        let vi = bnds_s[bi].first_vreg.to_u64()
+        let s = vlr_start[vi].to_u64()
+        let e = vlr_start[vi + 1].to_u64()
+        let max_use_bw = if bnds_s[bi].total_op_uses > 0 { pb.max_op_bw } else { pb.max_uc_bw }
+        let (sw, bfi_max, uniform) = if max_use_bw <= RA_BFI_MAX_BW {
+            let (w_len, min_bw, unif) = ion_bfi_span_delta_blks(
+                vlr_ids[s..e], vlr_blks[s..e], lrs_v, bfi_bw, max_use_bw, bnds_s[bi].total_len,
+            )
+            let base_len = if unif { pb.raw_base_len } else { w_len }
+            let (fsw, fbm) = ion_finish_bfi_weight(base_len, min_bw, pb.raw, bnds_s[bi].total_weight, pb.max_op_bw, false)
+            (fsw, fbm, unif)
+        } else {
+            ion_resolve_bfi_weight(
+                vlr_ids[s..e], lrs_v, bfi_bw, pb.raw, pb.raw_base_len,
+                bnds_s[bi].total_weight, max_use_bw, pb.max_op_bw, false,
+            )
+        }
+        let flags: u8 = if uniform { ION_SPLIT_UNIFORM_BFI } else { 0 }
+        bnds_s[bi].spill_weight = sw
+        bnds_s[bi].sum = IonSplitSummary { bfi_max_use_bw: bfi_max, flags, max_done_tier: 0 }
+    }
+}
+
+@overflow(wrap)
+priv fn ion_finalize_bundles_and_heap(
+    n_bundles: u64,
+    bfi_bw: [u64],
+    lr_start: [u32],
+    lr_len: [u32],
+    lr_pool: [u32],
+    mut lrs: Vec<IonLr>,
+    mut bundles: Vec<IonBundle>,
+    mut heap: Vec<IonHeapEntry>,
+) {
+    let bnds_s: [IonBundle] = bundles.slice_mut(0, n_bundles)
+    let n_all = lrs.len()
+    for bi in 0..n_bundles {
+        if !bnds_s[bi].active { continue }
+        let bid = bi.to_u32()
+        if bnds_s[bi].multi_vreg {
+            let s = lr_start[bi].to_u64()
+            let e = s + lr_len[bi].to_u64()
+            let (sw, prio) = ion_multi_bundle_weights(
+                lr_pool[s..e],
+                lrs.view_of(),
+                bfi_bw,
+                bnds_s[bi].total_len,
+                bnds_s[bi].total_weight,
+                bnds_s[bi].total_op_uses,
+                bnds_s[bi].min_tier,
+                bnds_s[bi].max_tier,
+            )
+            let lrs_s: [IonLr] = lrs.slice_mut(0, n_all)
+            bnds_s[bi].first_vreg = lrs_s[lr_pool[s].to_u64()].vreg
+            bnds_s[bi].spill_weight = sw
+            bnds_s[bi].prio = prio
+            bnds_s[bi].sum = ion_empty_split_summary()
+            for k in s..e { lrs_s[lr_pool[k].to_u64()].bundle = bid }
+        } else if (bnds_s[bi].sum.flags & ION_COALESCE_SKIP_REMAT) != 0 {
+            bnds_s[bi].sum.flags = bnds_s[bi].sum.flags ^ ION_COALESCE_SKIP_REMAT
+        }
+        heap.push(IonHeapEntry { prio: bnds_s[bi].prio, weight: bnds_s[bi].spill_weight, id: bid })
+    }
+}

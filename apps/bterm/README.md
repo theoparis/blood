@@ -63,10 +63,19 @@ blood build --dev bterm.main -o /tmp/bterm
 | `keymap.blood` | `km_` | Platform default bindings, user overrides, `HostEvent` matching, macOS hotkey mapping, and command-palette index/filter |
 | `cli_cmds.blood` | `bt_` / `cli_` | Pure Ghostty-style `+` CLI info command parser and formatters (pending wiring into `args.blood`/`main.blood`) |
 | `transport.blood` | `dm_` / `bt_` | Local PTY / remote WebSocket transport lifecycle, `OSC 7` CWD decoding, and shell-integration setup |
-| `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
+| `chrome.blood` | `bt_` / `ch_` | Chrome state, palette, shared primitives, confirm, and root |
+| `chrome/bar.blood` | `bt_` / `ch_` | Tab bar, split-pane workspace, and toast views |
+| `chrome/palette.blood` | `bt_` / `ch_` | Keycap rendering and command palette modal |
+| `chrome/settings.blood` | `bt_` / `ch_` | Settings modal and appearance/behavior/key tabs |
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
-| `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
-| `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
+| `worker.blood` | `dm_` / `bt_` | Multiplexed multi-pane PTY worker (`bt_mux_worker_main`), single-pane loop state, and poller watch sync |
+| `main.blood` | `dm_` / `bt_` | `bterm.main`, `dm_run`, shared constants, host and scale helpers |
+| `single_pane.blood` | `dm_` | Single-pane host (`dm_run_single`), IME, link, OSC, and clipboard |
+| `app/state.blood` | `bt_` / `dm_` | `BtApp`/`BtWin`/`BtMux`, `FontBind`, mux/inline PTY, config |
+| `app/windows.blood` | `bt_` | Layout sync, pane/window lifecycle, confirms, quit, Quick Terminal |
+| `app/actions.blood` | `bt_` | Config persist/reload, sanitizers, and `BtAction`/`BtMsg` dispatch |
+| `app/input.blood` | `bt_` | Hit-testing, overlay events, and `bt_handle_host_event` |
+| `app/loop.blood` | `bt_` | Titlebar sync, present, polling, `WindowPoll`, and `bt_run_app` |
 
 ## Notes & limitations
 

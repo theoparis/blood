@@ -1,0 +1,1236 @@
+namespace linker.elf
+
+// AArch64 ELF64 (AAELF64) relocation scanning, application, BTI-safe eager
+// BIND_NOW PLT stubs, Variant I TLS (LE, IE, and dynamic TLSDESC), 4-byte
+// instruction-gap filling, and deterministic +/-128 MiB range-extension veneers.
+
+priv const ARM64_NOP: u32 = 0xD503_201F
+priv const ARM64_BRK0: u32 = 0xD420_0000
+priv const ARM64_BTI_C: u32 = 0xD503_245F
+priv const ARM64_VENEER_SIZE: u64 = 16
+priv const ARM64_CHUNK_BYTES: u64 = 0x0400_0000 // 64 MiB between candidate islands
+priv const ARM64_VENEER_TRIGGER: u64 = 0x0700_0000 // 112 MiB RX span
+priv const ARM64_BRANCH_MARGIN: i64 = 0x0780_0000 // 120 MiB pass-0 threshold
+priv const ARM64_BRANCH_LIMIT: i64 = 0x0800_0000 // 128 MiB exact CALL26/JUMP26 limit
+priv const MAX_VENEER_PASSES: u64 = 8
+priv const PAGE_MASK_4K: u64 = 0xFFFF_FFFF_FFFF_F000
+
+/// AArch64 TLS Variant I TCB size (with `tls_vaddr % tls_align == 0` guaranteed by layout).
+@inline(always)
+pub fn arm64_tcb_size(tls_align: u64) -> u64 {
+    if tls_align > 16 { tls_align } else { 16 }
+}
+
+/// Fill `[from, to)` with 4-byte little-endian A64 instruction `word` on every
+/// 4-byte-aligned slot (zeroing any unaligned prefix/suffix bytes).
+priv fn fill_u32_le(mut out: Vec<u8>, from: u64, to: u64, word: u32) {
+    if from >= to { return }
+    let p = from
+    while p < to && (p & 3) != 0 {
+        out[p] = 0
+        p += 1
+    }
+    while to - p >= 4 {
+        out.put_u32_le(p, word)
+        p += 4
+    }
+    while p < to {
+        out[p] = 0
+        p += 1
+    }
+}
+
+/// Slice variant of `fill_u32_le` filling absolute file-offset range `[lo, hi)`
+/// inside `dst` (whose byte 0 sits at absolute file offset `dst_base`). Because
+/// alignment is tested against the absolute offset `p`, splitting a range at any
+/// 4-byte-aligned boundary (such as a 4 KiB chunk boundary) yields identical
+/// bytes to a single `fill_u32_le` call.
+priv fn fill_u32_le_slice(mut dst: [u8], dst_base: u64, lo: u64, hi: u64, word: u32) {
+    if lo >= hi { return }
+    let p = lo
+    while p < hi && (p & 3) != 0 {
+        dst[p - dst_base] = 0
+        p += 1
+    }
+    while hi - p >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, p - dst_base, word)
+        p += 4
+    }
+    while p < hi {
+        dst[p - dst_base] = 0
+        p += 1
+    }
+}
+
+@inline(always)
+priv fn encode_adr_imm(insn: u32, imm21: u32) -> u32 {
+    let immlo = imm21 & 0x3
+    let immhi = (imm21 >> 2) & 0x7_FFFF
+    (insn & 0x9F00_001F) | (immlo << 29) | (immhi << 5)
+}
+
+@inline(always)
+priv fn encode_imm12(insn: u32, imm12: u32) -> u32 {
+    (insn & 0xFFC0_03FF) | ((imm12 & 0xFFF) << 10)
+}
+
+@inline(always)
+priv fn adrp_imm21(target_va: u64, place_va: u64, check_range: bool) -> Option<u32> {
+    let ps = target_va & PAGE_MASK_4K
+    let pp = place_va & PAGE_MASK_4K
+    if check_range {
+        let d = linker.core.WideDelta.eval(ps, 0, pp)
+        if !d.fits_signed(33) { return .None }
+        let .Some(di) = d.to_i64() else { return .None }
+        return .Some(((linker.core.i64_to_bits(di) >> 12) & 0x1F_FFFF).to_u32())
+    }
+    let diff = if ps >= pp { ps - pp } else { (std.u64.MAX - (pp - ps)) + 1 }
+    .Some(((diff >> 12) & 0x1F_FFFF).to_u32())
+}
+
+@inline(always)
+priv fn ldst_shift(code: u32) -> u32 {
+    match code {
+        278 | 553 => 0, // LDST8
+        284 | 555 => 1, // LDST16
+        285 | 557 => 2, // LDST32
+        286 | 559 => 3, // LDST64
+        299 | 571 => 4, // LDST128
+        _ => 0,
+    }
+}
+
+priv fn ensure_got_tlsdesc(mut sp: ScanPlan, g: linker.core.Graph, sid: linker.core.SymId, tc: TargetClass) -> u32 {
+    let sy = g.symbols[sid.idx()]
+    if sy.bind == .Local {
+        if sp.gdgot_local.is_empty() { sp.gdgot_local = Vec.filled(g.symbols.len(), linker.core.NIL) }
+        let cur = sp.gdgot_local[sid.idx()]
+        if cur != linker.core.NIL { return cur }
+        let slot = sp.got.len().to_u32()
+        sp.got.push(GotEntry { kind: .LocalTlsDesc, id: sid.raw })
+        sp.got.push(GotEntry { kind: .TlsGdHi, id: 0 })
+        sp.gdgot_local[sid.idx()] = slot
+        sp.n_other_dyn += 1 // R_AARCH64_TLSDESC (sym 0, addend = tls_off)
+        return slot
+    }
+    let gid = sy.global
+    if sp.gdgot_global.is_empty() { sp.gdgot_global = Vec.filled(g.globals.len(), linker.core.NIL) }
+    let cur = sp.gdgot_global[gid.idx()]
+    if cur != linker.core.NIL { return cur }
+    let slot = sp.got.len().to_u32()
+    sp.got.push(GotEntry { kind: .GlobalTlsDesc, id: gid.raw })
+    sp.got.push(GotEntry { kind: .TlsGdHi, id: 0 })
+    sp.gdgot_global[gid.idx()] = slot
+    match tc {
+        .SharedSym { gid: sg, .. } | .UndefWeakDyn { gid: sg, .. } => {
+            ensure_dynsym_import(mut sp, g, sg)
+            sp.n_other_dyn += 1 // R_AARCH64_TLSDESC (sym dsi, addend = 0)
+        }
+        .LocalImage => {
+            sp.n_other_dyn += 1 // R_AARCH64_TLSDESC (sym 0, addend = tls_off)
+        }
+        _ => {}
+    }
+    slot
+}
+
+/// Rare slot-allocation event emitted by `scan_arm64_range` and replayed in
+/// exact ascending `(AtomId, reloc)` order by both serial and parallel scans.
+@derive(Copy, Eq)
+priv enum Arm64ScanReq {
+    GotAddr { sym: linker.core.SymId, tc: TargetClass },
+    GotTls { sym: linker.core.SymId, tc: TargetClass },
+    GotTlsDesc { sym: linker.core.SymId, tc: TargetClass },
+    Stub { sym: linker.core.SymId, tc: TargetClass, force_pic: bool },
+    DynImport { gid: linker.core.GlobalId },
+}
+
+priv struct Arm64ScanChunk {
+    reqs: Vec<Arm64ScanReq>,
+    rel_atoms: Vec<u32>,
+    n_relative: u64,
+    n_other_dyn: u64,
+    n_applied: u64,
+    has_abs_branch: bool,
+}
+
+priv fn arm64_scan_chunk_empty() -> Arm64ScanChunk {
+    Arm64ScanChunk { reqs: [], rel_atoms: [], n_relative: 0, n_other_dyn: 0, n_applied: 0, has_abs_branch: false }
+}
+
+priv fn scan_arm64_data_or_pcrel(
+    mut ch: Arm64ScanChunk,
+    g: linker.core.Graph,
+    code: u32,
+    tc: TargetClass,
+    mode: ScanSiteMode,
+    fid: linker.core.FileId,
+) -> () fails { linker.core.Error } {
+    let (is_pic, writable) = match mode {
+        .Static => (false, false),
+        .PicReadOnly => (true, false),
+        .PicWritable => (true, true),
+    }
+    if code == R_AARCH64_ABS64 {
+        if is_pic {
+            match tc {
+                .AbsConst | .UndefWeakStatic => {}
+                .LocalImage | .SynthImage => {
+                    if !writable {
+                        fail linker.core.Error.of(.TextReloc, file_label(g, fid), "R_AARCH64_ABS64 in non-writable section under PIC/PIE (-z text)")
+                    }
+                    ch.n_relative += 1
+                }
+                .SharedSym { gid, .. } | .UndefWeakDyn { gid, .. } => {
+                    if !writable {
+                        fail linker.core.Error.of(.TextReloc, file_label(g, fid), "R_AARCH64_ABS64 to dynamic symbol in non-writable section (-z text)")
+                    }
+                    ch.reqs.push(.DynImport { gid })
+                    ch.n_other_dyn += 1
+                }
+            }
+        }
+    } else if code == R_AARCH64_ABS32 {
+        match tc {
+            .AbsConst | .UndefWeakStatic => {}
+            _ => {
+                if is_pic {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, file_label(g, fid), "R_AARCH64_ABS32 cannot be used in PIC/PIE")
+                }
+            }
+        }
+    } else {
+        // PREL32, PREL64, ADR_PREL_*, ADD_ABS_LO12_NC, LDST*_ABS_LO12_NC, TSTBR14, CONDBR19
+        match tc {
+            .LocalImage | .SynthImage => {}
+            .UndefWeakStatic => {
+                // AAELF64: unresolved static weak branches fall through to P + 4.
+                if is_pic && code != R_AARCH64_CONDBR19 && code != R_AARCH64_TSTBR14 {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, file_label(g, fid), "relocation $code against unresolved weak symbol in PIC/PIE")
+                }
+            }
+            .AbsConst => {
+                if is_pic {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, file_label(g, fid), "relocation $code against absolute symbol in PIC/PIE")
+                }
+            }
+            .SharedSym | .UndefWeakDyn => {
+                fail linker.core.Error.of(.CopyRelocRefused, file_label(g, fid), "relocation $code against preemptible/dynamic symbol requires GOT or copy relocation")
+            }
+        }
+    }
+}
+
+priv fn has_local_preemptible_def(gl: linker.core.Global) -> bool {
+    (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && !gl.def.is_nil()
+}
+
+/// True iff `code` is one of the 8 supported `R_AARCH64_TLSLE_*` relocations.
+pub fn is_arm64_tlsle(code: u32) -> bool {
+    code == R_AARCH64_TLSLE_ADD_TPREL_HI12
+        || code == R_AARCH64_TLSLE_ADD_TPREL_LO12
+        || code == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+        || code == R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC
+        || code == R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC
+        || code == R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC
+        || code == R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC
+        || code == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC
+}
+
+/// Encode one `R_AARCH64_TLSLE_*` immediate into `insn` from `base_tp + addend`
+/// (shared between full emission and incremental patching). Returns `.Err(true)`
+/// on misaligned `LDST*_TPREL_LO12_NC` and `.Err(false)` on range/i64 overflow
+/// (or unsupported `code`).
+pub fn encode_arm64_tlsle(code: u32, insn: u32, base_tp: u64, addend: i64) -> Result<u32, bool> {
+    if !is_arm64_tlsle(code) { return .Err(false) }
+    let .Some(tp_i) = linker.core.WideDelta.eval(base_tp, addend, 0).to_i64() else {
+        return .Err(false)
+    }
+    if code == R_AARCH64_TLSLE_ADD_TPREL_HI12 {
+        if tp_i < 0 || tp_i >= (1i64 << 24) { return .Err(false) }
+        .Ok(encode_imm12(insn, ((tp_i.to_u64() >> 12) & 0xFFF).to_u32()))
+    } else if code == R_AARCH64_TLSLE_ADD_TPREL_LO12 {
+        if tp_i < 0 || tp_i >= (1i64 << 12) { return .Err(false) }
+        .Ok(encode_imm12(insn, (tp_i.to_u64() & 0xFFF).to_u32()))
+    } else if code == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC {
+        .Ok(encode_imm12(insn, (linker.core.i64_to_bits(tp_i) & 0xFFF).to_u32()))
+    } else {
+        let bits = linker.core.i64_to_bits(tp_i)
+        let sh = ldst_shift(code).to_u64()
+        let mask = (1u64 << sh) - 1
+        if (bits & mask) != 0 { return .Err(true) }
+        .Ok(encode_imm12(insn, ((bits & 0xFFF) >> sh).to_u32()))
+    }
+}
+
+priv fn is_arm64_tlsdesc(code: u32) -> bool {
+    code == R_AARCH64_TLSDESC_ADR_PAGE21
+        || code == R_AARCH64_TLSDESC_LD64_LO12
+        || code == R_AARCH64_TLSDESC_ADD_LO12
+        || code == R_AARCH64_TLSDESC_CALL
+}
+
+/// Pure scan of live AArch64 atom relocations in `[lo, hi)`, returning slot
+/// allocation requests and counts for deterministic replay in ascending order.
+priv fn scan_arm64_range(g: linker.core.Graph, lo: u64, hi: u64, options: linker.core.Options) -> Arm64ScanChunk fails { linker.core.Error } {
+    let is_shared = options.kind == .SharedLib
+    let is_pic = options.kind != .StaticExec
+    let is_dyn = options.kind == .DynamicPie || is_shared
+    let ch = arm64_scan_chunk_empty()
+
+    for ai in lo..hi {
+        let a = g.atoms[ai]
+        if a.kind == .EhFrame || (a.flags & linker.core.ATOM_LIVE) == 0 || (a.flags & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) != 0 || a.rel_len == 0 {
+            continue
+        }
+        let writable = (a.flags & linker.core.ATOM_WRITE) != 0 && a.kind.is_writable_segment()
+        let site_mode: ScanSiteMode = if !is_pic { .Static } else if writable { .PicWritable } else { .PicReadOnly }
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        let rel_before = ch.n_relative
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if !r.sub.is_nil() {
+                fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "subtractor relocations are unsupported on ELF64")
+            }
+            if elf_is_none_reloc(.ElfArm64, r.code) { continue }
+            let .Some(w) = arm64_reloc_width(r.code) else {
+                fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "unsupported AArch64 relocation type ${r.code}")
+            }
+            if !linker.core.range_ok(a.size, r.offset, w) {
+                fail linker.core.Error.of(.RelocOutOfBounds, file_label(g, a.file), "relocation offset ${r.offset} (width $w) exceeds section size ${a.size}")
+            }
+            let tc = classify_target(g, r.sym, options.kind, options.symbolic)?
+            let is_tls = target_is_tls(tc)
+            ch.n_applied += 1
+
+            if is_arm64_tlsle(r.code) {
+                if !is_tls {
+                    fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, a.file), "AArch64 TLSLE relocation ${r.code} targets non-TLS symbol")
+                }
+                if is_shared {
+                    fail linker.core.Error.of(.PieIncompatibleReloc, file_label(g, a.file), "AArch64 TLSLE relocation cannot be used in a shared library")
+                }
+                if !(tc is .LocalImage) && !(tc is .UndefWeakStatic) {
+                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "AArch64 TLSLE relocation cannot reference dynamic TLS symbol")
+                }
+            } else if r.code == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 || r.code == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC {
+                if !is_tls {
+                    fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, a.file), "AArch64 TLSIE relocation ${r.code} targets non-TLS symbol")
+                }
+                if r.addend != 0 {
+                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on AArch64 TLSIE relocation")
+                }
+                ch.reqs.push(.GotTls { sym: r.sym, tc })
+            } else if is_arm64_tlsdesc(r.code) {
+                if !is_tls {
+                    fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, a.file), "AArch64 TLSDESC relocation ${r.code} targets non-TLS symbol")
+                }
+                if r.addend != 0 {
+                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on AArch64 TLSDESC relocation")
+                }
+                if !is_dyn {
+                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "AArch64 TLSDESC is not supported in static executables")
+                }
+                if tc is .UndefWeakStatic {
+                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "AArch64 TLSDESC against hidden unresolved weak TLS symbol is unsupported")
+                }
+                ch.reqs.push(.GotTlsDesc { sym: r.sym, tc })
+            } else {
+                if is_tls {
+                    fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, a.file), "non-TLS AArch64 relocation ${r.code} targets TLS symbol")
+                }
+                if r.code == R_AARCH64_ADR_GOT_PAGE || r.code == R_AARCH64_LD64_GOT_LO12_NC {
+                    if r.addend != 0 {
+                        fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on AArch64 GOT relocation")
+                    }
+                    ch.reqs.push(.GotAddr { sym: r.sym, tc })
+                } else if r.code == R_AARCH64_CALL26 || r.code == R_AARCH64_JUMP26 {
+                    match tc {
+                        .LocalImage | .SynthImage => {}
+                        .UndefWeakStatic => {
+                            // AAELF64: statically unresolved weak branch falls through to P + 4.
+                            if r.addend != 0 {
+                                fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on unresolved weak AArch64 branch")
+                            }
+                        }
+                        .AbsConst { value } => {
+                            if is_pic {
+                                if r.addend != 0 {
+                                    fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on PLT-routed AArch64 branch")
+                                }
+                                if (value & 3) != 0 {
+                                    fail linker.core.Error.of(.BadAlignment, file_label(g, a.file), "CALL26/JUMP26 target $value is not 4-byte aligned")
+                                }
+                                ch.reqs.push(.Stub { sym: r.sym, tc, force_pic: true })
+                            } else {
+                                ch.has_abs_branch = true
+                            }
+                        }
+                        .SharedSym { gid, .. } | .UndefWeakDyn { gid, .. } => {
+                            if r.addend != 0 {
+                                fail linker.core.Error.of(.Unsupported, file_label(g, a.file), "non-zero addend on PLT-routed AArch64 branch")
+                            }
+                            let gl = g.globals[gid.idx()]
+                            if has_local_preemptible_def(gl) {
+                                let ds = g.symbols[gl.def.idx()]
+                                if (gl.is_abs || ds.place == .Abs) && (ds.value & 3) != 0 {
+                                    fail linker.core.Error.of(.BadAlignment, file_label(g, a.file), "CALL26/JUMP26 target ${ds.value} is not 4-byte aligned")
+                                }
+                            }
+                            ch.reqs.push(.Stub { sym: r.sym, tc, force_pic: false })
+                        }
+                    }
+                } else {
+                    scan_arm64_data_or_pcrel(mut ch, g, r.code, tc, site_mode, a.file)?
+                }
+            }
+        }
+        if ch.n_relative > rel_before {
+            ch.rel_atoms.push(ai.to_u32())
+        }
+    }
+    ch
+}
+
+priv fn replay_arm64_scan_chunk(mut sp: ScanPlan, g: linker.core.Graph, ch: Arm64ScanChunk, kind: linker.core.OutputKind) {
+    let is_shared = kind == .SharedLib
+    let is_pic = kind != .StaticExec
+    for req in ch.reqs.view_of() {
+        match req {
+            .GotAddr { sym, tc } => { let _ = ensure_got_addr(mut sp, g, sym, tc, is_pic) }
+            .GotTls { sym, tc } => { let _ = ensure_got_tls(mut sp, g, sym, tc, is_shared) }
+            .GotTlsDesc { sym, tc } => { let _ = ensure_got_tlsdesc(mut sp, g, sym, tc) }
+            .Stub { sym, tc, force_pic } => { let _ = ensure_stub(mut sp, g, sym, tc, force_pic || is_pic) }
+            .DynImport { gid } => ensure_dynsym_import(mut sp, g, gid),
+        }
+    }
+    if !ch.rel_atoms.is_empty() {
+        sp.rel_atoms.reserve(ch.rel_atoms.len())
+        for au in ch.rel_atoms.view_of() {
+            sp.rel_atoms.push(au)
+        }
+    }
+    sp.n_relative += ch.n_relative
+    sp.n_other_dyn += ch.n_other_dyn
+    sp.n_applied += ch.n_applied
+    if ch.has_abs_branch {
+        sp.has_abs_branch = true
+    }
+}
+
+priv fn scan_eh_relocs_arm64(mut sp: ScanPlan, g: linker.core.Graph, eh_relocs: [EhReloc], options: linker.core.Options) -> () fails { linker.core.Error } {
+    if eh_relocs.is_empty() { return }
+    let site_mode: ScanSiteMode = if options.kind == .StaticExec { .Static } else { .PicReadOnly }
+    let ch = arm64_scan_chunk_empty()
+    for er in eh_relocs {
+        if elf_is_none_reloc(.ElfArm64, er.code) { continue }
+        let tc = classify_target(g, er.sym, options.kind, options.symbolic)?
+        if target_is_tls(tc) {
+            fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, er.file), ".eh_frame relocation targets TLS symbol")
+        }
+        ch.n_applied += 1
+        if er.code == R_AARCH64_PREL32 || er.code == R_AARCH64_PREL64 || er.code == R_AARCH64_ABS64 || er.code == R_AARCH64_ABS32 {
+            scan_arm64_data_or_pcrel(mut ch, g, er.code, tc, site_mode, er.file)?
+        } else {
+            fail linker.core.Error.of(.Unsupported, file_label(g, er.file), "unsupported AArch64 relocation ${er.code} in .eh_frame")
+        }
+    }
+    replay_arm64_scan_chunk(mut sp, g, ch, options.kind)
+}
+
+/// Scan all live AArch64 relocations (plus merged `.eh_frame` relocations).
+priv fn scan_relocs_arm64(g: linker.core.Graph, eh_relocs: [EhReloc], options: linker.core.Options) -> ScanPlan fails { linker.core.Error } {
+    let sp = scan_plan_new(false)
+    let ch = scan_arm64_range(g, 0, g.atoms.len(), options)?
+    replay_arm64_scan_chunk(mut sp, g, ch, options.kind)
+    scan_eh_relocs_arm64(mut sp, g, eh_relocs, options)?
+    sp
+}
+
+/// Parallel variant of `scan_relocs_arm64` using dynamic atomic atom-range chunks.
+/// Replays `Arm64ScanChunk`s in strict ascending chunk order, so slot indices
+/// and first-error order are strictly identical to `scan_relocs_arm64`.
+priv fn scan_relocs_arm64_par(g: linker.core.Graph, eh_relocs: [EhReloc], options: linker.core.Options, threads: u32) -> ScanPlan needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let na = g.atoms.len()
+    if threads <= 1 || g.relocs.len() < 256 || na < 8 {
+        return scan_relocs_arm64(g, eh_relocs, options)?
+    }
+    let w = std.num.min(threads.to_u64(), 64u64)
+    let step = scan_dyn_step(na, w)
+    let n_chunks = (na - 1) / step + 1
+    let nw = std.num.min(w, n_chunks)
+    if nw <= 1 {
+        return scan_relocs_arm64(g, eh_relocs, options)?
+    }
+    let cur = Vec.zeroed_atomic_u64(1)
+    let cur_v = cur.view_of()
+    let parts = std.tasks.run_workers<Vec<(u64, Result<Arm64ScanChunk, linker.core.Error>)>>(nw, |_: u64| -> Vec<(u64, Result<Arm64ScanChunk, linker.core.Error>)> {
+        let out: Vec<(u64, Result<Arm64ScanChunk, linker.core.Error>)> = []
+        while true {
+            let ci = cur_v[0].fetch_add(1, .Relaxed)
+            if ci >= n_chunks { break }
+            let lo = ci * step
+            let hi = std.num.min(na, lo + step)
+            let r = try scan_arm64_range(g, lo, hi, options)
+            out.push((ci, move r))
+        }
+        out
+    })
+    let ordered: Vec<Option<Result<Arm64ScanChunk, linker.core.Error>>> = Vec.with_capacity(n_chunks)
+    for _ in 0..n_chunks { ordered.push(.None) }
+    for part in move parts {
+        for item in move part {
+            let (ci, r) = move item
+            ordered[ci] = .Some(move r)
+        }
+    }
+    let sp = scan_plan_new(false)
+    for slot in move ordered {
+        if slot is .Some(res) {
+            let ch = res?
+            replay_arm64_scan_chunk(mut sp, g, ch, options.kind)
+        }
+    }
+    scan_eh_relocs_arm64(mut sp, g, eh_relocs, options)?
+    sp
+}
+
+// ---- Range-extension veneers for CALL26 / JUMP26 (+/-128 MiB -> +/-4 GiB) ----
+
+@derive(Copy, Eq, Ord)
+priv struct VeneerEntry {
+    island: u32,
+    key_kind: u8, // 0 = local SymId, 1 = GlobalId
+    key_id: u32,
+    addend: i64,
+    sym: linker.core.SymId,
+    slot: u32,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct RelVeneer {
+    ri: u32,
+    island: u32,
+    slot: u32,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct RawVeneerNeed {
+    island: u32,
+    key_kind: u8,
+    key_id: u32,
+    addend: i64,
+    ri: u32,
+    sym: linker.core.SymId,
+}
+
+priv struct VeneerPlan {
+    /// Candidate island positions in `lay.text_order` (`0..=len`), strictly ascending.
+    priv island_pos: Vec<u32>,
+    /// Requested `(text_order_pos, byte_size)` for `compute_layout` (only non-empty islands).
+    priv reqs: Vec<(u32, u64)>,
+    /// Map from candidate `island` index -> index in `reqs` / `lay.island_spans` (or `NIL`).
+    priv island_to_req: Vec<u32>,
+    /// Number of 16-byte veneers allocated per candidate island.
+    priv island_cnt: Vec<u32>,
+    /// All allocated veneers (monotonically growing across passes).
+    priv entries: Vec<VeneerEntry>,
+    /// Sorted map from relocation index `ri` -> `(island, slot)`.
+    priv by_reloc: Vec<RelVeneer>,
+}
+
+priv fn veneer_plan_empty() -> VeneerPlan {
+    VeneerPlan { island_pos: [], reqs: [], island_to_req: [], island_cnt: [], entries: [], by_reloc: [] }
+}
+
+priv fn lookup_rel_veneer(by_reloc: [RelVeneer], ri: u32) -> Option<(u32, u32)> {
+    let lo: u64 = 0
+    let hi: u64 = by_reloc.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = by_reloc[mid]
+        if cur.ri == ri { return .Some((cur.island, cur.slot)) }
+        if cur.ri < ri { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn resolve_arm64_branch_target(
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    sp: ScanPlan,
+    sym: linker.core.SymId,
+    addend: i64,
+    tc: TargetClass,
+    is_pic: bool,
+) -> (u64, i64) fails { linker.core.Error } {
+    match tc {
+        .LocalImage { sym: dsid, .. } => sym_vaddr_and_addend(g, lay, mt, eh_out, dsid, addend)?,
+        .SynthImage { gid } => (synth_vaddr(g, lay, g.globals[gid.idx()].synth, g.globals[gid.idx()].synth_sec)?, addend),
+        .AbsConst { value } => {
+            if is_pic { (lay.plt.vaddr + stub_idx_of(sp, g, sym).to_u64() * STUB_SIZE, 0) } else { (value, addend) }
+        }
+        .UndefWeakStatic => {
+            if is_pic { (lay.plt.vaddr + stub_idx_of(sp, g, sym).to_u64() * STUB_SIZE, 0) } else { (0, addend) }
+        }
+        .SharedSym | .UndefWeakDyn => {
+            (lay.plt.vaddr + stub_idx_of(sp, g, sym).to_u64() * STUB_SIZE, 0)
+        }
+    }
+}
+
+priv fn is_arm64_data_reloc(code: u32) -> bool {
+    code == R_AARCH64_ABS64 || code == R_AARCH64_ABS32 || code == R_AARCH64_PREL32 || code == R_AARCH64_PREL64
+}
+
+priv fn lookup_rel_veneer_idx(by_reloc: [RelVeneer], ri: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = by_reloc.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = by_reloc[mid]
+        if cur.ri == ri { return mid }
+        if cur.ri < ri { lo = mid + 1 } else { hi = mid }
+    }
+    std.u64.MAX
+}
+
+/// Candidate island positions: `0..=text_order.len()` sit around/inside `.text`,
+/// and `text_order.len() + 1 + ci` sits immediately after `custom_rx[ci]` so
+/// bounded `__start_X`/`__stop_X` sections stay strictly contiguous.
+priv fn init_island_positions(g: linker.core.Graph, text_order: [linker.core.AtomId], n_custom_rx: u64) -> Vec<u32> {
+    let pos: Vec<u32> = [0]
+    let acc: u64 = 0
+    for i in 0..text_order.len() {
+        let a = g.atoms[text_order[i].idx()]
+        acc = linker.core.checked_add(acc, a.size) ?? std.u64.MAX
+        acc = linker.core.checked_add(acc, a.align) ?? std.u64.MAX
+        if acc >= ARM64_CHUNK_BYTES {
+            pos.push((i + 1).to_u32())
+            acc = 0
+        }
+    }
+    let end_p = text_order.len().to_u32()
+    if pos[pos.len() - 1] != end_p {
+        pos.push(end_p)
+    }
+    for ci in 0..n_custom_rx {
+        pos.push((text_order.len() + 1 + ci).to_u32())
+    }
+    pos
+}
+
+priv fn nearest_island(ivas: [u64], p: u64) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = ivas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ivas[mid] < p { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    if lo >= ivas.len() { return (ivas.len() - 1).to_u32() }
+    let dl = p - ivas[lo - 1]
+    let dr = ivas[lo] - p
+    if dl <= dr { (lo - 1).to_u32() } else { lo.to_u32() }
+}
+
+/// One monotonic pass of AArch64 veneer planning. Returns `true` if any new
+/// veneer or branch redirection was added (requiring another `compute_layout`).
+priv fn step_veneers_arm64(
+    mut vp: VeneerPlan,
+    g: linker.core.Graph,
+    sp: ScanPlan,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    options: linker.core.Options,
+    limit: i64,
+) -> bool fails { linker.core.Error } {
+    if vp.island_pos.is_empty() {
+        vp.island_pos = init_island_positions(g, lay.text_order.view_of(), lay.custom_rx.len())
+        vp.island_cnt = Vec.filled(vp.island_pos.len(), 0)
+        vp.island_to_req = Vec.filled(vp.island_pos.len(), linker.core.NIL)
+    }
+    let ni = vp.island_pos.len()
+    let ivas: Vec<u64> = Vec.with_capacity(ni)
+    let text_end = if lay.text.present {
+        lay.text.vaddr + lay.text.size
+    } else if !lay.custom_rx.is_empty() && lay.custom_rx[0].span.present {
+        lay.custom_rx[0].span.vaddr
+    } else if lay.init.present {
+        lay.init.vaddr
+    } else if lay.fini.present {
+        lay.fini.vaddr
+    } else {
+        lay.base
+    }
+    let n_to = lay.text_order.len()
+    for ii in 0..ni {
+        let ridx = vp.island_to_req[ii]
+        if ridx != linker.core.NIL && ridx.to_u64() < lay.island_spans.len() {
+            ivas.push(lay.island_spans[ridx.to_u64()].1)
+        } else {
+            let tp = vp.island_pos[ii].to_u64()
+            if tp < n_to {
+                ivas.push(lay.atom_vaddr[lay.text_order[tp].idx()])
+            } else if tp == n_to {
+                ivas.push(text_end)
+            } else {
+                let ci = tp - n_to - 1
+                if ci < lay.custom_rx.len() && lay.custom_rx[ci].span.present {
+                    ivas.push(lay.custom_rx[ci].span.vaddr + lay.custom_rx[ci].span.size)
+                } else {
+                    ivas.push(text_end)
+                }
+            }
+        }
+    }
+
+    let is_pic = options.kind != .StaticExec
+    let needs: Vec<RawVeneerNeed> = []
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if a.kind == .EhFrame || (a.flags & linker.core.ATOM_EXEC) == 0 || (a.flags & linker.core.ATOM_LIVE) == 0 || (a.flags & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) != 0 || a.rel_len == 0 {
+            continue
+        }
+        let base_va = lay.atom_vaddr[ai]
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if r.code != R_AARCH64_CALL26 && r.code != R_AARCH64_JUMP26 { continue }
+            let p = base_va + r.offset
+            if (p & 3) != 0 {
+                fail linker.core.Error.of(.BadAlignment, file_label(g, a.file), "AArch64 instruction relocation ${r.code} at unaligned address $p")
+            }
+            let tc = classify_target(g, r.sym, options.kind, options.symbolic)?
+            if tc is .UndefWeakStatic { continue }
+            // Re-check any existing veneer assignment after layout growth.
+            let prev_isl: u32 = linker.core.NIL
+            if !vp.by_reloc.is_empty() {
+                if lookup_rel_veneer(vp.by_reloc.view_of(), ri.to_u32()) is .Some((oisl, osl)) {
+                    let ridx = vp.island_to_req[oisl.to_u64()]
+                    if ridx != linker.core.NIL && ridx.to_u64() < lay.island_spans.len() {
+                        let vva = lay.island_spans[ridx.to_u64()].1 + osl.to_u64() * ARM64_VENEER_SIZE
+                        let ok = match linker.core.WideDelta.eval(vva, 0, p).to_i64() {
+                            .Some(dv) => dv >= (0 - limit) && dv <= limit - 4,
+                            .None => false,
+                        }
+                        if ok { continue }
+                        prev_isl = oisl
+                    }
+                }
+            }
+            let (s, ea) = resolve_arm64_branch_target(g, lay, mt, eh_out, sp, r.sym, r.addend, tc, is_pic)?
+            let .Some(tva) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+                fail reloc_err_f(g, a.file, r.code, "CALL26/JUMP26 target overflow")
+            }
+            if (tva & 3) != 0 {
+                fail linker.core.Error.of(.BadAlignment, file_label(g, a.file), "CALL26/JUMP26 target $tva is not 4-byte aligned")
+            }
+            let in_range = match linker.core.WideDelta.eval(s, ea, p).to_i64() {
+                .Some(dv) => dv >= (0 - limit) && dv <= limit - 4,
+                .None => false,
+            }
+            if !in_range {
+                let isl = nearest_island(ivas.view_of(), p)
+                if prev_isl != linker.core.NIL && isl == prev_isl {
+                    continue
+                }
+                let sy = g.symbols[r.sym.idx()]
+                let kk: u8 = if sy.bind == .Local { 0 } else { 1 }
+                let kid: u32 = if sy.bind == .Local { r.sym.raw } else { sy.global.raw }
+                needs.push(RawVeneerNeed { island: isl, key_kind: kk, key_id: kid, addend: r.addend, ri: ri.to_u32(), sym: r.sym })
+            }
+        }
+    }
+    if needs.is_empty() {
+        return false
+    }
+    needs.sort()
+
+    // Merge against existing entries (kept sorted by (island, key_kind, key_id, addend)).
+    let new_entries: Vec<VeneerEntry> = []
+    let added_slot = false
+    let old_by_len = vp.by_reloc.len()
+    let i: u64 = 0
+    while i < needs.len() {
+        let nd = needs[i]
+        let j = i + 1
+        while j < needs.len() && needs[j].island == nd.island && needs[j].key_kind == nd.key_kind && needs[j].key_id == nd.key_id && needs[j].addend == nd.addend {
+            j += 1
+        }
+        // Binary search existing `vp.entries`.
+        let lo: u64 = 0
+        let hi: u64 = vp.entries.len()
+        let found_slot: u32 = linker.core.NIL
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let e = vp.entries[mid]
+            let ord: u8 = if e.island != nd.island {
+                if e.island < nd.island { 0 } else { 2 }
+            } else if e.key_kind != nd.key_kind {
+                if e.key_kind < nd.key_kind { 0 } else { 2 }
+            } else if e.key_id != nd.key_id {
+                if e.key_id < nd.key_id { 0 } else { 2 }
+            } else if e.addend != nd.addend {
+                if e.addend < nd.addend { 0 } else { 2 }
+            } else {
+                1
+            }
+            if ord == 1 { found_slot = e.slot; break }
+            if ord == 0 { lo = mid + 1 } else { hi = mid }
+        }
+        let slot = if found_slot != linker.core.NIL {
+            found_slot
+        } else {
+            let sl = vp.island_cnt[nd.island.to_u64()]
+            vp.island_cnt[nd.island.to_u64()] = sl + 1
+            new_entries.push(VeneerEntry { island: nd.island, key_kind: nd.key_kind, key_id: nd.key_id, addend: nd.addend, sym: nd.sym, slot: sl })
+            added_slot = true
+            sl
+        }
+        for k in i..j {
+            let nri = needs[k].ri
+            let ex = lookup_rel_veneer_idx(vp.by_reloc[0..old_by_len], nri)
+            if ex != std.u64.MAX {
+                vp.by_reloc[ex] = RelVeneer { ri: nri, island: nd.island, slot }
+            } else {
+                vp.by_reloc.push(RelVeneer { ri: nri, island: nd.island, slot })
+            }
+        }
+        i = j
+    }
+    if !new_entries.is_empty() {
+        for ne in new_entries.view_of() { vp.entries.push(ne) }
+        vp.entries.sort()
+    }
+    if vp.by_reloc.len() > old_by_len {
+        vp.by_reloc.sort()
+    }
+
+    if added_slot {
+        vp.reqs.clear()
+        for ii in 0..ni {
+            let cnt = vp.island_cnt[ii].to_u64()
+            if cnt > 0 {
+                let .Some(sz) = linker.core.checked_mul(cnt, ARM64_VENEER_SIZE) else {
+                    fail linker.core.Error.limit(".text", "AArch64 veneer island size overflow")
+                }
+                vp.island_to_req[ii] = vp.reqs.len().to_u32()
+                vp.reqs.push((vp.island_pos[ii], sz))
+            } else {
+                vp.island_to_req[ii] = linker.core.NIL
+            }
+        }
+    }
+    added_slot
+}
+
+/// Emit 16-byte BTI-safe eager BIND_NOW AArch64 PLT stubs:
+/// `bti c; adrp x16, Page(got); ldr x17, [x16, #:lo12:got]; br x17`.
+priv fn emit_plt_arm64(mut out: Vec<u8>, lay: Layout, sp: ScanPlan) -> () fails { linker.core.Error } {
+    for si in 0..sp.stubs.len() {
+        let tgt_va = match sp.stubs[si] {
+            .Got { slot } => lay.got.vaddr + slot.to_u64() * 8,
+            .GotPlt { idx } => lay.got_plt.vaddr + GOTPLT_HDR_BYTES + idx.to_u64() * 8,
+        }
+        let soff = lay.plt.file_off + si * STUB_SIZE
+        let sva = lay.plt.vaddr + si * STUB_SIZE
+        let .Some(imm21) = adrp_imm21(tgt_va, sva + 4, true) else {
+            fail linker.core.Error.of(.RelocOverflow, ".plt", "AArch64 PLT stub to GOT exceeds +/-4 GiB")
+        }
+        let lo12 = ((tgt_va & 0xFFF) >> 3).to_u32()
+        out.put_u32_le(soff, ARM64_BTI_C)
+        out.put_u32_le(soff + 4, encode_adr_imm(0x9000_0010, imm21))
+        out.put_u32_le(soff + 8, encode_imm12(0xF940_0211, lo12))
+        out.put_u32_le(soff + 12, 0xD61F_0220) // br x17
+    }
+}
+
+/// True iff `insn` is a valid ARMv8.5-BTI landing pad for `br x16` (`BTYPE = 0b01`):
+/// `bti c`, `bti j`, `bti jc`, `paciasp`, or `pacibsp`.
+priv fn arm64_is_bti_br_x16_pad(insn: u32) -> bool {
+    insn == ARM64_BTI_C || insn == 0xD503_249F || insn == 0xD503_24DF
+        || insn == 0xD503_233F || insn == 0xD503_237F
+}
+
+/// Map an executable virtual address with at least 4 mapped file bytes to its file offset.
+priv fn arm64_exec_va_to_off(lay: Layout, va: u64) -> Option<u64> {
+    for ph in lay.phdrs.view_of() {
+        if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && va >= ph.p_vaddr {
+            let rel = va - ph.p_vaddr
+            if ph.p_filesz >= 4 && rel <= ph.p_filesz - 4 {
+                return .Some(ph.p_offset + rel)
+            }
+        }
+    }
+    .None
+}
+
+/// Emit 16-byte BTI-safe AArch64 range-extension veneers:
+/// `bti c; adrp x16, Page(T); add x16, x16, #:lo12:T; br x16`.
+priv fn emit_veneers_arm64(
+    mut out: Vec<u8>,
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    sp: ScanPlan,
+    vp: VeneerPlan,
+    options: linker.core.Options,
+    bti_enabled: bool,
+) -> () fails { linker.core.Error } {
+    if vp.entries.is_empty() { return }
+    let is_pic = options.kind != .StaticExec
+    for e in vp.entries.view_of() {
+        let ridx = vp.island_to_req[e.island.to_u64()].to_u64()
+        let (ioff, iva) = lay.island_spans[ridx]
+        let voff = ioff + e.slot.to_u64() * ARM64_VENEER_SIZE
+        let vva = iva + e.slot.to_u64() * ARM64_VENEER_SIZE
+        let tc = classify_target(g, e.sym, options.kind, options.symbolic)?
+        let (s, ea) = resolve_arm64_branch_target(g, lay, mt, eh_out, sp, e.sym, e.addend, tc, is_pic)?
+        let .Some(tva) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+            fail linker.core.Error.of(.RelocOverflow, ".text", "AArch64 veneer target overflow")
+        }
+        if (tva & 3) != 0 {
+            fail linker.core.Error.of(.BadAlignment, ".text", "AArch64 veneer target $tva is not 4-byte aligned")
+        }
+        if bti_enabled {
+            let ok = match arm64_exec_va_to_off(lay, tva) {
+                .Some(tfo) => linker.core.range_ok(out.len(), tfo, 4) && arm64_is_bti_br_x16_pad(std.bytes.load_u32_le(out.view_of(), tfo)),
+                .None => false,
+            }
+            if !ok {
+                fail linker.core.Error.of(.Unsupported, ".text", "AArch64 BTI range-extension veneer target lacks a BTI landing pad (landing-pad thunks are not yet supported)")
+            }
+        }
+        let .Some(imm21) = adrp_imm21(tva, vva + 4, true) else {
+            fail linker.core.Error.of(.RelocOverflow, ".text", "AArch64 veneer target exceeds +/-4 GiB")
+        }
+        let lo12 = (tva & 0xFFF).to_u32()
+        out.put_u32_le(voff, ARM64_BTI_C)
+        out.put_u32_le(voff + 4, encode_adr_imm(0x9000_0010, imm21))
+        out.put_u32_le(voff + 8, encode_imm12(0x9100_0210, lo12))
+        out.put_u32_le(voff + 12, 0xD61F_0200) // br x16
+    }
+}
+
+priv fn resolve_arm64_local_or_abs(
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    tc: TargetClass,
+    addend: i64,
+) -> (u64, i64) fails { linker.core.Error } {
+    match tc {
+        .LocalImage { sym: dsid, .. } => sym_vaddr_and_addend(g, lay, mt, eh_out, dsid, addend)?,
+        .SynthImage { gid } => (synth_vaddr(g, lay, g.globals[gid.idx()].synth, g.globals[gid.idx()].synth_sec)?, addend),
+        .AbsConst { value } => (value, addend),
+        .UndefWeakStatic => (0, addend),
+        _ => fail linker.core.Error.of(.Internal, "reloc_arm64", "unexpected dynamic target"),
+    }
+}
+
+priv fn apply_one_arm64_reloc(
+    mut dst: [u8],
+    mut dyn_relocs: Vec<DynReloc>,
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    sp: ScanPlan,
+    tables: EmitTables,
+    site: RelocSite,
+    tc: TargetClass,
+) -> () fails { linker.core.Error } {
+    let ri_opt = site.ri_opt
+    let code = site.code
+    let sym = site.sym
+    let addend = site.addend
+    let foff = site.foff
+    let p = site.p
+    let is_pic = site.is_pic
+    let fid = site.fid
+    if !is_arm64_data_reloc(code) && (p & 3) != 0 {
+        fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "AArch64 instruction relocation $code at unaligned address $p")
+    }
+    if code == R_AARCH64_ABS64 {
+        match tc {
+            .AbsConst { value } => {
+                let .Some(w) = linker.core.WideDelta.eval(value, addend, 0).to_word64() else {
+                    fail reloc_err_f(g, fid, code, "R_AARCH64_ABS64 overflow")
+                }
+                std.bytes.store_u64_le_slice(mut dst, foff, w)
+            }
+            .UndefWeakStatic => {
+                let .Some(w) = linker.core.WideDelta.eval(0, addend, 0).to_word64() else {
+                    fail reloc_err_f(g, fid, code, "R_AARCH64_ABS64 weak addend overflow")
+                }
+                std.bytes.store_u64_le_slice(mut dst, foff, w)
+            }
+            .LocalImage { sym: dsid, .. } => {
+                let (s, ea) = sym_vaddr_and_addend(g, tables.lay, mt, eh_out, dsid, addend)?
+                if is_pic {
+                    let .Some(add) = linker.core.WideDelta.eval(s, ea, 0).to_i64() else {
+                        fail reloc_err_f(g, fid, code, "R_AARCH64_RELATIVE addend overflows i64")
+                    }
+                    let rsy = g.symbols[sym.idx()]
+                    let og = if rsy.bind == .Local { linker.core.NIL } else { rsy.global.raw }
+                    emit_relative_slice(mut dst, mut dyn_relocs, tables.rp, R_AARCH64_RELATIVE, foff, p, add, dsid.raw, og, addend)
+                } else {
+                    let .Some(w) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+                        fail reloc_err_f(g, fid, code, "R_AARCH64_ABS64 overflow")
+                    }
+                    std.bytes.store_u64_le_slice(mut dst, foff, w)
+                }
+            }
+            .SynthImage { gid } => {
+                let s = synth_vaddr(g, tables.lay, g.globals[gid.idx()].synth, g.globals[gid.idx()].synth_sec)?
+                if is_pic {
+                    let .Some(add) = linker.core.WideDelta.eval(s, addend, 0).to_i64() else {
+                        fail reloc_err_f(g, fid, code, "R_AARCH64_RELATIVE addend overflows i64")
+                    }
+                    emit_relative_slice(mut dst, mut dyn_relocs, tables.rp, R_AARCH64_RELATIVE, foff, p, add, linker.core.NIL, linker.core.NIL, 0)
+                } else {
+                    let .Some(w) = linker.core.WideDelta.eval(s, addend, 0).to_word64() else {
+                        fail reloc_err_f(g, fid, code, "R_AARCH64_ABS64 overflow")
+                    }
+                    std.bytes.store_u64_le_slice(mut dst, foff, w)
+                }
+            }
+            .SharedSym { gid, .. } | .UndefWeakDyn { gid, .. } => {
+                let dsi = dynsym_idx_of(tables.dt, gid)
+                std.bytes.store_u64_le_slice(mut dst, foff, 0)
+                dyn_relocs.push(mk_dyn_rel(p, addend, dsi, R_AARCH64_ABS64))
+            }
+        }
+    } else if code == R_AARCH64_ABS32 {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let d = linker.core.WideDelta.eval(s, ea, 0)
+        // AAELF64: -2^31 <= X < 2^32.
+        let bits = match d.to_u32() {
+            .Some(b) => b,
+            .None => match d.to_i32_bits() {
+                .Some(b) => b,
+                .None => fail reloc_err_f(g, fid, code, "R_AARCH64_ABS32 out of range"),
+            },
+        }
+        std.bytes.store_u32_le_slice(mut dst, foff, bits)
+    } else if code == R_AARCH64_PREL32 {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let .Some(bits) = linker.core.WideDelta.eval(s, ea, p).to_i32_bits() else {
+            fail reloc_err_f(g, fid, code, "R_AARCH64_PREL32 out of i32 range")
+        }
+        std.bytes.store_u32_le_slice(mut dst, foff, bits)
+    } else if code == R_AARCH64_PREL64 {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let .Some(w) = linker.core.WideDelta.eval(s, ea, p).to_i64() else {
+            fail reloc_err_f(g, fid, code, "R_AARCH64_PREL64 out of i64 range")
+        }
+        std.bytes.store_u64_le_slice(mut dst, foff, linker.core.i64_to_bits(w))
+    } else if code == R_AARCH64_ADR_PREL_LO21 {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let d = linker.core.WideDelta.eval(s, ea, p)
+        if !d.fits_signed(21) { fail reloc_err_f(g, fid, code, "ADR_PREL_LO21 out of +/-1 MiB range") }
+        let di = d.to_i64() ?? 0
+        let insn = std.bytes.load_u32_le(dst, foff)
+        std.bytes.store_u32_le_slice(mut dst, foff, encode_adr_imm(insn, (linker.core.i64_to_bits(di) & 0x1F_FFFF).to_u32()))
+    } else if code == R_AARCH64_ADR_PREL_PG_HI21 || code == R_AARCH64_ADR_PREL_PG_HI21_NC {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let .Some(sa) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+            fail reloc_err_f(g, fid, code, "ADRP target overflow")
+        }
+        let .Some(imm21) = adrp_imm21(sa, p, code == R_AARCH64_ADR_PREL_PG_HI21) else {
+            fail reloc_err_f(g, fid, code, "ADR_PREL_PG_HI21 out of +/-4 GiB range")
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        std.bytes.store_u32_le_slice(mut dst, foff, encode_adr_imm(insn, imm21))
+    } else if code == R_AARCH64_ADD_ABS_LO12_NC {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let .Some(sa) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+            fail reloc_err_f(g, fid, code, "ADD_ABS_LO12_NC target overflow")
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, (sa & 0xFFF).to_u32()))
+    } else if code == R_AARCH64_LDST8_ABS_LO12_NC || code == R_AARCH64_LDST16_ABS_LO12_NC || code == R_AARCH64_LDST32_ABS_LO12_NC || code == R_AARCH64_LDST64_ABS_LO12_NC || code == R_AARCH64_LDST128_ABS_LO12_NC {
+        let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+        let .Some(sa) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+            fail reloc_err_f(g, fid, code, "LDST_ABS_LO12_NC target overflow")
+        }
+        let sh = ldst_shift(code).to_u64()
+        let mask = (1u64 << sh) - 1
+        if (sa & mask) != 0 {
+            fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "AArch64 relocation $code target $sa is not ${1u64 << sh}-byte aligned")
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, ((sa & 0xFFF) >> sh).to_u32()))
+    } else if code == R_AARCH64_CALL26 || code == R_AARCH64_JUMP26 {
+        let di: i64 = if tc is .UndefWeakStatic {
+            // AAELF64: unresolved static weak branch resolves to next instruction (P + 4).
+            4
+        } else {
+            if tc is .SharedSym { gid, .. } {
+                let gl = g.globals[gid.idx()]
+                if has_local_preemptible_def(gl) {
+                    let dva = sym_vaddr_only(g, tables.lay, mt, eh_out, gl.def)?
+                    if (dva & 3) != 0 {
+                        fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "CALL26/JUMP26 target $dva is not 4-byte aligned")
+                    }
+                }
+            }
+            let (s, ea) = resolve_arm64_branch_target(g, tables.lay, mt, eh_out, sp, sym, addend, tc, is_pic)?
+            let .Some(tva) = linker.core.WideDelta.eval(s, ea, 0).to_word64() else {
+                fail reloc_err_f(g, fid, code, "CALL26/JUMP26 target overflow")
+            }
+            if (tva & 3) != 0 {
+                fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "CALL26/JUMP26 target $tva is not 4-byte aligned")
+            }
+            let d = linker.core.WideDelta.eval(s, ea, p)
+            let di_opt: Option<i64> = if d.fits_signed(28) { d.to_i64() } else { .None }
+            match di_opt {
+                .Some(v) => v,
+                .None => {
+                    if ri_opt == linker.core.NIL || tables.vp.by_reloc.is_empty() {
+                        fail reloc_err_f(g, fid, code, "CALL26/JUMP26 out of +/-128 MiB range")
+                    }
+                    let .Some((isl, sl)) = lookup_rel_veneer(tables.vp.by_reloc.view_of(), ri_opt) else {
+                        fail reloc_err_f(g, fid, code, "CALL26/JUMP26 out of +/-128 MiB range")
+                    }
+                    let ridx = tables.vp.island_to_req[isl.to_u64()].to_u64()
+                    let vva = tables.lay.island_spans[ridx].1 + sl.to_u64() * ARM64_VENEER_SIZE
+                    let dv = linker.core.WideDelta.eval(vva, 0, p)
+                    if !dv.fits_signed(28) {
+                        fail reloc_err_f(g, fid, code, "CALL26/JUMP26 cannot reach veneer island (single section > 128 MiB)")
+                    }
+                    dv.to_i64() ?? 0
+                }
+            }
+        }
+        let bits = linker.core.i64_to_bits(di)
+        if (bits & 3) != 0 {
+            fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "CALL26/JUMP26 displacement is not 4-byte aligned")
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        std.bytes.store_u32_le_slice(mut dst, foff, (insn & 0xFC00_0000) | ((bits >> 2) & 0x03FF_FFFF).to_u32())
+    } else if code == R_AARCH64_CONDBR19 || code == R_AARCH64_TSTBR14 {
+        let bits: u64 = if tc is .UndefWeakStatic {
+            if addend != 0 {
+                fail linker.core.Error.of(.Unsupported, file_label(g, fid), "non-zero addend on unresolved weak AArch64 conditional branch")
+            }
+            4
+        } else {
+            let (s, ea) = resolve_arm64_local_or_abs(g, tables.lay, mt, eh_out, tc, addend)?
+            let d = linker.core.WideDelta.eval(s, ea, p)
+            let wbits: u32 = if code == R_AARCH64_CONDBR19 { 21 } else { 16 }
+            if !d.fits_signed(wbits) {
+                fail reloc_err_f(g, fid, code, "conditional branch out of range")
+            }
+            linker.core.i64_to_bits(d.to_i64() ?? 0)
+        }
+        if (bits & 3) != 0 {
+            fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "conditional branch displacement is not 4-byte aligned")
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        if code == R_AARCH64_CONDBR19 {
+            std.bytes.store_u32_le_slice(mut dst, foff, (insn & 0xFF00_001F) | (((bits >> 2) & 0x7_FFFF).to_u32() << 5))
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, foff, (insn & 0xFFF8_001F) | (((bits >> 2) & 0x3FFF).to_u32() << 5))
+        }
+    } else if code == R_AARCH64_ADR_GOT_PAGE || code == R_AARCH64_LD64_GOT_LO12_NC {
+        let gva = tables.lay.got.vaddr + got_slot_of(sp, g, sym, false).to_u64() * 8
+        let insn = std.bytes.load_u32_le(dst, foff)
+        if code == R_AARCH64_ADR_GOT_PAGE {
+            let .Some(imm21) = adrp_imm21(gva, p, true) else {
+                fail reloc_err_f(g, fid, code, "ADR_GOT_PAGE out of +/-4 GiB range")
+            }
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_adr_imm(insn, imm21))
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, ((gva & 0xFFF) >> 3).to_u32()))
+        }
+    } else if code == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 || code == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC {
+        let gva = tables.lay.got.vaddr + got_slot_of(sp, g, sym, true).to_u64() * 8
+        let insn = std.bytes.load_u32_le(dst, foff)
+        if code == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 {
+            let .Some(imm21) = adrp_imm21(gva, p, true) else {
+                fail reloc_err_f(g, fid, code, "TLSIE_ADR_GOTTPREL_PAGE21 out of +/-4 GiB range")
+            }
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_adr_imm(insn, imm21))
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, ((gva & 0xFFF) >> 3).to_u32()))
+        }
+    } else if is_arm64_tlsdesc(code) {
+        if code == R_AARCH64_TLSDESC_CALL {
+            return
+        }
+        let gva = tables.lay.got.vaddr + gdgot_slot_of(sp, g, sym).to_u64() * 8
+        let insn = std.bytes.load_u32_le(dst, foff)
+        if code == R_AARCH64_TLSDESC_ADR_PAGE21 {
+            let .Some(imm21) = adrp_imm21(gva, p, true) else {
+                fail reloc_err_f(g, fid, code, "TLSDESC_ADR_PAGE21 out of +/-4 GiB range")
+            }
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_adr_imm(insn, imm21))
+        } else if code == R_AARCH64_TLSDESC_LD64_LO12 {
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, ((gva & 0xFFF) >> 3).to_u32()))
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, foff, encode_imm12(insn, (gva & 0xFFF).to_u32()))
+        }
+    } else if is_arm64_tlsle(code) {
+        let base_tp: u64 = match tc {
+            .LocalImage { sym: dsid, .. } => {
+                let toff = local_tls_off(g, tables.lay, mt, eh_out, dsid, "reloc_arm64")?
+                let .Some(v) = linker.core.checked_add(arm64_tcb_size(tables.lay.tls_align), toff) else {
+                    fail reloc_err_f(g, fid, code, "TLSLE offset overflow")
+                }
+                v
+            }
+            .UndefWeakStatic => 0,
+            _ => fail linker.core.Error.of(.Internal, "reloc_arm64", "TLSLE non-local"),
+        }
+        let insn = std.bytes.load_u32_le(dst, foff)
+        match encode_arm64_tlsle(code, insn, base_tp, addend) {
+            .Ok(w) => std.bytes.store_u32_le_slice(mut dst, foff, w),
+            .Err(true) => {
+                let sh = ldst_shift(code).to_u64()
+                fail linker.core.Error.of(.BadAlignment, file_label(g, fid), "AArch64 TLSLE relocation $code offset is not ${1u64 << sh}-byte aligned")
+            }
+            .Err(false) => {
+                let msg = if code == R_AARCH64_TLSLE_ADD_TPREL_HI12 {
+                    "TLSLE_ADD_TPREL_HI12 out of [0, 16 MiB) range"
+                } else if code == R_AARCH64_TLSLE_ADD_TPREL_LO12 {
+                    "TLSLE_ADD_TPREL_LO12 out of [0, 4 KiB) range"
+                } else {
+                    "TLSLE offset out of i64 range"
+                }
+                fail reloc_err_f(g, fid, code, msg)
+            }
+        }
+    }
+}
+
+priv fn apply_eh_relocs_arm64(
+    mut out: Vec<u8>,
+    mut dyn_relocs: Vec<DynReloc>,
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    sp: ScanPlan,
+    tables: EmitTables,
+    options: linker.core.Options,
+) -> () fails { linker.core.Error } {
+    if !tables.lay.eh_frame.present || eh_out.relocs.is_empty() { return }
+    let is_pic = options.kind != .StaticExec
+    let eh_dst = out.slice_mut(tables.lay.eh_frame.file_off, tables.lay.eh_frame.file_off + tables.lay.eh_frame.size)
+    for er in eh_out.relocs.view_of() {
+        if elf_is_none_reloc(.ElfArm64, er.code) { continue }
+        let tc = classify_target(g, er.sym, options.kind, options.symbolic)?
+        let site = RelocSite {
+            addend: er.addend, foff: er.out_off, p: tables.lay.eh_frame.vaddr + er.out_off,
+            code: er.code, sym: er.sym, fid: er.file, ri_opt: linker.core.NIL, is_pic,
+        }
+        apply_one_arm64_reloc(mut eh_dst, mut dyn_relocs, g, mt, eh_out, sp, tables, site, tc)?
+    }
+}

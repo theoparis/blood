@@ -53,8 +53,9 @@ verifies the original bytes.
   the restore step and may leave the active child running. Always use a disposable checkout or
   worktree.
 - **Filesystem assumptions:** Path-component symlink checks run by name before reopening and assume
-  exclusive access to `--root`. `write_atomic_os` writes replacements with mode `0644` masked by
-  `umask`, so prior permission bits and hard links are not preserved.
+  exclusive access to `--root`. On non-Windows targets, `write_atomic_os` preserves an existing
+  regular file's `0777` permission bits (and uses `0644` masked by `umask` for new files), so
+  `07000` special bits and hard links are not preserved.
 - **Non-UTF-8 paths:** `list`, `check`, and `--catalog` preserve raw OS path bytes on POSIX. `run`
   rejects non-UTF-8 `--root`, `--blood`, and `--db` with exit code `2` before spawning or writing
   because `std.sys.Command` takes UTF-8 strings.

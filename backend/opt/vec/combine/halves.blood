@@ -1,0 +1,1231 @@
+namespace backend.opt
+
+// Collapse 64-bit low-half vector roundtrips (Bitcast, VExtractLane, VInsertLane,
+// VShuffle, and 128-bit VWidenLo) and eliminate redundant zero-upper-64 shuffles
+// to keep values in vector registers.
+
+priv fn vc_is_64x2(ty: backend.ir.Ty) -> bool {
+    ty == .I64x2 || ty == .F64x2
+}
+
+priv fn vc_is_64_scalar(ty: backend.ir.Ty) -> bool {
+    ty == .I64 || ty == .F64
+}
+
+// Deduplicate small (<= 32-byte) ConstData entries such as 2-byte/16-byte
+// shuffle masks before appending to `f.consts`.
+priv fn vc_intern_const(mut f: backend.ir.Func, move bytes: Vec<u8>) -> backend.ir.ConstId {
+    let nc = f.consts.len()
+    let blen = bytes.len()
+    if blen <= 32 {
+        let head = if nc < 1024 { nc } else { 1024 }
+        for i in 0..head {
+            if f.consts[i].bytes.len() == blen && vc_bytes_eq(f.consts[i].bytes.view_of(), bytes.view_of()) {
+                return backend.ir.ConstId.from_idx(i)
+            }
+        }
+        if nc > 1024 {
+            let start = nc - 256
+            for i in start..nc {
+                if f.consts[i].bytes.len() == blen && vc_bytes_eq(f.consts[i].bytes.view_of(), bytes.view_of()) {
+                    return backend.ir.ConstId.from_idx(i)
+                }
+            }
+        }
+    }
+    f.add_const(move bytes)
+}
+
+// True iff `mask[0..n]` is `[0, 1, ..., half-1, 0xFF, ..., 0xFF]`.
+priv fn vc_mask_is_zero_upper_id(mask: [u8], n: u64) -> bool {
+    if n < 2 || (n & 1) != 0 || mask.len() < n { return false }
+    let half = n / 2
+    for i in 0..half {
+        if mask[i].to_u64() != i { return false }
+    }
+    for i in half..n {
+        if mask[i] != 0xFF { return false }
+    }
+    true
+}
+
+priv fn vc_peel_bitcast_inner(f: backend.ir.Func, v: backend.ir.Val, vec128_only: bool) -> backend.ir.Val {
+    let cur = if vec128_only { f.peel_copy(v) } else { f.resolve(v) }
+    for _ in 0..16 {
+        if cur.is_none() { break }
+        let ct = f.ty_of(cur)
+        if vec128_only && (!ct.is_vec() || ct.bits() != 128) { break }
+        let .Some(did) = vc_def_inst(f, cur) else { break }
+        let inst = f.insts[did.idx()]
+        if inst.op != .Copy && inst.op != .Bitcast { break }
+        let nxt = f.resolve(backend.ir.Val { id: inst.a })
+        if nxt.is_none() { break }
+        let nt = f.ty_of(nxt)
+        if nt.bits() != ct.bits() || (vec128_only && !nt.is_vec()) { break }
+        cur = nxt
+    }
+    cur
+}
+
+@inline
+priv fn vc_peel_bitcast(f: backend.ir.Func, v: backend.ir.Val) -> backend.ir.Val {
+    vc_peel_bitcast_inner(f, v, false)
+}
+
+@inline
+priv fn vc_peel_vec128_bitcast(f: backend.ir.Func, v: backend.ir.Val) -> backend.ir.Val {
+    vc_peel_bitcast_inner(f, v, true)
+}
+
+priv fn vc_cast_to(mut f: backend.ir.Func, v: backend.ir.Val, dst_ty: backend.ir.Ty, mut out: Vec<backend.ir.InstId>) -> backend.ir.Val {
+    if f.ty_of(v) == dst_ty { return v }
+    let (iid, rv) = backend.ir.make1(mut f, .Bitcast, dst_ty, 0, 0, v.id, backend.ir.NONE, backend.ir.NONE)
+    out.push(iid)
+    rv
+}
+
+// Allocation-free check that bytes `start..end` (within `0..=16`) of a 128-bit
+// constant vector (`Vconst` or `VSplat(0)`, through 128-bit `Bitcast`/`Copy`)
+// are all zero bits (rejects `-0.0` since its sign bit is 1).
+priv fn vc_const_bytes_zero_range(f: backend.ir.Func, v: backend.ir.Val, start: u64, end: u64) -> bool {
+    if end > 16 || start > end || v.is_none() { return false }
+    let p = vc_peel_vec128_bitcast(f, v)
+    if p.is_none() { return false }
+    let pt = f.ty_of(p)
+    if !pt.is_vec() || pt.bits() != 128 { return false }
+    let .Some(did) = vc_def_inst(f, p) else { return false }
+    let di = f.insts[did.idx()]
+    if di.op == .Vconst {
+        let cid = di.a.to_u64()
+        if cid >= f.consts.len() || f.consts[cid].bytes.len() < 16 { return false }
+        for i in start..end {
+            if f.consts[cid].bytes[i] != 0 { return false }
+        }
+        return true
+    }
+    if di.op == .VSplat {
+        if di.a == backend.ir.NONE || !di.ty.is_vec() { return false }
+        let .Some(bits) = vc_const_bits(f, backend.ir.Val { id: di.a }) else { return false }
+        return (bits & di.ty.lane_ty().mask64()) == 0
+    }
+    false
+}
+
+// Match `VExtractLane(v, k)` (k in 0..=1) on `I64x2`/`F64x2`, peeling `Copy`
+// and `I64 <-> F64` `Bitcast`s.
+priv fn vc_match_extract_64(f: backend.ir.Func, v: backend.ir.Val) -> Option<(backend.ir.Val, u8)> {
+    let sp = vc_peel_bitcast(f, v)
+    if sp.is_none() || !vc_is_64_scalar(f.ty_of(sp)) { return .None }
+    let .Some(eid) = vc_def_inst(f, sp) else { return .None }
+    let ei = f.insts[eid.idx()]
+    if ei.op != .VExtractLane || ei.extra > 1 { return .None }
+    let src = f.peel_copy(backend.ir.Val { id: ei.a })
+    if src.is_none() || !vc_is_64x2(f.ty_of(src)) { return .None }
+    .Some((src, ei.extra))
+}
+
+// If a 128-bit `VShuffle(a, b, mask)` copies an exact 64-bit half (low or high)
+// of `a` or `b` into its low half, return `(src_vec, half)` with `half` in 0..=1.
+priv fn vc_shuffle_low_half(f: backend.ir.Func, di: backend.ir.Inst) -> Option<(backend.ir.Val, u8)> {
+    if di.op != .VShuffle || !di.ty.is_vec() || di.ty.bits() != 128 { return .None }
+    let n = di.ty.lanes().to_u64()
+    if n < 2 || (n & 1) != 0 { return .None }
+    let half = n / 2
+    let cid = di.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < half { return .None }
+    let base = f.consts[cid].bytes[0].to_u64()
+    let from_b = false
+    let src_half: u8 = 0
+    if base == 0 {
+        src_half = 0
+    } else if base == half {
+        src_half = 1
+    } else if base == n {
+        from_b = true
+        src_half = 0
+    } else if base == n + half {
+        from_b = true
+        src_half = 1
+    } else {
+        return .None
+    }
+    for i in 1..half {
+        if f.consts[cid].bytes[i].to_u64() != base + i { return .None }
+    }
+    let raw = if from_b { backend.ir.Val { id: di.b } } else { backend.ir.Val { id: di.a } }
+    let sv = f.peel_copy(raw)
+    if sv.is_none() { return .None }
+    .Some((sv, src_half))
+}
+
+// True iff every upper-half lane `half..n` of a 128-bit `VShuffle` is `0xFF`
+// or selects an all-zero lane of a constant vector operand.
+priv fn vc_shuffle_high_half_const_zero(f: backend.ir.Func, di: backend.ir.Inst) -> bool {
+    if di.op != .VShuffle || !di.ty.is_vec() || di.ty.bits() != 128 { return false }
+    let n = di.ty.lanes().to_u64()
+    let eb = di.ty.lane_ty().bytes().to_u64()
+    if n < 2 || (n & 1) != 0 || eb == 0 { return false }
+    let half = n / 2
+    let cid = di.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return false }
+    for i in half..n {
+        let m = f.consts[cid].bytes[i]
+        if m == 0xFF { continue }
+        let mu = m.to_u64()
+        if mu < n {
+            if !vc_const_bytes_zero_range(f, backend.ir.Val { id: di.a }, mu * eb, (mu + 1) * eb) {
+                return false
+            }
+        } else if mu < n * 2 {
+            let bl = mu - n
+            if !vc_const_bytes_zero_range(f, backend.ir.Val { id: di.b }, bl * eb, (bl + 1) * eb) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Match any 128-bit `VShuffle(a, b, mask)` whose low half is an exact copy of
+// `a[0..half]` or `b[0..half]` and whose high half is all zero (`0xFF` or zero
+// constant-vector lanes). Returns the source vector (`a` or `b`).
+priv fn vc_match_zero_upper_64(f: backend.ir.Func, v: backend.ir.Val) -> Option<backend.ir.Val> {
+    let sv = f.peel_copy(v)
+    let .Some(did) = vc_def_inst(f, sv) else { return .None }
+    let di = f.insts[did.idx()]
+    let .Some(sh) = vc_shuffle_low_half(f, di) else { return .None }
+    if sh.1 != 0 { return .None }
+    if !vc_shuffle_high_half_const_zero(f, di) { return .None }
+    .Some(sh.0)
+}
+
+// Match any 128-bit `VShuffle(a, b, mask)` whose low half is an exact copy of
+// `a[half..n]` or `b[half..n]` and whose high half is all zero.
+priv fn vc_match_hi_to_lo_64(f: backend.ir.Func, v: backend.ir.Val) -> Option<backend.ir.Val> {
+    let sv = f.peel_copy(v)
+    let .Some(did) = vc_def_inst(f, sv) else { return .None }
+    let di = f.insts[did.idx()]
+    let .Some(sh) = vc_shuffle_low_half(f, di) else { return .None }
+    if sh.1 != 1 { return .None }
+    if !vc_shuffle_high_half_const_zero(f, di) { return .None }
+    .Some(sh.0)
+}
+
+// Peel one or more `zero_upper_64` shuffles through 128-bit `Bitcast`/`Copy` chains.
+// Returns `.None` if no `zero_upper_64` shuffle was peeled.
+priv fn vc_peel_zero_upper_64(f: backend.ir.Func, v: backend.ir.Val) -> Option<backend.ir.Val> {
+    let cur = v
+    let found = backend.ir.Val.none()
+    let steps: u64 = 0
+    while steps < 16 {
+        let p = vc_peel_vec128_bitcast(f, cur)
+        let .Some(src) = vc_match_zero_upper_64(f, p) else { break }
+        found = src
+        cur = src
+        steps += 1
+    }
+    if found.is_none() { return .None }
+    .Some(vc_peel_vec128_bitcast(f, found))
+}
+
+priv fn vc_shuffle_high_half_zero(f: backend.ir.Func, di: backend.ir.Inst, depth: u32, mut budget: u32) -> bool {
+    let n = di.ty.lanes().to_u64()
+    let eb = di.ty.lane_ty().bytes().to_u64()
+    if n < 2 || (n & 1) != 0 || eb == 0 { return false }
+    let half = n / 2
+    let cid = di.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return false }
+    // Cache per-operand upper-half check (0 = unknown, 1 = false, 2 = true).
+    let a_hi: u8 = 0
+    let b_hi: u8 = 0
+    for i in half..n {
+        let m = f.consts[cid].bytes[i]
+        if m == 0xFF { continue }
+        let mu = m.to_u64()
+        if mu < n {
+            let av = backend.ir.Val { id: di.a }
+            if vc_const_bytes_zero_range(f, av, mu * eb, (mu + 1) * eb) { continue }
+            if depth == 0 || mu < half { return false }
+            if a_hi == 0 {
+                a_hi = if vc_known_upper_64_zero_inner(f, av, depth - 1, mut budget) { 2 } else { 1 }
+            }
+            if a_hi != 2 { return false }
+        } else if mu < n * 2 {
+            let bl = mu - n
+            let bv = backend.ir.Val { id: di.b }
+            if vc_const_bytes_zero_range(f, bv, bl * eb, (bl + 1) * eb) { continue }
+            if depth == 0 || bl < half { return false }
+            if b_hi == 0 {
+                b_hi = if vc_known_upper_64_zero_inner(f, bv, depth - 1, mut budget) { 2 } else { 1 }
+            }
+            if b_hi != 2 { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vc_known_upper_64_zero_inner(f: backend.ir.Func, v: backend.ir.Val, depth: u32, mut budget: u32) -> bool {
+    if budget == 0 || v.is_none() { return false }
+    budget -= 1
+    let rv = vc_peel_vec128_bitcast(f, v)
+    if rv.is_none() { return false }
+    let ty = f.ty_of(rv)
+    if !ty.is_vec() || ty.bits() != 128 { return false }
+    let .Some(did) = vc_def_inst(f, rv) else { return false }
+    let inst = f.insts[did.idx()]
+    if inst.ty != ty { return false }
+    match inst.op {
+        .Vconst => {
+            let cid = inst.a.to_u64()
+            if cid >= f.consts.len() || f.consts[cid].bytes.len() < 16 { return false }
+            for i in 8..16 {
+                if f.consts[cid].bytes[i] != 0 { return false }
+            }
+            true
+        }
+        .VSplat => {
+            if inst.a == backend.ir.NONE { return false }
+            let .Some(bits) = vc_const_bits(f, backend.ir.Val { id: inst.a }) else { return false }
+            (bits & ty.lane_ty().mask64()) == 0
+        }
+        .VNarrow => {
+            // `VNarrow(a, b)` fills the low half from `a` and the high half from `b`.
+            // Only 128-bit `VNarrow` with an all-zero-bits `b` zeroes the upper 64 bits
+            // (for both integer truncation and `+0.0_f64 -> +0.0_f32`).
+            if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+            let aty = f.ty_of(backend.ir.Val { id: inst.a })
+            let bv = backend.ir.Val { id: inst.b }
+            let bty = f.ty_of(bv)
+            aty.is_vec() && aty.bits() == 128 && bty.is_vec() && bty.bits() == 128 && vc_const_bytes_zero_range(f, bv, 0, 16)
+        }
+        .VExtractHalf => {
+            if depth == 0 || inst.a == backend.ir.NONE || inst.extra > 1 { return false }
+            let av = f.peel_copy(backend.ir.Val { id: inst.a })
+            if av.is_none() { return false }
+            if vc_def_inst(f, av) is .Some(aid) {
+                let ai = f.insts[aid.idx()]
+                if ai.op == .VConcat && ai.a != backend.ir.NONE && ai.b != backend.ir.NONE {
+                    let hv = if inst.extra == 0 { backend.ir.Val { id: ai.a } } else { backend.ir.Val { id: ai.b } }
+                    return vc_known_upper_64_zero_inner(f, hv, depth - 1, mut budget)
+                }
+            }
+            let aty = f.ty_of(av)
+            aty.is_vec() && aty.bits() == 256 && vc_is_zero_vec(f, av, aty)
+        }
+        .VShuffle => vc_shuffle_high_half_zero(f, inst, depth, mut budget),
+        .Copy | .Bitcast => {
+            if depth == 0 || inst.a == backend.ir.NONE { return false }
+            let av = backend.ir.Val { id: inst.a }
+            let aty = f.ty_of(av)
+            if !aty.is_vec() || aty.bits() != 128 { return false }
+            vc_known_upper_64_zero_inner(f, av, depth - 1, mut budget)
+        }
+        .VInsertLane => {
+            if depth == 0 || inst.a == backend.ir.NONE { return false }
+            let half = ty.lanes().to_u64() / 2
+            if inst.extra.to_u64() >= half { return false }
+            vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.a }, depth - 1, mut budget)
+        }
+        .IAdd | .ISub | .Or | .Xor |
+        .SAddSat | .UAddSat | .SSubSat | .USubSat |
+        .SMin | .SMax | .UMin | .UMax => {
+            if depth == 0 || !ty.is_vec_int() || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+            if !vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.a }, depth - 1, mut budget) { return false }
+            vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.b }, depth - 1, mut budget)
+        }
+        .And | .IMul => {
+            if depth == 0 || !ty.is_vec_int() || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+            if vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.a }, depth - 1, mut budget) { return true }
+            vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.b }, depth - 1, mut budget)
+        }
+        .Shl | .LShr | .AShr => {
+            if depth == 0 || !ty.is_vec_int() || inst.a == backend.ir.NONE { return false }
+            vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.a }, depth - 1, mut budget)
+        }
+        .Select | .VBlend => {
+            if depth == 0 || inst.b == backend.ir.NONE || inst.c == backend.ir.NONE { return false }
+            if !vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.b }, depth - 1, mut budget) { return false }
+            vc_known_upper_64_zero_inner(f, backend.ir.Val { id: inst.c }, depth - 1, mut budget)
+        }
+        _ => false,
+    }
+}
+
+// True iff `v` is a 128-bit vector whose upper 64 bits (bytes 8..16) are
+// provably all-zero bits. `depth` is clamped to at most 8.
+priv fn vc_known_upper_64_zero(f: backend.ir.Func, v: backend.ir.Val, depth: u32) -> bool {
+    let d: u32 = if depth > 8 { 8 } else { depth }
+    let budget: u32 = 64
+    vc_known_upper_64_zero_inner(f, v, d, mut budget)
+}
+
+// Returns `(changed, killed)`.
+priv fn vc_fold_half_bitcast(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst) -> (bool, bool) {
+    let orig = f.resolve(backend.ir.Val { id: inst.a })
+    let inner = vc_peel_bitcast(f, orig)
+    if inner.is_none() { return (false, false) }
+    if f.ty_of(inner) == inst.ty {
+        vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, inner)
+        return (true, true)
+    }
+    if inner.id != orig.id {
+        f.insts[iid.idx()].a = inner.id
+        f.bump()
+        return (true, false)
+    }
+    (false, false)
+}
+
+// Returns `(changed, killed)`.
+priv fn vc_fold_half_extract(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, mut out: Vec<backend.ir.InstId>) -> (bool, bool) {
+    let vec_ty = f.ty_of(backend.ir.Val { id: inst.a })
+    if !vec_ty.is_vec() || vec_ty.bits() != 128 { return (false, false) }
+    let n = vec_ty.lanes().to_u64()
+    if n < 2 || (n & 1) != 0 { return (false, false) }
+    let half = n / 2
+    let k = inst.extra.to_u64()
+    if k >= half { return (false, false) }
+
+    let orig_a = f.resolve(backend.ir.Val { id: inst.a })
+    let peeled_zu = vc_peel_zero_upper_64(f, orig_a)
+    let cur = match peeled_zu {
+        .Some(s) => s,
+        .None => vc_peel_vec128_bitcast(f, orig_a),
+    }
+    let is_64 = vc_is_64x2(vec_ty) && vc_is_64_scalar(inst.ty)
+    if vc_def_inst(f, cur) is .Some(did) {
+        let di = f.insts[did.idx()]
+        if k == 0 && is_64 && di.op == .VInsertLane && vc_is_64x2(di.ty) && di.extra == 0 {
+            let x = f.peel_copy(backend.ir.Val { id: di.b })
+            if x.is_some() && vc_is_64_scalar(f.ty_of(x)) {
+                let xp = vc_peel_bitcast(f, x)
+                let use_x = if xp.is_some() && vc_is_64_scalar(f.ty_of(xp)) { xp } else { x }
+                let repl = vc_cast_to(mut f, use_x, inst.ty, mut out)
+                vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, repl)
+                return (true, true)
+            }
+        }
+        if di.op == .VShuffle {
+            let sh_opt: Option<(backend.ir.Val, u8)> = if is_64 {
+                vc_shuffle_low_half(f, di)
+            } else {
+                match vc_match_hi_to_lo_64(f, cur) {
+                    .Some(hs) => .Some((hs, 1)),
+                    .None => .None,
+                }
+            }
+            if sh_opt is .Some(sh) {
+                let vp = vc_peel_vec128_bitcast(f, sh.0)
+                let cast_v = vc_cast_to(mut f, vp, vec_ty, mut out)
+                let new_k = if sh.1 == 0 { k } else { k + half }
+                f.insts[iid.idx()].a = cast_v.id
+                f.insts[iid.idx()].extra = new_k.to_u8()
+                f.bump()
+                return (true, false)
+            }
+        }
+    }
+    if peeled_zu is .Some(s) {
+        let cast_v = vc_cast_to(mut f, s, vec_ty, mut out)
+        f.insts[iid.idx()].a = cast_v.id
+        f.bump()
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn vc_fold_half_widen(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, mut out: Vec<backend.ir.InstId>) -> bool {
+    let src_ty = f.ty_of(backend.ir.Val { id: inst.a })
+    // Only 128->128 VWidenLo reads strictly the low 64 bits (128->256 reads all 128 bits).
+    if inst.ty.bits() != 128 || src_ty.bits() != 128 { return false }
+    let orig_a = f.resolve(backend.ir.Val { id: inst.a })
+    let peeled_zu = vc_peel_zero_upper_64(f, orig_a)
+    let cur = match peeled_zu {
+        .Some(s) => s,
+        .None => vc_peel_vec128_bitcast(f, orig_a),
+    }
+    if vc_def_inst(f, cur) is .Some(did) {
+        let di = f.insts[did.idx()]
+        let matched: Option<(backend.ir.Val, u8)> = if di.op == .VInsertLane && vc_is_64x2(di.ty) && di.extra == 0 {
+            vc_match_extract_64(f, backend.ir.Val { id: di.b })
+        } else if di.op == .VShuffle {
+            vc_shuffle_low_half(f, di)
+        } else {
+            .None
+        }
+        if matched is .Some(mh) {
+            let vp = vc_peel_vec128_bitcast(f, mh.0)
+            let cast_v = vc_cast_to(mut f, vp, src_ty, mut out)
+            f.insts[iid.idx()].op = if mh.1 == 0 { .VWidenLo } else { .VWidenHi }
+            f.insts[iid.idx()].a = cast_v.id
+            f.bump()
+            return true
+        }
+    }
+    if peeled_zu is .Some(s) {
+        let cast_v = vc_cast_to(mut f, s, src_ty, mut out)
+        f.insts[iid.idx()].a = cast_v.id
+        f.bump()
+        return true
+    }
+    false
+}
+
+// Single-path, bounded check that `lane` of vector `v` (128- or 256-bit) is
+// provably all-zero bits (rejects `-0.0` since its sign bit is 1).
+priv fn vc_lane_is_known_zero_inner(f: backend.ir.Func, v: backend.ir.Val, lane: u64, depth: u32) -> bool {
+    let rv = f.peel_copy(v)
+    if rv.is_none() { return false }
+    let ty = f.ty_of(rv)
+    if !ty.is_vec() { return false }
+    let n = ty.lanes().to_u64()
+    let eb = ty.lane_ty().bytes().to_u64()
+    if lane >= n || eb == 0 { return false }
+    let .Some(did) = vc_def_inst(f, rv) else { return false }
+    let di = f.insts[did.idx()]
+    if di.ty != ty { return false }
+    match di.op {
+        .Vconst => {
+            let cid = di.a.to_u64()
+            let start = lane * eb
+            let end = start + eb
+            if cid >= f.consts.len() || f.consts[cid].bytes.len() < end { return false }
+            for i in start..end {
+                if f.consts[cid].bytes[i] != 0 { return false }
+            }
+            true
+        }
+        .VSplat => {
+            if di.a == backend.ir.NONE { return false }
+            let .Some(bits) = vc_const_bits(f, backend.ir.Val { id: di.a }) else { return false }
+            (bits & ty.lane_ty().mask64()) == 0
+        }
+        .VInsertLane => {
+            if di.extra.to_u64() == lane {
+                if di.b == backend.ir.NONE { return false }
+                let .Some(bits) = vc_const_bits(f, backend.ir.Val { id: di.b }) else { return false }
+                return (bits & ty.lane_ty().mask64()) == 0
+            }
+            if depth == 0 || di.a == backend.ir.NONE { return false }
+            vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.a }, lane, depth - 1)
+        }
+        .VNarrow | .VConcat => {
+            // `VNarrow(a, b)` and `VConcat(a, b)` fill lanes `0..n/2` from `a` and `n/2..n` from `b`.
+            // All-zero source lane narrows to all-zero (int trunc and +0.0_f64 -> +0.0_f32).
+            if depth == 0 || di.a == backend.ir.NONE || di.b == backend.ir.NONE { return false }
+            let half = n / 2
+            if lane < half {
+                vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.a }, lane, depth - 1)
+            } else {
+                vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.b }, lane - half, depth - 1)
+            }
+        }
+        .VExtractHalf => {
+            if depth == 0 || di.a == backend.ir.NONE || di.extra > 1 { return false }
+            let off: u64 = if di.extra == 0 { 0 } else { n }
+            vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.a }, off + lane, depth - 1)
+        }
+        .VShuffle => {
+            let cid = di.c.to_u64()
+            if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return false }
+            let m = f.consts[cid].bytes[lane]
+            let mu = m.to_u64()
+            if m == 0xFF || mu >= n * 2 { return true }
+            if depth == 0 { return false }
+            if mu < n {
+                if di.a == backend.ir.NONE { return false }
+                vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.a }, mu, depth - 1)
+            } else {
+                if di.b == backend.ir.NONE { return false }
+                vc_lane_is_known_zero_inner(f, backend.ir.Val { id: di.b }, mu - n, depth - 1)
+            }
+        }
+        .Bitcast => {
+            if depth == 0 || di.a == backend.ir.NONE { return false }
+            let av = backend.ir.Val { id: di.a }
+            let aty = f.ty_of(av)
+            if !aty.is_vec() || aty.bits() != ty.bits() { return false }
+            if aty.lanes() == ty.lanes() {
+                return vc_lane_is_known_zero_inner(f, av, lane, depth - 1)
+            }
+            vc_is_zero_vec(f, av, aty)
+        }
+        _ => false,
+    }
+}
+
+priv fn vc_lane_is_known_zero(f: backend.ir.Func, v: backend.ir.Val, lane: u64) -> bool {
+    if vc_lane_is_known_zero_inner(f, v, lane, 8) { return true }
+    let rv = f.peel_copy(v)
+    if rv.is_none() { return false }
+    let ty = f.ty_of(rv)
+    if ty.is_vec() && ty.bits() == 128 && lane >= ty.lanes().to_u64() / 2 {
+        return vc_known_upper_64_zero(f, rv, 8)
+    }
+    false
+}
+
+priv fn vc_as_vsplat_scalar(f: backend.ir.Func, v: backend.ir.Val, ty: backend.ir.Ty) -> Option<backend.ir.Val> {
+    if v.is_none() || f.ty_of(v) != ty { return .None }
+    let .Some(did) = vc_def_inst(f, v) else { return .None }
+    let di = f.insts[did.idx()]
+    if di.op != .VSplat || di.ty != ty || di.a == backend.ir.NONE { return .None }
+    let sv = f.peel_copy(backend.ir.Val { id: di.a })
+    if sv.is_none() { .None } else { .Some(sv) }
+}
+
+priv fn vc_as_vshuffle(f: backend.ir.Func, v: backend.ir.Val, ty: backend.ir.Ty) -> Option<(backend.ir.Val, backend.ir.Val, u64)> {
+    if v.is_none() || f.ty_of(v) != ty { return .None }
+    let .Some(did) = vc_def_inst(f, v) else { return .None }
+    let di = f.insts[did.idx()]
+    if di.op != .VShuffle || di.ty != ty || di.a == backend.ir.NONE || di.b == backend.ir.NONE { return .None }
+    let n = ty.lanes().to_u64()
+    let cid = di.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return .None }
+    let aa = f.peel_copy(backend.ir.Val { id: di.a })
+    let ab = f.peel_copy(backend.ir.Val { id: di.b })
+    if aa.is_none() || ab.is_none() || f.ty_of(aa) != ty || f.ty_of(ab) != ty { return .None }
+    .Some((aa, ab, cid))
+}
+
+@derive(Copy, Eq)
+priv enum VcPeelSide {
+    Both,
+    Left,
+    Right,
+}
+
+priv fn vc_opt_scalar_is_zero(f: backend.ir.Func, s: Option<backend.ir.Val>, vty: backend.ir.Ty) -> bool {
+    let .Some(sv) = s else { return false }
+    let .Some(bits) = vc_const_bits(f, sv) else { return false }
+    (bits & vty.lane_ty().mask64()) == 0
+}
+
+// Fold identity `VShuffle` (allowing `0xFF` on lanes already known all-zero bits)
+// and `VShuffle` selecting solely from `VSplat(x)` (no `0xFF` unless `x` is +0/0).
+priv fn vc_fold_shuffle_id_or_splat(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst) -> bool {
+    let ty = inst.ty
+    if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+    let n = ty.lanes().to_u64()
+    let cid = inst.c.to_u64()
+    if n == 0 || cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return false }
+    let av = f.peel_copy(backend.ir.Val { id: inst.a })
+    let bv = f.peel_copy(backend.ir.Val { id: inst.b })
+    if av.is_none() || bv.is_none() { return false }
+
+    let uses_a = false
+    let uses_b = false
+    let has_zero = false
+    let id_a = true
+    let id_b = true
+    let id_same = av == bv
+    for i in 0..n {
+        let m = f.consts[cid].bytes[i]
+        let mu = m.to_u64()
+        if m == 0xFF {
+            has_zero = true
+            if id_a && !vc_lane_is_known_zero(f, av, i) { id_a = false }
+            if id_b && !vc_lane_is_known_zero(f, bv, i) { id_b = false }
+            if id_same && !vc_lane_is_known_zero(f, av, i) { id_same = false }
+            continue
+        }
+        if mu >= n * 2 { return false }
+        if mu < n {
+            uses_a = true
+            id_b = false
+            if mu != i {
+                id_a = false
+                id_same = false
+            }
+        } else {
+            uses_b = true
+            id_a = false
+            if mu - n != i {
+                id_b = false
+                id_same = false
+            }
+        }
+    }
+    let repl = backend.ir.Val.none()
+    if id_a || id_same {
+        repl = av
+    } else if id_b {
+        repl = bv
+    } else {
+        let sa: Option<backend.ir.Val> = if uses_a { vc_as_vsplat_scalar(f, av, ty) } else { Option<backend.ir.Val>.None }
+        let sb: Option<backend.ir.Val> = if uses_b { vc_as_vsplat_scalar(f, bv, ty) } else { Option<backend.ir.Val>.None }
+        let ok_a = if has_zero { vc_opt_scalar_is_zero(f, sa, ty) } else { sa.is_some() }
+        let ok_b = if has_zero { vc_opt_scalar_is_zero(f, sb, ty) } else { sb.is_some() }
+        if uses_a && !uses_b && ok_a {
+            repl = av
+        } else if uses_b && !uses_a && ok_b {
+            repl = bv
+        } else if uses_a && uses_b && ok_a && sa == sb {
+            repl = av
+        }
+    }
+    if repl.is_none() { return false }
+    vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, repl)
+    true
+}
+
+priv fn vc_resolve_inner_shuf(f: backend.ir.Func, sh: (backend.ir.Val, backend.ir.Val, u64), n: u64, lane: u64) -> (backend.ir.Val, u8) {
+    let im = f.consts[sh.2].bytes[lane]
+    let imu = im.to_u64()
+    if im == 0xFF || imu >= n * 2 { return (backend.ir.Val.none(), 0xFF) }
+    if imu < n { (sh.0, im) } else { (sh.1, (imu - n).to_u8()) }
+}
+
+// Compose `VShuffle` through `side` operand(s) when the result references at
+// most 2 distinct same-type source vectors. Returns `(changed, killed)`.
+priv fn vc_shuf_only_user(use_cnt: Vec<u32>, v: backend.ir.Val, self_uses: u32) -> bool {
+    let vi = v.idx()
+    vi < use_cnt.len() && use_cnt[vi] <= self_uses
+}
+
+priv fn vc_compose_shuffle_side(
+    mut f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    side: VcPeelSide,
+    use_cnt: Vec<u32>,
+) -> (bool, bool) {
+    let ty = inst.ty
+    let n = ty.lanes().to_u64()
+    let cid = inst.c.to_u64()
+    let a_sh: Option<(backend.ir.Val, backend.ir.Val, u64)> = if side != .Right && vc_match_zero_upper_64(f, av).is_none() {
+        vc_as_vshuffle(f, av, ty)
+    } else {
+        Option<(backend.ir.Val, backend.ir.Val, u64)>.None
+    }
+    let b_sh: Option<(backend.ir.Val, backend.ir.Val, u64)> = if side != .Left && vc_match_zero_upper_64(f, bv).is_none() {
+        vc_as_vshuffle(f, bv, ty)
+    } else {
+        Option<(backend.ir.Val, backend.ir.Val, u64)>.None
+    }
+    if a_sh.is_none() && b_sh.is_none() { return (false, false) }
+
+    let s0 = backend.ir.Val.none()
+    let s1 = backend.ir.Val.none()
+    let peeled = false
+    let new_mask: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let m = f.consts[cid].bytes[i]
+        let mu = m.to_u64()
+        let sv = backend.ir.Val.none()
+        let sl: u8 = 0xFF
+        if m != 0xFF && mu < n {
+            if a_sh is .Some(ash) {
+                let (rv, rl) = vc_resolve_inner_shuf(f, ash, n, mu)
+                sv = rv
+                sl = rl
+                peeled = true
+            } else {
+                sv = av
+                sl = m
+            }
+        } else if m != 0xFF && mu < n * 2 {
+            let bl = mu - n
+            if b_sh is .Some(bsh) {
+                let (rv, rl) = vc_resolve_inner_shuf(f, bsh, n, bl)
+                sv = rv
+                sl = rl
+                peeled = true
+            } else {
+                sv = bv
+                sl = bl.to_u8()
+            }
+        }
+        if sv.is_none() {
+            new_mask.push(0xFF)
+        } else if s0.is_none() || s0 == sv {
+            s0 = sv
+            new_mask.push(sl)
+        } else if s1.is_none() || s1 == sv {
+            s1 = sv
+            new_mask.push((sl.to_u64() + n).to_u8())
+        } else {
+            return (false, false)
+        }
+    }
+    if !peeled { return (false, false) }
+    if s0.is_none() {
+        s0 = av
+        s1 = av
+    } else if s1.is_none() {
+        s1 = s0
+        let is_id = for i in 0..n {
+            if new_mask[i].to_u64() != i { break false }
+        } else { true }
+        if is_id {
+            vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, s0)
+            return (true, true)
+        }
+    }
+    // Non-identity composition must not duplicate a multi-use inner shuffle
+    // (e.g. a shared `uzp1`/`uzp2` feeding both low- and high-half consumers).
+    let same_ab = av == bv
+    let self_u: u32 = if same_ab { 2 } else { 1 }
+    if a_sh.is_some() && !vc_shuf_only_user(use_cnt, av, self_u) { return (false, false) }
+    if b_sh.is_some() && !same_ab && !vc_shuf_only_user(use_cnt, bv, 1) { return (false, false) }
+    let orig_a = f.resolve(backend.ir.Val { id: inst.a })
+    let orig_b = f.resolve(backend.ir.Val { id: inst.b })
+    if s0.id == orig_a.id && s1.id == orig_b.id &&
+       vc_bytes_eq(new_mask.view_of(), f.consts[cid].bytes.view_of()) {
+        return (false, false)
+    }
+    let ncid = vc_intern_const(mut f, move new_mask)
+    f.insts[iid.idx()].a = s0.id
+    f.insts[iid.idx()].b = s1.id
+    f.insts[iid.idx()].c = ncid.id
+    f.bump()
+    (true, false)
+}
+
+priv fn vc_compose_shuffle(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, use_cnt: Vec<u32>) -> (bool, bool) {
+    let ty = inst.ty
+    if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return (false, false) }
+    // Keep 128-bit `vget_low` / `vget_high` half-extracts intact so `VWidenLo`
+    // peeling and NEON `uzp`/`zip`/`umlal`/`umlal2` matchers are not obscured
+    // by `0xFF` or zero-vector lanes.
+    if ty.bits() == 128 && vc_shuffle_low_half(f, inst).is_some() && vc_shuffle_high_half_const_zero(f, inst) {
+        return (false, false)
+    }
+    let n = ty.lanes().to_u64()
+    let cid = inst.c.to_u64()
+    if n == 0 || n > 32 || cid >= f.consts.len() || f.consts[cid].bytes.len() < n {
+        return (false, false)
+    }
+    let av = f.peel_copy(backend.ir.Val { id: inst.a })
+    let bv = f.peel_copy(backend.ir.Val { id: inst.b })
+    if av.is_none() || bv.is_none() { return (false, false) }
+    let has_a = vc_as_vshuffle(f, av, ty).is_some()
+    let has_b = vc_as_vshuffle(f, bv, ty).is_some()
+    if !has_a && !has_b { return (false, false) }
+    if has_a && has_b {
+        let r = vc_compose_shuffle_side(mut f, iid, inst, av, bv, .Both, use_cnt)
+        if r.0 { return r }
+    }
+    if has_a {
+        let r = vc_compose_shuffle_side(mut f, iid, inst, av, bv, .Left, use_cnt)
+        if r.0 { return r }
+    }
+    if has_b {
+        let r = vc_compose_shuffle_side(mut f, iid, inst, av, bv, .Right, use_cnt)
+        if r.0 { return r }
+    }
+    (false, false)
+}
+
+// Returns `(changed, killed)`.
+priv fn vc_fold_half_insert(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, mut out: Vec<backend.ir.InstId>) -> (bool, bool) {
+    // Fold `VInsertLane(v, lane, 0)` (int 0 or FP +0.0, never -0.0) -> `v` when
+    // `lane` of `v` is already provably all-zero bits.
+    if inst.ty.is_vec() && inst.a != backend.ir.NONE && inst.b != backend.ir.NONE {
+        let lt = inst.ty.lane_ty()
+        if vc_const_bits(f, backend.ir.Val { id: inst.b }) is .Some(sbits) {
+            if (sbits & lt.mask64()) == 0 {
+                let base0 = f.peel_copy(backend.ir.Val { id: inst.a })
+                if base0.is_some() && vc_lane_is_known_zero(f, base0, inst.extra.to_u64()) {
+                    vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, base0)
+                    return (true, true)
+                }
+            }
+        }
+    }
+    if inst.extra != 0 || !vc_is_64x2(inst.ty) { return (false, false) }
+    let base = f.peel_copy(backend.ir.Val { id: inst.a })
+    if base.is_none() || !vc_is_zero_vec(f, base, inst.ty) { return (false, false) }
+    let .Some(ex) = vc_match_extract_64(f, backend.ir.Val { id: inst.b }) else { return (false, false) }
+    let vp = vc_peel_vec128_bitcast(f, ex.0)
+    let cast_v = vc_cast_to(mut f, vp, inst.ty, mut out)
+    if ex.1 == 0 && vc_known_upper_64_zero(f, vp, 8) {
+        vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, cast_v)
+        return (true, true)
+    }
+    let mask: Vec<u8> = [ex.1, 2]
+    let cid = vc_intern_const(mut f, move mask)
+    f.insts[iid.idx()].op = .VShuffle
+    f.insts[iid.idx()].flags = 0
+    f.insts[iid.idx()].extra = 0
+    f.insts[iid.idx()].a = cast_v.id
+    f.insts[iid.idx()].b = base.id
+    f.insts[iid.idx()].c = cid.id
+    f.bump()
+    (true, false)
+}
+
+priv fn vc_is_lanewise_splat_binop(op: backend.ir.Op) -> bool {
+    match op {
+        .FAdd | .FSub | .FMul |
+        .IAdd | .ISub | .IMul | .And | .Or | .Xor |
+        .UMin | .UMax | .SMin | .SMax => true,
+        _ => false,
+    }
+}
+
+// Fold `VShuffle(op(x, s), op(y, s), mask)` -> `op(src, s)` (and symmetric LHS splat)
+// when `s` is a `VSplat`, `mask` has no `0xFF` zero-lanes, and composing `mask` through
+// `VShuffle` operands `x` and `y` yields the exact identity of a single vector `src`.
+// Preserves exact per-lane operand order (strict IEEE-754: `-0.0` and NaN unchanged).
+priv fn vc_fold_shuffle_binop_splat(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, use_cnt: [u32]) -> bool {
+    let ty = inst.ty
+    let n = ty.lanes().to_u64()
+    if n < 2 || n > 32 { return false }
+    let cid = inst.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return false }
+    let va = f.peel_copy(backend.ir.Val { id: inst.a })
+    let vb = f.peel_copy(backend.ir.Val { id: inst.b })
+    if va.is_none() || vb.is_none() { return false }
+    if va.idx() < use_cnt.len() && use_cnt[va.idx()] > 2 { return false }
+    if vb.idx() < use_cnt.len() && use_cnt[vb.idx()] > 2 { return false }
+    let .Some(da) = vc_def_inst(f, va) else { return false }
+    let .Some(db) = vc_def_inst(f, vb) else { return false }
+    let ia = f.insts[da.idx()]
+    let ib = f.insts[db.idx()]
+    if ia.op != ib.op || ia.ty != ty || ib.ty != ty || !vc_is_lanewise_splat_binop(ia.op) {
+        return false
+    }
+    let aa = f.peel_copy(backend.ir.Val { id: ia.a })
+    let ab = f.peel_copy(backend.ir.Val { id: ia.b })
+    let ba = f.peel_copy(backend.ir.Val { id: ib.a })
+    let bb = f.peel_copy(backend.ir.Val { id: ib.b })
+    let splat_rhs = false
+    let x = backend.ir.Val.none()
+    let y = backend.ir.Val.none()
+    let s = backend.ir.Val.none()
+    if ab == bb && (vc_as_vsplat_scalar(f, ab, ty) is .Some(_)) {
+        splat_rhs = true
+        x = aa
+        y = ba
+        s = ab
+    } else if aa == ba && (vc_as_vsplat_scalar(f, aa, ty) is .Some(_)) {
+        x = ab
+        y = bb
+        s = aa
+    } else {
+        return false
+    }
+    let .Some(sx) = vc_as_vshuffle(f, x, ty) else { return false }
+    let .Some(sy) = vc_as_vshuffle(f, y, ty) else { return false }
+    let src = backend.ir.Val.none()
+    for i in 0..n {
+        let m = f.consts[cid].bytes[i]
+        if m == 0xFF { return false }
+        let mu = m.to_u64()
+        let (sa, sb, scid, lane) = if mu < n {
+            (sx.0, sx.1, sx.2, mu)
+        } else if mu < n * 2 {
+            (sy.0, sy.1, sy.2, mu - n)
+        } else {
+            return false
+        }
+        let sm = f.consts[scid].bytes[lane]
+        if sm == 0xFF { return false }
+        let smu = sm.to_u64()
+        let (sv, sl) = if smu < n {
+            (sa, smu)
+        } else if smu < n * 2 {
+            (sb, smu - n)
+        } else {
+            return false
+        }
+        if sl != i { return false }
+        if src.is_none() {
+            src = sv
+        } else if src != sv {
+            return false
+        }
+    }
+    if src.is_none() { return false }
+    f.insts[iid.idx()].op = ia.op
+    f.insts[iid.idx()].flags = ia.flags & ib.flags
+    f.insts[iid.idx()].extra = 0
+    if splat_rhs {
+        f.insts[iid.idx()].a = src.id
+        f.insts[iid.idx()].b = s.id
+    } else {
+        f.insts[iid.idx()].a = s.id
+        f.insts[iid.idx()].b = src.id
+    }
+    f.insts[iid.idx()].c = backend.ir.NONE
+    f.bump()
+    true
+}
+
+// Factor `op(VShuffle(a, _, m), VShuffle(b, _, m))` -> `VShuffle(op(a, b), _, m)`
+// for distinct, single-use, same-type shuffles reading strictly from operand `a`
+// (`0 <= m[i] < n`, no `0xFF` zero-lanes) with identical masks. Preserves `(a, b)`
+// order (strict IEEE-754) and strips proof flags unless `m` permutes all of `0..n`.
+priv fn vc_factor_binop_shuffle(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, use_cnt: [u32], mut out: Vec<backend.ir.InstId>) -> bool {
+    let ty = inst.ty
+    let n = ty.lanes().to_u64()
+    if n < 2 || n > 32 || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+    let raw_a = backend.ir.Val { id: inst.a }
+    let raw_b = backend.ir.Val { id: inst.b }
+    let va = f.peel_copy(raw_a)
+    let vb = f.peel_copy(raw_b)
+    if va.id == vb.id || !vc_one_use(use_cnt, raw_a, va) || !vc_one_use(use_cnt, raw_b, vb) { return false }
+    let .Some(sa) = vc_as_vshuffle(f, va, ty) else { return false }
+    let .Some(sb) = vc_as_vshuffle(f, vb, ty) else { return false }
+    if f.consts[sa.2].bytes.len() != n || f.consts[sb.2].bytes.len() != n { return false }
+    let one: u64 = 1
+    let seen: u64 = 0
+    for i in 0..n {
+        let ma = f.consts[sa.2].bytes[i]
+        if ma != f.consts[sb.2].bytes[i] { return false }
+        let mu = ma.to_u64()
+        if mu >= n { return false }
+        seen = seen | (one << mu)
+    }
+    let flags: u8 = if seen == (one << n) - 1 { inst.flags } else { 0 }
+    let (tid, tv) = backend.ir.make1(mut f, inst.op, ty, flags, 0, sa.0.id, sb.0.id, backend.ir.NONE)
+    out.push(tid)
+    vc_rewrite_inst(mut f, iid, .VShuffle, ty, tv.id, tv.id, sa.2.to_u32(), inst.res)
+    true
+}
+
+// Returns `(changed, killed)`.
+priv fn vc_fold_half_shuffle(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, use_cnt: Vec<u32>, mut out: Vec<backend.ir.InstId>) -> (bool, bool) {
+    let ty = inst.ty
+    if !ty.is_vec() { return (false, false) }
+    if vc_fold_shuffle_id_or_splat(mut f, iid, inst) {
+        return (true, true)
+    }
+    if vc_fold_shuffle_binop_splat(mut f, iid, inst, use_cnt.view_of()) {
+        return (true, false)
+    }
+    if ty.bits() != 128 {
+        return vc_compose_shuffle(mut f, iid, inst, use_cnt)
+    }
+    let res = backend.ir.Val { id: inst.res }
+
+    // Eliminate redundant `zero_upper_64(x)` when `x` already has zero upper 64 bits.
+    if vc_match_zero_upper_64(f, res) is .Some(src) {
+        if vc_known_upper_64_zero(f, src, 8) {
+            let repl = vc_cast_to(mut f, src, ty, mut out)
+            vc_replace_kill(mut f, iid, res, repl)
+            return (true, true)
+        }
+    }
+
+    // Peel `zero_upper_64` from operands whose upper 64 bits are never read by `mask`.
+    let n = ty.lanes().to_u64()
+    if n < 2 || (n & 1) != 0 { return (false, false) }
+    let half = n / 2
+    let cid = inst.c.to_u64()
+    if cid >= f.consts.len() || f.consts[cid].bytes.len() < n { return (false, false) }
+
+    let reads_a_lo = false
+    let reads_a_hi = false
+    let reads_b_lo = false
+    let reads_b_hi = false
+    for i in 0..n {
+        let m = f.consts[cid].bytes[i]
+        if m == 0xFF { continue }
+        let mu = m.to_u64()
+        if mu < half {
+            reads_a_lo = true
+        } else if mu < n {
+            reads_a_hi = true
+        } else if mu < n + half {
+            reads_b_lo = true
+        } else if mu < n * 2 {
+            reads_b_hi = true
+        }
+    }
+
+    let orig_a = f.resolve(backend.ir.Val { id: inst.a })
+    let orig_b = f.resolve(backend.ir.Val { id: inst.b })
+    let new_a = orig_a
+    let new_b = orig_b
+    let changed = false
+
+    if !reads_a_hi && orig_a.is_some() {
+        if vc_peel_zero_upper_64(f, orig_a) is .Some(sa) {
+            if reads_a_lo || f.ty_of(sa) == ty {
+                new_a = vc_cast_to(mut f, sa, ty, mut out)
+                if new_a.id != orig_a.id { changed = true }
+            }
+        }
+    }
+    if !reads_b_hi && orig_b.is_some() {
+        if orig_b.id == orig_a.id && new_a.id != orig_a.id {
+            new_b = new_a
+            changed = true
+        } else if !reads_b_lo && (reads_a_lo || reads_a_hi) && orig_b.id != new_a.id {
+            if vc_peel_zero_upper_64(f, orig_b) is .Some(_sb) {
+                new_b = new_a
+                changed = true
+            }
+        } else if vc_peel_zero_upper_64(f, orig_b) is .Some(sb) {
+            if reads_b_lo || f.ty_of(sb) == ty {
+                new_b = vc_cast_to(mut f, sb, ty, mut out)
+                if new_b.id != orig_b.id { changed = true }
+            }
+        }
+    }
+    if !reads_a_lo && !reads_a_hi && (reads_b_lo || reads_b_hi) && new_a.id == orig_a.id && orig_a.id != new_b.id {
+        if vc_peel_zero_upper_64(f, orig_a) is .Some(_sa) {
+            new_a = new_b
+            changed = true
+        }
+    }
+
+    if changed {
+        f.insts[iid.idx()].a = new_a.id
+        f.insts[iid.idx()].b = new_b.id
+        f.bump()
+        return (true, false)
+    }
+    vc_compose_shuffle(mut f, iid, inst, use_cnt)
+}
+
+priv fn vc_count_uses_if_shuf(f: backend.ir.Func) -> Vec<u32> {
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            if f.insts[f.blocks[bi].insts[ii].idx()].op == .VShuffle {
+                return opt_use_counts(f, .PeelCopy)
+            }
+        }
+    }
+    []
+}
+
+// Fold `VExtractHalf(VConcat(lo, hi), 0|1) -> lo|hi` and
+// `VExtractHalf(Bitcast(v), k) -> Bitcast(VExtractHalf(v, k))` for 256-bit `v`.
+// Returns `(changed, killed)`.
+priv fn vc_fold_vextract_half(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, mut out: Vec<backend.ir.InstId>) -> (bool, bool) {
+    if inst.a == backend.ir.NONE || inst.extra > 1 { return (false, false) }
+    let src = f.peel_copy(backend.ir.Val { id: inst.a })
+    if src.is_none() { return (false, false) }
+    let .Some(did) = vc_def_inst(f, src) else { return (false, false) }
+    let di = f.insts[did.idx()]
+    if di.op == .VConcat {
+        let hv_id = if inst.extra == 0 { di.a } else { di.b }
+        if hv_id == backend.ir.NONE { return (false, false) }
+        let hv = f.peel_copy(backend.ir.Val { id: hv_id })
+        if hv.is_none() || f.ty_of(hv) != inst.ty { return (false, false) }
+        vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, hv)
+        return (true, true)
+    }
+    if di.op == .Bitcast {
+        let inner = vc_peel_bitcast(f, src)
+        if inner.is_none() || inner.id == src.id { return (false, false) }
+        let ity = f.ty_of(inner)
+        if !ity.is_vec() || ity.bits() != 256 { return (false, false) }
+        let .Some(ihty) = backend.ir.Ty.vec(ity.lane_ty(), ity.lanes() / 2) else { return (false, false) }
+        if ihty == inst.ty {
+            f.insts[iid.idx()].a = inner.id
+            f.bump()
+            return (true, false)
+        }
+        let (eh_id, eh_v) = backend.ir.make1(mut f, .VExtractHalf, ihty, 0, inst.extra, inner.id, backend.ir.NONE, backend.ir.NONE)
+        out.push(eh_id)
+        f.insts[iid.idx()].op = .Bitcast
+        f.insts[iid.idx()].flags = 0
+        f.insts[iid.idx()].extra = 0
+        f.insts[iid.idx()].a = eh_v.id
+        f.insts[iid.idx()].b = backend.ir.NONE
+        f.insts[iid.idx()].c = backend.ir.NONE
+        f.bump()
+        return (true, false)
+    }
+    (false, false)
+}
+
+// Fold `VConcat(VExtractHalf(v, 0), VExtractHalf(v, 1)) -> v`.
+// Returns `(changed, killed)`.
+priv fn vc_fold_vconcat(mut f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst) -> (bool, bool) {
+    if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return (false, false) }
+    let lo = f.peel_copy(backend.ir.Val { id: inst.a })
+    let hi = f.peel_copy(backend.ir.Val { id: inst.b })
+    let .Some(ldid) = vc_def_inst(f, lo) else { return (false, false) }
+    let .Some(hdid) = vc_def_inst(f, hi) else { return (false, false) }
+    let li = f.insts[ldid.idx()]
+    let hi_inst = f.insts[hdid.idx()]
+    if li.op == .VExtractHalf && hi_inst.op == .VExtractHalf &&
+       li.extra == 0 && hi_inst.extra == 1 &&
+       li.a != backend.ir.NONE && hi_inst.a != backend.ir.NONE {
+        let va = f.peel_copy(backend.ir.Val { id: li.a })
+        let vb = f.peel_copy(backend.ir.Val { id: hi_inst.a })
+        if va.is_some() && va.id == vb.id && f.ty_of(va) == inst.ty {
+            vc_replace_kill(mut f, iid, backend.ir.Val { id: inst.res }, va)
+            return (true, true)
+        }
+    }
+    (false, false)
+}
+
+priv fn vc_fold_half_roundtrips(mut f: backend.ir.Func) -> bool {
+    let any_changed = false
+    let nb = f.blocks.len()
+    for _round in 0..4 {
+        let use_cnt = vc_count_uses_if_shuf(f)
+        let round_changed = false
+        for bi in 0..nb {
+            let ni = f.blocks[bi].insts.len()
+            if ni == 0 { continue }
+            let orig: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni)
+            for ii in 0..ni { orig.push(f.blocks[bi].insts[ii]) }
+            let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni)
+            let blk_changed = false
+            for ii in 0..ni {
+                let iid = orig[ii]
+                let inst = f.insts[iid.idx()]
+                if inst.op == .Nop || inst.res == backend.ir.NONE {
+                    out.push(iid)
+                    continue
+                }
+                if inst.op == .Bitcast {
+                    let (ch, killed) = vc_fold_half_bitcast(mut f, iid, inst)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if inst.op == .VExtractLane {
+                    let (ch, killed) = vc_fold_half_extract(mut f, iid, inst, mut out)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if inst.op == .VWidenLo {
+                    if vc_fold_half_widen(mut f, iid, inst, mut out) { blk_changed = true }
+                    out.push(iid)
+                } else if inst.op == .VExtractHalf {
+                    let (ch, killed) = vc_fold_vextract_half(mut f, iid, inst, mut out)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if inst.op == .VConcat {
+                    let (ch, killed) = vc_fold_vconcat(mut f, iid, inst)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if inst.op == .VInsertLane {
+                    let (ch, killed) = vc_fold_half_insert(mut f, iid, inst, mut out)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if inst.op == .VShuffle {
+                    let (ch, killed) = vc_fold_half_shuffle(mut f, iid, inst, use_cnt, mut out)
+                    if ch { blk_changed = true }
+                    if !killed { out.push(iid) }
+                } else if !use_cnt.is_empty() && inst.ty.is_vec() && vc_is_lanewise_splat_binop(inst.op) {
+                    if vc_factor_binop_shuffle(mut f, iid, inst, use_cnt.view_of(), mut out) { blk_changed = true }
+                    out.push(iid)
+                } else {
+                    out.push(iid)
+                }
+            }
+            if blk_changed {
+                f.blocks[bi].insts = move out
+                round_changed = true
+            }
+        }
+        if !round_changed { break }
+        any_changed = true
+    }
+    any_changed
+}

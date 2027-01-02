@@ -1,0 +1,1311 @@
+namespace backend.x64
+
+// Function-level x86-64 lowering driver (`lower_func`) and its phase helpers.
+
+/// Reusable analysis and temporary buffers kept across functions during module lowering.
+priv struct X64LowerScratch {
+    priv flow: backend.ir.FlowGraph,
+    priv dt: backend.ir.DomTree,
+    priv li: backend.ir.LoopInfo,
+    priv compact: backend.ir.CompactScratch,
+    priv edge_buf: Vec<backend.ir.EdgeId>,
+    priv op_scratch: Vec<backend.codegen.Operand>,
+    priv arg_vals: Vec<backend.ir.Val>,
+    priv arg_tys: Vec<backend.ir.Ty>,
+    priv sw_norm: Vec<backend.ir.MaskedSwitchCase>,
+    priv use_cnt: Vec<u32>,
+    priv fused_cnt: Vec<u32>,
+    priv inst_blk: Vec<u32>,
+    priv inst_pos: Vec<u32>,
+    priv blk_loop_depth: Vec<u8>,
+    priv fold: FoldPlan,
+    priv fold_epoch: Vec<u32>,
+    priv tail_call: Vec<bool>,
+    priv is_tls_off: Vec<bool>,
+    priv val_vreg: Vec<backend.codegen.VReg>,
+    priv val_zbf: Vec<u8>,
+    priv zbf: ZbfScratch,
+    priv pure_safe: Vec<bool>,
+    priv blk_fuse: Vec<bool>,
+    priv fused_vals: Vec<u32>,
+    priv ra: backend.codegen.RaFunc,
+    priv minsts: Vec<MInst>,
+    priv minst_loc: Vec<backend.ir.SrcLoc>,
+    priv is_loop_header: Vec<bool>,
+    priv slots: Vec<backend.ir.StackSlot>,
+}
+
+priv fn x64_lo_scratch_new() -> X64LowerScratch {
+    X64LowerScratch {
+        flow: backend.ir.FlowGraph.new(),
+        dt: backend.ir.DomTree.new(),
+        li: backend.ir.LoopInfo.new(),
+        compact: backend.ir.CompactScratch.new(),
+        edge_buf: [],
+        op_scratch: [],
+        arg_vals: [],
+        arg_tys: [],
+        sw_norm: [],
+        use_cnt: [],
+        fused_cnt: [],
+        inst_blk: [],
+        inst_pos: [],
+        blk_loop_depth: [],
+        fold: x64_fold_new(),
+        fold_epoch: [],
+        tail_call: [],
+        is_tls_off: [],
+        val_vreg: [],
+        val_zbf: [],
+        zbf: ZbfScratch { work: [], hdrs: [], aliases: [], min_size: false },
+        pure_safe: [],
+        blk_fuse: [],
+        fused_vals: [],
+        ra: backend.codegen.RaFunc.empty(),
+        minsts: [],
+        minst_loc: [],
+        is_loop_header: [],
+        slots: [],
+    }
+}
+
+/// Return a finished `LoweredFunc`'s outer buffers to `sc` for reuse on the next function.
+/// `ra` is reset here to drop inner `RaBlock` buffers promptly; flat vectors clear on acquire.
+priv fn x64_lo_recycle(mut sc: X64LowerScratch, move lf: LoweredFunc) {
+    let ra = move lf.ra
+    ra.reset()
+    sc.ra = move ra
+    let minsts = move lf.minsts
+    sc.minsts = move minsts
+    let minst_loc = move lf.minst_loc
+    if !minst_loc.is_empty() { sc.minst_loc = move minst_loc }
+    let is_loop_header = move lf.is_loop_header
+    sc.is_loop_header = move is_loop_header
+    let slots = move lf.slots
+    sc.slots = move slots
+}
+
+/// Clear mode when returning the shared zeroed `fused_cnt` scratch buffer.
+@derive(Copy, Eq)
+priv enum CountClear {
+    Sparse,
+    Dense,
+}
+
+/// Zero `cnt[0..nv]` (densely or sparsely via `sc.fused_vals`), clear `sc.fused_vals`,
+/// and return `cnt` to `sc.fused_cnt` so the shared count buffer stays all-zero.
+priv fn x64_lo_release_val_counts(
+    mut sc: X64LowerScratch,
+    move cnt: Vec<u32>,
+    nv: u64,
+    mode: CountClear,
+) {
+    let buf = move cnt
+    if mode == .Dense {
+        backend.ir.fill_prefix_u32(mut buf, nv, 0)
+    } else if !sc.fused_vals.is_empty() {
+        let cs: [u32] = buf.slice_mut(0, nv)
+        for vid in sc.fused_vals.view_of() { cs[vid.to_u64()] = 0 }
+    }
+    sc.fused_vals.clear()
+    sc.fused_cnt = move buf
+}
+
+/// Borrow the zeroed `sc.fused_cnt`/`sc.fused_vals` scratch to plan variable-index
+/// `PtrAdd` address-use counts. Returns an empty `Vec` when `first_var_ptradd == ir.NONE`.
+priv fn x64_lo_take_addr_counts(
+    mut sc: X64LowerScratch,
+    f: backend.ir.Func,
+    use_cnt: [u32],
+    first_var_ptradd: u32,
+) -> Vec<u32> {
+    if first_var_ptradd == backend.ir.NONE { return [] }
+    let cnt: Vec<u32> = std.mem.replace(mut sc.fused_cnt, [])
+    sc.fused_vals.clear()
+    x64_lo_plan_addr_uses(f, use_cnt, first_var_ptradd, mut cnt, mut sc.fused_vals)
+    cnt
+}
+
+priv const X64_SCAN_RET_TWICE: u32 = 1
+priv const X64_SCAN_FRAME_ADDR: u32 = 2
+priv const X64_SCAN_VA_START: u32 = 4
+priv const X64_SCAN_DYN_ALLOCA: u32 = 8
+priv const X64_SCAN_FP_TO_INT: u32 = 16
+priv const X64_SCAN_LOAD: u32 = 32
+priv const X64_SCAN_CALL: u32 = 64
+priv const X64_SCAN_BRIF: u32 = 128
+priv const X64_SCAN_VMUL: u32 = 256
+priv const X64_SCAN_VCONST: u32 = 512
+priv const X64_SCAN_TLS: u32 = 1024
+
+@inline(always)
+@overflow(wrap)
+priv fn x64_lo_bump_use(raw: u32, mut use_cnt: [u32]) {
+    let ri = raw.to_u64()
+    if ri < use_cnt.len() {
+        let prev = use_cnt[ri]
+        if prev != 0xFFFF_FFFF { use_cnt[ri] = prev + 1 }
+    }
+}
+
+@inline(always)
+priv fn x64_lo_bump_bin(insts: [backend.ir.Inst], idx: u64, mut use_cnt: [u32]) {
+    x64_lo_bump_use(insts[idx].a, mut use_cnt)
+    x64_lo_bump_use(insts[idx].b, mut use_cnt)
+}
+
+@inline(always)
+priv fn x64_lo_bump_fused(v: backend.ir.Val, mut fused_cnt: [u32], mut fused_vals: Vec<u32>) {
+    let vi = v.idx()
+    let prev = fused_cnt[vi]
+    if prev == 0 { fused_vals.push(v.id) }
+    if prev < 0xFFFF_FFFF { fused_cnt[vi] = prev + 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn x64_lo_bump_pool_uses(pool: [u32], start: u64, len: u32, mut use_cnt: [u32]) {
+    let n = len.to_u64()
+    for k in 0..n {
+        x64_lo_bump_use(pool[start + k], mut use_cnt)
+    }
+}
+
+@inline(always)
+priv fn x64_lo_bump_edge(pool: [u32], edges: [backend.ir.Edge], eid: u32, mut use_cnt: [u32]) {
+    let ei = eid.to_u64()
+    let len = edges[ei].args_len
+    if len != 0 { x64_lo_bump_pool_uses(pool, edges[ei].args_start.to_u64(), len, mut use_cnt) }
+}
+
+priv struct X64LoScan {
+    priv use_cnt: Vec<u32>,
+    priv fused_cnt: Vec<u32>,
+    priv inst_blk: Vec<u32>,
+    priv inst_pos: Vec<u32>,
+    priv blk_fuse: Vec<bool>,
+    priv has_returns_twice: bool,
+    priv has_frame_addr: bool,
+    priv has_va_start: bool,
+    priv has_dyn_alloca: bool,
+    priv has_fp_to_int: bool,
+    priv has_load: bool,
+    priv has_call: bool,
+    priv has_brif: bool,
+    priv fused_vals: Vec<u32>,
+    priv has_vmul: bool,
+    priv has_vconst: bool,
+    priv has_tls: bool,
+    priv first_var_ptradd: u32,
+}
+
+/// Count uses, record instruction positions, and gather function-level lowering flags.
+/// Requires compacted `f` (`blocks[0..nb]` partition `0..f.insts.len()` densely in order).
+@overflow(wrap)
+priv fn x64_lo_scan_func(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    fn_abi: AbiSig,
+    mut sc: X64LowerScratch,
+) -> X64LoScan fails { backend.codegen.Error } {
+    let nb = f.blocks.len()
+    let nv = f.val_ty.len()
+    let use_cnt: Vec<u32> = std.mem.replace(mut sc.use_cnt, [])
+    let fused_cnt: Vec<u32> = std.mem.replace(mut sc.fused_cnt, [])
+    let fused_vals: Vec<u32> = std.mem.replace(mut sc.fused_vals, [])
+    fused_vals.clear()
+    backend.ir.fill_prefix_u32(mut use_cnt, nv, 0)
+    // `sc.fused_cnt` stays all-zero between functions (sparsely cleared via `fused_vals`).
+    backend.ir.grow_u32(mut fused_cnt, nv, 0)
+    let ni_total = f.insts.len()
+    let inst_blk: Vec<u32> = std.mem.replace(mut sc.inst_blk, [])
+    let inst_pos: Vec<u32> = std.mem.replace(mut sc.inst_pos, [])
+    // Compacted `f` overwrites every `0..ni_total` entry of `inst_blk` and `inst_pos` below.
+    backend.ir.grow_u32(mut inst_blk, ni_total, backend.ir.NONE)
+    backend.ir.grow_u32(mut inst_pos, ni_total, 0)
+    let blk_fuse: Vec<bool> = std.mem.replace(mut sc.blk_fuse, [])
+    backend.ir.grow_bool(mut blk_fuse, nb, false)
+    let flags: u32 = if f.has_returns_twice { X64_SCAN_RET_TWICE } else { 0 }
+    let first_var_ptradd: u32 = backend.ir.NONE
+    {
+        let blocks = f.blocks.view_of()
+        let insts = f.insts.view_of()
+        let pool = f.pool.view_of()
+        let edges = f.edges.view_of()
+        let funcs = m.funcs.view_of()
+        let uc: [u32] = use_cnt.slice_mut(0, nv)
+        let fc: [u32] = fused_cnt.slice_mut(0, nv)
+        let ib: [u32] = inst_blk.slice_mut(0, ni_total)
+        let ip: [u32] = inst_pos.slice_mut(0, ni_total)
+        let bfs: [bool] = blk_fuse.slice_mut(0, nb)
+        let base: u64 = 0
+        for bi in 0..nb {
+            let bu = bi.to_u32()
+            let blen = blocks[bi].insts.len()
+            if blen > ni_total - base {
+                fail .Internal { item: f.name.clone(), what: "x64 lower: compacted block inst range exceeds arena" }
+            }
+            let end = base + blen
+            // Per-block trigger mask for `x64_lo_plan_block_fusions`:
+            // 0x01 = single-op fusion (vext/vnarrow/vbitmask/adc/vpmaddwd),
+            // 0x02|0x04 = IMul+UMulHi, 0x08|0x10 = UDiv+URem, 0x20|0x40 = SDiv+SRem.
+            let bf: u8 = 0
+            for idx in base..end {
+                ib[idx] = bu
+                ip[idx] = (idx - base).to_u32()
+                let op = insts[idx].op
+                // Single-dispatch hot, variadic, and flag-bearing ops; fall back to
+                // `use_shape` for remaining fixed-arity ops.
+                match op {
+                    .Iconst | .Nop | .Fconst | .I128Const | .StackAddr | .GlobalAddr |
+                    .FuncAddr | .LifetimeStart | .LifetimeEnd | .Assume | .Trap | .Unreachable => {}
+                    .FrameAddr => { flags = flags | X64_SCAN_FRAME_ADDR }
+                    .Vconst => { flags = flags | X64_SCAN_VCONST }
+                    .TlsAddr => { flags = flags | X64_SCAN_TLS }
+                    .Load => {
+                        flags = flags | X64_SCAN_LOAD
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                    }
+                    .ZExt | .SExt | .Trunc | .Bitcast | .PtrToInt | .IntToPtr | .Copy | .Not | .INeg => { x64_lo_bump_use(insts[idx].a, mut uc) }
+                    .VaStart => {
+                        if !fn_abi.variadic { fail .Internal { item: f.name.clone(), what: "x64: va_start in non-variadic function" } }
+                        flags = flags | X64_SCAN_VA_START
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                    }
+                    .DynAlloca | .FPToSISat | .FPToUISat => {
+                        flags = flags | (if op == .DynAlloca { X64_SCAN_DYN_ALLOCA } else { X64_SCAN_FP_TO_INT })
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                    }
+                    .VBitmask => {
+                        bf = bf | 0x01
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                    }
+                    .TrapIf => {
+                        let a = insts[idx].a
+                        let cv = backend.ir.Val { id: a }
+                        if x64_lo_is_fusable_icmp(f, cv) { x64_lo_bump_fused(cv, mut fc, mut fused_vals) }
+                        x64_lo_bump_use(a, mut uc)
+                    }
+                    .PtrAdd => {
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                        let b = insts[idx].b
+                        if b != backend.ir.NONE {
+                            if first_var_ptradd == backend.ir.NONE && insts[idx].res != backend.ir.NONE { first_var_ptradd = idx.to_u32() }
+                            x64_lo_bump_use(b, mut uc)
+                        }
+                    }
+                    .Store | .ICmp | .ISub | .And | .Or | .Xor | .Shl | .LShr | .AShr => { x64_lo_bump_bin(insts, idx, mut uc) }
+                    .IAdd => {
+                        let ty = insts[idx].ty
+                        if ty == .I32x4 || ty == .I32x8 { bf = bf | 0x01 }
+                        x64_lo_bump_bin(insts, idx, mut uc)
+                    }
+                    .IMul => {
+                        let ty = insts[idx].ty
+                        if ty == .I32 || ty == .I64 {
+                            bf = bf | 0x02
+                        } else if ty == .I64x2 || ty == .I64x4 {
+                            flags = flags | X64_SCAN_VMUL
+                        }
+                        x64_lo_bump_bin(insts, idx, mut uc)
+                    }
+                    .UMulHi => {
+                        let ty = insts[idx].ty
+                        if ty == .I32 || ty == .I64 { bf = bf | 0x04 }
+                        x64_lo_bump_bin(insts, idx, mut uc)
+                    }
+                    .VInsertLane | .VNarrow | .UAddOvf | .USubOvf => {
+                        bf = bf | 0x01
+                        x64_lo_bump_bin(insts, idx, mut uc)
+                    }
+                    .UDiv | .URem | .SDiv | .SRem => {
+                        let bit: u8 = match op { .UDiv => 0x08, .URem => 0x10, .SDiv => 0x20, _ => 0x40 }
+                        bf = bf | bit
+                        x64_lo_bump_bin(insts, idx, mut uc)
+                    }
+                    .Select => {
+                        let a = insts[idx].a
+                        let ty = insts[idx].ty
+                        if !ty.is_vec() {
+                            let cv = backend.ir.Val { id: a }
+                            if !f.ty_of(cv).is_vec() {
+                                if !ty.is_float() && x64_lo_is_fusable_icmp(f, cv) {
+                                    x64_lo_bump_fused(cv, mut fc, mut fused_vals)
+                                } else if x64_lo_is_fusable_fcmp_single(f, cv) {
+                                    x64_lo_bump_fused(cv, mut fc, mut fused_vals)
+                                }
+                            }
+                        }
+                        x64_lo_bump_use(a, mut uc)
+                        x64_lo_bump_use(insts[idx].b, mut uc)
+                        x64_lo_bump_use(insts[idx].c, mut uc)
+                    }
+                    .Call => {
+                        flags = flags | X64_SCAN_CALL
+                        if (flags & X64_SCAN_RET_TWICE) == 0 &&
+                           ((insts[idx].flags & backend.ir.CALL_RETURNS_TWICE) != 0 ||
+                            (funcs[insts[idx].a.to_u64()].attrs & backend.ir.FATTR_RETURNS_TWICE) != 0) {
+                            flags = flags | X64_SCAN_RET_TWICE
+                        }
+                        let c = insts[idx].c
+                        if c != 0 { x64_lo_bump_pool_uses(pool, insts[idx].b.to_u64(), c, mut uc) }
+                    }
+                    .CallIndirect => {
+                        if (insts[idx].flags & backend.ir.CALL_RETURNS_TWICE) != 0 { flags = flags | X64_SCAN_RET_TWICE }
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                        let c = insts[idx].c
+                        if c != 0 { x64_lo_bump_pool_uses(pool, insts[idx].b.to_u64() + 1, c, mut uc) }
+                    }
+                    .Ret => {
+                        let b = insts[idx].b
+                        if b != 0 { x64_lo_bump_pool_uses(pool, insts[idx].a.to_u64(), b, mut uc) }
+                    }
+                    .Jump => { x64_lo_bump_edge(pool, edges, insts[idx].a, mut uc) }
+                    .BrIf => {
+                        flags = flags | X64_SCAN_BRIF
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                        x64_lo_bump_edge(pool, edges, insts[idx].b, mut uc)
+                        x64_lo_bump_edge(pool, edges, insts[idx].c, mut uc)
+                    }
+                    .Switch => {
+                        x64_lo_bump_use(insts[idx].a, mut uc)
+                        let sw_idx = insts[idx].b.to_u64()
+                        let cases = f.switches[sw_idx].cases.view_of()
+                        for ci in 0..cases.len() { x64_lo_bump_edge(pool, edges, cases[ci].edge.id, mut uc) }
+                        x64_lo_bump_edge(pool, edges, f.switches[sw_idx].default_edge.id, mut uc)
+                    }
+                    _ => match op.use_shape() {
+                        .Unary => { x64_lo_bump_use(insts[idx].a, mut uc) }
+                        .PtrAdd | .Binary => { x64_lo_bump_bin(insts, idx, mut uc) }
+                        .Ternary => {
+                            x64_lo_bump_bin(insts, idx, mut uc)
+                            x64_lo_bump_use(insts[idx].c, mut uc)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            base = end
+            bfs[bi] = bf != 0 && ((bf & 0x01) != 0 || (bf & 0x06) == 0x06 || (bf & 0x18) == 0x18 || (bf & 0x60) == 0x60)
+        }
+        if base != ni_total { fail .Internal { item: f.name.clone(), what: "x64 lower: compacted inst arena is not dense" } }
+    }
+    X64LoScan {
+        use_cnt: move use_cnt,
+        fused_cnt: move fused_cnt,
+        inst_blk: move inst_blk,
+        inst_pos: move inst_pos,
+        blk_fuse: move blk_fuse,
+        has_returns_twice: (flags & X64_SCAN_RET_TWICE) != 0,
+        has_frame_addr: (flags & X64_SCAN_FRAME_ADDR) != 0,
+        has_va_start: (flags & X64_SCAN_VA_START) != 0,
+        has_dyn_alloca: (flags & X64_SCAN_DYN_ALLOCA) != 0,
+        has_fp_to_int: (flags & X64_SCAN_FP_TO_INT) != 0,
+        has_load: (flags & X64_SCAN_LOAD) != 0,
+        has_call: (flags & X64_SCAN_CALL) != 0,
+        has_brif: (flags & X64_SCAN_BRIF) != 0,
+        fused_vals: move fused_vals,
+        has_vmul: (flags & X64_SCAN_VMUL) != 0,
+        has_vconst: (flags & X64_SCAN_VCONST) != 0,
+        has_tls: (flags & X64_SCAN_TLS) != 0,
+        first_var_ptradd,
+    }
+}
+
+/// Plan `BrIf` condition fusions once final `use_cnt` is known and record one `BrIfPlan` per `BrIf` block.
+/// `brif_plan[bi]` is only read when block `bi` ends in `.BrIf`, so non-`BrIf` entries are left untouched.
+priv fn x64_lo_plan_brif_fusions(
+    f: backend.ir.Func,
+    mut use_cnt: Vec<u32>,
+    mut fused_cnt: Vec<u32>,
+    mut fused_vals: Vec<u32>,
+    mut fold: FoldPlan,
+) {
+    let nv = f.val_ty.len()
+    let ni = f.insts.len()
+    let blocks = f.blocks.view_of()
+    let nb = blocks.len()
+    if nv == 0 || ni == 0 || nb == 0 { return }
+    let bp_old = fold.brif_plan.len()
+    if bp_old < nb {
+        fold.brif_plan.reserve(nb - bp_old)
+        let empty: BrIfPlan = .Plain { cv: backend.ir.Val.none(), inv: false }
+        for _ in bp_old..nb { fold.brif_plan.push(empty) }
+    }
+    let insts = f.insts.view_of()
+    let vdef = f.val_def.view_of()
+    let uc: [u32] = use_cnt.slice_mut(0, nv)
+    let fc: [u32] = fused_cnt.slice_mut(0, nv)
+    for bi in 0..nb {
+        let binsts = blocks[bi].insts.view_of()
+        let blen = binsts.len()
+        if blen == 0 { continue }
+        let tid = binsts[blen - 1]
+        let tinst = insts[tid.idx()]
+        if tinst.op == .BrIf {
+            let raw = backend.ir.Val { id: tinst.a }
+            let (cur, inv) = x64_lo_strip_i1_not(f, uc, raw)
+            let w = raw
+            while w.id != cur.id {
+                x64_fold_skip_for(mut fold, vdef[w.idx()].owner.to_u64(), tid.id)
+                let .Some(inner) = x64_lo_match_not(f, w, .I1) else { break }
+                w = inner
+            }
+            let plan: BrIfPlan = .Plain { cv: cur, inv }
+            if x64_lo_match_br_bt(f, cur) is .Some(bm) {
+                if bm.is_icmp {
+                    x64_lo_bump_fused(cur, mut fc, mut fused_vals)
+                    if uc[cur.idx()] == 1 && uc[bm.and_v.idx()] == 1 {
+                        x64_fold_skip_for(mut fold, vdef[bm.and_v.idx()].owner.to_u64(), tid.id)
+                        if uc[bm.sh_v.idx()] == 1 {
+                            x64_fold_skip_for(mut fold, vdef[bm.sh_v.idx()].owner.to_u64(), tid.id)
+                        }
+                    }
+                } else if uc[cur.idx()] == 1 {
+                    x64_fold_skip_for(mut fold, vdef[cur.idx()].owner.to_u64(), tid.id)
+                    if uc[bm.sh_v.idx()] == 1 {
+                        x64_fold_skip_for(mut fold, vdef[bm.sh_v.idx()].owner.to_u64(), tid.id)
+                    }
+                }
+                // If the shift or `And` stays live, BrBt also reads `bm.base` directly, so prevent
+                // `x64_lo_plan_load_folds` from folding a single-use load into `bm.sh_v` or `bm.and_v`.
+                let sh_live = !fold.skip_inst[vdef[bm.sh_v.idx()].owner.to_u64()]
+                let and_live = bm.is_icmp && !fold.skip_inst[vdef[bm.and_v.idx()].owner.to_u64()]
+                if sh_live || and_live {
+                    x64_lo_bump_use(bm.base.id, mut uc)
+                }
+                let invert = if inv { !bm.invert } else { bm.invert }
+                plan = .Bt { sz: bm.sz, base: bm.base, bit: bm.bit, invert }
+            } else if x64_lo_is_fusable_icmp(f, cur) {
+                x64_lo_bump_fused(cur, mut fc, mut fused_vals)
+                plan = .ICmp { cv: cur, inv }
+            } else if x64_lo_is_fusable_fcmp(f, cur) {
+                x64_lo_bump_fused(cur, mut fc, mut fused_vals)
+                plan = .FCmp { cv: cur, inv }
+            } else if x64_lo_match_br_icmp2(f, uc, cur) is .Some(pair) {
+                let (raw_or, c1, c2) = pair
+                x64_fold_skip_for(mut fold, vdef[cur.idx()].owner.to_u64(), tid.id)
+                x64_lo_bump_fused(c1, mut fc, mut fused_vals)
+                x64_lo_bump_fused(c2, mut fc, mut fused_vals)
+                plan = .ICmp2 { is_or: if inv { !raw_or } else { raw_or }, inv, c1, c2 }
+            } else if x64_lo_match_br_icmp3(f, uc, cur) is .Some(tri) {
+                let (raw_or, inner, c1, c2, c3) = tri
+                x64_fold_skip_for(mut fold, vdef[cur.idx()].owner.to_u64(), tid.id)
+                x64_fold_skip_for(mut fold, vdef[inner.idx()].owner.to_u64(), tid.id)
+                x64_lo_bump_fused(c1, mut fc, mut fused_vals)
+                x64_lo_bump_fused(c2, mut fc, mut fused_vals)
+                x64_lo_bump_fused(c3, mut fc, mut fused_vals)
+                plan = .ICmp3 { is_or: if inv { !raw_or } else { raw_or }, inv, c1, c2, c3 }
+            } else if x64_lo_match_br_icmp4(f, uc, cur) is .Some(q) {
+                x64_fold_skip_for(mut fold, vdef[cur.idx()].owner.to_u64(), tid.id)
+                x64_fold_skip_for(mut fold, vdef[q.inner1.idx()].owner.to_u64(), tid.id)
+                x64_fold_skip_for(mut fold, vdef[q.inner2.idx()].owner.to_u64(), tid.id)
+                x64_lo_bump_fused(q.c1, mut fc, mut fused_vals)
+                x64_lo_bump_fused(q.c2, mut fc, mut fused_vals)
+                x64_lo_bump_fused(q.c3, mut fc, mut fused_vals)
+                x64_lo_bump_fused(q.c4, mut fc, mut fused_vals)
+                plan = .ICmp4 {
+                    is_or: if inv { !q.is_or } else { q.is_or },
+                    inv,
+                    c1: q.c1,
+                    c2: q.c2,
+                    c3: q.c3,
+                    c4: q.c4,
+                }
+            }
+            fold.brif_plan[bi] = plan
+        }
+    }
+}
+
+priv fn x64_lo_skip_fused_cmps(
+    f: backend.ir.Func,
+    use_cnt: [u32],
+    fused_cnt: [u32],
+    fused_vals: [u32],
+    mut fold: FoldPlan,
+) {
+    if f.insts.is_empty() { return }
+    let vdef = f.val_def.view_of()
+    let insts = f.insts.view_of()
+    for vid in fused_vals {
+        let ri = vid.to_u64()
+        let uc = use_cnt[ri]
+        if uc > 0 && uc < 0xFFFF_FFFF && fused_cnt[ri] == uc {
+            let d = vdef[ri]
+            if d.kind == .Inst {
+                let oi = d.owner.to_u64()
+                let inst = insts[oi]
+                if (inst.op == .ICmp || inst.op == .FCmp) && inst.res == vid {
+                    x64_fold_skip(mut fold, oi)
+                }
+            }
+        }
+    }
+}
+
+priv fn x64_lo_emit_entry_args(mut lc: X64LowerState, f: backend.ir.Func, fn_abi: AbiSig) {
+    // Emit all fixed-register incoming args in ONE instruction so RA cannot
+    // clobber a later incoming arg register with an after-edit of an earlier one.
+    lc.op_scratch.clear()
+    for pi in 0..fn_abi.args.len() {
+        if fn_abi.args[pi] is .Reg(p) {
+            let pv = f.blocks[0].params[pi]
+            let vr = x64_lo_vr(lc, pv)
+            lc.op_scratch.push(backend.codegen.Operand.def_fixed(vr, p))
+        }
+    }
+    if !lc.op_scratch.is_empty() {
+        x64_lo_emit_scratch(mut lc, .ArgReg, 0, 0)
+    }
+    let checked_mt = false
+    let allow_remat = false
+    for pi in 0..fn_abi.args.len() {
+        let pv = f.blocks[0].params[pi]
+        let vr = x64_lo_vr(lc, pv)
+        let pty = f.ty_of(pv)
+        match fn_abi.args[pi] {
+            .Reg(_) => {}
+            .Stack { off, size: _ } => {
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(vr)]
+                if !checked_mt {
+                    // Normal tail calls require `stack_arg_bytes == 0`; also skip
+                    // `CALL_MUSTTAIL` functions so incoming stack slots stay immutable.
+                    allow_remat = !backend.codegen.has_musttail_call(f)
+                    checked_mt = true
+                }
+                if allow_remat && off <= backend.codegen.ARG_STACK_REMAT_MAX_OFF && pty != .Void && pty != .I128 {
+                    lc.ra.vreg_remat[vr.idx()] = .Some(.ArgStack { off, ty: pty })
+                    x64_lo_emit(mut lc, .ArgStack { ty: pty, off }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+                } else {
+                    x64_lo_emit0(mut lc, .ArgStack { ty: pty, off }, ops[0..1])
+                }
+            }
+            .ByVal { off, size: _ } => {
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(vr)]
+                x64_lo_emit0(mut lc, .ArgByValAddr { off }, ops[0..1])
+            }
+        }
+    }
+}
+
+/// Insert deferred synthesized `VconstSym` defs at each target preheader's recorded pre-`.Jump` boundary.
+priv fn x64_lo_splice_hoisted_vcsts(
+    mut lc: X64LowerState,
+    mut ph_term_pos: Vec<u32>,
+    f: backend.ir.Func,
+) fails { backend.codegen.Error } {
+    let nb = lc.ra.blocks.len()
+    let nhv = lc.hoisted_vcsts.len()
+    for hi in 0..nhv {
+        let hv = lc.hoisted_vcsts[hi]
+        let pb = hv.ph.to_u64()
+        let ins = if pb < ph_term_pos.len() { ph_term_pos[pb] } else { backend.ir.NONE }
+        if pb >= nb || ins == backend.ir.NONE || ins < lc.ra.blocks[pb].inst_start || ins > lc.ra.blocks[pb].inst_end {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: invalid hoisted vconst insertion point" }
+        }
+        let pos = ins.to_u64()
+        let op_start = lc.ra.operands.len().to_u32()
+        lc.ra.operands.push(backend.codegen.Operand.def_reg(hv.vreg))
+        let _ = lc.ra.insts.insert(pos, backend.codegen.RaInst { op_start, op_len: 1, flags: backend.codegen.RA_INST_SAFE_REMAT, clobber: 0 }) ?? ()
+        let _ = lc.minsts.insert(pos, .VconstSym { ymm: hv.ymm, sym: hv.sym }) ?? ()
+        if !lc.minst_loc.is_empty() { let _ = lc.minst_loc.insert(pos, backend.ir.SrcLoc.unset()) ?? () }
+        lc.ra.blocks[pb].inst_end += 1
+        ph_term_pos[pb] += 1
+        for b in (pb + 1)..nb {
+            lc.ra.blocks[b].inst_start += 1
+            lc.ra.blocks[b].inst_end += 1
+            if ph_term_pos[b] != backend.ir.NONE { ph_term_pos[b] += 1 }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct BlockLowerFlags {
+    priv has_loops: bool,
+    priv check_vconst: bool,
+}
+
+priv fn x64_lo_lower_blocks(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    fn_abi: AbiSig,
+    blk_fuse: [bool],
+    mut edge_buf: Vec<backend.ir.EdgeId>,
+    flags: BlockLowerFlags,
+    dt: backend.ir.DomTree,
+) fails { backend.codegen.Error } {
+    let has_loops = flags.has_loops
+    let check_vconst = flags.check_vconst
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let edges = f.edges.view_of()
+    let pool = f.pool.view_of()
+    let nb = blocks.len()
+    let has_hj = !lc.hoisted_jts.is_empty()
+    let has_br3 = lc.fold.br3_map.len() > 0
+    let track_locs = lc.track_locs
+    let allow_vcst_hoist = has_loops && !lc.li.loops.is_empty() && (f.attrs & backend.ir.FATTR_PGO_ZERO) == 0
+    let entry_w = blocks[f.entry.idx()].weight.or_default()
+    let ph_term_pos: Vec<u32> = []
+    if allow_vcst_hoist { backend.ir.fill_u32(mut ph_term_pos, nb, backend.ir.NONE) }
+    if has_loops {
+        lc.blk_loop_depth.reserve(nb)
+        for bi in 0..nb {
+            let d = lc.li.cycle_depth(backend.ir.BlockId.from_idx(bi))
+            lc.blk_loop_depth.push(if d > 255 { 255 } else { d.to_u8() })
+        }
+    }
+    let prev_fused = false
+    for bi in 0..nb {
+        lc.cur_blk = bi.to_u32()
+        lc.cur_vcst_ph = backend.ir.NONE
+        if allow_vcst_hoist && !blocks[bi].cold && (entry_w == 0 || blocks[bi].weight.or_default() > 0) && lc.li.block_loop[bi] != backend.ir.NONE {
+            let bid = backend.ir.BlockId.from_idx(bi)
+            let lp = lc.li.block_loop[bi].to_u64()
+            let ph = lc.li.loops[lp].preheader
+            let hdr = lc.li.loops[lp].header
+            if ph.is_some() && lc.flow.is_reachable(ph) && lc.flow.is_reachable(bid) &&
+               dt.strictly_dominates(ph, bid) && dt.strictly_dominates(ph, hdr) &&
+               !blocks[ph.idx()].cold && !blocks[hdr.idx()].cold &&
+               ph_term_pos[ph.idx()] != backend.ir.NONE {
+                lc.cur_vcst_ph = ph.id
+            }
+        }
+        lc.cur_blk_fold_vconst = check_vconst &&
+            x64_lo_blk_has_many_vconsts(f, bi, lc.fold.skip_inst.view_of())
+        if !lc.blk_vcst_keys.is_empty() {
+            lc.blk_vcst_keys.clear()
+            lc.blk_vcst_vrs.clear()
+        }
+        let inst_start = lc.ra.insts.len().to_u32()
+        let params: Vec<backend.codegen.VReg> = []
+        lc.cur_loc = backend.ir.SrcLoc.unset()
+        if bi == 0 {
+            x64_lo_emit_entry_args(mut lc, f, fn_abi)
+        } else {
+            let bp = blocks[bi].params.view_of()
+            let np = bp.len()
+            if np > 0 {
+                params.reserve(np)
+                for pi in 0..np {
+                    params.push(x64_lo_vr(lc, bp[pi]))
+                }
+            }
+        }
+
+        let binsts = blocks[bi].insts.view_of()
+        let b_insts_len = binsts.len()
+        if b_insts_len == 0 {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: empty basic block" }
+        }
+        if blk_fuse[bi] {
+            x64_lo_plan_block_fusions(m, mut lc, f, bi)
+            prev_fused = true
+        } else if prev_fused {
+            x64_fold_clear_block(mut lc.fold)
+            prev_fused = false
+        }
+        let term_pos: u32 = backend.ir.NONE
+        for ii in 0..b_insts_len {
+            if has_hj && ii == b_insts_len - 1 {
+                lc.cur_loc = backend.ir.SrcLoc.unset()
+                let bu = bi.to_u32()
+                let nhj = lc.hoisted_jts.len()
+                for hi in 0..nhj {
+                    let hj = lc.hoisted_jts[hi]
+                    if hj.hoist_blk == bu {
+                        let jops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(hj.vreg)]
+                        x64_lo_emit(mut lc, .JumpTableAddr { sw_idx: hj.sw_idx }, jops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+                    }
+                }
+            }
+            let iid = binsts[ii]
+            if lc.fold.skip_inst[iid.idx()] { continue }
+            if allow_vcst_hoist && ii == b_insts_len - 1 && insts[iid.idx()].op == .Jump {
+                term_pos = lc.ra.insts.len().to_u32()
+            }
+            if track_locs {
+                lc.cur_loc = f.loc_of(iid)
+            }
+            x64_lo_lower_inst(m, mut mctx, mut lc, f, fn_abi, iid)?
+        }
+        lc.cur_loc = backend.ir.SrcLoc.unset()
+        let inst_end = lc.ra.insts.len().to_u32()
+
+        let term_id = binsts[b_insts_len - 1]
+        let tinst = insts[term_id.idx()]
+        if !tinst.op.is_terminator() {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: block does not end with a terminator" }
+        }
+        edge_buf.clear()
+        let is_br3 = false
+        if has_br3 {
+            if lc.fold.br3_map.lookup(bi) is .Some(bp) {
+                edge_buf.push(bp.e_eq)
+                edge_buf.push(bp.e_t)
+                edge_buf.push(bp.e_f)
+                is_br3 = true
+            }
+        }
+        if term_pos != backend.ir.NONE && !is_br3 && !blocks[bi].cold && inst_start <= term_pos && term_pos <= inst_end {
+            let clean = for k in inst_start.to_u64()..term_pos.to_u64() {
+                if (lc.ra.insts[k].flags & (backend.codegen.RA_INST_BRANCH | backend.codegen.RA_INST_RET)) != 0 { break false }
+            } else { true }
+            if clean { ph_term_pos[bi] = term_pos }
+        }
+        // Only `tail_call_mark` skips a terminator (`.Ret` or a `.Jump` to a
+        // trivial return block); a tail-called block has no outgoing CFG edges.
+        let then_prob: u8 = 0
+        if !is_br3 && !lc.fold.skip_inst[term_id.idx()] {
+            match tinst.op {
+                .Jump => edge_buf.push(backend.ir.EdgeId { id: tinst.a }),
+                .BrIf => {
+                    edge_buf.push(backend.ir.EdgeId { id: tinst.b })
+                    edge_buf.push(backend.ir.EdgeId { id: tinst.c })
+                    then_prob = tinst.extra
+                }
+                .Switch => f.term_edges(term_id, mut edge_buf),
+                _ => {}
+            }
+        }
+        let ne = edge_buf.len()
+        let succs: Vec<u32> = if ne == 0 { [] } else { Vec.with_capacity<u32>(ne) }
+        let succ_args: Vec<Vec<backend.codegen.VReg>> = []
+        if ne > 0 {
+            let vv = lc.val_vreg.view_of()
+            for eid in edge_buf.view_of() {
+                let si = succs.len()
+                let e = edges[eid.idx()]
+                succs.push(e.target.id)
+                let na = e.args_len.to_u64()
+                if na > 0 {
+                    if succ_args.is_empty() {
+                        succ_args.reserve(ne)
+                        for _ in 0..si { succ_args.push([]) }
+                    }
+                    let args: Vec<backend.codegen.VReg> = Vec.with_capacity<backend.codegen.VReg>(na)
+                    let ast = e.args_start.to_u64()
+                    for ai in 0..na {
+                        args.push(vv[pool[ast + ai].to_u64()])
+                    }
+                    succ_args.push(move args)
+                } else if !succ_args.is_empty() {
+                    succ_args.push([])
+                }
+            }
+        }
+
+        let loop_depth: u8 = if has_loops { lc.blk_loop_depth[bi] } else { 0 }
+        if then_prob != 0 {
+            let blk_idx = lc.ra.blocks.len()
+            lc.ra.set_then_prob(blk_idx, then_prob)
+        }
+        lc.ra.blocks.push(backend.codegen.RaBlock {
+            inst_start,
+            inst_end,
+            params: move params,
+            succs: move succs,
+            succ_args: move succ_args,
+            cold: blocks[bi].cold,
+            loop_depth,
+            weight: blocks[bi].weight.or_zero(),
+        })
+    }
+    x64_fold_check_consumed(lc.fold, f)?
+    if !lc.hoisted_vcsts.is_empty() {
+        x64_lo_splice_hoisted_vcsts(mut lc, mut ph_term_pos, f)?
+    }
+}
+
+priv fn x64_lo_lower_func_with_scratch(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut sc: X64LowerScratch,
+    f_in: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    fn_attrs: u64,
+) -> LoweredFunc fails { backend.codegen.Error } {
+    let eff_attrs = fn_attrs | f_in.attrs | spec.size_goal.func_attrs()
+    sc.flow.compute_into(f_in)
+    let owned: Option<backend.ir.Func> = if backend.codegen.resolve_ra_kind(spec.ra, f_in.has_returns_twice) == .Ion {
+        backend.codegen.fold_split_tag_brif(f_in, mut sc.flow, mut sc.compact)
+    } else {
+        .None
+    }
+    let skip_compact = spec.precompacted &&
+        (eff_attrs & backend.ir.FATTR_OPT_NONE) == 0 &&
+        !f_in.has_pending_alias &&
+        f_in.slots.len() <= 512 &&
+        f_in.consts.len() <= 512
+    if (owned is .None) && !skip_compact && !backend.ir.is_compact_with_flow(f_in, sc.flow) {
+        let fc = f_in.clone()
+        let _ = backend.ir.compact_with_flow(mut fc, sc.flow, mut sc.compact)
+        sc.flow.compute_into(fc)
+        owned = .Some(move fc)
+    }
+    let .Some(f) = owned else {
+        return x64_lo_lower_compact(m, mut mctx, mut sc, f_in, spec, eff_attrs)?
+    }
+    let lf = x64_lo_lower_compact(m, mut mctx, mut sc, f, spec, eff_attrs)?
+    if spec.emit_debug_line && !f.debug_vars.is_empty() {
+        lf.debug_vars = std.mem.replace(mut f.debug_vars, [])
+    }
+    lf
+}
+
+priv fn x64_lo_lower_compact(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut sc: X64LowerScratch,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    fn_attrs: u64,
+) -> LoweredFunc fails { backend.codegen.Error } {
+    if f.blocks.is_empty() {
+        fail .Internal { item: f.name.clone(), what: "x64 lower: function has no blocks" }
+    }
+    if f.entry.id != 0 {
+        fail .Internal { item: f.name.clone(), what: "x64 lower: compacted entry block is not block 0" }
+    }
+
+    let fn_abi = classify_sig(m.sigs[f.sig.idx()])?
+    if f.blocks[0].params.len() != fn_abi.args.len() {
+        fail .Internal { item: f.name.clone(), what: "x64 lower: entry block param count mismatches signature" }
+    }
+
+    let nb = f.blocks.len()
+    let is_loop_header: Vec<bool> = std.mem.replace(mut sc.is_loop_header, [])
+    backend.ir.fill_prefix_bool(mut is_loop_header, nb, false)
+    let has_loops = sc.flow.has_backedge
+    if has_loops {
+        sc.dt.compute_into(f, sc.flow)
+        sc.li.compute_into(f, sc.flow, sc.dt)
+        for lpi in 0..sc.li.loops.len() {
+            let h = sc.li.loops[lpi].header.idx()
+            if h < nb { is_loop_header[h] = true }
+        }
+    } else {
+        sc.li.clear()
+    }
+
+    let nv = f.val_ty.len()
+    let ni_total = f.insts.len()
+    let scan = x64_lo_scan_func(m, f, fn_abi, mut sc)?
+    let has_returns_twice = scan.has_returns_twice
+    let has_frame_addr = scan.has_frame_addr
+    let has_va_start = scan.has_va_start
+    let has_dyn_alloca = scan.has_dyn_alloca
+    let has_load = scan.has_load
+    let has_call = scan.has_call
+    let has_brif = scan.has_brif
+    let has_vmul = scan.has_vmul
+    let has_vconst = scan.has_vconst
+    let has_tls = scan.has_tls
+    let first_var_ptradd = scan.first_var_ptradd
+    let has_var_ptradd = first_var_ptradd != backend.ir.NONE
+    let single_pred: Vec<u32> = if scan.has_fp_to_int {
+        let sp: Vec<u32> = Vec.with_capacity<u32>(nb)
+        for bi in 0..nb {
+            if bi == 0 {
+                sp.push(backend.ir.NONE)
+            } else {
+                let ps = sc.flow.preds(backend.ir.BlockId.from_idx(bi))
+                sp.push(if ps.len() == 1 { ps[0].pred.id } else { backend.ir.NONE })
+            }
+        }
+        move sp
+    } else {
+        []
+    }
+    let use_cnt = move scan.use_cnt
+    let fused_cnt = move scan.fused_cnt
+    let fused_vals = move scan.fused_vals
+    let inst_blk = move scan.inst_blk
+    let inst_pos = move scan.inst_pos
+    let blk_fuse = move scan.blk_fuse
+
+    let fold = std.mem.replace(mut sc.fold, x64_fold_new())
+    x64_fold_reset(mut fold, ni_total, has_load)
+    if has_brif {
+        fold.br3_map = x64_lo_plan_br3(f, sc.flow, inst_blk.view_of(), mut use_cnt)
+        x64_lo_plan_brif_fusions(f, mut use_cnt, mut fused_cnt, mut fused_vals, mut fold)
+    }
+    if !fused_vals.is_empty() {
+        x64_lo_skip_fused_cmps(f, use_cnt.view_of(), fused_cnt.view_of(), fused_vals.view_of(), mut fold)
+    }
+    let tail_call: Vec<bool> = std.mem.replace(mut sc.tail_call, [])
+    // `tail_call` is only indexed when lowering `.Call` instructions.
+    if has_call {
+        backend.ir.fill_prefix_bool(mut tail_call, ni_total, false)
+    }
+    if has_vmul {
+        x64_lo_plan_vmul_peels(f, mut use_cnt, mut fused_cnt, mut fold)
+    }
+    if has_load {
+        x64_lo_plan_load_folds(m, f, use_cnt.view_of(), fused_cnt.view_of(), mut inst_blk, mut sc.fold_epoch, mut fold)
+    }
+    sc.fused_vals = move fused_vals
+    let clear_mode: CountClear = if has_vmul { .Dense } else { .Sparse }
+    x64_lo_release_val_counts(mut sc, move fused_cnt, nv, clear_mode)
+    if has_call && !has_dyn_alloca && !has_returns_twice {
+        x64_lo_plan_tail_calls(m, f, fn_abi, mut fold.skip_inst, mut tail_call)
+    }
+    let is_tls_off: Vec<bool> = std.mem.replace(mut sc.is_tls_off, [])
+    if has_tls {
+        x64_lo_plan_tls_off(m, f, sc.flow, spec, mut is_tls_off)
+    } else {
+        is_tls_off.clear()
+    }
+
+    let ra = std.mem.replace(mut sc.ra, backend.codegen.RaFunc.empty())
+    if ra.clobbers.is_empty() { ra.reset() }
+    ra.vreg_class.reserve(nv)
+    ra.vreg_units.reserve(nv)
+    ra.vreg_remat.reserve(nv)
+    ra.insts.reserve(ni_total)
+    ra.operands.reserve(ni_total * 3)
+    ra.blocks.reserve(nb)
+    ra.has_returns_twice = has_returns_twice
+    ra.real_pgo = backend.ir.pgo_is_real_live(fn_attrs)
+    ra.opt_size = spec.size_goal != .Speed ||
+        (fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0
+    let call_clobber = ra.intern_clobber(sysv_call_clobbers())
+    let rd_set = backend.codegen.PRegSet.empty()
+    rd_set.add(gpr_preg(RAX))
+    rd_set.add(gpr_preg(RDX))
+    let rax_rdx_clobber = ra.intern_clobber(rd_set)
+
+    let uses_ymm = fn_abi.has_ymm_arg || fn_abi.has_ymm_ret
+    let val_vreg: Vec<backend.codegen.VReg> = std.mem.replace(mut sc.val_vreg, [])
+    let vv_old = val_vreg.len()
+    if vv_old < nv {
+        val_vreg.reserve(nv - vv_old)
+        for _ in vv_old..nv { val_vreg.push(backend.codegen.VReg.none()) }
+    }
+    if nv > 0 {
+        let vdef = f.val_def.view_of()
+        let vty = f.val_ty.view_of()
+        let sk = fold.skip_inst.view_of()
+        let vv: [backend.codegen.VReg] = val_vreg.slice_mut(0, nv)
+        let next_vr = ra.vreg_class.len().to_u32()
+        for vi in 0..nv {
+            let d = vdef[vi]
+            let ty = vty[vi]
+            if d.kind == .Dead || d.kind == .Alias || ty == .Void || (d.kind == .Inst && sk[d.owner.to_u64()]) {
+                vv[vi] = backend.codegen.VReg.none()
+                continue
+            }
+            let cls: backend.codegen.RegClass = .Int
+            let units: u8 = 1
+            if ty != .I32 && ty != .I64 && ty != .Ptr && ty != .I8 && ty != .I16 && ty != .I1 {
+                if ty == .I128 {
+                    fail .Unsupported { item: f.name.clone(), what: "x64 lower: i128 value is not yet supported" }
+                }
+                if ty_is_ymm(ty) { uses_ymm = true }
+                cls = ty_reg_class(ty)
+                units = ty_units(ty)
+            }
+            ra.vreg_class.push(cls)
+            ra.vreg_units.push(units)
+            ra.vreg_remat.push(.None)
+            vv[vi] = backend.codegen.VReg { id: next_vr }
+            next_vr += 1
+        }
+    }
+
+    let sret_vreg = if fn_abi.has_sret && !f.blocks[0].params.is_empty() {
+        val_vreg[f.blocks[0].params[0].idx()]
+    } else {
+        backend.codegen.VReg.none()
+    }
+
+    let val_zbf: Vec<u8> = std.mem.replace(mut sc.val_zbf, [])
+    let zbf_sc: ZbfScratch = std.mem.replace(mut sc.zbf, ZbfScratch { work: [], hdrs: [], aliases: [], min_size: false })
+    zbf_sc.min_size = (fn_attrs & backend.ir.FATTR_MIN_SIZE) != 0
+    if zbf_sc.min_size && has_load {
+        x64_lo_plan_load_b8(f, use_cnt.view_of(), mut fold)
+    }
+    x64_lo_plan_zbf_and_aliases(f, sc.flow, fn_abi, mut val_zbf, mut val_vreg, mut fold, mut zbf_sc)
+    sc.zbf = move zbf_sc
+
+    let track_locs = spec.emit_debug_line && f.has_debug_locs()
+    let minsts_init: Vec<MInst> = std.mem.replace(mut sc.minsts, [])
+    minsts_init.clear()
+    minsts_init.reserve(ni_total)
+    let minst_loc_init: Vec<backend.ir.SrcLoc> = if track_locs {
+        let ml: Vec<backend.ir.SrcLoc> = std.mem.replace(mut sc.minst_loc, [])
+        ml.clear()
+        ml.reserve(ni_total)
+        move ml
+    } else {
+        []
+    }
+    let op_scratch: Vec<backend.codegen.Operand> = std.mem.replace(mut sc.op_scratch, [])
+    op_scratch.clear()
+    let arg_vals_scratch: Vec<backend.ir.Val> = std.mem.replace(mut sc.arg_vals, [])
+    arg_vals_scratch.clear()
+    let arg_tys_scratch: Vec<backend.ir.Ty> = std.mem.replace(mut sc.arg_tys, [])
+    arg_tys_scratch.clear()
+    let sw_norm_scratch: Vec<backend.ir.MaskedSwitchCase> = std.mem.replace(mut sc.sw_norm, [])
+    sw_norm_scratch.clear()
+    let addr_cnt = x64_lo_take_addr_counts(mut sc, f, use_cnt.view_of(), first_var_ptradd)
+    let blk_loop_depth: Vec<u8> = std.mem.replace(mut sc.blk_loop_depth, [])
+    blk_loop_depth.clear()
+    let flow_init = std.mem.replace(mut sc.flow, backend.ir.FlowGraph.new())
+    let lc = x64_lo_state_new(move ra, move fold, move flow_init, spec, fn_abi, call_clobber, rax_rdx_clobber)
+    lc.minsts = move minsts_init
+    lc.minst_loc = move minst_loc_init
+    lc.track_locs = track_locs
+    lc.val_vreg = move val_vreg
+    lc.val_zbf = move val_zbf
+    lc.use_cnt = move use_cnt
+    lc.addr_cnt = move addr_cnt
+    lc.inst_blk = move inst_blk
+    lc.inst_pos = move inst_pos
+    lc.single_pred = move single_pred
+    lc.blk_loop_depth = move blk_loop_depth
+    lc.tail_call = move tail_call
+    lc.is_tls_off = move is_tls_off
+    lc.fn_attrs = fn_attrs
+    lc.sret_vreg = sret_vreg
+    lc.has_frame_addr = has_frame_addr
+    lc.has_returns_twice = has_returns_twice
+    lc.uses_ymm = uses_ymm
+    lc.op_scratch = move op_scratch
+    lc.arg_vals_scratch = move arg_vals_scratch
+    lc.arg_tys_scratch = move arg_tys_scratch
+    lc.sw_norm_scratch = move sw_norm_scratch
+
+    if has_loops && !f.switches.is_empty() {
+        x64_lo_plan_hoisted_jts(mut lc, f, sc.dt, sc.li)
+    }
+    if has_loops { lc.li = std.mem.replace(mut sc.li, backend.ir.LoopInfo.new()) }
+    let check_vconst = has_vconst && !f.consts.is_empty()
+    let blk_flags = BlockLowerFlags { has_loops, check_vconst }
+    x64_lo_lower_blocks(m, mut mctx, mut lc, f, fn_abi, blk_fuse.view_of(), mut sc.edge_buf, blk_flags, sc.dt)?
+    if has_loops { sc.li = std.mem.replace(mut lc.li, backend.ir.LoopInfo.new()) }
+    sc.flow = std.mem.replace(mut lc.flow, backend.ir.FlowGraph.new())
+    sc.blk_fuse = move blk_fuse
+
+    sc.op_scratch = std.mem.replace(mut lc.op_scratch, [])
+    sc.arg_vals = std.mem.replace(mut lc.arg_vals_scratch, [])
+    sc.arg_tys = std.mem.replace(mut lc.arg_tys_scratch, [])
+    sc.sw_norm = std.mem.replace(mut lc.sw_norm_scratch, [])
+    sc.use_cnt = std.mem.replace(mut lc.use_cnt, [])
+    if has_var_ptradd {
+        let addr_cnt_out = std.mem.replace(mut lc.addr_cnt, [])
+        x64_lo_release_val_counts(mut sc, move addr_cnt_out, nv, .Sparse)
+    }
+    sc.inst_blk = std.mem.replace(mut lc.inst_blk, [])
+    sc.inst_pos = std.mem.replace(mut lc.inst_pos, [])
+    sc.blk_loop_depth = std.mem.replace(mut lc.blk_loop_depth, [])
+    sc.fold = std.mem.replace(mut lc.fold, x64_fold_new())
+    sc.tail_call = std.mem.replace(mut lc.tail_call, [])
+    sc.is_tls_off = std.mem.replace(mut lc.is_tls_off, [])
+    sc.val_vreg = std.mem.replace(mut lc.val_vreg, [])
+    sc.val_zbf = std.mem.replace(mut lc.val_zbf, [])
+
+    let ra_out = move lc.ra
+    let minsts_out = move lc.minsts
+    let minst_loc_out = move lc.minst_loc
+    let n_mi = minsts_out.len()
+    backend.ir.grow_bool(mut sc.pure_safe, n_mi, false)
+    if n_mi > 0 {
+        let miv = minsts_out.view_of()
+        let ps: [bool] = sc.pure_safe.slice_mut(0, n_mi)
+        for i in 0..n_mi { ps[i] = x64_mi_is_pure_dce_safe(miv[i]) }
+    }
+    let dce_keep = {
+        let psv = sc.pure_safe.view_of()
+        backend.codegen.pre_ra_dce(mut ra_out, psv[0..n_mi])?
+    }
+    if dce_keep is .Some(keep) {
+        let kv = keep.view_of()
+        backend.codegen.compact_kept(mut minsts_out, kv)?
+        backend.codegen.compact_kept(mut minst_loc_out, kv)?
+    }
+
+    let max_slot_align: u32 = 1
+    let slots: Vec<backend.ir.StackSlot> = std.mem.replace(mut sc.slots, [])
+    slots.clear()
+    if !f.slots.is_empty() {
+        slots.reserve(f.slots.len())
+    }
+    for s in f.slots.view_of() {
+        if !s.dead {
+            let .Some(a64) = backend.ir.align_bytes_checked(s.align_log2) else {
+                fail .Unsupported { item: f.name.clone(), what: "x64 lower: stack alignment must be a power of two <= 1048576" }
+            }
+            let a = a64.to_u32()
+            if a > max_slot_align { max_slot_align = a }
+        }
+        slots.push(s)
+    }
+    let req_align = if max_slot_align > lc.out_arg_align { max_slot_align } else { lc.out_arg_align }
+    let want_fp = match spec.frame_pointer() {
+        .All => true,
+        .NonLeaf => lc.has_calls,
+        .Omit => false,
+    }
+    let min_size = (fn_attrs & backend.ir.FATTR_MIN_SIZE) != 0
+    let cfi_mode: X64CfiMode = if spec.wants_eh_frame(fn_attrs) { .On } else { .Off }
+    let use_fp = want_fp || lc.has_returns_twice || lc.has_frame_addr || has_dyn_alloca || req_align > 16 ||
+        (min_size && lc.has_calls && x64_minsize_wants_fp(ra_out.blocks.view_of(), minsts_out.view_of(), cfi_mode))
+    let slot_layout = backend.codegen.color_stack_slots_with_flow(f, sc.flow)?
+
+    LoweredFunc {
+        ra: move ra_out,
+        minsts: move minsts_out,
+        minst_loc: move minst_loc_out,
+        switches: move lc.switches,
+        slots: move slots,
+        slot_layout: move slot_layout,
+        is_loop_header: move is_loop_header,
+        cc: fn_abi.cc,
+        inner_clobbers: lc.inner_clobbers,
+        max_out_arg_bytes: lc.max_out_arg_bytes,
+        out_arg_align: lc.out_arg_align,
+        max_slot_align,
+        has_calls: lc.has_calls,
+        has_frame_addr: lc.has_frame_addr,
+        has_returns_twice: lc.has_returns_twice,
+        uses_ymm: lc.uses_ymm,
+        has_ymm_param: fn_abi.has_ymm_arg,
+        use_fp,
+        has_va_start,
+        has_dyn_alloca,
+        no_red_zone: !(spec.os == .LinuxGnu || spec.os == .Darwin) || (fn_attrs & backend.ir.FATTR_NO_RED_ZONE) != 0,
+        real_pgo: backend.ir.pgo_is_real(fn_attrs),
+        opt_size: (fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0,
+        min_size,
+        va_named_gp: fn_abi.num_gp_args,
+        va_named_fp: fn_abi.num_xmm_args,
+        va_named_stack: fn_abi.stack_arg_bytes,
+        has_debug_vars: spec.emit_debug_line && !f.debug_vars.is_empty(),
+    }
+}
+
+priv const X64_MINSIZE_FP_THR: u64 = 4
+priv const X64_MINSIZE_FP_NOCFI_THR: u64 = 2
+
+@derive(Copy, Eq)
+priv enum X64CfiMode {
+    Off,
+    On,
+}
+
+/// Estimate the `.text` bytes saved on `mi` by keeping `RBP` as a frame pointer
+/// at minsize: `push imm8; pop r64` under CFI (1B for `1`/`-1`, 2B otherwise;
+/// already enabled without CFI) and 1B SIB removal per non-indexed local stack
+/// slot operand.
+priv fn x64_minsize_fp_inst_score(mi: MInst, cfi: X64CfiMode) -> u64 {
+    match mi {
+        .Iconst { imm } => {
+            if cfi == .On && fits_push_i8(imm) {
+                if imm == 1 || imm == 0xFFFF_FFFF_FFFF_FFFF { 1 } else { 2 }
+            } else {
+                0
+            }
+        }
+        .IconstI32Neg => if cfi == .On { 2 } else { 0 },
+        .StackAddr { slot: _, off: _ } => 1,
+        .InlineMemcpy { len: _, use_ymm: _, dst_off: _, src_off: _, dst_slot, src_slot } => {
+            let n: u64 = if dst_slot != backend.ir.NONE { 1 } else { 0 }
+            if src_slot != backend.ir.NONE { n + 1 } else { n }
+        }
+        .InlineMemset { len: _, use_ymm: _, zero: _, dst_off: _, dst_slot } => {
+            if dst_slot != backend.ir.NONE { 1 } else { 0 }
+        }
+        .AluRM { sz: _, op: _, addr, notrap: _ } |
+        .AluMemMR { sz: _, op: _, addr } |
+        .AluMemMI { sz: _, op: _, imm: _, addr, narrow_ok: _ } |
+        .IMulRM { sz: _, addr, notrap: _ } |
+        .RorxRIM { sz: _, imm: _, addr, notrap: _ } |
+        .ShiftXRM { sz: _, op: _, addr, notrap: _ } |
+        .ICmpRMSet { sz: _, cc: _, addr, notrap: _ } |
+        .ICmpMISet { sz: _, cc: _, imm: _, addr, notrap: _ } |
+        .TestMISet { sz: _, cc: _, imm: _, addr, notrap: _ } |
+        .VPtestRMSet { ymm: _, cc: _, addr, notrap: _ } |
+        .SelectICmpRM { cmp_sz: _, cc: _, is_64: _, addr, notrap: _ } |
+        .SelectICmpMI { cmp_sz: _, cc: _, imm: _, is_64: _, addr, notrap: _ } |
+        .FpBinRM { is_f64: _, op: _, addr, notrap: _ } |
+        .FpFmaRM { is_f64: _, op: _, addr, notrap: _ } |
+        .Load { ty: _, addr, notrap: _ } |
+        .LoadB8 { addr, notrap: _ } |
+        .LoadSExt { src_ty: _, is_64: _, addr, notrap: _ } |
+        .Store { ty: _, addr } |
+        .StoreImm { sz: _, imm: _, addr } |
+        .MovbeRM { sz: _, addr, notrap: _ } |
+        .MovbeMR { sz: _, addr } |
+        .VPextrStore { sz: _, lane: _, addr } |
+        .VSplatM { ty: _, addr, notrap: _ } |
+        .VMovqM { addr, notrap: _ } |
+        .VPmovzxbwM { ymm: _, addr, notrap: _ } |
+        .VIntBinRM { ty: _, kind: _, addr, notrap: _ } |
+        .VIntCmpRM { src_ty: _, cond: _, addr, notrap: _ } |
+        .VFpBinRM { is_f64: _, ymm: _, op: _, addr, notrap: _ } |
+        .VFpFmaRM { is_f64: _, ymm: _, op: _, addr, notrap: _ } |
+        .CallIndirectM { addr, variadic: _, num_xmm: _, has_ymm_arg: _, has_ymm_ret: _ } |
+        .CmpRMBr { sz: _, cc: _, addr } |
+        .CmpRMBr3 { sz: _, cc_gt: _, addr } |
+        .CmpMIBr { sz: _, cc: _, imm: _, addr } |
+        .TestMIBr { sz: _, cc: _, imm: _, addr } |
+        .AluMemMIBr { sz: _, op: _, cc: _, imm: _, addr } |
+        .AluMemMRBr { sz: _, op: _, cc: _, addr } |
+        .VPtestRMBr { ymm: _, cc: _, addr } => {
+            match addr {
+                .Slot { slot, disp: _ } => if slot != X64_OUT_ARG_SLOT { 1 } else { 0 },
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Return true when keeping `RBP` as a frame pointer in a minsize non-leaf
+/// function is expected to pay back its setup/teardown cost. Excludes functions
+/// whose only calls live in dead-end trap blocks so deferred trap-frame
+/// emission keeps a 1B `push rax` instead of `push rbp; mov rbp, rsp`.
+priv fn x64_minsize_wants_fp(blocks: [backend.codegen.RaBlock], minsts: [MInst], cfi: X64CfiMode) -> bool {
+    let thr = if cfi == .On { X64_MINSIZE_FP_THR } else { X64_MINSIZE_FP_NOCFI_THR }
+    let score: u64 = 0
+    let has_non_trap_call = false
+    for bi in 0..blocks.len() {
+        let has_call = false
+        let has_exit = false
+        let ends_trap = false
+        let istart = blocks[bi].inst_start.to_u64()
+        let iend = blocks[bi].inst_end.to_u64()
+        for ii in istart..iend {
+            let mi = minsts[ii]
+            if score < thr {
+                score += x64_minsize_fp_inst_score(mi, cfi)
+            }
+            if !has_non_trap_call {
+                match mi {
+                    .Nop => {}
+                    .Trap => { ends_trap = true }
+                    .Call | .CallIndirect | .CallIndirectM | .TlsAddrGd => {
+                        has_call = true
+                        ends_trap = x64_call_is_noreturn(mi)
+                    }
+                    .Ret | .TailCall => {
+                        has_exit = true
+                        ends_trap = false
+                    }
+                    _ => { ends_trap = false }
+                }
+            }
+        }
+        if !has_non_trap_call && has_call {
+            if bi == 0 || !blocks[bi].succs.is_empty() || has_exit || !ends_trap {
+                has_non_trap_call = true
+            }
+        }
+        if has_non_trap_call && score >= thr { return true }
+    }
+    false
+}

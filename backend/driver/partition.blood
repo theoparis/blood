@@ -1,0 +1,794 @@
+namespace backend.driver
+
+// Mode 2: deterministic, K-independent pre-inline call-DAG SCC partitioning
+// into standalone `.bbbin` shards for `--shard-dir`.
+
+priv const SHARD_BUNDLE_CAP: u64 = 256
+
+@derive(Copy, Eq)
+priv enum ShPromo { Keep, HiddenExt, Weak, WeakOdr }
+
+@derive(Copy, Eq)
+priv enum ShFuncCopy { Decl, Bundled, SynthClone }
+
+priv struct ShPrePlan {
+    func_owner: Vec<u32>,
+    glob_owner: Vec<u32>,
+    shard_funcs: Vec<Vec<u32>>,
+    bundled: Vec<Vec<u32>>,
+    synth_clones: Vec<Vec<u32>>,
+    promo_func: Vec<ShPromo>,
+    promo_glob: Vec<ShPromo>,
+    func_names: Vec<str>,
+    glob_names: Vec<str>,
+}
+
+priv fn sh_has_hidden_promo(promos: [ShPromo]) -> bool {
+    for i in 0..promos.len() {
+        if promos[i] == .HiddenExt { break true }
+    } else {
+        false
+    }
+}
+
+priv fn sh_export_linkage_tag(l: backend.ir.Linkage) -> u8 {
+    match l {
+        .External => 1,
+        .Weak => 2,
+        .WeakOdr => 3,
+        .LinkOnceOdr => 4,
+        .LinkOnce => 5,
+        .Internal | .Private | .AvailableExternally | .Import | .ExternWeak => 0,
+    }
+}
+
+priv fn sh_export_cmp(name_a: str, link_a: backend.ir.Linkage, name_b: str, link_b: backend.ir.Linkage) -> std.Ordering {
+    match std.text.cmp(name_a, name_b) {
+        .Less => .Less,
+        .Greater => .Greater,
+        .Equal => {
+            let ta = sh_export_linkage_tag(link_a)
+            let tb = sh_export_linkage_tag(link_b)
+            if ta < tb { .Less } else if ta > tb { .Greater } else { .Equal }
+        }
+    }
+}
+
+// Deterministic BLAKE3 digest of a module's sorted non-local emitted function
+// and global symbol names (external, weak, weak_odr, linkonce, linkonce_odr;
+// LLVM common lowers to weak), tagged by symbol kind and linkage. Excludes
+// locals, declarations, bodies, and initializers so Mode 2 shard CAS hits
+// survive body-only edits.
+priv fn sh_export_digest(m: backend.ir.Module) -> [u8; 32] {
+    let fn_ids: Vec<u64> = []
+    let total: u64 = 18
+    for fi in 0..m.funcs.len() {
+        if sh_export_linkage_tag(m.funcs[fi].linkage) != 0 && (m.funcs[fi].body is .Some(_)) {
+            total += 9 + m.funcs[fi].name.len()
+            fn_ids.push(fi)
+        }
+    }
+    let gl_ids: Vec<u64> = []
+    for gi in 0..m.globals.len() {
+        if sh_export_linkage_tag(m.globals[gi].linkage) != 0 && !(m.globals[gi].init is .Extern) {
+            total += 9 + m.globals[gi].name.len()
+            gl_ids.push(gi)
+        }
+    }
+    if fn_ids.len() > 1 {
+        // cache-key: order-independent: exported symbol set identity for promoted local names
+        fn_ids.sort_by { a, b =>
+            sh_export_cmp(m.funcs[a].name, m.funcs[a].linkage, m.funcs[b].name, m.funcs[b].linkage)
+        }
+    }
+    if gl_ids.len() > 1 {
+        // cache-key: order-independent: exported symbol set identity for promoted local names
+        gl_ids.sort_by { a, b =>
+            sh_export_cmp(m.globals[a].name, m.globals[a].linkage, m.globals[b].name, m.globals[b].linkage)
+        }
+    }
+    let raw = Vec.with_capacity<u8>(total)
+    raw.push(0)
+    raw.push_u64_le(fn_ids.len())
+    for i in 0..fn_ids.len() {
+        let fi = fn_ids[i]
+        raw.push(sh_export_linkage_tag(m.funcs[fi].linkage))
+        ck_put_str(mut raw, m.funcs[fi].name)
+    }
+    raw.push(1)
+    raw.push_u64_le(gl_ids.len())
+    for i in 0..gl_ids.len() {
+        let gi = gl_ids[i]
+        raw.push(sh_export_linkage_tag(m.globals[gi].linkage))
+        ck_put_str(mut raw, m.globals[gi].name)
+    }
+    std.hash.blake3(raw.view_of())
+}
+
+priv fn sh_promo_name(mod_name: str, export_digest: [u8; 32], tag: u8, orig_id: u64, sym_name: str) -> str {
+    let raw = Vec.with_capacity<u8>(mod_name.len() + 45)
+    ck_put_str(mut raw, mod_name)
+    ck_put_digest(mut raw, export_digest)
+    raw.push(tag)
+    raw.push_u32_le(orig_id.to_u32())
+    let d: [u8; 32] = std.hash.blake3(raw.view_of())
+    let hi32 = std.bytes.load_u32_be(d[0..4], 0).to_u64()
+    let h8 = std.text.lower(std.text.fmt_hex_u64(hi32, 8u64))
+    "__bb_part.${h8}.${orig_id}.${sym_name}"
+}
+
+priv fn sh_is_bundle_eligible(m: backend.ir.Module, fi: u64, max_insts: u64) -> (bool, u64) {
+    let l = m.funcs[fi].linkage
+    if l == .Import || l == .ExternWeak || l.is_weak() { return (false, 0) }
+    let .Some(f) = m.funcs[fi].body else { return (false, 0) }
+    let bad = backend.ir.FATTR_NOINLINE | backend.ir.FATTR_OPT_NONE | backend.ir.FATTR_SYNTH_INTRINSIC
+    if ((m.funcs[fi].attrs | f.attrs) & bad) != 0 { return (false, 0) }
+    let sid = m.funcs[fi].sig.idx()
+    if sid < m.sigs.len() && m.sigs[sid].variadic { return (false, 0) }
+    let insts: u64 = 0
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        insts += ni
+        if insts > max_insts { return (false, insts) }
+        for ii in 0..ni {
+            if f.insts[f.blocks[bi].insts[ii].idx()].op == .VaStart { return (false, insts) }
+        }
+    }
+    (true, insts)
+}
+
+priv fn sh_uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r { r = parent[r.to_u64()] }
+    let cur = x
+    while cur != r {
+        let nxt = parent[cur.to_u64()]
+        parent[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+// Unions call SCCs sharing any non-empty COMDAT key so every member function
+// of a COMDAT group lands in one Mode 2 shard in deterministic order.
+priv fn sh_merge_comdat_sccs(m: backend.ir.Module, move graph: ShSccGraph) -> ShSccGraph {
+    let ShSccGraph { sccs, members, total_insts } = move graph
+    let n = sccs.len()
+    if n <= 1 { return ShSccGraph { sccs: move sccs, members: move members, total_insts } }
+    let parent = sh_identity_u32(n)
+    let first_scc: Map<str, u32> = Map.new()
+    let merged = false
+    for si in 0..n {
+        let g = sccs[si]
+        let start = g.start.to_u64()
+        for k in start..(start + g.len.to_u64()) {
+            let fi = members[k].to_u64()
+            let .Some(ck) = m.funcs[fi].comdat else { continue }
+            if ck.is_empty() { continue }
+            if first_scc.lookup(ck) is .Some(prev) {
+                let ra = sh_uf_find(mut parent, prev)
+                let rb = sh_uf_find(mut parent, si.to_u32())
+                if ra != rb {
+                    if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+                    merged = true
+                }
+            } else {
+                first_scc.insert(ck.clone(), si.to_u32())
+            }
+        }
+    }
+    if !merged { return ShSccGraph { sccs: move sccs, members: move members, total_insts } }
+
+    let group_of = sh_none_vec(n)
+    let head = sh_none_vec(n)
+    let tail = sh_none_vec(n)
+    let next = sh_none_vec(n)
+    let n_groups: u64 = 0
+    for si in 0..n {
+        let si_u = si.to_u32()
+        let r = sh_uf_find(mut parent, si_u).to_u64()
+        let gid = group_of[r]
+        if gid == backend.ir.NONE {
+            group_of[r] = n_groups.to_u32()
+            head[n_groups] = si_u
+            tail[n_groups] = si_u
+            n_groups += 1
+        } else {
+            let gu = gid.to_u64()
+            let prev_tail = tail[gu].to_u64()
+            next[prev_tail] = si_u
+            tail[gu] = si_u
+        }
+    }
+
+    let new_sccs = Vec.with_capacity<ShScc>(n_groups)
+    let new_members = Vec.with_capacity<u32>(members.len())
+    for gu in 0..n_groups {
+        let start = new_members.len().to_u32()
+        let weight: u64 = 0
+        let min_fi: u32 = backend.ir.NONE
+        let cur = head[gu]
+        while cur != backend.ir.NONE {
+            let g = sccs[cur.to_u64()]
+            let gs = g.start.to_u64()
+            for k in gs..(gs + g.len.to_u64()) { new_members.push(members[k]) }
+            weight += g.weight
+            if g.min_fi < min_fi { min_fi = g.min_fi }
+            cur = next[cur.to_u64()]
+        }
+        let len = (new_members.len() - start.to_u64()).to_u32()
+        new_sccs.push(ShScc { start, len, weight, min_fi })
+    }
+    ShSccGraph { sccs: move new_sccs, members: move new_members, total_insts }
+}
+
+priv fn sh_claim_comdat_owner(comdat: Option<str>, fallback: u32, mut comdat_owner: Map<str, u32>) -> u32 {
+    let .Some(ck) = comdat else { return fallback }
+    if ck.is_empty() { return fallback }
+    if comdat_owner.lookup(ck) is .Some(ow) { return ow }
+    comdat_owner.insert(ck.clone(), fallback)
+    fallback
+}
+
+priv fn sh_assign_globals(m: backend.ir.Module, func_owner: [u32]) -> Vec<u32> {
+    let ng = m.globals.len()
+    let is_def = sh_bool_vec(ng)
+    for gi in 0..ng {
+        let has_init = match m.globals[gi].init { .Extern => false, _ => true }
+        is_def[gi] = m.globals[gi].linkage.is_emitted() && has_init
+    }
+    // Seed COMDAT owners from owned functions first so globals sharing a
+    // non-empty COMDAT key always co-locate with their group's functions.
+    let comdat_owner: Map<str, u32> = Map.new()
+    for fi in 0..m.funcs.len() {
+        let owner = func_owner[fi]
+        if owner == backend.ir.NONE { continue }
+        let _ = sh_claim_comdat_owner(m.funcs[fi].comdat, owner, mut comdat_owner)
+    }
+    let glob_owner = sh_none_vec(ng)
+    for fi in 0..m.funcs.len() {
+        let owner = func_owner[fi]
+        if owner == backend.ir.NONE { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                if inst.op.id_shape() == .GlobalA {
+                    let gi = inst.a.to_u64()
+                    if gi < ng && is_def[gi] && glob_owner[gi] == backend.ir.NONE {
+                        glob_owner[gi] = sh_claim_comdat_owner(m.globals[gi].comdat, owner, mut comdat_owner)
+                    }
+                }
+            }
+        }
+    }
+    for gi in 0..ng {
+        if is_def[gi] && glob_owner[gi] == backend.ir.NONE {
+            glob_owner[gi] = sh_claim_comdat_owner(m.globals[gi].comdat, 0, mut comdat_owner)
+        }
+    }
+    glob_owner
+}
+
+priv fn sh_collect_bundles(
+    m: backend.ir.Module, si: u32, owned_fis: [u32], func_owner: [u32], bundle_ok: [bool], func_insts: [u64],
+) -> Vec<u32> {
+    let nf = m.funcs.len()
+    let in_bundle = sh_bool_vec(nf)
+    let queue = Vec.with_capacity<u32>(owned_fis.len())
+    for i in 0..owned_fis.len() { queue.push(owned_fis[i]) }
+    let out: Vec<u32> = []
+    let used: u64 = 0
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let fi = queue[qi].to_u64()
+        qi += 1
+        let .Some(f) = m.funcs[fi].body else { continue }
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                if inst.op != .Call { continue }
+                let ti = inst.a.to_u64()
+                if ti >= nf || func_owner[ti] == si || in_bundle[ti] || !bundle_ok[ti] { continue }
+                let cost = func_insts[ti]
+                if used + cost <= SHARD_BUNDLE_CAP {
+                    in_bundle[ti] = true
+                    used += cost
+                    out.push(ti.to_u32())
+                    queue.push(ti.to_u32())
+                }
+            }
+        }
+    }
+    sh_sort_u32(mut out)
+    out
+}
+
+priv fn sh_is_local_synth_def(m: backend.ir.Module, fi: u64) -> bool {
+    if fi >= m.funcs.len() || !m.funcs[fi].linkage.is_local() { return false }
+    let .Some(f) = m.funcs[fi].body else { return false }
+    ((m.funcs[fi].attrs | f.attrs) & backend.ir.FATTR_SYNTH_INTRINSIC) != 0
+}
+
+priv fn sh_has_local_synth_def(m: backend.ir.Module) -> bool {
+    for fi in 0..m.funcs.len() {
+        if sh_is_local_synth_def(m, fi) { break true }
+    } else {
+        false
+    }
+}
+
+// Collects non-owned local synthetic intrinsic definitions transitively called
+// by shard `si` so each referencing shard keeps an `.Internal` copy with its
+// original name and body instead of a renamed promotion or bodyless `.Import`.
+priv fn sh_collect_synth_clones(
+    m: backend.ir.Module, si: u32, owned_fis: [u32], bundled_fis: [u32], func_owner: [u32],
+    mut seen: Vec<u32>, stamp: u32,
+) -> Vec<u32> {
+    let nf = m.funcs.len()
+    let queue = Vec.with_capacity<u32>(owned_fis.len() + bundled_fis.len())
+    for i in 0..owned_fis.len() { queue.push(owned_fis[i]) }
+    for i in 0..bundled_fis.len() { queue.push(bundled_fis[i]) }
+    let out: Vec<u32> = []
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let fi = queue[qi].to_u64()
+        qi += 1
+        let .Some(f) = m.funcs[fi].body else { continue }
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                if inst.op != .Call { continue }
+                let ti = inst.a.to_u64()
+                if ti >= nf || func_owner[ti] == si || seen[ti] == stamp { continue }
+                if !sh_is_local_synth_def(m, ti) { continue }
+                seen[ti] = stamp
+                out.push(ti.to_u32())
+                queue.push(ti.to_u32())
+            }
+        }
+    }
+    sh_sort_u32(mut out)
+    out
+}
+
+priv fn sh_check_synth_addr_taken(m: backend.ir.Module, si: u32, ti: u64, func_owner: [u32]) fails { Error } {
+    if ti >= m.funcs.len() { return }
+    let ow = func_owner[ti]
+    if ow == backend.ir.NONE || ow == si { return }
+    if sh_is_local_synth_def(m, ti) {
+        let nm = m.funcs[ti].name.clone()
+        fail .Unsupported {
+            item: "shard",
+            what: "cross-shard address-taken local synthetic intrinsic $nm",
+        }
+    }
+}
+
+priv fn sh_mark_promo_func(m: backend.ir.Module, si: u32, ti: u64, func_owner: [u32], mut promo_func: Vec<ShPromo>) {
+    if ti >= m.funcs.len() { return }
+    let ow = func_owner[ti]
+    if ow == backend.ir.NONE || ow == si { return }
+    let l = m.funcs[ti].linkage
+    if l.is_local() {
+        if !sh_is_local_synth_def(m, ti) && (m.funcs[ti].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) == 0 {
+            promo_func[ti] = .HiddenExt
+        }
+    } else if l == .LinkOnce {
+        promo_func[ti] = .Weak
+    } else if l == .LinkOnceOdr {
+        promo_func[ti] = .WeakOdr
+    }
+}
+
+priv fn sh_mark_promo_glob(m: backend.ir.Module, si: u32, gi: u64, glob_owner: [u32], mut promo_glob: Vec<ShPromo>) {
+    if gi >= m.globals.len() { return }
+    let ow = glob_owner[gi]
+    if ow == backend.ir.NONE || ow == si { return }
+    let l = m.globals[gi].linkage
+    if l.is_local() {
+        promo_glob[gi] = .HiddenExt
+    } else if l == .LinkOnce {
+        promo_glob[gi] = .Weak
+    } else if l == .LinkOnceOdr {
+        promo_glob[gi] = .WeakOdr
+    }
+}
+
+priv fn sh_scan_body_promos(
+    m: backend.ir.Module, si: u32, fi: u64, func_owner: [u32], glob_owner: [u32],
+    mut promo_func: Vec<ShPromo>, mut promo_glob: Vec<ShPromo>,
+) fails { Error } {
+    let .Some(f) = m.funcs[fi].body else { return }
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+            match inst.op.id_shape() {
+                .FuncA => {
+                    let ti = inst.a.to_u64()
+                    if inst.op != .Call {
+                        sh_check_synth_addr_taken(m, si, ti, func_owner)?
+                    }
+                    sh_mark_promo_func(m, si, ti, func_owner, mut promo_func)
+                }
+                .GlobalA => sh_mark_promo_glob(m, si, inst.a.to_u64(), glob_owner, mut promo_glob),
+                .Plain | .ConstA | .ConstC | .SlotA | .SigPoolB => {}
+            }
+        }
+    }
+}
+
+priv fn sh_mark_body_refs(f: backend.ir.Func, mut keep_f: Vec<bool>, mut keep_g: Vec<bool>) {
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+            match inst.op.id_shape() {
+                .FuncA => { if inst.a.to_u64() < keep_f.len() { keep_f[inst.a.to_u64()] = true } }
+                .GlobalA => { if inst.a.to_u64() < keep_g.len() { keep_g[inst.a.to_u64()] = true } }
+                .Plain | .ConstA | .ConstC | .SlotA | .SigPoolB => {}
+            }
+        }
+    }
+}
+
+priv fn sh_clone_remap_body(src: Option<backend.ir.Func>, name: str, extra_attrs: u64, fmap: [u32], gmap: [u32]) -> Option<backend.ir.Func> fails { Error } {
+    let .Some(f0) = src else { return .None }
+    let f = f0.clone()
+    f.name = name.clone()
+    f.attrs = f.attrs | extra_attrs
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            let old = inst.a.to_u64()
+            match inst.op.id_shape() {
+                .FuncA => {
+                    let mapped = if old < fmap.len() { fmap[old] } else { backend.ir.NONE }
+                    if mapped == backend.ir.NONE {
+                        let tid = inst.a
+                        fail .Internal { item: "shard", what: "unmapped inst FuncId $tid" }
+                    }
+                    inst.a = mapped
+                    f.insts[iid.idx()] = inst
+                }
+                .GlobalA => {
+                    let mapped = if old < gmap.len() { gmap[old] } else { backend.ir.NONE }
+                    if mapped == backend.ir.NONE {
+                        let tid = inst.a
+                        fail .Internal { item: "shard", what: "unmapped inst GlobalId $tid" }
+                    }
+                    inst.a = mapped
+                    f.insts[iid.idx()] = inst
+                }
+                .Plain | .ConstA | .ConstC | .SlotA | .SigPoolB => {}
+            }
+        }
+    }
+    .Some(move f)
+}
+
+priv fn sh_compact_map(keep: [bool]) -> (Vec<u32>, u64) {
+    let map = sh_none_vec(keep.len())
+    let count: u64 = 0
+    for i in 0..keep.len() {
+        if keep[i] {
+            map[i] = count.to_u32()
+            count += 1
+        }
+    }
+    (move map, count)
+}
+
+priv fn sh_build_pre_global(m: backend.ir.Module, plan: ShPrePlan, si_u: u32, gi: u64, fmap: [u32], gmap: [u32]) -> backend.ir.Global {
+    let promo = plan.promo_glob[gi]
+    let rename = promo == .HiddenExt
+    let nm = if rename { plan.glob_names[gi].clone() } else { m.globals[gi].name.clone() }
+    if plan.glob_owner[gi] == si_u {
+        let g = sh_clone_global(m.globals[gi], .Full)
+        g.name = move nm
+        match promo {
+            .HiddenExt => {
+                g.linkage = .External
+                g.dso_local = true
+                g.hidden = true
+            }
+            .Weak => { g.linkage = .Weak }
+            .WeakOdr => { g.linkage = .WeakOdr }
+            .Keep => {}
+        }
+        for r in mut g.relocs {
+            match r.target {
+                .Func(fid) => { r.target = .Func(backend.ir.FuncId { id: fmap[fid.idx()] }) }
+                .Global(gid) => { r.target = .Global(backend.ir.GlobalId { id: gmap[gid.idx()] }) }
+            }
+        }
+        return g
+    }
+    let orig_l = m.globals[gi].linkage
+    let linkage: backend.ir.Linkage = if orig_l == .ExternWeak { .ExternWeak } else { .Import }
+    let g = sh_project_global(m.globals[gi], .Import, move nm, linkage, .Extern, [])
+    if g.hidden || rename {
+        g.set_hidden(true)
+    }
+    g
+}
+
+priv fn sh_build_pre_func(
+    m: backend.ir.Module, plan: ShPrePlan, si_u: u32, fi: u64, copy_mode: ShFuncCopy, fmap: [u32], gmap: [u32],
+) -> backend.ir.FuncDecl fails { Error } {
+    let promo = plan.promo_func[fi]
+    let rename = promo == .HiddenExt
+    let nm = if rename { plan.func_names[fi].clone() } else { m.funcs[fi].name.clone() }
+    let intrinsic = if rename { backend.ir.Intrinsic.decode(nm) } else { m.funcs[fi].intrinsic }
+    let orig_l = m.funcs[fi].linkage
+    if plan.func_owner[fi] == si_u {
+        let linkage: backend.ir.Linkage = match promo {
+            .HiddenExt => .External,
+            .Weak => .Weak,
+            .WeakOdr => .WeakOdr,
+            .Keep => orig_l,
+        }
+        let extra: u64 = if rename { backend.ir.FATTR_DSO_LOCAL | backend.ir.FATTR_HIDDEN } else { 0 }
+        let body = sh_clone_remap_body(m.funcs[fi].body, nm, extra, fmap, gmap)?
+        return backend.ir.FuncDecl {
+            name: move nm, sig: m.funcs[fi].sig, linkage, attrs: m.funcs[fi].attrs | extra,
+            align: m.funcs[fi].align, addr_sig: m.funcs[fi].addr_sig, intrinsic,
+            section: m.funcs[fi].section.clone(), comdat: m.funcs[fi].comdat.clone(),
+            inline_asm: m.funcs[fi].inline_asm.clone(), kernel: m.funcs[fi].kernel, body: move body,
+        }
+    }
+    if copy_mode == .SynthClone {
+        let body = sh_clone_remap_body(m.funcs[fi].body, nm, 0, fmap, gmap)?
+        return backend.ir.FuncDecl {
+            name: move nm, sig: m.funcs[fi].sig, linkage: .Internal, attrs: m.funcs[fi].attrs,
+            align: m.funcs[fi].align, addr_sig: m.funcs[fi].addr_sig, intrinsic,
+            section: m.funcs[fi].section.clone(), comdat: .None,
+            inline_asm: m.funcs[fi].inline_asm.clone(), kernel: m.funcs[fi].kernel, body: move body,
+        }
+    }
+    let bundled = copy_mode == .Bundled
+    let is_hid = rename || (plan.func_owner[fi] != backend.ir.NONE && (m.funcs[fi].attrs & backend.ir.FATTR_HIDDEN) != 0)
+    // Preserve default-visibility preemption: only hidden or promoted symbols gain
+    // FATTR_DSO_LOCAL; bundled External callees keep their original dso_local bit.
+    let extra: u64 = if is_hid { backend.ir.FATTR_DSO_LOCAL | backend.ir.FATTR_HIDDEN } else { 0 }
+    let linkage: backend.ir.Linkage = if bundled { .AvailableExternally } else if orig_l == .ExternWeak { .ExternWeak } else { .Import }
+    let body: Option<backend.ir.Func> = .None
+    if bundled {
+        body = sh_clone_remap_body(m.funcs[fi].body, nm, extra, fmap, gmap)?
+    }
+    backend.ir.FuncDecl {
+        name: move nm, sig: m.funcs[fi].sig, linkage, attrs: m.funcs[fi].attrs | extra,
+        align: m.funcs[fi].align, addr_sig: m.funcs[fi].addr_sig, intrinsic,
+        section: .None, comdat: .None,
+        inline_asm: m.funcs[fi].inline_asm.clone(), kernel: m.funcs[fi].kernel, body: move body,
+    }
+}
+
+priv fn sh_build_pre_shard(m: backend.ir.Module, plan: ShPrePlan, si: u64) -> Vec<u8> fails { Error } {
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+    let si_u = si.to_u32()
+    let keep_f = sh_bool_vec(nf)
+    let keep_g = sh_bool_vec(ng)
+    let copy_modes = Vec.filled<ShFuncCopy>(nf, .Decl)
+
+    for i in 0..plan.shard_funcs[si].len() {
+        let fi = plan.shard_funcs[si][i].to_u64()
+        keep_f[fi] = true
+        if m.funcs[fi].body is .Some(f) { sh_mark_body_refs(f, mut keep_f, mut keep_g) }
+    }
+    for i in 0..plan.bundled[si].len() {
+        let fi = plan.bundled[si][i].to_u64()
+        copy_modes[fi] = .Bundled
+        keep_f[fi] = true
+        if m.funcs[fi].body is .Some(f) { sh_mark_body_refs(f, mut keep_f, mut keep_g) }
+    }
+    if !plan.synth_clones.is_empty() {
+        for i in 0..plan.synth_clones[si].len() {
+            let fi = plan.synth_clones[si][i].to_u64()
+            copy_modes[fi] = .SynthClone
+            keep_f[fi] = true
+            if m.funcs[fi].body is .Some(f) { sh_mark_body_refs(f, mut keep_f, mut keep_g) }
+        }
+    }
+    for gi in 0..ng {
+        if plan.glob_owner[gi] != si_u { continue }
+        keep_g[gi] = true
+        for ri in 0..m.globals[gi].relocs.len() {
+            match m.globals[gi].relocs[ri].target {
+                .Func(fid) => { if fid.idx() < nf { keep_f[fid.idx()] = true } }
+                .Global(gid) => { if gid.idx() < ng { keep_g[gid.idx()] = true } }
+            }
+        }
+    }
+
+    let (fmap, n_kf) = sh_compact_map(keep_f.view_of())
+    let (gmap, n_kg) = sh_compact_map(keep_g.view_of())
+    let sm = sh_clone_meta(m, .Full, .Keep)
+    sm.globals.reserve(n_kg)
+    for gi in 0..ng {
+        if keep_g[gi] { sm.globals.push(sh_build_pre_global(m, plan, si_u, gi, fmap.view_of(), gmap.view_of())) }
+    }
+    sm.funcs.reserve(n_kf)
+    for fi in 0..nf {
+        if keep_f[fi] { sm.funcs.push(sh_build_pre_func(m, plan, si_u, fi, copy_modes[fi], fmap.view_of(), gmap.view_of())?) }
+    }
+    sh_encode_bin(sm)?
+}
+
+priv fn sh_validate_pre_inline(m: backend.ir.Module) fails { Error } {
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+    // Validate global relocation targets before partitioning, promotion, or
+    // allocation so `sh_build_pre_global` can remap `fmap`/`gmap` in bounds.
+    for gi in 0..ng {
+        for ri in 0..m.globals[gi].relocs.len() {
+            match m.globals[gi].relocs[ri].target {
+                .Func(fid) => {
+                    if fid.idx() >= nf {
+                        let tid = fid.id
+                        fail .Malformed { item: "shard", at: gi, what: "global reloc FuncId $tid out of range" }
+                    }
+                }
+                .Global(gid) => {
+                    if gid.idx() >= ng {
+                        let tid = gid.id
+                        fail .Malformed { item: "shard", at: gi, what: "global reloc GlobalId $tid out of range" }
+                    }
+                }
+            }
+        }
+    }
+    // Validate instruction FuncA/GlobalA operands before partitioning, promotion,
+    // or body remapping so `sh_clone_remap_body` never sees an invalid ID.
+    for fi in 0..nf {
+        let .Some(f) = m.funcs[fi].body else { continue }
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                match inst.op.id_shape() {
+                    .FuncA => {
+                        if inst.a.to_u64() >= nf {
+                            let tid = inst.a
+                            fail .Malformed { item: "shard", at: fi, what: "inst FuncId $tid out of range" }
+                        }
+                    }
+                    .GlobalA => {
+                        if inst.a.to_u64() >= ng {
+                            let tid = inst.a
+                            fail .Malformed { item: "shard", at: fi, what: "inst GlobalId $tid out of range" }
+                        }
+                    }
+                    .Plain | .ConstA | .ConstC | .SlotA | .SigPoolB => {}
+                }
+            }
+        }
+    }
+}
+
+/// Partitions `m` into standalone `.bbbin` modules for Mode 2 (`--shard-dir`).
+///
+/// Functions and globals sharing a non-empty COMDAT key are placed in the same shard.
+/// Cross-shard `Internal`/`Private` functions and globals are promoted to hidden `.External`
+/// with deterministic `__bb_part.<hash8>.<id>.<name>` names, and cross-shard `LinkOnce` /
+/// `LinkOnceOdr` owners are promoted to `.Weak` / `.WeakOdr` (keeping their original name and
+/// visibility) so worker
+/// dead-function pruning cannot drop a definition imported by another shard. Unreferenced
+/// non-owned declarations are pruned so object writers never emit dangling undefined symbols
+/// for another shard's local symbols.
+pub fn partition_pre_inline(m: backend.ir.Module, num_shards: u64, bundle_max_insts: u64) -> Vec<Vec<u8>> fails { Error } {
+    sh_validate_pre_inline(m)?
+    validate_shard_module_arch(m, "partition_pre_inline")?
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+    let nodes = sh_emitted_func_nodes(m)
+    let raw_graph = sh_tarjan_scc(m, nodes.view_of())
+    let graph = sh_merge_comdat_sccs(m, move raw_graph)
+    let ShSccGraph { sccs, members, total_insts } = move graph
+    let n_sccs = sccs.len()
+    let s: u64 = if n_sccs == 0 {
+        1
+    } else if num_shards > 0 {
+        if num_shards < n_sccs { num_shards } else { n_sccs }
+    } else {
+        sh_shard_count(total_insts, SHARD_TARGET_INSTS, n_sccs)
+    }
+
+    let shard_funcs = sh_lpt_assign(mut sccs, members.view_of(), s)
+    let func_owner = sh_none_vec(nf)
+    for si in 0..s {
+        for i in 0..shard_funcs[si].len() { func_owner[shard_funcs[si][i].to_u64()] = si.to_u32() }
+    }
+    let glob_owner = sh_assign_globals(m, func_owner.view_of())
+
+    let bundle_ok = Vec.with_capacity<bool>(nf)
+    let func_insts = Vec.with_capacity<u64>(nf)
+    for fi in 0..nf {
+        let (ok, cnt) = sh_is_bundle_eligible(m, fi, bundle_max_insts)
+        bundle_ok.push(ok)
+        func_insts.push(cnt)
+    }
+    let bundled = Vec.with_capacity<Vec<u32>>(s)
+    for si in 0..s {
+        if bundle_max_insts == 0 {
+            bundled.push([])
+        } else {
+            bundled.push(sh_collect_bundles(m, si.to_u32(), shard_funcs[si].view_of(), func_owner.view_of(), bundle_ok.view_of(), func_insts.view_of()))
+        }
+    }
+
+    let synth_clones: Vec<Vec<u32>> = []
+    if sh_has_local_synth_def(m) {
+        synth_clones.reserve(s)
+        let synth_seen = Vec.filled<u32>(nf, 0)
+        let stamp: u32 = 0
+        for si in 0..s {
+            if stamp == 0xFFFF_FFFF {
+                for fi in 0..nf { synth_seen[fi] = 0 }
+                stamp = 0
+            }
+            stamp += 1
+            synth_clones.push(sh_collect_synth_clones(
+                m, si.to_u32(), shard_funcs[si].view_of(), bundled[si].view_of(), func_owner.view_of(),
+                mut synth_seen, stamp,
+            ))
+        }
+    }
+
+    let promo_func = Vec.filled<ShPromo>(nf, .Keep)
+    let promo_glob = Vec.filled<ShPromo>(ng, .Keep)
+    for si in 0..s {
+        let si_u = si.to_u32()
+        for i in 0..shard_funcs[si].len() {
+            sh_scan_body_promos(m, si_u, shard_funcs[si][i].to_u64(), func_owner.view_of(), glob_owner.view_of(), mut promo_func, mut promo_glob)?
+        }
+        for i in 0..bundled[si].len() {
+            let bfi = bundled[si][i].to_u64()
+            sh_mark_promo_func(m, si_u, bfi, func_owner.view_of(), mut promo_func)
+            sh_scan_body_promos(m, si_u, bfi, func_owner.view_of(), glob_owner.view_of(), mut promo_func, mut promo_glob)?
+        }
+        if !synth_clones.is_empty() {
+            for i in 0..synth_clones[si].len() {
+                sh_scan_body_promos(m, si_u, synth_clones[si][i].to_u64(), func_owner.view_of(), glob_owner.view_of(), mut promo_func, mut promo_glob)?
+            }
+        }
+        for gi in 0..ng {
+            if glob_owner[gi] != si_u { continue }
+            for ri in 0..m.globals[gi].relocs.len() {
+                match m.globals[gi].relocs[ri].target {
+                    .Func(fid) => {
+                        sh_check_synth_addr_taken(m, si_u, fid.idx(), func_owner.view_of())?
+                        sh_mark_promo_func(m, si_u, fid.idx(), func_owner.view_of(), mut promo_func)
+                    }
+                    .Global(gid) => sh_mark_promo_glob(m, si_u, gid.idx(), glob_owner.view_of(), mut promo_glob),
+                }
+            }
+        }
+    }
+
+    let func_names = Vec.with_capacity<str>(nf)
+    let glob_names = Vec.with_capacity<str>(ng)
+    if sh_has_hidden_promo(promo_func.view_of()) || sh_has_hidden_promo(promo_glob.view_of()) {
+        let export_digest = sh_export_digest(m)
+        for fi in 0..nf {
+            func_names.push(if promo_func[fi] == .HiddenExt { sh_promo_name(m.name, export_digest, 0, fi, m.funcs[fi].name) } else { "" })
+        }
+        for gi in 0..ng {
+            glob_names.push(if promo_glob[gi] == .HiddenExt { sh_promo_name(m.name, export_digest, 1, gi, m.globals[gi].name) } else { "" })
+        }
+    } else {
+        for _ in 0..nf { func_names.push("") }
+        for _ in 0..ng { glob_names.push("") }
+    }
+
+    let plan = ShPrePlan {
+        func_owner: move func_owner, glob_owner: move glob_owner,
+        shard_funcs: move shard_funcs, bundled: move bundled,
+        synth_clones: move synth_clones,
+        promo_func: move promo_func, promo_glob: move promo_glob,
+        func_names: move func_names, glob_names: move glob_names,
+    }
+    let out = Vec.with_capacity<Vec<u8>>(s)
+    for si in 0..s { out.push(sh_build_pre_shard(m, plan, si)?) }
+    out
+}

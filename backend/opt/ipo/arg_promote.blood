@@ -1,0 +1,2739 @@
+namespace backend.opt
+
+// Argument promotion, sret promotion, and dead argument/return elimination
+// for local (internal/private), non-address-taken functions.
+//
+// - Drops unused parameters (including dead self-recursive forwarding and
+//   operands feeding only eliminated returns or dead sret stores) and unused
+//   return values (clearing FATTR_RET_* on both decl and body).
+// - Promotes small, read-only, non-escaping `byval` and `readonly noalias`
+//   pointer parameters whose accesses are a small set of non-overlapping,
+//   non-volatile scalar loads (plus optional zero-offset forwarding to the
+//   same parameter slot in direct self-recursive calls) into plain scalar SSA
+//   parameters, capping readonly expansion to the register argument budget
+//   (6 GPR, 8 FPR) so promoted arguments do not spill onto the stack.
+// - Promotes write-only `noalias sret` parameters (including padded structs
+//   and mixed integer/pointer/float scalars up to 3 GPR + 4 FPR, the shared
+//   x86-64/AArch64 `CallConv.Fast` return limit) into direct/multi-value
+//   returns, dropping sret fields and stores that no caller ever reads from
+//   its non-escaping local stack slot.
+
+priv const AP_MAX_BYVAL_SIZE: u32 = 64
+priv const AP_MAX_FIELDS: u64 = 4
+priv const AP_MAX_TOTAL_PARAMS: u64 = 12
+priv const AP_MAX_RO_GPR_PARAMS: u64 = 6
+priv const AP_MAX_RO_FPR_PARAMS: u64 = 8
+priv const AP_MAX_SRET_GPR: u64 = 3
+priv const AP_MAX_SRET_FPR: u64 = 4
+priv const AP_MAX_SRET_FIELDS: u64 = 7
+priv const AP_MAX_SRET_SCAN_FIELDS: u64 = 16
+priv const AP_MAX_SRET_SIZE: u32 = 64
+priv const AP_ALL_SRET_BYTES: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const AP_MAX_DRE_RETS: u64 = 32
+
+@derive(Copy, Eq, Show)
+priv enum ApParamKind {
+    Skip,
+    Byval,
+    ReadOnly,
+    Sret,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApStoreUse {
+    iid: backend.ir.InstId,
+    off: u32,
+    ty: backend.ir.Ty,
+    align_log2: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApField {
+    off: u32,
+    ty: backend.ir.Ty,
+    align_log2: u8,
+    flags: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApLoadUse {
+    iid: backend.ir.InstId,
+    res: backend.ir.Val,
+    off: u32,
+    ty: backend.ir.Ty,
+    align_log2: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApParamPlan {
+    param_idx: u32,
+    old_val: backend.ir.Val,
+    field_start: u32,
+    field_len: u32,
+    zero_start: u32,
+    zero_len: u32,
+    load_start: u32,
+    load_len: u32,
+    dead_start: u32,
+    dead_len: u32,
+    byval_size: u32,
+}
+
+priv struct ApFuncPlan {
+    func_idx: u32,
+    old_param_count: u32,
+    param_map: Vec<u32>,
+    params: Vec<ApParamPlan>,
+    fields: Vec<ApField>,
+    zero_ptrs: Vec<backend.ir.Val>,
+    loads: Vec<ApLoadUse>,
+    dead_ptrs: Vec<backend.ir.InstId>,
+    sret_param: u32,
+    sret_old_val: backend.ir.Val,
+    sret_size: u32,
+    sret_align_log2: u8,
+    sret_fields: Vec<ApField>,
+    sret_dead_stores: Vec<backend.ir.InstId>,
+    drop_rets: bool,
+    ret_live_mask: u32,
+}
+
+priv struct ApUseLists {
+    head: Vec<u32>,
+    insts: Vec<backend.ir.InstId>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApSlotInfo {
+    live: u64,
+    is_priv: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ApSlotCache {
+    callee: u32,
+    sret_p: u32,
+    live: u64,
+    is_priv: bool,
+}
+
+priv struct ApSlotIndex {
+    head: Vec<u32>,
+    next: Vec<u32>,
+    val: Vec<u32>,
+    off: Vec<u32>,
+    cache_head: Vec<u32>,
+    cache_next: Vec<u32>,
+    cache: Vec<ApSlotCache>,
+}
+
+priv struct ApScratch {
+    uses: ApUseLists,
+    counts: Vec<u32>,
+    cursor: Vec<u32>,
+    val_state: Vec<u8>,
+    val_off: Vec<i64>,
+    touched: Vec<u32>,
+    mark: Vec<u32>,
+    mark_gen: u32,
+    ret_calls: Vec<backend.ir.InstId>,
+    sret_calls: Vec<backend.ir.InstId>,
+    slots: ApSlotIndex,
+}
+
+priv fn ap_scratch_new() -> ApScratch {
+    ApScratch {
+        uses: ApUseLists { head: [], insts: [] },
+        counts: [],
+        cursor: [],
+        val_state: [],
+        val_off: [],
+        touched: [],
+        mark: [],
+        mark_gen: 0,
+        ret_calls: [],
+        sret_calls: [],
+        slots: ApSlotIndex {
+            head: [],
+            next: [],
+            val: [],
+            off: [],
+            cache_head: [],
+            cache_next: [],
+            cache: [],
+        },
+    }
+}
+
+priv fn ap_ensure_val_scratch(mut val_state: Vec<u8>, mut val_off: Vec<i64>, nvals: u64) {
+    let old = val_state.len()
+    if old < nvals {
+        let add = nvals - old
+        val_state.reserve(add)
+        val_off.reserve(add)
+        for _ in old..nvals {
+            val_state.push(0)
+            val_off.push(0)
+        }
+    }
+}
+
+priv fn ap_next_mark_gen(mut sc: ApScratch, nvals: u64) -> u32 {
+    backend.ir.grow_u32(mut sc.mark, nvals, 0)
+    if sc.mark_gen == 0xFFFF_FFFF {
+        let ml = sc.mark.len()
+        backend.ir.fill_prefix_u32(mut sc.mark, ml, 0)
+        sc.mark_gen = 1
+    } else {
+        sc.mark_gen += 1
+    }
+    sc.mark_gen
+}
+
+priv fn ap_is_promotable_ty(ty: backend.ir.Ty) -> bool {
+    match ty {
+        .I8 | .I16 | .I32 | .I64 | .F32 | .F64 | .Ptr => true,
+        _ => false,
+    }
+}
+
+priv fn ap_param_reg_cost(sp: backend.ir.Param) -> (u64, u64) {
+    if (sp.attrs & backend.ir.PATTR_BYVAL) != 0 { return (0, 0) }
+    if callconv_ty_uses_vpr(sp.ty) { return (0, 1) }
+    if sp.ty == .I128 { return (2, 0) }
+    (1, 0)
+}
+
+priv fn ap_ret_fattrs() -> u64 {
+    backend.ir.FATTR_RET_NOALIAS | backend.ir.FATTR_RET_NONNULL |
+        backend.ir.FATTR_RET_ZEROEXT | backend.ir.FATTR_RET_SIGNEXT
+}
+
+@inline(always)
+priv fn ap_skip_fattrs() -> u64 {
+    backend.ir.FATTR_OPT_NONE | backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_RETURNS_TWICE
+}
+
+@inline(always)
+priv fn ap_bad_sret_fattrs() -> u64 {
+    ap_ret_fattrs() | backend.ir.FATTR_NORETURN
+}
+
+priv fn ap_all_ret_mask(nr: u64) -> u32 {
+    if nr == 0 { return 0 }
+    if nr >= AP_MAX_DRE_RETS { return 0xFFFF_FFFF }
+    let one: u32 = 1
+    (one << nr.to_u32()) - 1
+}
+
+@inline(always)
+priv fn ap_ret_is_live(mask: u32, idx: u64) -> bool {
+    if idx >= AP_MAX_DRE_RETS { return false }
+    let one: u32 = 1
+    (mask & (one << idx.to_u32())) != 0
+}
+
+priv fn ap_byte_range_mask(off: i64, sz: i64) -> u64 {
+    if sz <= 0 || off >= 64 { return 0 }
+    let .Some(end) = opt_checked_add_i64(off, sz) else {
+        return AP_ALL_SRET_BYTES
+    }
+    if end <= 0 { return 0 }
+    let lo: u64 = if off < 0 { 0 } else { off.to_u64() }
+    let hi: u64 = if end > 64 { 64 } else { end.to_u64() }
+    let len = hi - lo
+    if len >= 64 { return AP_ALL_SRET_BYTES }
+    let one: u64 = 1
+    ((one << len) - 1) << lo
+}
+
+priv fn ap_param_in_group(sig: backend.ir.Sig, p: u64) -> bool {
+    let attrs = sig.params[p].attrs
+    if (attrs & (backend.ir.PATTR_GROUP_CONT | backend.ir.PATTR_GROUP_EVEN)) != 0 {
+        return true
+    }
+    if p + 1 < sig.params.len() {
+        if (sig.params[p + 1].attrs & backend.ir.PATTR_GROUP_CONT) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_param_kind(sig: backend.ir.Sig, p: u64) -> ApParamKind {
+    let sp = sig.params[p]
+    if sp.ty != .Ptr || ap_param_in_group(sig, p) { return .Skip }
+    if (sp.attrs & backend.ir.PATTR_SRET) != 0 {
+        if (sp.attrs & backend.ir.PATTR_BYVAL) != 0 { return .Skip }
+        if (sp.attrs & backend.ir.PATTR_NOALIAS) == 0 { return .Skip }
+        if sig.rets.is_empty() && sp.deref_bytes >= 1 && sp.deref_bytes <= AP_MAX_SRET_SIZE {
+            return .Sret
+        }
+        return .Skip
+    }
+    if (sp.attrs & backend.ir.PATTR_BYVAL) != 0 {
+        if sp.byval_size >= 1 && sp.byval_size <= AP_MAX_BYVAL_SIZE {
+            return .Byval
+        }
+        return .Skip
+    }
+    // Non-capture is proven directly by ap_scan_param checking every use.
+    let ro_attrs = backend.ir.PATTR_READONLY | backend.ir.PATTR_NOALIAS
+    if (sp.attrs & ro_attrs) == ro_attrs {
+        return .ReadOnly
+    }
+    .Skip
+}
+
+priv fn ap_single_sret_param(sig: backend.ir.Sig) -> u32 {
+    let np = sig.params.len()
+    let count: u64 = 0
+    let cand: u64 = np
+    for p in 0..np {
+        if (sig.params[p].attrs & backend.ir.PATTR_SRET) != 0 {
+            count += 1
+            cand = p
+        }
+    }
+    if count == 1 && ap_param_kind(sig, cand) == .Sret {
+        return cand.to_u32()
+    }
+    backend.ir.NONE
+}
+
+priv fn ap_sig_has_eligible(sig: backend.ir.Sig) -> bool {
+    !sig.params.is_empty() || !sig.rets.is_empty()
+}
+
+priv fn ap_has_any_local_cand(m: backend.ir.Module) -> bool {
+    let nf = m.funcs.len()
+    let ns = m.sigs.len()
+    for fi in 0..nf {
+        if !m.funcs[fi].linkage.is_local() { continue }
+        if m.funcs[fi].body is .None { continue }
+        let sid = m.funcs[fi].sig.idx()
+        if sid >= ns { continue }
+        if ap_sig_has_eligible(m.sigs[sid]) { return true }
+    }
+    false
+}
+
+priv fn ap_has_alias(f: backend.ir.Func) -> bool {
+    if !f.has_pending_alias { return false }
+    let nv = f.val_def.len()
+    for vi in 0..nv {
+        if f.val_def[vi].kind == .Alias {
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ap_visit_use(raw: u32, fill_iid: backend.ir.InstId, nvals: u64, mut counts: Vec<u32>, mut uses: ApUseLists) {
+    if raw != backend.ir.NONE {
+        let idx = raw.to_u64()
+        if idx < nvals {
+            if !fill_iid.is_none() { uses.insts[counts[idx].to_u64()] = fill_iid }
+            counts[idx] += 1
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ap_visit_pool_uses(pool: [u32], start: u64, len: u32, fill_iid: backend.ir.InstId, nvals: u64, mut counts: Vec<u32>, mut uses: ApUseLists) {
+    if len == 0 { return }
+    let end = start + len.to_u64()
+    for i in start..end { ap_visit_use(pool[i], fill_iid, nvals, mut counts, mut uses) }
+}
+
+@overflow(wrap)
+priv fn ap_visit_inst_uses(
+    f: backend.ir.Func,
+    fill_iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    nvals: u64,
+    pool: [u32],
+    edges: [backend.ir.Edge],
+    mut counts: Vec<u32>,
+    mut uses: ApUseLists,
+) {
+    match inst.op.use_shape() {
+        .Nullary => {}
+        .Unary => ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses),
+        .PtrAdd | .Binary => {
+            ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses)
+            ap_visit_use(inst.b, fill_iid, nvals, mut counts, mut uses)
+        }
+        .Ternary => {
+            ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses)
+            ap_visit_use(inst.b, fill_iid, nvals, mut counts, mut uses)
+            ap_visit_use(inst.c, fill_iid, nvals, mut counts, mut uses)
+        }
+        .Call => ap_visit_pool_uses(pool, inst.b.to_u64(), inst.c, fill_iid, nvals, mut counts, mut uses),
+        .CallIndirect => {
+            ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses)
+            ap_visit_pool_uses(pool, inst.b.to_u64() + 1, inst.c, fill_iid, nvals, mut counts, mut uses)
+        }
+        .Ret => ap_visit_pool_uses(pool, inst.a.to_u64(), inst.b, fill_iid, nvals, mut counts, mut uses),
+        .Jump => {
+            let e = edges[inst.a.to_u64()]
+            ap_visit_pool_uses(pool, e.args_start.to_u64(), e.args_len, fill_iid, nvals, mut counts, mut uses)
+        }
+        .BrIf => {
+            ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses)
+            let e0 = edges[inst.b.to_u64()]
+            let e1 = edges[inst.c.to_u64()]
+            ap_visit_pool_uses(pool, e0.args_start.to_u64(), e0.args_len, fill_iid, nvals, mut counts, mut uses)
+            ap_visit_pool_uses(pool, e1.args_start.to_u64(), e1.args_len, fill_iid, nvals, mut counts, mut uses)
+        }
+        .Switch => {
+            ap_visit_use(inst.a, fill_iid, nvals, mut counts, mut uses)
+            let sw_idx = inst.b.to_u64()
+            let cases = f.switches[sw_idx].cases.view_of()
+            for ci in 0..cases.len() {
+                let e = edges[cases[ci].edge.idx()]
+                ap_visit_pool_uses(pool, e.args_start.to_u64(), e.args_len, fill_iid, nvals, mut counts, mut uses)
+            }
+            let de = edges[f.switches[sw_idx].default_edge.idx()]
+            ap_visit_pool_uses(pool, de.args_start.to_u64(), de.args_len, fill_iid, nvals, mut counts, mut uses)
+        }
+    }
+}
+
+priv fn ap_build_uses(f: backend.ir.Func, mut sc: ApScratch) {
+    let nvals = f.val_ty.len()
+    backend.ir.fill_prefix_u32(mut sc.counts, nvals, 0)
+    let insts = f.insts.view_of()
+    let pool = f.pool.view_of()
+    let edges = f.edges.view_of()
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            let op = insts[iidx].op
+            if op == .Nop || op.use_shape() == .Nullary { continue }
+            ap_visit_inst_uses(f, backend.ir.InstId.none(), insts[iidx], nvals, pool, edges, mut sc.counts, mut sc.uses)
+        }
+    }
+    backend.ir.grow_u32(mut sc.uses.head, nvals + 1, 0)
+    backend.ir.grow_u32(mut sc.cursor, nvals, 0)
+    let total: u32 = 0
+    for vi in 0..nvals {
+        sc.uses.head[vi] = total
+        sc.cursor[vi] = total
+        total += sc.counts[vi]
+    }
+    sc.uses.head[nvals] = total
+
+    let total_u64 = total.to_u64()
+    let old_u = sc.uses.insts.len()
+    if old_u < total_u64 {
+        sc.uses.insts.reserve(total_u64 - old_u)
+        for _ in old_u..total_u64 {
+            sc.uses.insts.push(backend.ir.InstId.none())
+        }
+    }
+    for bi in 0..nb {
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iid = binsts[ii]
+            let iidx = iid.idx()
+            let op = insts[iidx].op
+            if op == .Nop || op.use_shape() == .Nullary { continue }
+            ap_visit_inst_uses(f, iid, insts[iidx], nvals, pool, edges, mut sc.cursor, mut sc.uses)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ap_clear_mark_use(
+    f: backend.ir.Func,
+    raw: u32,
+    nvals: u64,
+    gen: u32,
+    has_alias: bool,
+    mut mark: Vec<u32>,
+    rem: u64,
+) -> u64 {
+    if raw == backend.ir.NONE { return rem }
+    let idx = if has_alias { f.resolve(backend.ir.Val { id: raw }).idx() } else { raw.to_u64() }
+    if idx < nvals && mark[idx] == gen {
+        mark[idx] = 0
+        return rem - 1
+    }
+    rem
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ap_clear_mark_pool(
+    f: backend.ir.Func,
+    pool: [u32],
+    start: u64,
+    len: u32,
+    nvals: u64,
+    gen: u32,
+    has_alias: bool,
+    mut mark: Vec<u32>,
+    rem: u64,
+) -> u64 {
+    let r = rem
+    if len == 0 || r == 0 { return r }
+    let end = start + len.to_u64()
+    for i in start..end {
+        r = ap_clear_mark_use(f, pool[i], nvals, gen, has_alias, mut mark, r)
+        if r == 0 { return 0 }
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn ap_clear_mark_inst(
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    nvals: u64,
+    gen: u32,
+    has_alias: bool,
+    pool: [u32],
+    edges: [backend.ir.Edge],
+    mut mark: Vec<u32>,
+    rem: u64,
+) -> u64 {
+    match inst.op.use_shape() {
+        .Nullary => rem,
+        .Unary => ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem),
+        .PtrAdd | .Binary => {
+            let r = ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem)
+            if r == 0 { 0 } else { ap_clear_mark_use(f, inst.b, nvals, gen, has_alias, mut mark, r) }
+        }
+        .Ternary => {
+            let r0 = ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem)
+            if r0 == 0 { return 0 }
+            let r1 = ap_clear_mark_use(f, inst.b, nvals, gen, has_alias, mut mark, r0)
+            if r1 == 0 { 0 } else { ap_clear_mark_use(f, inst.c, nvals, gen, has_alias, mut mark, r1) }
+        }
+        .Call => ap_clear_mark_pool(f, pool, inst.b.to_u64(), inst.c, nvals, gen, has_alias, mut mark, rem),
+        .CallIndirect => {
+            let r = ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem)
+            ap_clear_mark_pool(f, pool, inst.b.to_u64() + 1, inst.c, nvals, gen, has_alias, mut mark, r)
+        }
+        .Ret => ap_clear_mark_pool(f, pool, inst.a.to_u64(), inst.b, nvals, gen, has_alias, mut mark, rem),
+        .Jump => {
+            let e = edges[inst.a.to_u64()]
+            ap_clear_mark_pool(f, pool, e.args_start.to_u64(), e.args_len, nvals, gen, has_alias, mut mark, rem)
+        }
+        .BrIf => {
+            let r0 = ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem)
+            let e0 = edges[inst.b.to_u64()]
+            let r1 = ap_clear_mark_pool(f, pool, e0.args_start.to_u64(), e0.args_len, nvals, gen, has_alias, mut mark, r0)
+            let e1 = edges[inst.c.to_u64()]
+            ap_clear_mark_pool(f, pool, e1.args_start.to_u64(), e1.args_len, nvals, gen, has_alias, mut mark, r1)
+        }
+        .Switch => {
+            let r = ap_clear_mark_use(f, inst.a, nvals, gen, has_alias, mut mark, rem)
+            if r == 0 { return 0 }
+            let sw_idx = inst.b.to_u64()
+            let cases = f.switches[sw_idx].cases.view_of()
+            let def_eid = f.switches[sw_idx].default_edge
+            for ci in 0..cases.len() {
+                let e = edges[cases[ci].edge.idx()]
+                r = ap_clear_mark_pool(f, pool, e.args_start.to_u64(), e.args_len, nvals, gen, has_alias, mut mark, r)
+                if r == 0 { return 0 }
+            }
+            let de = edges[def_eid.idx()]
+            ap_clear_mark_pool(f, pool, de.args_start.to_u64(), de.args_len, nvals, gen, has_alias, mut mark, r)
+        }
+    }
+}
+
+priv fn ap_record_field(
+    mut fields: Vec<ApField>,
+    max_fields: u64,
+    off: u32,
+    ty: backend.ir.Ty,
+    align_log2: u8,
+    inst: backend.ir.Inst,
+) -> bool {
+    if (inst.flags & backend.ir.MEM_AS_MASK) != 0 { return false }
+    let nat = ty.align_log2()
+    let al: u8 = if align_log2 < nat { align_log2 } else { nat }
+    for k in 0..fields.len() {
+        if fields[k].off == off {
+            if fields[k].ty != ty { return false }
+            if al < fields[k].align_log2 { fields[k].align_log2 = al }
+            fields[k].flags = opt_merge_mem_flag_bits(fields[k].flags, inst)
+            return true
+        }
+    }
+    if fields.len() >= max_fields { return false }
+    fields.push(ApField { off, ty, align_log2: al, flags: opt_merge_mem_flags(inst, inst) })
+    true
+}
+
+priv fn ap_sort_disjoint_fields(mut fields: Vec<ApField>) -> bool {
+    let n = fields.len()
+    if n == 0 { return false }
+    for i in 1..n {
+        let j = i
+        while j > 0 && fields[j - 1].off > fields[j].off {
+            fields.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for i in 0..(n - 1) {
+        if fields[i].off + fields[i].ty.bytes() > fields[i + 1].off {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn ap_step_ptr_off(f: backend.ir.Func, inst: backend.ir.Inst, cur_id: u32, off: i64) -> Option<i64> {
+    if inst.a != cur_id || inst.ty != .Ptr || inst.res == backend.ir.NONE { return .None }
+    if inst.op != .PtrAdd { return .Some(off) }
+    if inst.b == cur_id { return .None }
+    let k: i64 = 0
+    if inst.b != backend.ir.NONE {
+        let .Some(raw) = f.as_iconst(backend.ir.Val { id: inst.b }) else { return .None }
+        k = raw.to_i64()
+    }
+    let .Some(t_off) = opt_checked_add_i64(off, k) else { return .None }
+    opt_checked_add_i64(t_off, inst.c.to_i32().to_i64())
+}
+
+// Record a derived pointer `res_raw` at byte offset `new_off`. Returns `.None`
+// on invalid, aliased, or conflicting-offset values; `.Some(true)` if newly
+// queued onto `wl`; and `.Some(false)` if already visited at `new_off`.
+@inline
+priv fn ap_visit_ptr(
+    f: backend.ir.Func,
+    res_raw: u32,
+    new_off: i64,
+    nvals: u64,
+    mut val_state: Vec<u8>,
+    mut val_off: Vec<i64>,
+    mut touched: Vec<u32>,
+    mut wl: Vec<backend.ir.Val>,
+) -> Option<bool> {
+    if res_raw == backend.ir.NONE { return .None }
+    let rv = backend.ir.Val { id: res_raw }
+    let ridx = rv.idx()
+    if ridx >= nvals || f.val_def[ridx].kind == .Alias { return .None }
+    if val_state[ridx] == 0 {
+        val_state[ridx] = 1
+        val_off[ridx] = new_off
+        touched.push(rv.id)
+        wl.push(rv)
+        return .Some(true)
+    }
+    if val_off[ridx] != new_off { return .None }
+    .Some(false)
+}
+
+priv fn ap_call_uses_only_param(f: backend.ir.Func, inst: backend.ir.Inst, val_id: u32, allowed_p: u64) -> bool {
+    let astart = inst.b.to_u64()
+    let argc = inst.c.to_u64()
+    for ai in 0..argc {
+        if f.pool[astart + ai] == val_id && ai != allowed_p { return false }
+    }
+    true
+}
+
+priv struct ApParamScan {
+    fields: Vec<ApField>,
+    zeros: Vec<backend.ir.Val>,
+    loads: Vec<ApLoadUse>,
+    dead: Vec<backend.ir.InstId>,
+}
+
+priv fn ap_scan_param(
+    f: backend.ir.Func,
+    fi: u64,
+    p: u64,
+    pv: backend.ir.Val,
+    byval_sz: u32,
+    mut sc: ApScratch,
+    mut out: ApParamScan,
+) -> bool {
+    let nvals = f.val_ty.len()
+    if pv.is_none() || pv.idx() >= nvals { return false }
+    if f.val_def[pv.idx()].kind != .Param { return false }
+
+    let wl: Vec<backend.ir.Val> = [pv]
+    sc.val_state[pv.idx()] = 1
+    sc.val_off[pv.idx()] = 0
+    sc.touched.push(pv.id)
+    out.zeros.push(pv)
+
+    let byval_i64 = byval_sz.to_i64()
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let cur = wl[wi]
+        wi += 1
+        let off = sc.val_off[cur.idx()]
+        let ustart = sc.uses.head[cur.idx()].to_u64()
+        let uend = sc.uses.head[cur.idx() + 1].to_u64()
+        for ui in ustart..uend {
+            let iid = sc.uses.insts[ui]
+            let inst = f.insts[iid.idx()]
+            match inst.op {
+                .Nop | .LifetimeStart | .LifetimeEnd => {}
+
+                .Copy | .Bitcast | .PtrAdd => {
+                    let .Some(new_off) = ap_step_ptr_off(f, inst, cur.id, off) else { return false }
+                    let .Some(added) = ap_visit_ptr(
+                        f, inst.res, new_off, nvals, mut sc.val_state, mut sc.val_off, mut sc.touched, mut wl,
+                    ) else { return false }
+                    if added {
+                        out.dead.push(iid)
+                        if new_off == 0 { out.zeros.push(backend.ir.Val { id: inst.res }) }
+                    }
+                }
+
+                .Load => {
+                    if inst.a != cur.id || inst.res == backend.ir.NONE { return false }
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+                    if !ap_is_promotable_ty(inst.ty) { return false }
+                    let .Some(loff) = opt_checked_add_i64(off, inst.b.to_i32().to_i64()) else {
+                        return false
+                    }
+                    let sz = inst.ty.bytes().to_i64()
+                    if loff < 0 || loff > byval_i64 - sz {
+                        return false
+                    }
+                    out.loads.push(ApLoadUse {
+                        iid,
+                        res: backend.ir.Val { id: inst.res },
+                        off: loff.to_u32(),
+                        ty: inst.ty,
+                        align_log2: inst.extra,
+                    })
+                }
+
+                .Call => {
+                    if inst.a.to_u64() != fi || off != 0 || !ap_call_uses_only_param(f, inst, cur.id, p) {
+                        return false
+                    }
+                }
+
+                _ => { return false }
+            }
+        }
+    }
+
+    if out.loads.is_empty() { return false }
+
+    // Deduplicate fields by offset, rejecting type mismatches and > AP_MAX_FIELDS.
+    for li in 0..out.loads.len() {
+        let lu = out.loads[li]
+        if !ap_record_field(mut out.fields, AP_MAX_FIELDS, lu.off, lu.ty, lu.align_log2, f.insts[lu.iid.idx()]) {
+            return false
+        }
+    }
+    ap_sort_disjoint_fields(mut out.fields)
+}
+
+priv fn ap_clear_touched(mut val_state: Vec<u8>, mut touched: Vec<u32>) {
+    let nt = touched.len()
+    for ti in 0..nt {
+        val_state[touched[ti].to_u64()] = 0
+    }
+    touched.clear()
+}
+
+priv fn ap_in_inst_list(list: Vec<backend.ir.InstId>, iid: backend.ir.InstId) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == iid.id { return true }
+    }
+    false
+}
+
+// Check whether entry parameter `pv` (at index `p`) is dead, allowing only
+// non-trapping Copy/Bitcast/PtrAdd chains whose uses are dead, stores already
+// scheduled for removal in `dead_stores`, eliminated `.Ret` slots, and
+// forwarding to the same parameter index `p` in direct self-recursive calls.
+priv fn ap_check_dead_param(
+    f: backend.ir.Func,
+    fi: u64,
+    p: u64,
+    pv: backend.ir.Val,
+    uses: ApUseLists,
+    dead_stores: Vec<backend.ir.InstId>,
+    drop_rets: bool,
+    ret_live_mask: u32,
+    mut val_state: Vec<u8>,
+    mut touched: Vec<u32>,
+    mut out_dead: Vec<backend.ir.InstId>,
+) -> bool {
+    let nvals = f.val_ty.len()
+    if pv.is_none() || pv.idx() >= nvals { return false }
+    if f.val_def[pv.idx()].kind != .Param { return false }
+
+    let wl: Vec<backend.ir.Val> = [pv]
+    val_state[pv.idx()] = 1
+    touched.push(pv.id)
+
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let cur = wl[wi]
+        wi += 1
+        let ustart = uses.head[cur.idx()].to_u64()
+        let uend = uses.head[cur.idx() + 1].to_u64()
+        for ui in ustart..uend {
+            let iid = uses.insts[ui]
+            let inst = f.insts[iid.idx()]
+            match inst.op {
+                .Nop | .LifetimeStart | .LifetimeEnd => {}
+                .Copy | .Bitcast | .PtrAdd => {
+                    if inst.res == backend.ir.NONE { return false }
+                    let rv = backend.ir.Val { id: inst.res }
+                    if rv.idx() >= nvals { return false }
+                    if val_state[rv.idx()] == 0 {
+                        val_state[rv.idx()] = 1
+                        touched.push(rv.id)
+                        wl.push(rv)
+                        out_dead.push(iid)
+                    }
+                }
+                .Store => {
+                    if !ap_in_inst_list(dead_stores, iid) {
+                        return false
+                    }
+                }
+                .Ret => {
+                    if !drop_rets { return false }
+                    let rstart = inst.a.to_u64()
+                    let rlen = inst.b.to_u64()
+                    for ri in 0..rlen {
+                        if f.pool[rstart + ri] == cur.id &&
+                           (ri >= AP_MAX_DRE_RETS || ap_ret_is_live(ret_live_mask, ri)) {
+                            return false
+                        }
+                    }
+                }
+                .Call => {
+                    if inst.a.to_u64() != fi || !ap_call_uses_only_param(f, inst, cur.id, p) {
+                        return false
+                    }
+                }
+                _ => { return false }
+            }
+        }
+    }
+    true
+}
+
+// Verify every promoted field of a `readonly noalias` param is either covered
+// by `deref_bytes` or loaded unconditionally in the entry block before any
+// trap, call, side effect, or terminator. Guarded `MEM_DROPPABLE` loads are
+// never speculated without `deref_bytes` coverage.
+priv fn ap_ro_loads_safe(
+    f: backend.ir.Func,
+    loads: Vec<ApLoadUse>,
+    fields: Vec<ApField>,
+    deref_bytes: u32,
+) -> bool {
+    let nf = fields.len()
+    if nf == 0 || nf > AP_MAX_FIELDS { return false }
+    let one: u32 = 1
+    let want: u32 = (one << nf.to_u32()) - 1
+    let covered: u32 = 0
+    for k in 0..nf {
+        if fields[k].off + fields[k].ty.bytes() <= deref_bytes {
+            covered = covered | (one << k.to_u32())
+        }
+    }
+    if covered == want { return true }
+    let eidx = f.entry.idx()
+    let ni = f.blocks[eidx].insts.len()
+    for ii in 0..ni {
+        let iid = f.blocks[eidx].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .LifetimeStart || inst.op == .LifetimeEnd { continue }
+        if inst.op.is_terminator() { break }
+        if inst.op == .Load {
+            let matched_off: Option<u32> = for li in 0..loads.len() {
+                if loads[li].iid.id == iid.id { break .Some(loads[li].off) }
+            } else {
+                .None
+            }
+            if matched_off is .Some(moff) {
+                for k in 0..nf {
+                    if fields[k].off == moff {
+                        covered = covered | (one << k.to_u32())
+                        break
+                    }
+                }
+                if covered == want { return true }
+                continue
+            }
+        }
+        if inst.op == .Call || inst.op == .CallIndirect || inst.may_trap() || inst.has_side_effect() {
+            break
+        }
+    }
+    covered == want
+}
+
+priv fn ap_sret_store_off(stores: Vec<ApStoreUse>, iid: backend.ir.InstId) -> Option<u32> {
+    for si in 0..stores.len() {
+        if stores[si].iid.id == iid.id { return .Some(stores[si].off) }
+    }
+    .None
+}
+
+priv fn ap_store_field_bit(stores: Vec<ApStoreUse>, fields: Vec<ApField>, iid: backend.ir.InstId) -> u32 {
+    let .Some(off) = ap_sret_store_off(stores, iid) else { return 0 }
+    let one: u32 = 1
+    for k in 0..fields.len() {
+        if fields[k].off == off { return one << k.to_u32() }
+    }
+    0
+}
+
+priv fn ap_inst_may_exit_abnormally(m: backend.ir.Module, inst: backend.ir.Inst) -> bool {
+    match inst.op {
+        .Nop | .LifetimeStart | .LifetimeEnd => false,
+        .Assume | .Fence | .CompilerBarrier | .CallIndirect => true,
+        .Call => {
+            (inst.flags & (backend.ir.CALL_NORETURN | backend.ir.CALL_RETURNS_TWICE)) != 0 ||
+                !fa_callee_notrap(m, inst.a.to_u64())
+        }
+        .Load | .Store | .Memcpy | .Memmove | .Memset => {
+            (inst.flags & backend.ir.MEM_VOLATILE) != 0 || inst.may_trap()
+        }
+        _ => inst.may_trap(),
+    }
+}
+
+priv fn ap_block_term_edges(f: backend.ir.Func, bi: u64, mut edges: Vec<backend.ir.EdgeId>) {
+    edges.clear()
+    let binsts = f.blocks[bi].insts.view_of()
+    let ti = binsts.len()
+    while ti > 0 && f.insts[binsts[ti - 1].idx()].op == .Nop {
+        ti -= 1
+    }
+    if ti == 0 { return }
+    let tiid = binsts[ti - 1]
+    if f.insts[tiid.idx()].op.is_terminator() {
+        f.term_edges(tiid, mut edges)
+    }
+}
+
+// Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = done) checking whether
+// any CFG cycle is reachable from blocks whose `state` equals `target_st`.
+priv fn ap_has_cycle_in_state(f: backend.ir.Func, state: [u8], target_st: u8, mut edges: Vec<backend.ir.EdgeId>) -> bool {
+    let nb = state.len()
+    let color: Vec<u8> = Vec.filled<u8>(nb, 0)
+    let stack: Vec<u32> = []
+    for root in 0..nb {
+        if state[root] != target_st || color[root] != 0 { continue }
+        stack.push(root.to_u32())
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let raw = stack[last]
+            stack.truncate(last)
+            let u = raw.to_u64()
+            let c = color[u]
+            if c == 2 { continue }
+            if c == 1 {
+                color[u] = 2
+                continue
+            }
+            color[u] = 1
+            stack.push(raw)
+            ap_block_term_edges(f, u, mut edges)
+            for ei in 0..edges.len() {
+                let e = edges[ei]
+                if e.idx() >= f.edges.len() { continue }
+                let sb = f.edges[e.idx()].target.idx()
+                if sb >= nb { continue }
+                let sc = color[sb]
+                if sc == 1 { return true }
+                if sc == 0 { stack.push(sb.to_u32()) }
+            }
+        }
+    }
+    false
+}
+
+// Verify that deferring `stores` from the callee to the caller after return
+// cannot lose an observable write on an abnormal exit, turn a potentially
+// trapping plain sret store before a non-terminating loop into divergence, or
+// reorder a plain sret store past another side effect or a higher-offset sret
+// store (caller stores are emitted in ascending offset order).
+priv fn ap_sret_no_trap_after_store(m: backend.ir.Module, f: backend.ir.Func, stores: Vec<ApStoreUse>) -> bool {
+    let nb = f.blocks.len()
+    let state: Vec<u8> = Vec.filled<u8>(nb, 0)
+    let max_off_in: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let eidx = f.entry.idx()
+    state[eidx] = 1
+    let wl: Vec<u32> = [eidx.to_u32()]
+    let edges: Vec<backend.ir.EdgeId> = []
+    let insts = f.insts.view_of()
+    let saw_plain_store = false
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let bi = wl[wi].to_u64()
+        wi += 1
+        let cur_st = state[bi]
+        let cur_max = max_off_in[bi]
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iid = binsts[ii]
+            let op = insts[iid.idx()].op
+            if op == .Nop || op == .LifetimeStart || op == .LifetimeEnd { continue }
+            let inst = insts[iid.idx()]
+            if op == .Store {
+                if ap_sret_store_off(stores, iid) is .Some(soff) {
+                    let is_plain = (inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0
+                    if is_plain {
+                        if cur_st >= 2 && soff < cur_max { return false }
+                        cur_st = 3
+                        saw_plain_store = true
+                    } else {
+                        if cur_st == 3 && soff < cur_max { return false }
+                        if cur_st < 2 { cur_st = 2 }
+                    }
+                    if soff > cur_max { cur_max = soff }
+                    continue
+                }
+            }
+            if cur_st >= 2 {
+                if ap_inst_may_exit_abnormally(m, inst) { return false }
+                if cur_st == 3 && !op.is_terminator() && inst.has_side_effect() {
+                    return false
+                }
+            }
+        }
+        ap_block_term_edges(f, bi, mut edges)
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            if e.idx() >= f.edges.len() { continue }
+            let sb = f.edges[e.idx()].target.idx()
+            if sb >= nb { continue }
+            let grow_st = cur_st > state[sb]
+            let grow_off = cur_st >= 2 && cur_max > max_off_in[sb]
+            if grow_st || grow_off {
+                if grow_st { state[sb] = cur_st }
+                if grow_off { max_off_in[sb] = cur_max }
+                wl.push(sb.to_u32())
+            }
+        }
+    }
+    // Every block reachable in >= 1 edge after a plain sret store has state 3
+    // (including the storing block itself when it sits on a cycle).
+    if saw_plain_store && ap_has_cycle_in_state(f, state.view_of(), 3, mut edges) {
+        return false
+    }
+    true
+}
+
+// Forward must-def dataflow proving every live sret field is definitely stored
+// along all reachable paths from entry to every `.Ret` (no uninitialized reads).
+priv fn ap_sret_stores_cover_rets(f: backend.ir.Func, stores: Vec<ApStoreUse>, fields: Vec<ApField>) -> bool {
+    let nf = fields.len()
+    if nf == 0 { return true }
+    if nf > AP_MAX_SRET_FIELDS { return false }
+    let one: u32 = 1
+    let want: u32 = (one << nf.to_u32()) - 1
+    let nb = f.blocks.len()
+    let gen_mask: Vec<u32> = Vec.with_capacity<u32>(nb)
+    let in_mask: Vec<u32> = Vec.with_capacity<u32>(nb)
+    let seen: Vec<bool> = Vec.with_capacity<bool>(nb)
+    for bi in 0..nb {
+        let gm: u32 = 0
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            if f.insts[iid.idx()].op == .Store {
+                gm = gm | ap_store_field_bit(stores, fields, iid)
+            }
+        }
+        gen_mask.push(gm)
+        in_mask.push(want)
+        seen.push(false)
+    }
+    let eidx = f.entry.idx()
+    in_mask[eidx] = 0
+    seen[eidx] = true
+    let wl: Vec<u32> = [eidx.to_u32()]
+    let edges: Vec<backend.ir.EdgeId> = []
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let bi = wl[wi].to_u64()
+        wi += 1
+        let out = in_mask[bi] | gen_mask[bi]
+        ap_block_term_edges(f, bi, mut edges)
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            if e.idx() >= f.edges.len() { continue }
+            let sb = f.edges[e.idx()].target.idx()
+            if sb >= nb { continue }
+            if !seen[sb] {
+                seen[sb] = true
+                in_mask[sb] = out
+                wl.push(sb.to_u32())
+            } else {
+                let next = in_mask[sb] & out
+                if next != in_mask[sb] {
+                    in_mask[sb] = next
+                    wl.push(sb.to_u32())
+                }
+            }
+        }
+    }
+    let n_rets: u64 = 0
+    for bi in 0..nb {
+        if !seen[bi] { continue }
+        let blk_mask = in_mask[bi]
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let op = f.insts[iid.idx()].op
+            if op == .Store {
+                blk_mask = blk_mask | ap_store_field_bit(stores, fields, iid)
+            } else if op == .Ret {
+                n_rets += 1
+                if blk_mask != want { return false }
+            }
+        }
+    }
+    n_rets > 0
+}
+
+priv fn ap_as_stack_addr(f: backend.ir.Func, ptr: backend.ir.Val) -> Option<(u64, i64)> {
+    if ptr.is_none() || ptr.idx() >= f.val_def.len() { return .None }
+    let d = f.val_def[ptr.idx()]
+    if d.kind != .Inst { return .None }
+    let inst = f.insts[d.owner.to_u64()]
+    if inst.op != .StackAddr { return .None }
+    let sidx = inst.a.to_u64()
+    if sidx >= f.slots.len() { return .None }
+    .Some((sidx, inst.b.to_i32().to_i64()))
+}
+
+priv fn ap_sret_arg_slot(f: backend.ir.Func, arg: backend.ir.Val, deref_bytes: u32) -> u32 {
+    let .Some(pair) = ap_as_stack_addr(f, arg) else { return backend.ir.NONE }
+    let (sidx, off) = pair
+    if off != 0 || f.slots[sidx].size < deref_bytes { return backend.ir.NONE }
+    sidx.to_u32()
+}
+
+priv fn ap_build_slot_index(f: backend.ir.Func, nslots: u64, mut slots: ApSlotIndex) {
+    backend.ir.fill_prefix_u32(mut slots.head, nslots, backend.ir.NONE)
+    backend.ir.fill_prefix_u32(mut slots.cache_head, nslots, backend.ir.NONE)
+    slots.next.clear()
+    slots.val.clear()
+    slots.off.clear()
+    slots.cache_next.clear()
+    slots.cache.clear()
+    let insts = f.insts.view_of()
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            if insts[iidx].op != .StackAddr { continue }
+            let sid = insts[iidx].a.to_u64()
+            if sid >= nslots { continue }
+            let node = slots.val.len().to_u32()
+            slots.val.push(insts[iidx].res)
+            slots.off.push(insts[iidx].b)
+            slots.next.push(slots.head[sid])
+            slots.head[sid] = node
+        }
+    }
+}
+
+priv fn ap_slot_cache_get(slots: ApSlotIndex, slot_idx: u64, callee: u32, sret_p: u32) -> Option<ApSlotInfo> {
+    let cur = slots.cache_head[slot_idx]
+    while cur != backend.ir.NONE {
+        let ci = cur.to_u64()
+        let ent = slots.cache[ci]
+        if ent.callee == callee && ent.sret_p == sret_p {
+            return .Some(ApSlotInfo { live: ent.live, is_priv: ent.is_priv })
+        }
+        cur = slots.cache_next[ci]
+    }
+    .None
+}
+
+priv fn ap_slot_cache_put(mut slots: ApSlotIndex, slot_idx: u64, callee: u32, sret_p: u32, info: ApSlotInfo) {
+    let node = slots.cache.len().to_u32()
+    slots.cache.push(ApSlotCache { callee, sret_p, live: info.live, is_priv: info.is_priv })
+    slots.cache_next.push(slots.cache_head[slot_idx])
+    slots.cache_head[slot_idx] = node
+}
+
+priv fn ap_call_arg_nocapture(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    cid: u64,
+    astart: u64,
+    argc: u64,
+    val_id: u32,
+) -> bool {
+    if cid >= m.funcs.len() { return false }
+    let csid = m.funcs[cid].sig.idx()
+    if csid >= m.sigs.len() { return false }
+    let np = m.sigs[csid].params.len()
+    for ai in 0..argc {
+        if f.pool[astart + ai] == val_id {
+            if ai >= np || (m.sigs[csid].params[ai].attrs & backend.ir.PATTR_NOCAPTURE) == 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Compute a conservative byte-level read mask (within [0, 64)) and whether
+// local stack slot `slot_idx` is strictly non-escaping (unobservable on an
+// abnormal exit of `callee_fi`, assuming the caller has no `returns_twice`).
+// Requires `f` to have no pending `.Alias` operands.
+priv fn ap_sret_slot_live_bytes(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    callee_fi: u64,
+    sret_p: u64,
+    slot_idx: u64,
+    uses: ApUseLists,
+    slots: ApSlotIndex,
+    mut val_state: Vec<u8>,
+    mut val_off: Vec<i64>,
+    mut touched: Vec<u32>,
+) -> ApSlotInfo {
+    let escaped = ApSlotInfo { live: AP_ALL_SRET_BYTES, is_priv: false }
+    let nvals = f.val_ty.len()
+    let slot_sz = f.slots[slot_idx].size.to_i64()
+
+    let wl: Vec<backend.ir.Val> = []
+    let node = slots.head[slot_idx]
+    while node != backend.ir.NONE {
+        let ni = node.to_u64()
+        node = slots.next[ni]
+        let soff = slots.off[ni].to_i32().to_i64()
+        if ap_visit_ptr(f, slots.val[ni], soff, nvals, mut val_state, mut val_off, mut touched, mut wl) is .None {
+            return escaped
+        }
+    }
+
+    let live: u64 = 0
+    let is_priv = true
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let cur = wl[wi]
+        wi += 1
+        let off = val_off[cur.idx()]
+        let ustart = uses.head[cur.idx()].to_u64()
+        let uend = uses.head[cur.idx() + 1].to_u64()
+        for ui in ustart..uend {
+            let iid = uses.insts[ui]
+            let inst = f.insts[iid.idx()]
+            match inst.op {
+                .Nop | .LifetimeStart | .LifetimeEnd => {}
+                .Copy | .Bitcast | .PtrAdd => {
+                    let .Some(new_off) = ap_step_ptr_off(f, inst, cur.id, off) else { return escaped }
+                    if ap_visit_ptr(f, inst.res, new_off, nvals, mut val_state, mut val_off, mut touched, mut wl) is .None {
+                        return escaped
+                    }
+                }
+                .Store => {
+                    if inst.b == cur.id || inst.a != cur.id || (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                        return escaped
+                    }
+                    let .Some(soff) = opt_checked_add_i64(off, inst.c.to_i32().to_i64()) else {
+                        return escaped
+                    }
+                    let ssz = inst.ty.bytes().to_i64()
+                    if soff < 0 || soff > slot_sz - ssz {
+                        return escaped
+                    }
+                }
+                .Load => {
+                    if inst.a != cur.id { return escaped }
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                        is_priv = false
+                    }
+                    let .Some(loff) = opt_checked_add_i64(off, inst.b.to_i32().to_i64()) else {
+                        return escaped
+                    }
+                    let lsz = inst.ty.bytes().to_i64()
+                    if loff < 0 || loff > slot_sz - lsz {
+                        return escaped
+                    }
+                    live = live | ap_byte_range_mask(loff, lsz)
+                    if live == AP_ALL_SRET_BYTES && !is_priv { return escaped }
+                }
+                .Memcpy | .Memmove | .Memset => {
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 || inst.c == cur.id ||
+                       (inst.op == .Memset && inst.b == cur.id) {
+                        return escaped
+                    }
+                    live = AP_ALL_SRET_BYTES
+                    if !is_priv { return escaped }
+                }
+                .Call => {
+                    let cid = inst.a.to_u64()
+                    if cid == callee_fi {
+                        if off != 0 || !ap_call_uses_only_param(f, inst, cur.id, sret_p) {
+                            return escaped
+                        }
+                    } else {
+                        if !ap_call_arg_nocapture(m, f, cid, inst.b.to_u64(), inst.c.to_u64(), cur.id) {
+                            return escaped
+                        }
+                        live = AP_ALL_SRET_BYTES
+                        if !is_priv { return escaped }
+                    }
+                }
+                _ => { return escaped }
+            }
+        }
+    }
+    ApSlotInfo { live, is_priv }
+}
+
+priv fn ap_check_sret(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    pv: backend.ir.Val,
+    deref_bytes: u32,
+    slot: ApSlotInfo,
+    mut sc: ApScratch,
+    mut out_fields: Vec<ApField>,
+    mut out_dead_stores: Vec<backend.ir.InstId>,
+) -> Option<u8> {
+    let nvals = f.val_ty.len()
+    if pv.is_none() || pv.idx() >= nvals { return .None }
+    if f.val_def[pv.idx()].kind != .Param { return .None }
+
+    let wl: Vec<backend.ir.Val> = [pv]
+    let stores: Vec<ApStoreUse> = []
+    sc.val_state[pv.idx()] = 1
+    sc.val_off[pv.idx()] = 0
+    sc.touched.push(pv.id)
+    let limit_i64 = deref_bytes.to_i64()
+    let max_al: u8 = 0
+    let one64: u64 = 1
+
+    let wi: u64 = 0
+    while wi < wl.len() {
+        let cur = wl[wi]
+        wi += 1
+        let off = sc.val_off[cur.idx()]
+        let ustart = sc.uses.head[cur.idx()].to_u64()
+        let uend = sc.uses.head[cur.idx() + 1].to_u64()
+        for ui in ustart..uend {
+            let iid = sc.uses.insts[ui]
+            let inst = f.insts[iid.idx()]
+            match inst.op {
+                .Nop | .LifetimeStart | .LifetimeEnd => {}
+                .Copy | .Bitcast | .PtrAdd => {
+                    let .Some(new_off) = ap_step_ptr_off(f, inst, cur.id, off) else { return .None }
+                    if ap_visit_ptr(f, inst.res, new_off, nvals, mut sc.val_state, mut sc.val_off, mut sc.touched, mut wl) is .None {
+                        return .None
+                    }
+                }
+                .Store => {
+                    if inst.a != cur.id || inst.b == cur.id { return .None }
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return .None }
+                    if !ap_is_promotable_ty(inst.ty) { return .None }
+                    let .Some(soff) = opt_checked_add_i64(off, inst.c.to_i32().to_i64()) else {
+                        return .None
+                    }
+                    let sz = inst.ty.bytes().to_i64()
+                    if soff < 0 || soff > limit_i64 - sz { return .None }
+                    let nat = inst.ty.align_log2()
+                    let mask = (one64 << nat.to_u64()) - 1
+                    if (soff.to_u64() & mask) != 0 { return .None }
+                    if nat > max_al { max_al = nat }
+                    if inst.extra > max_al { max_al = inst.extra }
+                    stores.push(ApStoreUse {
+                        iid,
+                        off: soff.to_u32(),
+                        ty: inst.ty,
+                        align_log2: inst.extra,
+                    })
+                }
+                _ => { return .None }
+            }
+        }
+    }
+
+    if stores.is_empty() { return .None }
+    let all_fields: Vec<ApField> = []
+    for si in 0..stores.len() {
+        let su = stores[si]
+        if !ap_record_field(mut all_fields, AP_MAX_SRET_SCAN_FIELDS, su.off, su.ty, su.align_log2, f.insts[su.iid.idx()]) {
+            return .None
+        }
+    }
+    // Reject overlapping stores; padding gaps and trailing padding are left
+    // untouched in the caller's sret buffer, matching the original callee.
+    if !ap_sort_disjoint_fields(mut all_fields) { return .None }
+    let nf = all_fields.len()
+
+    let gpr_cnt: u64 = 0
+    let fpr_cnt: u64 = 0
+    for i in 0..nf {
+        let fld = all_fields[i]
+        let fmask = ap_byte_range_mask(fld.off.to_i64(), fld.ty.bytes().to_i64())
+        if (slot.live & fmask) != 0 {
+            if callconv_ty_uses_vpr(fld.ty) {
+                fpr_cnt += 1
+            } else {
+                gpr_cnt += 1
+            }
+            out_fields.push(fld)
+        }
+    }
+    if gpr_cnt > AP_MAX_SRET_GPR || fpr_cnt > AP_MAX_SRET_FPR || out_fields.len() > AP_MAX_SRET_FIELDS {
+        return .None
+    }
+    if !slot.is_priv && !ap_sret_no_trap_after_store(m, f, stores) {
+        return .None
+    }
+    if !out_fields.is_empty() && !ap_sret_stores_cover_rets(f, stores, out_fields) {
+        return .None
+    }
+    if out_fields.len() < nf {
+        for si in 0..stores.len() {
+            let su = stores[si]
+            let is_live = for k in 0..out_fields.len() {
+                if out_fields[k].off == su.off { break true }
+            } else {
+                false
+            }
+            if !is_live {
+                out_dead_stores.push(su.iid)
+            }
+        }
+    }
+    .Some(if max_al > 15 { 15 } else { max_al })
+}
+
+priv fn ap_param_dae_eligible(sig: backend.ir.Sig, p: u64, sret_count: u64, promoted_sret: u32) -> bool {
+    if promoted_sret != backend.ir.NONE && p == promoted_sret.to_u64() { return false }
+    if ap_param_in_group(sig, p) { return false }
+    let sp = sig.params[p]
+    if aa_param_is_byval_read(sp) { return false }
+    if (sp.attrs & backend.ir.PATTR_SRET) != 0 && (sret_count != 1 || !sig.rets.is_empty()) { return false }
+    for q in (p + 1)..sig.params.len() {
+        if (sig.params[q].attrs & backend.ir.PATTR_SRET) != 0 &&
+            (promoted_sret == backend.ir.NONE || q != promoted_sret.to_u64()) {
+            return false
+        }
+    }
+    true
+}
+
+// Early-exit liveness check for functions with no sret/byval/readonly promotion
+// candidates. Returns true only when every DAE-eligible entry parameter has a
+// direct use that `ap_check_dead_param` (with empty `dead_stores`) is guaranteed
+// to reject, avoiding building full use-lists.
+priv fn ap_all_params_live(
+    f: backend.ir.Func,
+    fi: u64,
+    sig: backend.ir.Sig,
+    sret_count: u64,
+    can_dre: bool,
+    mut sc: ApScratch,
+) -> bool {
+    let np = sig.params.len()
+    let nvals = f.val_ty.len()
+    let eidx = f.entry.idx()
+    let gen = ap_next_mark_gen(mut sc, nvals)
+    let rem: u64 = 0
+    for p in 0..np {
+        if !ap_param_dae_eligible(sig, p, sret_count, backend.ir.NONE) { continue }
+        let pv = f.blocks[eidx].params[p]
+        if pv.is_none() || pv.idx() >= nvals { continue }
+        if f.val_def[pv.idx()].kind != .Param { continue }
+        if sc.mark[pv.idx()] != gen {
+            sc.mark[pv.idx()] = gen
+            rem += 1
+        }
+    }
+    if rem == 0 { return true }
+    let insts = f.insts.view_of()
+    let vdef = f.val_def.view_of()
+    let pool = f.pool.view_of()
+    let edges = f.edges.view_of()
+    let nb = f.blocks.len()
+    for step in 0..nb {
+        let bi = if eidx + step < nb { eidx + step } else { eidx + step - nb }
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            let op = insts[iidx].op
+            match op {
+                .Nop | .LifetimeStart | .LifetimeEnd | .Copy | .Bitcast | .PtrAdd => { continue }
+                .Ret => {
+                    if can_dre { continue }
+                }
+                .Call => {
+                    if insts[iidx].a.to_u64() == fi { continue }
+                }
+                _ => {}
+            }
+            let shape = op.use_shape()
+            if shape == .Nullary { continue }
+            if op == .Load && shape == .Unary {
+                rem = ap_clear_mark_peel(vdef, insts, insts[iidx].a, nvals, gen, mut sc.mark, rem)
+            } else if op == .Store && shape == .Binary {
+                let inst = insts[iidx]
+                rem = ap_clear_mark_peel(vdef, insts, inst.a, nvals, gen, mut sc.mark, rem)
+                if rem > 0 {
+                    rem = ap_clear_mark_peel(vdef, insts, inst.b, nvals, gen, mut sc.mark, rem)
+                }
+            } else {
+                rem = ap_clear_mark_inst(f, insts[iidx], nvals, gen, false, pool, edges, mut sc.mark, rem)
+            }
+            if rem == 0 { return true }
+        }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ap_clear_mark_peel(vdef: [backend.ir.ValDef], insts: [backend.ir.Inst], raw: u32, nvals: u64, gen: u32, mut mark: Vec<u32>, rem_in: u64) -> u64 {
+    let rem = rem_in
+    let cur = raw
+    let ni = insts.len()
+    for _ in 0..4 {
+        let idx = cur.to_u64()
+        if idx >= nvals { return rem }
+        if mark[idx] == gen {
+            mark[idx] = 0
+            return rem - 1
+        }
+        let d = vdef[idx]
+        if d.kind != .Inst { return rem }
+        let oi = d.owner.to_u64()
+        if oi >= ni { return rem }
+        let di = insts[oi]
+        if di.op == .PtrAdd {
+            let bi = di.b.to_u64()
+            if bi < nvals && mark[bi] == gen {
+                mark[bi] = 0
+                rem -= 1
+                if rem == 0 { return 0 }
+            }
+            cur = di.a
+        } else if di.op == .Copy || di.op == .Bitcast {
+            cur = di.a
+        } else {
+            return rem
+        }
+    }
+    rem
+}
+
+priv fn ap_empty_plan(fi: u64, np: u64, can_dre: bool, eff_rmask: u32) -> ApFuncPlan {
+    let param_map: Vec<u32> = []
+    backend.ir.fill_u32(mut param_map, np, backend.ir.NONE)
+    ApFuncPlan {
+        func_idx: fi.to_u32(),
+        old_param_count: np.to_u32(),
+        param_map: move param_map,
+        params: [],
+        fields: [],
+        zero_ptrs: [],
+        loads: [],
+        dead_ptrs: [],
+        sret_param: backend.ir.NONE,
+        sret_old_val: backend.ir.Val.none(),
+        sret_size: 0,
+        sret_align_log2: 0,
+        sret_fields: [],
+        sret_dead_stores: [],
+        drop_rets: can_dre,
+        ret_live_mask: eff_rmask,
+    }
+}
+
+priv fn ap_multi_byval_mask(sig: backend.ir.Sig) -> u64 {
+    let np = sig.params.len()
+    let cnt: u64 = 0
+    let mask: u64 = 0
+    let one: u64 = 1
+    for p in 0..np {
+        if aa_param_is_byval_read(sig.params[p]) {
+            cnt += 1
+            if p < 64 { mask = mask | (one << p) }
+        }
+    }
+    if cnt >= 2 { mask } else { 0 }
+}
+
+@inline(always)
+priv fn ap_byval_bit(mask: u64, p: u64) -> bool {
+    p < 64 && ((mask >> p) & 1) != 0
+}
+
+// A promoted byval argument's loads and gap probes execute before the rewritten
+// call, ahead of any earlier retained byval copy. Keep `q` unpromoted unless `q`
+// itself or every earlier retained non-empty byval parameter is proven readable
+// for its full byval size at every call site.
+priv fn ap_byval_order_safe(sig: backend.ir.Sig, param_map: [u32], byval_readable: u64, q: u64) -> bool {
+    if ap_byval_bit(byval_readable, q) { return true }
+    for p in 0..q {
+        if param_map[p] != backend.ir.NONE { continue }
+        if aa_param_is_byval_read(sig.params[p]) && !ap_byval_bit(byval_readable, p) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ap_analyze_func(
+    m: backend.ir.Module,
+    fi: u64,
+    decl_attrs: u64,
+    sig: backend.ir.Sig,
+    sret_live_bytes: u64,
+    sret_all_priv_slot: bool,
+    ret_live_mask: u32,
+    byval_readable: u64,
+    mut f: backend.ir.Func,
+    mut sc: ApScratch,
+) -> Option<ApFuncPlan> {
+    if ((f.attrs | decl_attrs) & ap_skip_fattrs()) != 0 { return .None }
+    if f.entry.is_none() || f.entry.idx() >= f.blocks.len() { return .None }
+    let np = sig.params.len()
+    let eidx = f.entry.idx()
+    if f.blocks[eidx].params.len() != np { return .None }
+
+    let nr = sig.rets.len()
+    let all_rmask = ap_all_ret_mask(nr)
+    let can_dre = nr >= 1 && nr <= AP_MAX_DRE_RETS &&
+        ((f.attrs | decl_attrs) & backend.ir.FATTR_NORETURN) == 0 &&
+        (ret_live_mask & all_rmask) != all_rmask
+    let eff_rmask: u32 = if can_dre { ret_live_mask & all_rmask } else { all_rmask }
+    if np == 0 {
+        if can_dre { return .Some(ap_empty_plan(fi, 0, true, eff_rmask)) }
+        return .None
+    }
+
+    let total_params = np
+    let cur_gpr: u64 = 0
+    let cur_fpr: u64 = 0
+    let sret_count: u64 = 0
+    let has_ro_or_byval = false
+    for p in 0..np {
+        let (pg, pf) = ap_param_reg_cost(sig.params[p])
+        cur_gpr += pg
+        cur_fpr += pf
+        if (sig.params[p].attrs & backend.ir.PATTR_SRET) != 0 {
+            sret_count += 1
+        }
+        let kind = ap_param_kind(sig, p)
+        if kind == .Byval || kind == .ReadOnly {
+            has_ro_or_byval = true
+        }
+    }
+    let sret_cand = ap_single_sret_param(sig)
+    let can_sret = sret_cand != backend.ir.NONE && ((f.attrs | decl_attrs) & ap_bad_sret_fattrs()) == 0
+
+    let dae_only = !can_sret && !has_ro_or_byval
+    if dae_only && ap_all_params_live(f, fi, sig, sret_count, can_dre, mut sc) {
+        if can_dre { return .Some(ap_empty_plan(fi, np, true, eff_rmask)) }
+        return .None
+    }
+
+    if f.has_pending_alias {
+        f.resolve_all()
+        if dae_only && ap_all_params_live(f, fi, sig, sret_count, can_dre, mut sc) {
+            if can_dre { return .Some(ap_empty_plan(fi, np, true, eff_rmask)) }
+            return .None
+        }
+    }
+
+    ap_build_uses(f, mut sc)
+    let nvals = f.val_ty.len()
+    ap_ensure_val_scratch(mut sc.val_state, mut sc.val_off, nvals)
+    let plan = ap_empty_plan(fi, np, can_dre, eff_rmask)
+
+    if can_sret {
+        let sret_i = sret_cand.to_u64()
+        let sp = sig.params[sret_i]
+        let pv = f.blocks[eidx].params[sret_i]
+        let sfields: Vec<ApField> = []
+        let sdead: Vec<backend.ir.InstId> = []
+        let sret_slot = ApSlotInfo { live: sret_live_bytes, is_priv: sret_all_priv_slot }
+        let al_opt = ap_check_sret(
+            m, f, pv, sp.deref_bytes, sret_slot, mut sc, mut sfields, mut sdead,
+        )
+        ap_clear_touched(mut sc.val_state, mut sc.touched)
+        if al_opt is .Some(st_al) {
+            let sal: u8 = if sp.align_log2 > st_al { sp.align_log2 } else { st_al }
+            plan.sret_param = sret_cand
+            plan.sret_old_val = pv
+            plan.sret_size = sp.deref_bytes
+            plan.sret_align_log2 = if sal > 15 { 15 } else { sal }
+            plan.sret_fields = move sfields
+            plan.sret_dead_stores = move sdead
+            let (sg, sf) = ap_param_reg_cost(sp)
+            cur_gpr -= sg
+            cur_fpr -= sf
+            total_params -= 1
+        }
+    }
+
+    let tmp = ApParamScan { fields: [], zeros: [], loads: [], dead: [] }
+
+    // Drop dead parameters first so they free register/parameter budget for
+    // subsequent readonly/byval promotion. Non-empty byval is skipped here
+    // because copying an invalid byval pointer is an observable trap.
+    for p in 0..np {
+        if !ap_param_dae_eligible(sig, p, sret_count, plan.sret_param) { continue }
+        let sp = sig.params[p]
+
+        tmp.dead.clear()
+        let pv = f.blocks[eidx].params[p]
+        let is_dead = ap_check_dead_param(
+            f, fi, p, pv, sc.uses, plan.sret_dead_stores, plan.drop_rets, plan.ret_live_mask,
+            mut sc.val_state, mut sc.touched, mut tmp.dead,
+        )
+        ap_clear_touched(mut sc.val_state, mut sc.touched)
+        if !is_dead { continue }
+
+        let dstart = plan.dead_ptrs.len().to_u32()
+        let dlen = tmp.dead.len()
+        for i in 0..dlen {
+            plan.dead_ptrs.push(tmp.dead[i])
+        }
+        let pp_idx = plan.params.len().to_u32()
+        plan.param_map[p] = pp_idx
+        plan.params.push(ApParamPlan {
+            param_idx: p.to_u32(),
+            old_val: pv,
+            field_start: 0,
+            field_len: 0,
+            zero_start: 0,
+            zero_len: 0,
+            load_start: 0,
+            load_len: 0,
+            dead_start: dstart,
+            dead_len: dlen.to_u32(),
+            byval_size: 0,
+        })
+        let (dg, df) = ap_param_reg_cost(sp)
+        cur_gpr -= dg
+        cur_fpr -= df
+        total_params -= 1
+    }
+
+    for p in 0..np {
+        if plan.param_map[p] != backend.ir.NONE { continue }
+        let kind = ap_param_kind(sig, p)
+        if kind != .Byval && kind != .ReadOnly { continue }
+        if kind == .Byval && !ap_byval_order_safe(sig, plan.param_map.view_of(), byval_readable, p) {
+            continue
+        }
+        let sp = sig.params[p]
+        let max_sz: u32 = if kind == .Byval { sp.byval_size } else { AP_MAX_BYVAL_SIZE }
+
+        tmp.fields.clear()
+        tmp.zeros.clear()
+        tmp.loads.clear()
+        tmp.dead.clear()
+        let pv = f.blocks[eidx].params[p]
+        let ok = ap_scan_param(f, fi, p, pv, max_sz, mut sc, mut tmp)
+        ap_clear_touched(mut sc.val_state, mut sc.touched)
+
+        if !ok { continue }
+        if kind == .ReadOnly && !ap_ro_loads_safe(f, tmp.loads, tmp.fields, sp.deref_bytes) {
+            continue
+        }
+        let flen = tmp.fields.len()
+        if total_params - 1 + flen > AP_MAX_TOTAL_PARAMS {
+            continue
+        }
+        let (old_g, old_f) = ap_param_reg_cost(sp)
+        let add_g: u64 = 0
+        let add_f: u64 = 0
+        for i in 0..flen {
+            if callconv_ty_uses_vpr(tmp.fields[i].ty) {
+                add_f += 1
+            } else {
+                add_g += 1
+            }
+        }
+        let new_g = cur_gpr - old_g + add_g
+        let new_f = cur_fpr - old_f + add_f
+        if kind == .ReadOnly {
+            if new_g > cur_gpr && new_g > AP_MAX_RO_GPR_PARAMS { continue }
+            if new_f > cur_fpr && new_f > AP_MAX_RO_FPR_PARAMS { continue }
+        }
+        total_params = total_params - 1 + flen
+        cur_gpr = new_g
+        cur_fpr = new_f
+
+        let fstart = plan.fields.len().to_u32()
+        for i in 0..flen {
+            let tf = tmp.fields[i]
+            if kind == .Byval {
+                // Keep byval caller loads trapping on null/invalid pointers
+                // (callee loads observed a private copy, not the caller arg).
+                tf.flags = 0
+            }
+            plan.fields.push(tf)
+        }
+        let zstart = plan.zero_ptrs.len().to_u32()
+        let zlen = tmp.zeros.len()
+        for i in 0..zlen {
+            plan.zero_ptrs.push(tmp.zeros[i])
+        }
+        let lstart = plan.loads.len().to_u32()
+        let llen = tmp.loads.len()
+        for i in 0..llen {
+            plan.loads.push(tmp.loads[i])
+        }
+        let dstart = plan.dead_ptrs.len().to_u32()
+        let dlen = tmp.dead.len()
+        for i in 0..dlen {
+            plan.dead_ptrs.push(tmp.dead[i])
+        }
+        let pp_idx = plan.params.len().to_u32()
+        plan.param_map[p] = pp_idx
+        plan.params.push(ApParamPlan {
+            param_idx: p.to_u32(),
+            old_val: pv,
+            field_start: fstart,
+            field_len: flen.to_u32(),
+            zero_start: zstart,
+            zero_len: zlen.to_u32(),
+            load_start: lstart,
+            load_len: llen.to_u32(),
+            dead_start: dstart,
+            dead_len: dlen.to_u32(),
+            byval_size: if kind == .Byval { sp.byval_size } else { 0 },
+        })
+    }
+
+    if plan.params.is_empty() && plan.sret_param == backend.ir.NONE && !plan.drop_rets {
+        return .None
+    }
+    .Some(move plan)
+}
+
+priv fn ap_build_new_sig(m: backend.ir.Module, old_sid: backend.ir.SigId, plan: ApFuncPlan) -> backend.ir.Sig {
+    let sidx = old_sid.idx()
+    let has_sret = plan.sret_param != backend.ir.NONE
+    let old_cc = m.sigs[sidx].cc
+    let cc: backend.ir.CallConv = if has_sret && !plan.sret_fields.is_empty() && old_cc == .C {
+        .Fast
+    } else {
+        old_cc
+    }
+    let variadic = m.sigs[sidx].variadic
+    let np = m.sigs[sidx].params.len()
+    let nparams: Vec<backend.ir.Param> = []
+    for p in 0..np {
+        if has_sret && p == plan.sret_param.to_u64() { continue }
+        let ppi = plan.param_map[p]
+        if ppi == backend.ir.NONE {
+            nparams.push(m.sigs[sidx].params[p])
+        } else {
+            let pp = plan.params[ppi.to_u64()]
+            let fs = pp.field_start.to_u64()
+            let fl = pp.field_len.to_u64()
+            for k in 0..fl {
+                nparams.push(backend.ir.Param.plain(plan.fields[fs + k].ty))
+            }
+        }
+    }
+    let nrets: Vec<backend.ir.Ty> = []
+    if has_sret {
+        for r in 0..plan.sret_fields.len() {
+            nrets.push(plan.sret_fields[r].ty)
+        }
+    } else {
+        let nr = m.sigs[sidx].rets.len()
+        for r in 0..nr {
+            if !plan.drop_rets || ap_ret_is_live(plan.ret_live_mask, r) {
+                nrets.push(m.sigs[sidx].rets[r])
+            }
+        }
+    }
+    backend.ir.Sig { cc, variadic, params: move nparams, rets: move nrets }
+}
+
+priv fn ap_is_zero_ptr(plan: ApFuncPlan, pp: ApParamPlan, v: backend.ir.Val) -> bool {
+    let zs = pp.zero_start.to_u64()
+    let zl = pp.zero_len.to_u64()
+    for i in 0..zl {
+        if plan.zero_ptrs[zs + i].id == v.id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ap_is_inbounds_slot(f: backend.ir.Func, ptr: backend.ir.Val, field_off: u32, size: u32) -> bool {
+    let .Some(pair) = ap_as_stack_addr(f, ptr) else { return false }
+    let (sidx, base_off) = pair
+    if f.slots[sidx].dead { return false }
+    let total_off = base_off + field_off.to_i64()
+    total_off >= 0 && total_off + size.to_i64() <= f.slots[sidx].size.to_i64()
+}
+
+// Carry callee `MEM_DROPPABLE` / `MEM_NOTRAP` proof bits onto a caller-side
+// promoted access. Never upgrades `MEM_DROPPABLE` to `MEM_NOTRAP`, and keeps
+// `MEM_NOTRAP` only when the caller pointer is a known in-bounds local stack
+// slot so a guarded caller pointer cannot be hoisted above its guard.
+priv fn ap_caller_mem_flags(f: backend.ir.Func, ptr: backend.ir.Val, fld: ApField) -> u8 {
+    if (fld.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0 { return 0 }
+    if (fld.flags & backend.ir.MEM_NOTRAP) != 0 && ap_is_inbounds_slot(f, ptr, fld.off, fld.ty.bytes()) {
+        return fld.flags
+    }
+    backend.ir.MEM_DROPPABLE
+}
+
+priv fn ap_caller_load_align(f: backend.ir.Func, ptr: backend.ir.Val, field_off: u32, max_align: u8) -> u8 {
+    // A caller's byval source pointer is only guaranteed to be aligned to a
+    // known boundary when we can prove it (such as a local stack slot); fall
+    // back to 1-byte alignment (log2 = 0) otherwise so under-aligned callers
+    // remain strictly sound.
+    if max_align == 0 { return 0 }
+    let .Some(pair) = ap_as_stack_addr(f, ptr) else { return 0 }
+    let (sidx, base_off) = pair
+    let slot_align = f.slots[sidx].align_log2
+    let a: u8 = if slot_align < max_align { slot_align } else { max_align }
+    if a > 15 { a = 15 }
+    let total_bits = (base_off + field_off.to_i64()).to_u64()
+    let one: u64 = 1
+    while a > 0 {
+        let mask: u64 = (one << a.to_u64()) - 1
+        if (total_bits & mask) == 0 {
+            return a
+        }
+        a -= 1
+    }
+    0
+}
+
+priv fn ap_block_has_promoted_call(f: backend.ir.Func, bi: u64, plan_of: Vec<u32>) -> bool {
+    let nf = plan_of.len()
+    let insts = f.insts.view_of()
+    let binsts = f.blocks[bi].insts.view_of()
+    let ni = binsts.len()
+    for ii in 0..ni {
+        let iidx = binsts[ii].idx()
+        if insts[iidx].op == .Call {
+            let tid = insts[iidx].a.to_u64()
+            if tid < nf && plan_of[tid] != backend.ir.NONE {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ap_is_byval_readable(m: backend.ir.Module, f: backend.ir.Func, caller_sig: backend.ir.SigId, ptr: backend.ir.Val, size: u32) -> bool {
+    if size == 0 { return true }
+    if ap_is_inbounds_slot(f, ptr, 0, size) { return true }
+    if ptr.is_none() || ptr.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[ptr.idx()]
+    if d.kind == .Inst {
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.op == .GlobalAddr {
+            let gi = inst.a.to_u64()
+            if gi >= m.globals.len() { return false }
+            if !opt_global_size_known(m.globals[gi].linkage) || (m.globals[gi].init is .Extern) { return false }
+            let off = inst.b.to_i32().to_i64()
+            if off < 0 { return false }
+            let gsz = m.globals[gi].byte_size()
+            let uoff = off.to_u64()
+            let usz = size.to_u64()
+            return uoff <= gsz && usz <= gsz - uoff
+        }
+        return false
+    }
+    if d.kind == .Param && caller_sig.id != backend.ir.NONE && d.owner == f.entry.id {
+        let sid = caller_sig.idx()
+        let pidx = d.idx.to_u64()
+        if sid < m.sigs.len() && pidx < m.sigs[sid].params.len() {
+            let sp = m.sigs[sid].params[pidx]
+            return sp.deref_bytes >= size || sp.byval_size >= size
+        }
+    }
+    false
+}
+
+priv fn ap_update_byval_readable(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    caller_sig: backend.ir.SigId,
+    callee_sig: backend.ir.Sig,
+    inst: backend.ir.Inst,
+    mask0: u64,
+) -> u64 {
+    let mask = mask0
+    let astart = inst.b.to_u64()
+    let np = callee_sig.params.len()
+    let lim = if np < 64 { np } else { 64 }
+    let one: u64 = 1
+    for ai in 0..lim {
+        let bit = one << ai
+        if (mask & bit) == 0 { continue }
+        let arg = f.resolve(backend.ir.Val { id: f.pool[astart + ai] })
+        if !ap_is_byval_readable(m, f, caller_sig, arg, callee_sig.params[ai].byval_size) {
+            mask = mask ^ bit
+            if mask == 0 { break }
+        }
+    }
+    mask
+}
+
+priv fn ap_emit_byval_gap_probes(mut f: backend.ir.Func, arg: backend.ir.Val, start: u32, end: u32, mut out: Vec<backend.ir.InstId>) {
+    let cur = start
+    while cur < end {
+        let rem = end - cur
+        let ty: backend.ir.Ty = if rem >= 8 { .I64 } else if rem >= 4 { .I32 } else if rem >= 2 { .I16 } else { .I8 }
+        let (liid, _) = backend.ir.make1(mut f, .Load, ty, 0, 0, arg.id, cur, backend.ir.NONE)
+        out.push(liid)
+        cur += ty.bytes()
+    }
+}
+
+priv fn ap_rewrite_calls(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    caller_sig: backend.ir.SigId,
+    self_fi: u64,
+    plan_of: Vec<u32>,
+    plans: Vec<ApFuncPlan>,
+    self_new_vals: Vec<backend.ir.Val>,
+) -> bool {
+    let nf = plan_of.len()
+    let nb = f.blocks.len()
+    let changed = false
+    let new_args: Vec<backend.ir.Val> = []
+    for bi in 0..nb {
+        if !ap_block_has_promoted_call(f, bi, plan_of) { continue }
+        let ni = f.blocks[bi].insts.len()
+
+        let new_insts: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni + 4)
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Call {
+                let tid = inst.a.to_u64()
+                if tid < nf && plan_of[tid] != backend.ir.NONE {
+                    let pi = plan_of[tid].to_u64()
+                    let is_self = tid == self_fi
+                    let old_start = inst.b.to_u64()
+                    let old_argc = inst.c.to_u64()
+                    let sret_p = plans[pi].sret_param
+                    let caller_sret = backend.ir.Val.none()
+                    new_args.clear()
+                    for ai in 0..old_argc {
+                        let raw_arg = backend.ir.Val { id: f.pool[old_start + ai] }
+                        let arg = f.resolve(raw_arg)
+                        if sret_p != backend.ir.NONE && ai == sret_p.to_u64() {
+                            caller_sret = arg
+                            continue
+                        }
+                        let ppi = plans[pi].param_map[ai]
+                        if ppi == backend.ir.NONE {
+                            new_args.push(arg)
+                        } else {
+                            let pp = plans[pi].params[ppi.to_u64()]
+                            let fs = pp.field_start.to_u64()
+                            let fl = pp.field_len.to_u64()
+                            if is_self && ap_is_zero_ptr(plans[pi], pp, arg) {
+                                for k in 0..fl {
+                                    new_args.push(self_new_vals[fs + k])
+                                }
+                            } else {
+                                let probe_gaps = pp.byval_size > 0 &&
+                                    !ap_is_byval_readable(m, f, caller_sig, arg, pp.byval_size)
+                                let covered: u32 = 0
+                                for k in 0..fl {
+                                    let fld = plans[pi].fields[fs + k]
+                                    if probe_gaps && fld.off > covered {
+                                        ap_emit_byval_gap_probes(mut f, arg, covered, fld.off, mut new_insts)
+                                    }
+                                    let al = ap_caller_load_align(f, arg, fld.off, fld.align_log2)
+                                    let lfl = ap_caller_mem_flags(f, arg, fld)
+                                    let (liid, lv) = backend.ir.make1(mut f, .Load, fld.ty, lfl, al, arg.id, fld.off, backend.ir.NONE)
+                                    new_insts.push(liid)
+                                    new_args.push(lv)
+                                    covered = fld.off + fld.ty.bytes()
+                                }
+                                if probe_gaps && covered < pp.byval_size {
+                                    ap_emit_byval_gap_probes(mut f, arg, covered, pp.byval_size, mut new_insts)
+                                }
+                            }
+                        }
+                    }
+                    let (nstart, nlen) = f.push_pool(new_args.view_of())
+                    f.insts[iid.idx()].b = nstart
+                    f.insts[iid.idx()].c = nlen
+                    if sret_p != backend.ir.NONE && !plans[pi].sret_fields.is_empty() {
+                        let rvals = ap_attach_call_results(mut f, iid, plans[pi].sret_fields)
+                        new_insts.push(iid)
+                        for k in 0..rvals.len() {
+                            let fld = plans[pi].sret_fields[k]
+                            let al = ap_caller_load_align(f, caller_sret, fld.off, fld.align_log2)
+                            let sfl = ap_caller_mem_flags(f, caller_sret, fld)
+                            let siid = f.alloc_inst(backend.ir.Inst {
+                                op: .Store, ty: fld.ty, flags: sfl, extra: al,
+                                a: caller_sret.id, b: rvals[k].id, c: fld.off,
+                                res: backend.ir.NONE, res2: backend.ir.NONE,
+                            })
+                            new_insts.push(siid)
+                        }
+                    } else if plans[pi].drop_rets {
+                        ap_filter_call_results(mut f, iid, plans[pi].ret_live_mask)
+                        new_insts.push(iid)
+                    } else {
+                        new_insts.push(iid)
+                    }
+                    changed = true
+                    continue
+                }
+            }
+            new_insts.push(iid)
+        }
+        f.blocks[bi].insts = move new_insts
+    }
+    changed
+}
+
+// Write a `.Call`'s encoded result list (`0`, `1`, `2`, or `CALL_MULTI_RES` for
+// `3+`) and clear any stale single-result value fact attached to `iid`.
+priv fn ap_set_call_results(mut f: backend.ir.Func, iid: backend.ir.InstId, vals: Vec<backend.ir.Val>, first_ty: backend.ir.Ty) {
+    let n = vals.len()
+    let all_bits: u8 = 0xFF
+    let fl = f.insts[iid.idx()].flags & (all_bits ^ backend.ir.CALL_MULTI_RES)
+    let r0 = backend.ir.NONE
+    let r1 = backend.ir.NONE
+    let ty: backend.ir.Ty = .Void
+    if n == 1 {
+        ty = first_ty
+        r0 = vals[0].id
+    } else if n == 2 {
+        ty = first_ty
+        r0 = vals[0].id
+        r1 = vals[1].id
+    } else if n >= 3 {
+        let (rs, rl) = f.push_pool(vals.view_of())
+        ty = first_ty
+        r0 = rs
+        r1 = rl
+        fl = fl | backend.ir.CALL_MULTI_RES
+    }
+    f.insts[iid.idx()].ty = ty
+    f.insts[iid.idx()].flags = fl
+    f.insts[iid.idx()].res = r0
+    f.insts[iid.idx()].res2 = r1
+    f.clear_fact(iid)
+}
+
+// Attach 1+ return values in-place on an existing void `.Call`, matching
+// `Func.call`'s encoding while preserving `inst.extra` and other call flags.
+priv fn ap_attach_call_results(mut f: backend.ir.Func, iid: backend.ir.InstId, fields: Vec<ApField>) -> Vec<backend.ir.Val> {
+    let n = fields.len()
+    let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(n)
+    for i in 0..n {
+        let v = f.alloc_val(fields[i].ty, backend.ir.ValDef { kind: .Inst, idx: i.to_u16(), owner: iid.id })
+        out.push(v)
+    }
+    ap_set_call_results(mut f, iid, out, fields[0].ty)
+    out
+}
+
+// Drop unused results from an existing `.Call`, renumbering kept `val_def.idx`
+// entries and marking dropped result values `.Dead`.
+priv fn ap_filter_call_results(mut f: backend.ir.Func, iid: backend.ir.InstId, ret_live_mask: u32) {
+    let old_res: Vec<backend.ir.Val> = []
+    f.inst_results(iid, mut old_res)
+    let kept: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(old_res.len())
+    for k in 0..old_res.len() {
+        let rv = old_res[k]
+        if ap_ret_is_live(ret_live_mask, k) {
+            let nidx = kept.len().to_u16()
+            if f.val_def[rv.idx()].kind != .Alias {
+                f.val_def[rv.idx()] = backend.ir.ValDef { kind: .Inst, idx: nidx, owner: iid.id }
+            }
+            kept.push(rv)
+        } else {
+            f.val_def[rv.idx()] = backend.ir.ValDef { kind: .Dead, idx: 0, owner: 0 }
+        }
+    }
+    let first_ty: backend.ir.Ty = if kept.is_empty() { .Void } else { f.val_ty[kept[0].idx()] }
+    ap_set_call_results(mut f, iid, kept, first_ty)
+}
+
+priv fn ap_rewrite_dre_rets(mut f: backend.ir.Func, ret_live_mask: u32) {
+    let kept: Vec<backend.ir.Val> = []
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op != .Ret { continue }
+            let old_start = inst.a.to_u64()
+            let old_n = inst.b.to_u64()
+            kept.clear()
+            for k in 0..old_n {
+                if ap_ret_is_live(ret_live_mask, k) {
+                    kept.push(backend.ir.Val { id: f.pool[old_start + k] })
+                }
+            }
+            if kept.is_empty() {
+                f.insts[iid.idx()].a = 0
+                f.insts[iid.idx()].b = 0
+            } else {
+                let (rs, rn) = f.push_pool(kept.view_of())
+                f.insts[iid.idx()].a = rs
+                f.insts[iid.idx()].b = rn
+            }
+        }
+    }
+}
+
+priv fn ap_rewrite_sret_body(mut f: backend.ir.Func, plan: ApFuncPlan) {
+    for di in 0..plan.sret_dead_stores.len() {
+        f.kill_inst(plan.sret_dead_stores[di])
+    }
+    let slot = f.add_slot(plan.sret_size, plan.sret_align_log2)
+    let (sa_iid, sa_val) = backend.ir.make1(mut f, .StackAddr, .Ptr, 0, 0, slot.id, 0, 0)
+    let eidx = f.entry.idx()
+    let _ = f.blocks[eidx].insts.insert(0, sa_iid) ?? ()
+    f.replace_val(plan.sret_old_val, sa_val)
+
+    let nf = plan.sret_fields.len()
+    if nf == 0 { return }
+    let rvals: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(nf)
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        let has_ret = for ii in 0..ni {
+            if f.insts[f.blocks[bi].insts[ii].idx()].op == .Ret { break true }
+        } else {
+            false
+        }
+        if !has_ret { continue }
+        let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni + nf)
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            if f.insts[iid.idx()].op == .Ret {
+                rvals.clear()
+                for k in 0..nf {
+                    let fld = plan.sret_fields[k]
+                    let (liid, lv) = backend.ir.make1(
+                        mut f, .Load, fld.ty, backend.ir.MEM_NOTRAP, fld.ty.align_log2(),
+                        sa_val.id, fld.off, backend.ir.NONE,
+                    )
+                    out.push(liid)
+                    rvals.push(lv)
+                }
+                let (rs, rn) = f.push_pool(rvals.view_of())
+                f.insts[iid.idx()].a = rs
+                f.insts[iid.idx()].b = rn
+            }
+            out.push(iid)
+        }
+        f.blocks[bi].insts = move out
+    }
+}
+
+priv fn ap_rewrite_promoted_func(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fi: u64,
+    new_sig: backend.ir.SigId,
+    clear_ret_attrs: bool,
+    plan_of: Vec<u32>,
+    plans: Vec<ApFuncPlan>,
+) {
+    let pi = plan_of[fi].to_u64()
+    let eidx = f.entry.idx()
+    let old_np = plans[pi].old_param_count.to_u64()
+    let total_fields = plans[pi].fields.len()
+    let sret_p = plans[pi].sret_param
+
+    let self_new_vals: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(total_fields)
+    for _ in 0..total_fields {
+        self_new_vals.push(backend.ir.Val.none())
+    }
+
+    let new_entry_params: Vec<backend.ir.Val> = []
+    for p in 0..old_np {
+        if sret_p != backend.ir.NONE && p == sret_p.to_u64() { continue }
+        let old_pv = f.blocks[eidx].params[p]
+        let ppi = plans[pi].param_map[p]
+        if ppi == backend.ir.NONE {
+            let nidx = new_entry_params.len().to_u16()
+            new_entry_params.push(old_pv)
+            if f.val_def[old_pv.idx()].kind != .Alias {
+                f.val_def[old_pv.idx()] = backend.ir.ValDef {
+                    kind: .Param,
+                    idx: nidx,
+                    owner: f.entry.id,
+                }
+            }
+        } else {
+            let pp = plans[pi].params[ppi.to_u64()]
+            let fs = pp.field_start.to_u64()
+            let fl = pp.field_len.to_u64()
+            for k in 0..fl {
+                let fld = plans[pi].fields[fs + k]
+                let nidx = new_entry_params.len().to_u16()
+                let nv = f.alloc_val(fld.ty, backend.ir.ValDef {
+                    kind: .Param,
+                    idx: nidx,
+                    owner: f.entry.id,
+                })
+                new_entry_params.push(nv)
+                self_new_vals[fs + k] = nv
+            }
+        }
+    }
+    f.blocks[eidx].params = move new_entry_params
+
+    // Replace every promoted load with its new scalar entry parameter.
+    let npp = plans[pi].params.len()
+    for i in 0..npp {
+        let pp = plans[pi].params[i]
+        let fs = pp.field_start.to_u64()
+        let fl = pp.field_len.to_u64()
+        let ls = pp.load_start.to_u64()
+        let ll = pp.load_len.to_u64()
+        for li in 0..ll {
+            let lu = plans[pi].loads[ls + li]
+            let target = backend.ir.Val.none()
+            for k in 0..fl {
+                if plans[pi].fields[fs + k].off == lu.off {
+                    target = self_new_vals[fs + k]
+                    break
+                }
+            }
+            if target.is_some() {
+                f.replace_val(lu.res, target)
+                f.kill_inst(lu.iid)
+            }
+        }
+    }
+
+    // Rewrite direct calls to any promoted function, including self-recursion.
+    let _ = ap_rewrite_calls(m, mut f, backend.ir.SigId.none(), fi, plan_of, plans, self_new_vals)
+
+    if sret_p != backend.ir.NONE {
+        ap_rewrite_sret_body(mut f, plans[pi])
+    } else if plans[pi].drop_rets {
+        ap_rewrite_dre_rets(mut f, plans[pi].ret_live_mask)
+    }
+
+    // Kill dead derived instructions and mark removed entry params dead.
+    for i in 0..npp {
+        let pp = plans[pi].params[i]
+        let ds = pp.dead_start.to_u64()
+        let dl = pp.dead_len.to_u64()
+        for di in 0..dl {
+            let iid = plans[pi].dead_ptrs[ds + di]
+            let r = f.insts[iid.idx()].res
+            f.kill_inst(iid)
+            if r != backend.ir.NONE {
+                f.val_def[r.to_u64()] = backend.ir.ValDef { kind: .Dead, idx: 0, owner: 0 }
+            }
+        }
+        f.val_def[pp.old_val.idx()] = backend.ir.ValDef { kind: .Dead, idx: 0, owner: 0 }
+    }
+
+    f.sig = new_sig
+    if clear_ret_attrs {
+        f.attrs = backend.ir.fattr_clear(f.attrs, ap_ret_fattrs())
+    }
+    f.resolve_all()
+    if sret_p != backend.ir.NONE {
+        let sov = plans[pi].sret_old_val
+        f.val_def[sov.idx()] = backend.ir.ValDef { kind: .Dead, idx: 0, owner: 0 }
+    }
+    f.bump()
+}
+
+priv fn ap_record_caller_ret_uses(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    first_bi: u64,
+    addr_taken: Vec<bool>,
+    bad_call: Vec<bool>,
+    mut ret_live_mask: Vec<u32>,
+    mut sc: ApScratch,
+) {
+    let nvals = f.val_ty.len()
+    let gen = ap_next_mark_gen(mut sc, nvals)
+    let insts = f.insts.view_of()
+    let ncalls = sc.ret_calls.len()
+    let one32: u32 = 1
+    let rem: u64 = 0
+    for ci in 0..ncalls {
+        let iid = sc.ret_calls[ci]
+        let tid = insts[iid.idx()].a.to_u64()
+        if addr_taken[tid] || bad_call[tid] { continue }
+        let tsid = m.funcs[tid].sig.idx()
+        let tnr = m.sigs[tsid].rets.len()
+        let mask = ret_live_mask[tid]
+        if mask == ap_all_ret_mask(tnr) { continue }
+        for k in 0..tnr {
+            let bit = one32 << k.to_u32()
+            if (mask & bit) != 0 { continue }
+            let rv = f.inst_result_at(iid, k)
+            if rv.is_none() || rv.idx() >= nvals || f.val_def[rv.idx()].kind == .Alias {
+                mask = mask | bit
+            } else if sc.mark[rv.idx()] != gen {
+                sc.mark[rv.idx()] = gen
+                rem += 1
+            }
+        }
+        ret_live_mask[tid] = mask
+    }
+    if rem == 0 { return }
+
+    let has_alias = f.has_pending_alias
+    let pool = f.pool.view_of()
+    let edges = f.edges.view_of()
+    let nb = f.blocks.len()
+    for step in 0..nb {
+        let bi = if first_bi + step < nb { first_bi + step } else { first_bi + step - nb }
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            let op = insts[iidx].op
+            if op == .Nop || op.use_shape() == .Nullary { continue }
+            rem = ap_clear_mark_inst(f, insts[iidx], nvals, gen, has_alias, pool, edges, mut sc.mark, rem)
+            if rem == 0 { break }
+        }
+        if rem == 0 { break }
+    }
+
+    for ci in 0..ncalls {
+        let iid = sc.ret_calls[ci]
+        let tid = insts[iid.idx()].a.to_u64()
+        if addr_taken[tid] || bad_call[tid] { continue }
+        let tsid = m.funcs[tid].sig.idx()
+        let tnr = m.sigs[tsid].rets.len()
+        let mask = ret_live_mask[tid]
+        if mask == ap_all_ret_mask(tnr) { continue }
+        for k in 0..tnr {
+            let bit = one32 << k.to_u32()
+            if (mask & bit) != 0 { continue }
+            let rv = f.inst_result_at(iid, k)
+            if sc.mark[rv.idx()] != gen {
+                mask = mask | bit
+            }
+        }
+        ret_live_mask[tid] = mask
+    }
+}
+
+priv fn ap_record_caller_sret_uses(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    sret_idx: Vec<u32>,
+    addr_taken: Vec<bool>,
+    bad_call: Vec<bool>,
+    mut sret_live_bytes: Vec<u64>,
+    mut sret_all_priv_slot: Vec<bool>,
+    mut sc: ApScratch,
+) {
+    let ncalls = sc.sret_calls.len()
+    let insts = f.insts.view_of()
+    let caller_can_priv = !f.has_returns_twice && (f.attrs & backend.ir.FATTR_RETURNS_TWICE) == 0
+    if ap_has_alias(f) || !caller_can_priv {
+        for ci in 0..ncalls {
+            let iid = sc.sret_calls[ci]
+            let tid = insts[iid.idx()].a.to_u64()
+            if sret_idx[tid] != backend.ir.NONE {
+                sret_live_bytes[tid] = AP_ALL_SRET_BYTES
+                sret_all_priv_slot[tid] = false
+            }
+        }
+        return
+    }
+
+    let nvals = f.val_ty.len()
+    let nslots = f.slots.len()
+    let built = false
+    for ci in 0..ncalls {
+        let iid = sc.sret_calls[ci]
+        let inst = insts[iid.idx()]
+        let tid = inst.a.to_u64()
+        if addr_taken[tid] || bad_call[tid] || sret_idx[tid] == backend.ir.NONE { continue }
+        if sret_live_bytes[tid] == AP_ALL_SRET_BYTES && !sret_all_priv_slot[tid] { continue }
+        let sp_i = sret_idx[tid].to_u64()
+        let tsid = m.funcs[tid].sig.idx()
+        let deref_b = m.sigs[tsid].params[sp_i].deref_bytes
+        let raw_arg = backend.ir.Val { id: f.pool[inst.b.to_u64() + sp_i] }
+        let slot_id = ap_sret_arg_slot(f, raw_arg, deref_b)
+        if slot_id == backend.ir.NONE {
+            sret_live_bytes[tid] = AP_ALL_SRET_BYTES
+            sret_all_priv_slot[tid] = false
+            continue
+        }
+        if !built {
+            ap_build_uses(f, mut sc)
+            ap_ensure_val_scratch(mut sc.val_state, mut sc.val_off, nvals)
+            ap_build_slot_index(f, nslots, mut sc.slots)
+            built = true
+        }
+        let slot_idx = slot_id.to_u64()
+        let tid32 = tid.to_u32()
+        let sp32 = sp_i.to_u32()
+        let cached_opt = ap_slot_cache_get(sc.slots, slot_idx, tid32, sp32)
+        let info = match cached_opt {
+            .Some(cached) => cached,
+            .None => {
+                let computed = ap_sret_slot_live_bytes(
+                    m, f, tid, sp_i, slot_idx, sc.uses, sc.slots,
+                    mut sc.val_state, mut sc.val_off, mut sc.touched,
+                )
+                ap_clear_touched(mut sc.val_state, mut sc.touched)
+                ap_slot_cache_put(mut sc.slots, slot_idx, tid32, sp32, computed)
+                computed
+            }
+        }
+        sret_live_bytes[tid] = sret_live_bytes[tid] | info.live
+        if !info.is_priv {
+            sret_all_priv_slot[tid] = false
+        }
+    }
+}
+
+/// Promote eligible small read-only (`byval` or `readonly noalias`) and
+/// write-only `noalias sret` parameters, drop dead parameters and dead return
+/// values (including unread `sret` fields) of local non-address-taken
+/// functions, and rewrite all direct call sites.
+priv fn run_arg_promote(mut m: backend.ir.Module) -> bool {
+    if !ap_has_any_local_cand(m) {
+        return false
+    }
+
+    let nf = m.funcs.len()
+    let ns = m.sigs.len()
+    let skip_fattrs = ap_skip_fattrs()
+    let bad_sret_fattrs = ap_bad_sret_fattrs()
+    let is_cand: Vec<bool> = Vec.with_capacity<bool>(nf)
+    let bad_call: Vec<bool> = Vec.filled<bool>(nf, false)
+    let has_musttail: Vec<bool> = Vec.filled<bool>(nf, false)
+    let calls_cand: Vec<bool> = Vec.filled<bool>(nf, false)
+    let call_sites: Vec<u64> = Vec.filled<u64>(nf, 0)
+    let sret_idx: Vec<u32> = Vec.with_capacity<u32>(nf)
+    let sret_live_bytes: Vec<u64> = Vec.filled<u64>(nf, 0)
+    let sret_all_priv_slot: Vec<bool> = Vec.filled<bool>(nf, true)
+    let ret_live_mask: Vec<u32> = Vec.filled<u32>(nf, 0)
+    let byval_readable: Vec<u64> = Vec.with_capacity<u64>(nf)
+    let any_cand = false
+    for fi in 0..nf {
+        let dattrs = m.funcs[fi].attrs
+        let sid = m.funcs[fi].sig.idx()
+        let body_ok = false
+        let battrs: u64 = 0
+        if m.funcs[fi].body is .Some(bf) {
+            battrs = bf.attrs
+            body_ok = (battrs & skip_fattrs) == 0
+        }
+        let cand = body_ok &&
+            m.funcs[fi].linkage.is_local() &&
+            (dattrs & skip_fattrs) == 0 &&
+            sid < ns &&
+            !m.sigs[sid].variadic &&
+            m.sigs[sid].cc != .PtxKernel &&
+            ap_sig_has_eligible(m.sigs[sid])
+        if cand { any_cand = true }
+        is_cand.push(cand)
+        let sp: u32 = if cand && ((dattrs | battrs) & bad_sret_fattrs) == 0 {
+            ap_single_sret_param(m.sigs[sid])
+        } else {
+            backend.ir.NONE
+        }
+        sret_idx.push(sp)
+        let bvm: u64 = if cand { ap_multi_byval_mask(m.sigs[sid]) } else { 0 }
+        byval_readable.push(bvm)
+    }
+    if !any_cand {
+        return false
+    }
+
+    let addr_taken = addr_taken_static(m)
+
+    let sc = ap_scratch_new()
+
+    // Scan all defined function bodies (including AvailableExternally).
+    for fi in 0..nf {
+        if m.funcs[fi].body is .Some(f) {
+            sc.ret_calls.clear()
+            sc.sret_calls.clear()
+            let first_ret_bi: u64 = 0
+            let insts = f.insts.view_of()
+            let nb = f.blocks.len()
+            for bi in 0..nb {
+                let binsts = f.blocks[bi].insts.view_of()
+                let ni = binsts.len()
+                for ii in 0..ni {
+                    let iid = binsts[ii]
+                    let iidx = iid.idx()
+                    let op = insts[iidx].op
+                    if op == .FuncAddr {
+                        let tid = insts[iidx].a.to_u64()
+                        if tid < nf {
+                            addr_taken[tid] = true
+                        }
+                    } else if op == .Call {
+                        let inst = insts[iidx]
+                        if (inst.flags & backend.ir.CALL_MUSTTAIL) != 0 {
+                            has_musttail[fi] = true
+                        }
+                        let tid = inst.a.to_u64()
+                        if tid < nf && is_cand[tid] && !addr_taken[tid] && !bad_call[tid] {
+                            call_sites[tid] += 1
+                            if (inst.flags & (backend.ir.CALL_TAIL | backend.ir.CALL_MUSTTAIL)) != 0 {
+                                bad_call[tid] = true
+                            } else {
+                                let tsid = m.funcs[tid].sig.idx()
+                                if inst.c.to_u64() != m.sigs[tsid].params.len() {
+                                    bad_call[tid] = true
+                                } else {
+                                    let tnr = m.sigs[tsid].rets.len()
+                                    if tnr == 0 {
+                                        if inst.res != backend.ir.NONE || inst.has_multi_res() {
+                                            bad_call[tid] = true
+                                        }
+                                    } else if f.inst_result_count(iid) != tnr {
+                                        bad_call[tid] = true
+                                    }
+                                    if !bad_call[tid] {
+                                        calls_cand[fi] = true
+                                        if tnr >= 1 && tnr <= AP_MAX_DRE_RETS &&
+                                            (m.funcs[tid].attrs & backend.ir.FATTR_NORETURN) == 0 &&
+                                            ret_live_mask[tid] != ap_all_ret_mask(tnr) {
+                                            if sc.ret_calls.is_empty() {
+                                                first_ret_bi = bi
+                                            }
+                                            sc.ret_calls.push(iid)
+                                        }
+                                        if sret_idx[tid] != backend.ir.NONE &&
+                                            (sret_live_bytes[tid] != AP_ALL_SRET_BYTES || sret_all_priv_slot[tid]) {
+                                            sc.sret_calls.push(iid)
+                                        }
+                                        let cur_bvm = byval_readable[tid]
+                                        if cur_bvm != 0 {
+                                            byval_readable[tid] = ap_update_byval_readable(
+                                                m, f, m.funcs[fi].sig, m.sigs[tsid], inst, cur_bvm,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == .CallIndirect {
+                        if (insts[iidx].flags & backend.ir.CALL_MUSTTAIL) != 0 {
+                            has_musttail[fi] = true
+                        }
+                    }
+                }
+            }
+            if !sc.ret_calls.is_empty() {
+                ap_record_caller_ret_uses(
+                    m, f, first_ret_bi, addr_taken, bad_call, mut ret_live_mask, mut sc,
+                )
+            }
+            if !sc.sret_calls.is_empty() {
+                ap_record_caller_sret_uses(
+                    m, f, sret_idx, addr_taken, bad_call,
+                    mut sret_live_bytes, mut sret_all_priv_slot, mut sc,
+                )
+            }
+        }
+    }
+
+    // Collect promotion plans for all eligible local functions.
+    let plan_of: Vec<u32> = []
+    backend.ir.fill_u32(mut plan_of, nf, backend.ir.NONE)
+    let plans: Vec<ApFuncPlan> = []
+
+    for fi in 0..nf {
+        if !is_cand[fi] || addr_taken[fi] || bad_call[fi] || has_musttail[fi] || call_sites[fi] == 0 {
+            continue
+        }
+        let sid = m.funcs[fi].sig.idx()
+        let decl_attrs = m.funcs[fi].attrs
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        let popt = ap_analyze_func(
+            m, fi, decl_attrs, m.sigs[sid],
+            sret_live_bytes[fi], sret_all_priv_slot[fi], ret_live_mask[fi],
+            byval_readable[fi], mut f, mut sc,
+        )
+        m.funcs[fi].body = .Some(move f)
+        let .Some(plan) = popt else { continue }
+        let pidx = plans.len().to_u32()
+        plan_of[fi] = pidx
+        plans.push(move plan)
+    }
+
+    if plans.is_empty() {
+        return false
+    }
+
+    // Allocate new signatures and update declarations (and cleared return attrs) first.
+    let nplans = plans.len()
+    let new_sigs: Vec<backend.ir.SigId> = Vec.with_capacity<backend.ir.SigId>(nplans)
+    let clear_ret_attrs: Vec<bool> = Vec.with_capacity<bool>(nplans)
+    let ret_fattrs = ap_ret_fattrs()
+    for pi in 0..nplans {
+        let fi = plans[pi].func_idx.to_u64()
+        let old_sid = m.funcs[fi].sig
+        let nsig = ap_build_new_sig(m, old_sid, plans[pi])
+        let nsid = m.add_sig(move nsig)
+        m.funcs[fi].sig = nsid
+        let clear_ret = plans[pi].drop_rets || plans[pi].sret_param != backend.ir.NONE
+        if clear_ret {
+            m.funcs[fi].attrs = backend.ir.fattr_clear(m.funcs[fi].attrs, ret_fattrs)
+        }
+        new_sigs.push(nsid)
+        clear_ret_attrs.push(clear_ret)
+    }
+
+    // Rewrite promoted bodies (including self-calls and calls to other promoted
+    // functions) and update call sites in every other defined function.
+    let empty_vals: Vec<backend.ir.Val> = []
+    for fi in 0..nf {
+        if plan_of[fi] == backend.ir.NONE && !calls_cand[fi] { continue }
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        if plan_of[fi] != backend.ir.NONE {
+            let pi = plan_of[fi].to_u64()
+            let nsid = new_sigs[pi]
+            let clear_ret = clear_ret_attrs[pi]
+            ap_rewrite_promoted_func(m, mut f, fi, nsid, clear_ret, plan_of, plans)
+        } else {
+            let csig = f.sig
+            if ap_rewrite_calls(m, mut f, csig, fi, plan_of, plans, empty_vals) {
+                f.bump()
+            }
+        }
+        m.funcs[fi].body = .Some(move f)
+    }
+
+    true
+}

@@ -1,7 +1,7 @@
 # Security Policy
 
 > [!WARNING]
-> **Blood is early pre-alpha. Its cryptography and TLS are unaudited. Do not use them in production.**
+> **Blood is early pre-alpha. Its pure-Blood cryptography and TLS (`*.Unaudited`, `std.crypto`) and its native-library bindings (including `crypto.awslc` and `tls.awslc`) are unaudited. Use `crypto.awslc` / `tls.awslc` (not `*.Unaudited`) for real apps, and note that no FIPS validation claim is made.**
 
 ## Report a vulnerability
 
@@ -35,11 +35,22 @@ Anything in this repository, including:
 
 ## Cryptography and TLS
 
-These are early pre-alpha, and nobody independent has audited them: `std.crypto`, BLAKE3 in `std.hash`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io` and `pkg/http/tls`. Their APIs will change.
+Blood doesn't pick a cryptography or TLS backend for you. First-party packages such as `http.client`, `http.server`, `grpc`, `pg`, `redis`, `s3`, `jwt`, `mcp.events` and `mcp.oauth` declare `needs { crypto.Crypto }` or `needs { tls.Tls }` (neither has a default layer), and the application provides a backend in `main`:
 
-For a production server, handle TLS in front of Blood with Caddy, nginx, HAProxy or Cloudflare, or link an audited native library. `blood update` downloads with `curl` or `gh`, not `pkg/tls`.
+- **AWS-LC (`crypto.awslc`, `tls.awslc`):** [`pkg/crypto/awslc`](../pkg/crypto/awslc/) and [`pkg/tls/awslc`](../pkg/tls/awslc/) wrap pinned, symbol-prefixed static builds of [AWS-LC](https://github.com/aws/aws-lc) (an audited fork of BoringSSL) plus the reference [Argon2](https://github.com/P-H-C/phc-winner-argon2) library from `anomalyco/awslc`. Opt in with `allow_ffi: true` in `package.blood` and provide `crypto.awslc.Sys, crypto.awslc.Live` / `tls.awslc.Sys, tls.awslc.Live`. The thin C11 and Blood bindings are new and have not been independently audited, and these packages make no FIPS validation claim.
+- **Disabled (`crypto.Disabled`, `tls.Disabled`):** fail-closed layers that link no FFI and require no host capabilities. `tls.Disabled` rejects every TLS connection (for plain local `http://` or unencrypted databases); `crypto.Disabled` fails every fallible `crypto.Crypto` operation with `crypto.Error.Unsupported` and returns `false` from `ct_eq` and `ed25519_verify`.
+- **Pure-Blood (`crypto.Unaudited`, `tls.Unaudited`):** our own in-progress, pure-Blood implementations with no C code. Nobody independent has audited them; use them for tests and experiments only. The same applies to `std.crypto`, BLAKE3 in `std.hash`, `pkg/merkle`, `pkg/jwt`, `pkg/tls`, `pkg/tls/io` and `pkg/http/tls`. Their APIs will change.
 
-CI runs constant-time checks and known test vectors. That is not an audit, and there are gaps:
+Several other packages wrap external native libraries with unaudited Blood bindings (and require `allow_ffi: true`):
+
+- `pkg/secp256k1` wraps `libsecp256k1` (`bitcoin-core/secp256k1`).
+- `pkg/bls` wraps `blst` (`supranational/blst`).
+- `pkg/kzg` wraps `blst` for elliptic-curve and pairing primitives, paired with unaudited pure-Blood BLS12-381 scalar field, polynomial arithmetic and windowed Pippenger MSM code.
+- `pkg/quic` wraps `libngtcp2`, `libngtcp2_crypto_ossl` and system OpenSSL via a thin C shim.
+
+For a production server, use `crypto.awslc` / `tls.awslc` (keeping in mind the unaudited bindings and pre-alpha compiler) or terminate TLS in front of Blood with Caddy, nginx, HAProxy or Cloudflare. `blood update` downloads with `curl` or `gh`, not `pkg/tls`.
+
+For the pure-Blood implementations, CI runs constant-time checks and known test vectors. That is not an audit, and there are gaps:
 
 - `arm64` has no dynamic constant-time test, and hardware-accelerated code may not get one either.
 - `--dev` builds have no constant-time tests. Never use real secrets in one.

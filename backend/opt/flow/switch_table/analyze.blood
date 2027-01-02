@@ -1,0 +1,543 @@
+namespace backend.opt
+
+// Switch-to-range, switch-to-bitmask, switch-to-lookup-table, and BrIf
+// equality-chain lowering. Converts switches whose arms all yield constants (or
+// a single dominating SSA value) into contiguous range checks, compact 32/64-bit
+// bitmask tests, or readonly lookup tables in the module, preserving exact
+// IEEE-754 bit patterns and trapping defaults.
+
+priv const SWT_MAX_SPAN: u64 = 512
+priv const SWT_MAX_COLS: u64 = 4
+priv const SWT_MAX_PER_FUNC: u64 = 32
+priv const SWT_MAX_CHAIN: u64 = 256
+priv const SWT_MAX_FLOW_CASES: u64 = 512
+priv const SWT_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq, Show)
+priv enum SwtArg {
+    IntConst(u64),
+    GlobPtr(u32, i64),
+    SameVal(backend.ir.Val),
+}
+
+@derive(Copy, Eq, Show)
+priv enum SwtDest {
+    Merge(backend.ir.BlockId),
+    Ret,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SwtArm {
+    dest: SwtDest,
+    via: backend.ir.BlockId,
+    arity: u64,
+    a0: backend.ir.Val,
+    a1: backend.ir.Val,
+    a2: backend.ir.Val,
+    a3: backend.ir.Val,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SwtColInfo {
+    ty: backend.ir.Ty,
+    varying: bool,
+    is_same_val: bool,
+    fixed: SwtArg,
+    two_val: bool,
+    base_bits: u64,
+    alt_bits: u64,
+    alt_count: u64,
+    elem_ty: backend.ir.Ty,
+    elem_bytes: u64,
+    align_log2: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SwtEqBr {
+    term_id: backend.ir.InstId,
+    cmp_id: backend.ir.InstId,
+    x: backend.ir.Val,
+    ty: backend.ir.Ty,
+    cval: u64,
+    hit_edge: backend.ir.EdgeId,
+    miss_edge: backend.ir.EdgeId,
+}
+
+@derive(Copy)
+priv struct SwtSpan {
+    x: backend.ir.Val,
+    ty: backend.ir.Ty,
+    min_v: u64,
+    span: u64,
+    has_def_val: bool,
+    is_contiguous: bool,
+    full_i8: bool,
+}
+
+@derive(Copy)
+priv struct SwtColSummary {
+    num_varying: u64,
+    max_alt_count: u64,
+    all_two_val: bool,
+    all_varying_full: bool,
+    all_byte: bool,
+}
+
+@derive(Copy)
+priv struct SwtWindow {
+    count: u64,
+    min_v: u64,
+    span: u64,
+    mask_bits: u64,
+}
+
+priv fn swt_arm_arg(arm: SwtArm, j: u64) -> backend.ir.Val {
+    if j == 0 { return arm.a0 }
+    if j == 1 { return arm.a1 }
+    if j == 2 { return arm.a2 }
+    arm.a3
+}
+
+priv fn swt_arg_bits(arg: SwtArg) -> u64 {
+    match arg {
+        .IntConst(b) => b,
+        _ => 0,
+    }
+}
+
+@inline(always)
+priv fn swt_is_switch_int(ty: backend.ir.Ty) -> bool {
+    match ty {
+        .I8 | .I16 | .I32 | .I64 => true,
+        _ => false,
+    }
+}
+
+priv fn swt_match_eq_brif_term(f: backend.ir.Func, term_id: backend.ir.InstId) -> Option<SwtEqBr> {
+    let ti = term_id.idx()
+    if f.insts[ti].op != .BrIf { return .None }
+    let term = f.insts[ti]
+    let .Some((cmp_id, ci)) = opt_def_inst(f, backend.ir.Val { id: term.a }) else { return .None }
+    if ci.op != .ICmp || ci.ty != .I1 { return .None }
+    let .Some(cc) = backend.ir.ICond.decode(ci.flags) else { return .None }
+    let is_eq = match cc {
+        .Eq => true,
+        .Ne => false,
+        _ => return .None,
+    }
+    let lhs = f.resolve(backend.ir.Val { id: ci.a })
+    let rhs = f.resolve(backend.ir.Val { id: ci.b })
+    if lhs.is_none() || rhs.is_none() || lhs.idx() >= f.val_ty.len() || rhs.idx() >= f.val_ty.len() { return .None }
+    let ty = f.ty_of(lhs)
+    if !swt_is_switch_int(ty) { return .None }
+    let lc = f.as_iconst(lhs)
+    let rc = f.as_iconst(rhs)
+    let x = backend.ir.Val.none()
+    let raw_c: u64 = 0
+    if rc is .Some(rv) {
+        if lc is .Some(_) { return .None }
+        x = lhs
+        raw_c = rv
+    } else if lc is .Some(lv) {
+        x = rhs
+        raw_c = lv
+    } else {
+        return .None
+    }
+    let e_then = backend.ir.EdgeId { id: term.b }
+    let e_else = backend.ir.EdgeId { id: term.c }
+    if e_then.idx() >= f.edges.len() || e_else.idx() >= f.edges.len() { return .None }
+    let hit_edge = if is_eq { e_then } else { e_else }
+    let miss_edge = if is_eq { e_else } else { e_then }
+    .Some(SwtEqBr {
+        term_id,
+        cmp_id,
+        x,
+        ty,
+        cval: raw_c & ty.mask64(),
+        hit_edge,
+        miss_edge,
+    })
+}
+
+priv fn swt_scan_terms(f: backend.ir.Func) -> (bool, u64) {
+    let nb = f.blocks.len()
+    let can_sw = !f.switches.is_empty()
+    let want_br = nb >= 4
+    if !can_sw && !want_br { return (false, 0) }
+    let has_sw = false
+    let n_eq_brif: u64 = 0
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        if ni > 0 {
+            let last = f.blocks[bi].insts[ni - 1]
+            let op = f.insts[last.idx()].op
+            if op == .Switch {
+                has_sw = true
+            } else if want_br && op == .BrIf && n_eq_brif < 3 {
+                if swt_match_eq_brif_term(f, last) is .Some(_) {
+                    n_eq_brif += 1
+                }
+            }
+            if (!can_sw || has_sw) && (!want_br || n_eq_brif >= 3) { break }
+        }
+    }
+    (has_sw, n_eq_brif)
+}
+
+@overflow(wrap)
+priv fn swt_wrap_sub(a: u64, b: u64, mask: u64) -> u64 {
+    (a - b) & mask
+}
+
+/// Return `(min_v, span)` minimizing wrapping span across unsigned and signed
+/// order for non-empty, `ty.mask64()`-masked `vals`. Ties prefer unsigned order
+/// (keeping `min_v == 0` for full-range `i8`).
+priv fn swt_best_span(vals: Vec<u64>, ty: backend.ir.Ty) -> (u64, u64) {
+    let mask = ty.mask64()
+    let u_min = vals[0]
+    let u_max = vals[0]
+    let s_min_u = vals[0]
+    let s_max_u = vals[0]
+    let s_min_i = ty.sext64(vals[0])
+    let s_max_i = s_min_i
+    let n = vals.len()
+    for i in 1..n {
+        let v = vals[i]
+        if v < u_min { u_min = v }
+        if v > u_max { u_max = v }
+        let sv = ty.sext64(v)
+        if sv < s_min_i {
+            s_min_i = sv
+            s_min_u = v
+        }
+        if sv > s_max_i {
+            s_max_i = sv
+            s_max_u = v
+        }
+    }
+    let u_span = swt_wrap_sub(u_max, u_min, mask)
+    let s_span = swt_wrap_sub(s_max_u, s_min_u, mask)
+    if s_span < u_span {
+        (s_min_u, s_span)
+    } else {
+        (u_min, u_span)
+    }
+}
+
+priv fn swt_scan_window(sorted: Vec<u64>, mask: u64) -> SwtWindow {
+    let n = sorted.len()
+    let best_cnt: u64 = 0
+    let best_min: u64 = 0
+    let best_span: u64 = SWT_U64_MAX
+    let best_lo: u64 = 0
+    let lo: u64 = 0
+    for hi in 0..n {
+        while lo < hi && swt_wrap_sub(sorted[hi], sorted[lo], mask) >= 64 {
+            lo += 1
+        }
+        let cnt = hi - lo + 1
+        let sp = swt_wrap_sub(sorted[hi], sorted[lo], mask)
+        if cnt > best_cnt || (cnt == best_cnt && sp < best_span) {
+            best_cnt = cnt
+            best_min = sorted[lo]
+            best_span = sp
+            best_lo = lo
+        }
+    }
+    let bmask = swt_mask_bits(sorted, best_lo, best_lo + best_cnt, best_min, mask)
+    SwtWindow { count: best_cnt, min_v: best_min, span: best_span, mask_bits: bmask }
+}
+
+priv fn swt_mask_bits(vals: Vec<u64>, lo: u64, hi: u64, min_v: u64, mask: u64) -> u64 {
+    let bmask: u64 = 0
+    let one: u64 = 1
+    for i in lo..hi { bmask = bmask | (one << swt_wrap_sub(vals[i], min_v, mask)) }
+    bmask
+}
+
+priv fn swt_sorted_u64(vals: Vec<u64>) -> Vec<u64> {
+    let n = vals.len()
+    let sorted = Vec.with_capacity<u64>(n)
+    for i in 0..n { sorted.push(vals[i]) }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted
+}
+
+/// Find the largest window with wrapping `span < 64` among distinct masked
+/// `vals` of type `ty`, checking both unsigned and signed order.
+priv fn swt_best_window(vals: Vec<u64>, ty: backend.ir.Ty) -> SwtWindow {
+    let n = vals.len()
+    if n == 0 { return SwtWindow { count: 0, min_v: 0, span: 0, mask_bits: 0 } }
+    let mask = ty.mask64()
+    let sorted = swt_sorted_u64(vals)
+    let best = swt_scan_window(sorted, mask)
+    let one: u64 = 1
+    let sign_bit = one << (ty.bits() - 1).to_u64()
+    let split = for i in 0..n {
+        if sorted[i] >= sign_bit { break i }
+    } else { n }
+    if split > 0 && split < n {
+        let signed_sorted = Vec.with_capacity<u64>(n)
+        for i in split..n { signed_sorted.push(sorted[i]) }
+        for i in 0..split { signed_sorted.push(sorted[i]) }
+        let sw = swt_scan_window(signed_sorted, mask)
+        if sw.count > best.count || (sw.count == best.count && sw.span < best.span) { best = sw }
+    }
+    best
+}
+
+priv fn swt_window_contains(win: SwtWindow, v: u64, mask: u64) -> bool {
+    let d = swt_wrap_sub(v, win.min_v, mask)
+    d <= win.span && d < 64 && ((win.mask_bits >> d) & 1) != 0
+}
+
+priv fn swt_has_dup_u64(vals: Vec<u64>) -> bool {
+    let n = vals.len()
+    if n <= 1 { return false }
+    let sorted = swt_sorted_u64(vals)
+    for i in 1..n {
+        if sorted[i] == sorted[i - 1] { return true }
+    }
+    false
+}
+
+priv fn swt_is_trivial_body_ops(f: backend.ir.Func, b: backend.ir.BlockId) -> bool {
+    let binsts = f.blocks[b.idx()].insts.view_of()
+    let ni = binsts.len()
+    if ni == 0 { return false }
+    for ii in 0..(ni - 1) {
+        let iidx = binsts[ii].idx()
+        match f.insts[iidx].op {
+            .Nop | .Iconst | .Fconst | .GlobalAddr => {
+                if f.insts[iidx].res2 != backend.ir.NONE { return false }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn swt_via_has_def(f: backend.ir.Func, b: backend.ir.BlockId) -> bool {
+    if b.is_none() { return false }
+    let binsts = f.blocks[b.idx()].insts.view_of()
+    let ni = binsts.len()
+    if ni <= 1 { return false }
+    for ii in 0..(ni - 1) {
+        if f.insts[binsts[ii].idx()].res != backend.ir.NONE { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn swt_val_escapes_blk(use_blk: Vec<u32>, r: u32, bid: u32) -> bool {
+    if r == backend.ir.NONE || r.to_u64() >= use_blk.len() { return false }
+    let ub = use_blk[r.to_u64()]
+    ub != backend.ir.NONE && ub != bid
+}
+
+priv fn swt_via_defs_escape(f: backend.ir.Func, b: backend.ir.BlockId, use_blk: Vec<u32>) -> bool {
+    if b.is_none() { return false }
+    let binsts = f.blocks[b.idx()].insts.view_of()
+    let ni = binsts.len()
+    if ni <= 1 { return false }
+    for ii in 0..(ni - 1) {
+        if swt_val_escapes_blk(use_blk, f.insts[binsts[ii].idx()].res, b.id) { return true }
+    }
+    false
+}
+
+priv fn swt_build_arm(f: backend.ir.Func, dest: SwtDest, via: backend.ir.BlockId, start: u64, k: u64) -> SwtArm {
+    let a0 = if k > 0 { backend.ir.Val { id: f.pool[start] } } else { backend.ir.Val.none() }
+    let a1 = if k > 1 { backend.ir.Val { id: f.pool[start + 1] } } else { backend.ir.Val.none() }
+    let a2 = if k > 2 { backend.ir.Val { id: f.pool[start + 2] } } else { backend.ir.Val.none() }
+    let a3 = if k > 3 { backend.ir.Val { id: f.pool[start + 3] } } else { backend.ir.Val.none() }
+    SwtArm { dest, via, arity: k, a0, a1, a2, a3 }
+}
+
+priv fn swt_classify_edge(f: backend.ir.Func, sw_blk: backend.ir.BlockId, eid: backend.ir.EdgeId) -> Option<SwtArm> {
+    if eid.is_none() || eid.idx() >= f.edges.len() { return .None }
+    let e = f.edges[eid.idx()]
+    let t = e.target
+    if t.is_none() || t.idx() >= f.blocks.len() { return .None }
+    if t.id == sw_blk.id || t.id == f.entry.id { return .None }
+
+    let np = f.blocks[t.idx()].params.len()
+    if np > 0 {
+        if np > SWT_MAX_COLS || e.args_len.to_u64() != np { return .None }
+        return .Some(swt_build_arm(f, .Merge(t), backend.ir.BlockId.none(), e.args_start.to_u64(), np))
+    }
+
+    if e.args_len != 0 { return .None }
+    if !swt_is_trivial_body_ops(f, t) { return .None }
+    let .Some(tid) = f.block_term(t) else { return .None }
+    let tinst = f.insts[tid.idx()]
+    if tinst.op == .Jump {
+        let je_idx = tinst.a.to_u64()
+        if je_idx >= f.edges.len() { return .None }
+        let je = f.edges[je_idx]
+        let mb = je.target
+        if mb.is_none() || mb.idx() >= f.blocks.len() { return .None }
+        if mb.id == sw_blk.id || mb.id == t.id || mb.id == f.entry.id { return .None }
+        let k = f.blocks[mb.idx()].params.len()
+        if k == 0 || k > SWT_MAX_COLS || je.args_len.to_u64() != k { return .None }
+        return .Some(swt_build_arm(f, .Merge(mb), t, je.args_start.to_u64(), k))
+    }
+    if tinst.op == .Ret {
+        let k = tinst.b.to_u64()
+        if k == 0 || k > SWT_MAX_COLS { return .None }
+        return .Some(swt_build_arm(f, .Ret, t, tinst.a.to_u64(), k))
+    }
+    .None
+}
+
+priv fn swt_classify_arg(m: backend.ir.Module, f: backend.ir.Func, raw: backend.ir.Val, col_ty: backend.ir.Ty) -> SwtArg {
+    let rv = f.resolve(raw)
+    if opt_def_inst(f, rv) is .Some(di) {
+        let inst = di.1
+        if inst.op == .Iconst {
+            if col_ty.is_int64_or_less() { return .IntConst(inst.imm64() & col_ty.mask64()) }
+            if col_ty == .Ptr && inst.imm64() == 0 { return .IntConst(0) }
+        } else if inst.op == .Fconst && col_ty.is_float() {
+            return .IntConst(inst.imm64() & col_ty.mask64())
+        } else if inst.op == .GlobalAddr && col_ty == .Ptr {
+            let gid = inst.a
+            if gid.to_u64() < m.globals.len() && !m.globals[gid.to_u64()].tls {
+                return .GlobPtr(gid, inst.b.to_i32().to_i64())
+            }
+        }
+    }
+    .SameVal(rv)
+}
+
+priv fn swt_check_col_kinds(
+    col_tys: Vec<backend.ir.Ty>,
+    raw_args: Vec<SwtArg>,
+    raw_nc: u64,
+    mut col_is_same: Vec<bool>,
+) -> Option<bool> {
+    let k = col_tys.len()
+    let any_same_val = false
+    for j in 0..k {
+        let c0 = raw_args[j]
+        if c0 is .SameVal(_) {
+            for ci in 1..raw_nc {
+                if raw_args[ci * k + j] != c0 { return .None }
+            }
+            col_is_same.push(true)
+            any_same_val = true
+        } else {
+            let ct = col_tys[j]
+            if !ct.is_int64_or_less() && !ct.is_float() && ct != .Ptr { return .None }
+            for ci in 1..raw_nc {
+                if raw_args[ci * k + j] is .SameVal(_) { return .None }
+            }
+            col_is_same.push(false)
+        }
+    }
+    .Some(any_same_val)
+}
+
+@derive(Copy, Eq)
+priv enum SwtDomState {
+    Stale,
+    DomOnly,
+    Ready,
+}
+
+
+priv fn swt_summarize_cols(
+    col_tys: Vec<backend.ir.Ty>,
+    col_is_same: Vec<bool>,
+    raw_args: Vec<SwtArg>,
+    case_args: Vec<SwtArg>,
+    def_args: Vec<SwtArg>,
+    nc: u64,
+    info: SwtSpan,
+    mut cols: Vec<SwtColInfo>,
+) -> SwtColSummary {
+    let k = col_tys.len()
+    let num_varying: u64 = 0
+    let all_two_val = true
+    let all_varying_full = info.is_contiguous
+    let max_alt_count: u64 = 0
+    let all_byte = true
+    let has_holes = !info.is_contiguous
+    for j in 0..k {
+        let ct = col_tys[j]
+        let is_same = col_is_same[j]
+        let ref_arg = if is_same { raw_args[j] } else if info.has_def_val { def_args[j] } else { case_args[j] }
+        let varying = if is_same { false } else {
+            for ci in 0..nc {
+                if case_args[ci * k + j] != ref_arg { break true }
+            } else { false }
+        }
+        if !varying {
+            cols.push(SwtColInfo {
+                ty: ct, varying: false, is_same_val: is_same, fixed: ref_arg,
+                two_val: false, base_bits: 0, alt_bits: 0, alt_count: 0,
+                elem_ty: ct, elem_bytes: 0, align_log2: 0,
+            })
+            continue
+        }
+
+        num_varying += 1
+        let two_val = false
+        let base_bits: u64 = 0
+        let alt_bits: u64 = 0
+        let alt_count: u64 = 0
+        // Ptr column defaults to 8-byte entries with Abs64 relocs (or zero for null).
+        let elem_ty: backend.ir.Ty = .Ptr
+        if ct.is_int64_or_less() || ct.is_float() {
+            base_bits = swt_arg_bits(ref_arg)
+            let has_alt = false
+            two_val = true
+            for ci in 0..nc {
+                let b = swt_arg_bits(case_args[ci * k + j])
+                if b != base_bits {
+                    if !has_alt {
+                        has_alt = true
+                        alt_bits = b
+                        alt_count = 1
+                    } else if b == alt_bits {
+                        alt_count += 1
+                    } else {
+                        two_val = false
+                        break
+                    }
+                }
+            }
+            if !info.has_def_val && two_val && ct.is_int64_or_less() && base_bits == 1 && alt_bits == 0 {
+                base_bits = 0
+                alt_bits = 1
+                alt_count = nc - alt_count
+            }
+            if ct.is_int64_or_less() {
+                let max_entry: u64 = if info.has_def_val && has_holes { swt_arg_bits(def_args[j]) } else { 0 }
+                for ci in 0..nc {
+                    let b = swt_arg_bits(case_args[ci * k + j])
+                    if b > max_entry { max_entry = b }
+                }
+                elem_ty = if max_entry <= 0xFF { .I8 } else if max_entry <= 0xFFFF { .I16 } else if max_entry <= 0xFFFF_FFFF { .I32 } else { .I64 }
+            } else {
+                elem_ty = if ct == .F32 { .F32 } else { .F64 }
+            }
+        }
+        let elem_bytes = elem_ty.bytes().to_u64()
+        let align_log2 = elem_ty.align_log2()
+
+        if !two_val {
+            all_two_val = false
+            all_varying_full = false
+        } else {
+            if alt_count != nc { all_varying_full = false }
+            if alt_count > max_alt_count { max_alt_count = alt_count }
+        }
+        if elem_bytes != 1 { all_byte = false }
+        cols.push(SwtColInfo {
+            ty: ct, varying: true, is_same_val: false, fixed: ref_arg,
+            two_val, base_bits, alt_bits, alt_count, elem_ty, elem_bytes, align_log2,
+        })
+    }
+    SwtColSummary { num_varying, max_alt_count, all_two_val, all_varying_full, all_byte }
+}

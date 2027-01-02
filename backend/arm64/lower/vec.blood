@@ -1,0 +1,3233 @@
+namespace backend.arm64
+
+// 128-bit NEON vector lowering: mask detection, scalarization, shuffles,
+// lane ops, reductions, and widen/narrow conversions.
+
+priv fn a64_lo_is_vec_mask_depth(f: backend.ir.Func, v: backend.ir.Val, depth: u32) -> bool {
+    if depth > 4 || v.is_none() { return false }
+    let rv = f.resolve(v)
+    let .Some(iid) = a64_lo_def_inst(f, rv) else { return false }
+    let di = f.insts[iid.idx()]
+    let vty = di.ty
+    if !vty.is_vec_int() { return false }
+    match di.op {
+        .ICmp | .FCmp => true,
+        .Copy | .Not => {
+            if di.a == backend.ir.NONE { false } else { a64_lo_is_vec_mask_depth(f, backend.ir.Val { id: di.a }, depth + 1) }
+        }
+        .And | .Or | .Xor => {
+            if di.a == backend.ir.NONE || di.b == backend.ir.NONE {
+                false
+            } else {
+                a64_lo_is_vec_mask_depth(f, backend.ir.Val { id: di.a }, depth + 1) &&
+                a64_lo_is_vec_mask_depth(f, backend.ir.Val { id: di.b }, depth + 1)
+            }
+        }
+        .VSplat => {
+            if di.a == backend.ir.NONE { return false }
+            let sv = backend.ir.Val { id: di.a }
+            let lmask = vty.lane_ty().mask64()
+            if f.as_iconst(sv) is .Some(k) {
+                let km = k & lmask
+                return km == 0 || km == lmask
+            }
+            let rsv = f.resolve(sv)
+            if a64_lo_def_inst(f, rsv) is .Some(siid) {
+                let si = f.insts[siid.idx()]
+                if si.op == .SExt && si.a != backend.ir.NONE {
+                    return f.ty_of(backend.ir.Val { id: si.a }) == .I1
+                }
+            }
+            false
+        }
+        .Vconst => {
+            let cid = di.a.to_u64()
+            if cid >= f.consts.len() { return false }
+            let bs = f.consts[cid].bytes.view_of()
+            let lb = vty.lane_ty().bytes().to_u64()
+            let lanes = vty.lanes().to_u64()
+            if lb == 0 || bs.len() < lb * lanes { return false }
+            for i in 0..lanes {
+                let b0 = bs[i * lb]
+                if b0 != 0 && b0 != 0xFF { return false }
+                for j in 1..lb {
+                    if bs[i * lb + j] != b0 { return false }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn a64_lo_is_vec_mask(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    a64_lo_is_vec_mask_depth(f, v, 0)
+}
+
+priv fn a64_lo_emit_vzero_dst(mut lc: A64LowerState, dst: backend.codegen.VReg) {
+    lc.ra.vreg_remat[dst.idx()] = .Some(.VZero { width: .W128 })
+    a64_lo_emit1_flags(mut lc, .VZero, backend.codegen.Operand.def_reg(dst), backend.codegen.RA_INST_SAFE_REMAT, 0)
+}
+
+/// Look up a cached `VConstLoad` for `sym` in the current block under `policy`.
+/// `AcrossCalls` searches the first `A64_VCONST_CACHE_CAP` distinct pinned symbols;
+/// `RecentNoCall` matches the newest load inside the call-free recent window.
+priv fn a64_lo_find_vconst(lc: A64LowerState, sym: backend.obj.SymId, policy: A64VConstReuse) -> Option<backend.codegen.VReg> {
+    if lc.blk.vconst.is_empty() { return .None }
+    match policy {
+        .AcrossCalls => {
+            for i in 0..lc.blk.vconst.len() {
+                let ent = lc.blk.vconst[i]
+                if ent.pinned && ent.sym == sym { return .Some(ent.vr) }
+            }
+        }
+        .RecentNoCall => {
+            let floor = a64_lo_recent_nocall_floor(lc, A64_VCONST_CACHE_CAP)
+            let k = lc.blk.vconst.len()
+            while k > 0 {
+                k -= 1
+                let ent = lc.blk.vconst[k]
+                if ent.def_mi.to_u64() < floor { break }
+                if ent.sym == sym { return .Some(ent.vr) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn a64_lo_emit_vconst_dst(mut lc: A64LowerState, dst: backend.codegen.VReg, sym: backend.obj.SymId) {
+    let def_mi = lc.minsts.len().to_u32()
+    lc.ra.vreg_remat[dst.idx()] = .Some(.VConstPool { sym: sym.id, width: .W128 })
+    a64_lo_emit1_flags(mut lc, .VConstLoad { sym }, backend.codegen.Operand.def_reg(dst), backend.codegen.RA_INST_SAFE_REMAT, 0)
+    // Keep entries sorted by `def_mi` and bounded (<= 2 * A64_VCONST_CACHE_CAP):
+    // retain the first 32 distinct pinned entries plus unpinned entries still in window.
+    let n = lc.minsts.len()
+    let cutoff = if n > A64_VCONST_CACHE_CAP { n - A64_VCONST_CACHE_CAP } else { 0 }
+    let pinned_cnt: u64 = 0
+    let seen = false
+    let w: u64 = 0
+    for r in 0..lc.blk.vconst.len() {
+        let ent = lc.blk.vconst[r]
+        if ent.pinned {
+            pinned_cnt += 1
+            if ent.sym == sym { seen = true }
+        } else if ent.def_mi.to_u64() < cutoff {
+            continue
+        }
+        lc.blk.vconst[w] = ent
+        w += 1
+    }
+    lc.blk.vconst.truncate(w)
+    let pinned = !seen && pinned_cnt < A64_VCONST_CACHE_CAP
+    lc.blk.vconst.push(A64VConstCacheEntry { sym, vr: dst, def_mi, pinned })
+}
+
+/// Emit `VConstLoad` into `dst`, reusing a recent non-call-separated `VConstLoad` of the
+/// same constant-pool symbol in the current block and recording `dst` on miss.
+priv fn a64_lo_emit_vconst_cached(mut lc: A64LowerState, dst: backend.codegen.VReg, sym: backend.obj.SymId) {
+    if a64_lo_find_vconst(lc, sym, .RecentNoCall) is .Some(prev) {
+        a64_lo_emit_copy(mut lc, dst, prev, .I8x16)
+        return
+    }
+    a64_lo_emit_vconst_dst(mut lc, dst, sym)
+}
+
+/// Return a block-cached `VReg` holding the 16-byte constant-pool symbol `sym`,
+/// reusing across calls via `.VConstPool` rematerialization on the defining `VConstLoad`.
+priv fn a64_lo_get_vconst_vr(mut lc: A64LowerState, sym: backend.obj.SymId) -> backend.codegen.VReg {
+    if a64_lo_find_vconst(lc, sym, .AcrossCalls) is .Some(vr) { return vr }
+    let vr = a64_lo_new_vr(mut lc, .I8x16)
+    a64_lo_emit_vconst_dst(mut lc, vr, sym)
+    vr
+}
+
+priv fn a64_lo_bytes_all_eq(bs: [u8], want: u8) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] != want { return false }
+    }
+    true
+}
+
+priv fn a64_lo_bytes_is_splat16(bs: [u8]) -> bool {
+    if bs.len() != 16 { return false }
+    let b0 = bs[0]
+    let b1 = bs[1]
+    for i in 1..8 {
+        if bs[i * 2] != b0 || bs[i * 2 + 1] != b1 { return false }
+    }
+    true
+}
+
+priv fn a64_lo_bytes_is_splat32(bs: [u8]) -> bool {
+    if bs.len() != 16 { return false }
+    for i in 1..4 {
+        let o = i * 4
+        if bs[o] != bs[0] || bs[o + 1] != bs[1] || bs[o + 2] != bs[2] || bs[o + 3] != bs[3] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn a64_lo_is_movi_s4(imm: u32) -> bool {
+    let ff: u32 = 0xFF
+    let inv = imm ^ 0xFFFF_FFFF
+    for k in 0..4 {
+        let mask = ff << (k * 8).to_u32()
+        let keep = 0xFFFF_FFFF ^ mask
+        if (imm & keep) == 0 || (inv & keep) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `imm` materializes as a 1-insn `movi`/`mvni` or 1-insn `movz`/`movn` (+ `dup` = 2 insns).
+priv fn a64_lo_is_cheap_u32(imm: u32) -> bool {
+    if a64_lo_is_movi_s4(imm) { return true }
+    let lo = imm & 0xFFFF
+    let hi = (imm >> 16) & 0xFFFF
+    lo == 0 || hi == 0 || lo == 0xFFFF || hi == 0xFFFF
+}
+
+@overflow(wrap)
+priv fn a64_lo_bytes_splat_range(bs: [u8], start: u64, len: u64, lb: u64) -> Option<u64> {
+    if lb == 0 || lb > 8 || len < lb || (len % lb) != 0 || start + len > bs.len() {
+        return .None
+    }
+    let first: u64 = 0
+    for j in 0..lb {
+        first = first | (bs[start + j].to_u64() << (j * 8))
+    }
+    let lanes = len / lb
+    for i in 1..lanes {
+        let cur: u64 = 0
+        let base = start + i * lb
+        for j in 0..lb {
+            cur = cur | (bs[base + j].to_u64() << (j * 8))
+        }
+        if cur != first { return .None }
+    }
+    .Some(first)
+}
+
+priv fn a64_lo_bytes_hi_zero(bs: [u8]) -> bool {
+    if bs.len() != 16 { return false }
+    for i in 8..16 {
+        if bs[i] != 0 { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn a64_lo_lower_vconst(mut mctx: backend.codegen.ModuleState, mut lc: A64LowerState, dst: backend.codegen.VReg, bs: [u8]) {
+    if a64_lo_bytes_all_eq(bs, 0) {
+        a64_lo_emit_vzero_dst(mut lc, dst)
+    } else if bs.len() == 16 && a64_lo_bytes_all_eq(bs, bs[0]) {
+        a64_lo_emit1(mut lc, .VMoviB { imm: bs[0] }, backend.codegen.Operand.def_reg(dst))
+    } else if a64_lo_bytes_is_splat16(bs) {
+        let h: u16 = bs[0].to_u16() | (bs[1].to_u16() << 8)
+        a64_lo_emit1(mut lc, .VMoviH { imm: h }, backend.codegen.Operand.def_reg(dst))
+    } else if a64_lo_bytes_is_splat32(bs) {
+        let w: u32 = bs[0].to_u32() | (bs[1].to_u32() << 8) | (bs[2].to_u32() << 16) | (bs[3].to_u32() << 24)
+        let w64 = w.to_u64()
+        if f32_imm8(w) is .Some(imm8) {
+            a64_lo_emit1(mut lc, .VFmovImm { is_f64: false, imm8 }, backend.codegen.Operand.def_reg(dst))
+        } else if a64_lo_is_movi_s4(w) {
+            a64_lo_emit1(mut lc, .VMoviS { imm: w }, backend.codegen.Operand.def_reg(dst))
+        } else if movi_d2_imm8(w64 | (w64 << 32)) is .Some(imm8) {
+            a64_lo_emit1(mut lc, .VMoviD { imm8 }, backend.codegen.Operand.def_reg(dst))
+        } else if a64_lo_is_cheap_u32(w) {
+            a64_lo_emit1(mut lc, .VMoviS { imm: w }, backend.codegen.Operand.def_reg(dst))
+        } else {
+            let sym = mctx.intern_cst16(bs)
+            a64_lo_emit_vconst_cached(mut lc, dst, sym)
+        }
+    } else if a64_lo_bytes_splat_range(bs, 0, 16, 8) is .Some(d) {
+        if bs.len() == 16 {
+            if f64_imm8(d) is .Some(imm8) {
+                a64_lo_emit1(mut lc, .VFmovImm { is_f64: true, imm8 }, backend.codegen.Operand.def_reg(dst))
+                return
+            }
+            if movi_d2_imm8(d) is .Some(imm8) {
+                a64_lo_emit1(mut lc, .VMoviD { imm8 }, backend.codegen.Operand.def_reg(dst))
+                return
+            }
+        }
+        let sym = mctx.intern_cst16(bs)
+        a64_lo_emit_vconst_cached(mut lc, dst, sym)
+    } else if a64_lo_bytes_hi_zero(bs) {
+        // Writing a 64-bit (`Q=0`) NEON vector architecturally zeros V[127:64].
+        if a64_lo_bytes_splat_range(bs, 0, 8, 1) is .Some(b) {
+            a64_lo_emit1(mut lc, .VMoviHalf { sz: 0, imm: b.to_u32() }, backend.codegen.Operand.def_reg(dst))
+        } else if a64_lo_bytes_splat_range(bs, 0, 8, 2) is .Some(h) {
+            a64_lo_emit1(mut lc, .VMoviHalf { sz: 1, imm: h.to_u32() }, backend.codegen.Operand.def_reg(dst))
+        } else if a64_lo_bytes_splat_range(bs, 0, 8, 4) is .Some(w64) {
+            let w = w64.to_u32()
+            if a64_lo_is_cheap_u32(w) {
+                a64_lo_emit1(mut lc, .VMoviHalf { sz: 2, imm: w }, backend.codegen.Operand.def_reg(dst))
+            } else {
+                let sym = mctx.intern_cst16(bs)
+                a64_lo_emit_vconst_cached(mut lc, dst, sym)
+            }
+        } else {
+            let sym = mctx.intern_cst16(bs)
+            a64_lo_emit_vconst_cached(mut lc, dst, sym)
+        }
+    } else {
+        let sym = mctx.intern_cst16(bs)
+        a64_lo_emit_vconst_cached(mut lc, dst, sym)
+    }
+}
+
+priv fn a64_lo_emit_vzero(mut lc: A64LowerState, vty: backend.ir.Ty) -> backend.codegen.VReg {
+    let d = a64_lo_new_vr(mut lc, vty)
+    a64_lo_emit_vzero_dst(mut lc, d)
+    d
+}
+
+priv fn a64_lo_emit_vextract(mut lc: A64LowerState, vty: backend.ir.Ty, v: backend.codegen.VReg, lane: u8) -> backend.codegen.VReg {
+    let lty = vty.lane_ty()
+    let d = a64_lo_new_vr(mut lc, lty)
+    let is_float = lty.is_float()
+    let fl: u8 = if lane == 0 && is_float { backend.codegen.RA_INST_COPY } else { 0 }
+    a64_lo_emit2_flags(
+        mut lc,
+        .VExtract { arr: ty_to_vec_arr(vty), is_float, lane },
+        backend.codegen.Operand.def_reg(d),
+        backend.codegen.Operand.use_reg(v),
+        fl,
+    )
+    d
+}
+
+priv fn a64_lo_emit_vinsert(mut lc: A64LowerState, vty: backend.ir.Ty, v: backend.codegen.VReg, s: backend.codegen.VReg, lane: u8) -> backend.codegen.VReg {
+    let lty = vty.lane_ty()
+    let d = a64_lo_new_vr(mut lc, vty)
+    a64_lo_emit3(
+        mut lc,
+        .VInsert { arr: ty_to_vec_arr(vty), is_float: lty.is_float(), lane },
+        backend.codegen.Operand.def_reuse(d, 1),
+        backend.codegen.Operand.use_reg(v),
+        backend.codegen.Operand.use_reg(s),
+    )
+    d
+}
+
+/// Return true when `v` is a 128-bit vector constant with every bit equal to zero
+/// (rejects `-0.0` for FP vectors).
+priv fn a64_lo_is_vec_zero(f: backend.ir.Func, v: backend.ir.Val, vty: backend.ir.Ty) -> bool {
+    let .Some(iid) = a64_lo_def_inst(f, v) else { return false }
+    let di = f.insts[iid.idx()]
+    if di.op == .VSplat && di.a != backend.ir.NONE && di.ty == vty {
+        let sv = backend.ir.Val { id: di.a }
+        let lmask = vty.lane_ty().mask64()
+        if vty.is_vec_float() {
+            if f.as_fconst(sv) is .Some(fbits) {
+                return (fbits & lmask) == 0
+            }
+            return false
+        }
+        if f.as_iconst(sv) is .Some(raw) {
+            return (raw & lmask) == 0
+        }
+        return false
+    }
+    if di.op == .Vconst {
+        let cid = di.a.to_u64()
+        if cid >= f.consts.len() { return false }
+        let bs = f.consts[cid].bytes.view_of()
+        let need = vty.bytes().to_u64()
+        if bs.len() < need { return false }
+        for i in 0..need {
+            if bs[i] != 0 { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Peel `Copy` and same-width 128-bit `Bitcast` wrappers around a vector value.
+priv fn a64_lo_peel_vec_cast(f: backend.ir.Func, v: backend.ir.Val) -> backend.ir.Val {
+    let cur = v
+    let steps: u64 = 0
+    while steps < 8 {
+        steps += 1
+        let .Some(iid) = a64_lo_def_inst(f, cur) else { break }
+        let di = f.insts[iid.idx()]
+        if di.a == backend.ir.NONE { break }
+        if di.op == .Copy {
+            cur = backend.ir.Val { id: di.a }
+            continue
+        }
+        if di.op == .Bitcast && di.ty.is_vec() && di.ty.bytes() == 16 {
+            let src = backend.ir.Val { id: di.a }
+            let sty = f.ty_of(src)
+            if sty.is_vec() && sty.bytes() == 16 {
+                cur = src
+                continue
+            }
+        }
+        break
+    }
+    cur
+}
+
+/// If the low (`!is_hi`, `bs[0..8]`) or high (`is_hi`, `bs[8..16]`) 64-bit half of
+/// `v` (viewed as `sty`) is a repeated constant lane, return its raw lane bits.
+priv fn a64_lo_vec_half_splat_const(f: backend.ir.Func, v: backend.ir.Val, sty: backend.ir.Ty, is_hi: bool) -> Option<u64> {
+    if !sty.is_vec_int() || sty.bytes() != 16 { return .None }
+    let slty = sty.lane_ty()
+    let slb = slty.bytes().to_u64()
+    let pv = a64_lo_peel_vec_cast(f, v)
+    let .Some(iid) = a64_lo_def_inst(f, pv) else { return .None }
+    let di = f.insts[iid.idx()]
+    if di.op == .VSplat && di.a != backend.ir.NONE {
+        if di.ty == sty {
+            if f.as_iconst(backend.ir.Val { id: di.a }) is .Some(raw) {
+                return .Some(raw & slty.mask64())
+            }
+        }
+        return .None
+    }
+    if di.op == .Vconst {
+        let cid = di.a.to_u64()
+        if cid >= f.consts.len() { return .None }
+        let bs = f.consts[cid].bytes.view_of()
+        let start: u64 = if is_hi { 8 } else { 0 }
+        return a64_lo_bytes_splat_range(bs, start, 8, slb)
+    }
+    .None
+}
+
+priv fn a64_lo_vec_splat_const(f: backend.ir.Func, v: backend.ir.Val, vty: backend.ir.Ty) -> Option<u64> {
+    let pv = a64_lo_peel_vec_cast(f, v)
+    let .Some(iid) = a64_lo_def_inst(f, pv) else { return .None }
+    let di = f.insts[iid.idx()]
+    let lb = vty.lane_ty().bytes().to_u64()
+    let total = vty.bytes().to_u64()
+    if di.op == .VSplat && di.a != backend.ir.NONE {
+        if di.ty == vty && di.ty.is_vec_int() {
+            return f.as_iconst(backend.ir.Val { id: di.a })
+        }
+        return .None
+    }
+    if di.op == .Vconst {
+        let cid = di.a.to_u64()
+        if cid >= f.consts.len() { return .None }
+        let bs = f.consts[cid].bytes.view_of()
+        return a64_lo_bytes_splat_range(bs, 0, total, lb)
+    }
+    if (di.op == .VWidenLo || di.op == .VWidenHi) && di.ty == vty && di.a != backend.ir.NONE {
+        if !vty.is_vec_int() || total != 16 { return .None }
+        let src = backend.ir.Val { id: di.a }
+        let sty = f.ty_of(src)
+        let slty = sty.lane_ty()
+        if !sty.is_vec_int() || sty.bytes() != 16 || slty.bytes().to_u64() * 2 != lb {
+            return .None
+        }
+        let .Some(c_raw) = a64_lo_vec_half_splat_const(f, src, sty, di.op == .VWidenHi) else {
+            return .None
+        }
+        let cm = c_raw & slty.mask64()
+        let signed = (di.flags & backend.ir.VWIDEN_SIGNED) != 0
+        let ext = if signed { slty.sext64(cm).to_u64() & vty.lane_ty().mask64() } else { cm }
+        return .Some(ext)
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum ScalarizeKind {
+    IntBin { b: backend.codegen.VReg, div_safe: bool },
+    IntUn,
+    FpBin { b: backend.codegen.VReg },
+    FRem { b: backend.codegen.VReg, sym: backend.obj.SymId },
+    FpUn,
+}
+
+priv fn a64_lo_scalarize(
+    mut lc: A64LowerState,
+    op: backend.ir.Op,
+    vty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    a: backend.codegen.VReg,
+    kind: ScalarizeKind,
+) fails { backend.codegen.Error } {
+    let lty = vty.lane_ty()
+    let lanes = vty.lanes().to_u64()
+    let acc = a64_lo_emit_vzero(mut lc, vty)
+    for i in 0..lanes {
+        let lane = i.to_u8()
+        let la = a64_lo_emit_vextract(mut lc, vty, a, lane)
+        let lb = match kind {
+            .IntBin { b, div_safe: _ } => a64_lo_emit_vextract(mut lc, vty, b, lane),
+            .FpBin { b } => a64_lo_emit_vextract(mut lc, vty, b, lane),
+            .FRem { b, sym: _ } => a64_lo_emit_vextract(mut lc, vty, b, lane),
+            .IntUn | .FpUn => backend.codegen.VReg.none(),
+        }
+        let lr = a64_lo_new_vr(mut lc, lty)
+        match kind {
+            .IntBin { b: _, div_safe } => a64_lo_emit_scalar_int_bin_vr(mut lc, op, lty, lr, la, lb, div_safe)?,
+            .IntUn => a64_lo_emit_scalar_int_un_vr(mut lc, op, lty, lr, la)?,
+            .FpBin { b: _ } => a64_lo_emit_scalar_fp_bin_vr(mut lc, op, lty, lr, la, lb)?,
+            .FRem { b: _, sym } => a64_lo_emit_frem(mut lc, sym, lr, la, lb),
+            .FpUn => a64_lo_emit_scalar_fp_un_vr(mut lc, op, lty, lr, la)?,
+        }
+        acc = a64_lo_emit_vinsert(mut lc, vty, acc, lr, lane)
+    }
+    a64_lo_emit_copy(mut lc, dst, acc, vty)
+}
+
+priv fn a64_lo_is_stride2_mask(mask: [u8], phase: u64) -> bool {
+    for i in 0..mask.len() {
+        if mask[i].to_u64() != i * 2 + phase { return false }
+    }
+    true
+}
+
+priv fn a64_lo_match_addp(f: backend.ir.Func, lc: A64LowerState, av: backend.ir.Val, bv: backend.ir.Val, ty: backend.ir.Ty) -> Option<(backend.ir.Val, backend.ir.Val)> {
+    if ty != .I8x16 && ty != .I16x8 && ty != .I32x4 && ty != .I64x2 { return .None }
+    let .Some(ia_id) = a64_lo_def_inst(f, av) else { return .None }
+    let .Some(ib_id) = a64_lo_def_inst(f, bv) else { return .None }
+    let ia = f.insts[ia_id.idx()]
+    let ib = f.insts[ib_id.idx()]
+    if ia.op != .VShuffle || ib.op != .VShuffle { return .None }
+    if ia.ty != ty || ib.ty != ty { return .None }
+    if ia.a != ib.a || ia.b != ib.b { return .None }
+    let sa = backend.ir.Val { id: ia.a }
+    let sb = backend.ir.Val { id: ia.b }
+    if a64_lo_vr(lc, sa).is_none() || a64_lo_vr(lc, sb).is_none() { return .None }
+    if f.ty_of(sa) != ty || f.ty_of(sb) != ty { return .None }
+    let n = ty.lanes().to_u64()
+    let ma = f.consts[ia.c.to_u64()].bytes.view_of()
+    let mb = f.consts[ib.c.to_u64()].bytes.view_of()
+    if ma.len() != n || mb.len() != n { return .None }
+    let ok = (a64_lo_is_stride2_mask(ma, 0) && a64_lo_is_stride2_mask(mb, 1)) ||
+             (a64_lo_is_stride2_mask(ma, 1) && a64_lo_is_stride2_mask(mb, 0))
+    if ok { .Some((sa, sb)) } else { .None }
+}
+
+/// Return true when `v` is a 128-bit vector whose low and high 64-bit halves are identical.
+priv fn a64_lo_is_vec_sym64(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    let pv = a64_lo_peel_vec_cast(f, v)
+    let .Some(iid) = a64_lo_def_inst(f, pv) else { return false }
+    let di = f.insts[iid.idx()]
+    if di.op == .VSplat {
+        return di.ty.is_vec() && di.ty.bytes() == 16 && di.ty.lane_ty().bytes() <= 8
+    }
+    if di.op == .Vconst {
+        let cid = di.a.to_u64()
+        if cid >= f.consts.len() { return false }
+        let bs = f.consts[cid].bytes.view_of()
+        if bs.len() < 16 { return false }
+        for i in 0..8 {
+            if bs[i] != bs[i + 8] { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Map a 128-bit widened integer vector type to its narrow source type and NEON arrangement.
+priv fn a64_lo_widen_int_src(ty: backend.ir.Ty) -> Option<(backend.ir.Ty, VecArr)> {
+    match ty {
+        .I16x8 => .Some((.I8x16, .B16)),
+        .I32x4 => .Some((.I16x8, .H8)),
+        .I64x2 => .Some((.I32x4, .S4)),
+        _ => .None,
+    }
+}
+
+/// Match `IMul(VWidenLo/Hi(a), VWidenLo/Hi(b))` with matching signedness and half
+/// (also allowing a symmetric `VSplat`/`Vconst` half to match the opposite half)
+/// for `I16x8` (`B16`), `I32x4` (`H8`), or `I64x2` (`S4`) into `smull`/`umull` (`*2`).
+priv fn a64_lo_match_vmull(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    ty: backend.ir.Ty,
+) -> Option<(backend.ir.Val, backend.ir.Val, VecArr, bool, bool)> {
+    let .Some(ws) = a64_lo_widen_int_src(ty) else { return .None }
+    let (want_src, src_arr) = ws
+    let .Some(ia_id) = a64_lo_def_inst(f, av) else { return .None }
+    let .Some(ib_id) = a64_lo_def_inst(f, bv) else { return .None }
+    let ia = f.insts[ia_id.idx()]
+    let ib = f.insts[ib_id.idx()]
+    if ia.op != .VWidenLo && ia.op != .VWidenHi { return .None }
+    if ib.op != .VWidenLo && ib.op != .VWidenHi { return .None }
+    if ia.ty != ty || ib.ty != ty { return .None }
+    if ia.a == backend.ir.NONE || ib.a == backend.ir.NONE { return .None }
+    let sa = backend.ir.Val { id: ia.a }
+    let sb = backend.ir.Val { id: ib.a }
+    if f.ty_of(sa) != want_src || f.ty_of(sb) != want_src { return .None }
+    let signed_a = (ia.flags & backend.ir.VWIDEN_SIGNED) != 0
+    let signed_b = (ib.flags & backend.ir.VWIDEN_SIGNED) != 0
+    if signed_a != signed_b { return .None }
+    let hi: bool = if ia.op == ib.op {
+        ia.op == .VWidenHi
+    } else if ia.op == .VWidenHi && a64_lo_is_vec_sym64(f, sb) {
+        true
+    } else if ib.op == .VWidenHi && a64_lo_is_vec_sym64(f, sa) {
+        true
+    } else if ia.op == .VWidenLo && a64_lo_is_vec_sym64(f, sb) {
+        false
+    } else if ib.op == .VWidenLo && a64_lo_is_vec_sym64(f, sa) {
+        false
+    } else {
+        return .None
+    }
+    if a64_lo_vr(lc, sa).is_none() || a64_lo_vr(lc, sb).is_none() { return .None }
+    .Some((sa, sb, src_arr, signed_a, hi))
+}
+
+/// Match `VWidenLo/Hi(a)` paired with a splat constant whose lane fits in the narrow type.
+priv fn a64_lo_match_vmull_splat_one(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    wv: backend.ir.Val,
+    cv: backend.ir.Val,
+    ty: backend.ir.Ty,
+) -> Option<(backend.ir.Val, u32, VecArr, bool, bool)> {
+    let .Some(ws) = a64_lo_widen_int_src(ty) else { return .None }
+    let (want_src, src_arr) = ws
+    let .Some(wid) = a64_lo_def_inst(f, wv) else { return .None }
+    let wi = f.insts[wid.idx()]
+    if (wi.op != .VWidenLo && wi.op != .VWidenHi) || wi.ty != ty || wi.a == backend.ir.NONE {
+        return .None
+    }
+    let sa = backend.ir.Val { id: wi.a }
+    if f.ty_of(sa) != want_src || a64_lo_vr(lc, sa).is_none() { return .None }
+    let .Some(raw) = a64_lo_vec_splat_const(f, cv, ty) else { return .None }
+    let signed = (wi.flags & backend.ir.VWIDEN_SIGNED) != 0
+    let lty = ty.lane_ty()
+    let masked = raw & lty.mask64()
+    let bits: u32 = if signed {
+        let s = lty.sext64(masked)
+        let ok = match src_arr {
+            .B16 => s >= -128 && s <= 127,
+            .H8 => s >= -32768 && s <= 32767,
+            _ => s >= -2147483648 && s <= 2147483647,
+        }
+        if !ok { return .None }
+        (masked & 0xFFFF_FFFF).to_u32()
+    } else {
+        let ok = match src_arr {
+            .B16 => masked <= 0xFF,
+            .H8 => masked <= 0xFFFF,
+            _ => masked <= 0xFFFF_FFFF,
+        }
+        if !ok { return .None }
+        (masked & 0xFFFF_FFFF).to_u32()
+    }
+    if src_arr == .S4 && !a64_lo_is_cheap_u32(bits) { return .None }
+    let nbits: u32 = match src_arr {
+        .B16 => bits & 0xFF,
+        .H8 => bits & 0xFFFF,
+        _ => bits,
+    }
+    .Some((sa, nbits, src_arr, signed, wi.op == .VWidenHi))
+}
+
+priv fn a64_lo_match_vmull_splat(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    ty: backend.ir.Ty,
+) -> Option<(backend.ir.Val, u32, VecArr, bool, bool)> {
+    if a64_lo_match_vmull_splat_one(f, lc, av, bv, ty) is .Some(m) {
+        return .Some(m)
+    }
+    a64_lo_match_vmull_splat_one(f, lc, bv, av, ty)
+}
+
+priv fn a64_lo_emit_narrow_splat(mut lc: A64LowerState, src_arr: VecArr, bits: u32) -> backend.codegen.VReg {
+    for i in 0..lc.blk.vsplat.len() {
+        let ent = lc.blk.vsplat[i]
+        if ent.arr == src_arr && ent.bits == bits {
+            return ent.vr
+        }
+    }
+    let vr = lc.ra.new_vreg(.Float, 2)
+    match src_arr {
+        .B16 | .B8 => a64_lo_emit1(mut lc, .VMoviB { imm: (bits & 0xFF).to_u8() }, backend.codegen.Operand.def_reg(vr)),
+        .H8 => a64_lo_emit1(mut lc, .VMoviH { imm: (bits & 0xFFFF).to_u16() }, backend.codegen.Operand.def_reg(vr)),
+        _ => a64_lo_emit1(mut lc, .VMoviS { imm: bits }, backend.codegen.Operand.def_reg(vr)),
+    }
+    if lc.blk.vsplat.len() < 32 {
+        lc.blk.vsplat.push(A64VSplatCacheEntry { arr: src_arr, bits, vr })
+    }
+    vr
+}
+
+/// For a `VMull`/`VMlal`/`VMlsl` source operand, materialize a non-symmetric
+/// half-splat constant (e.g. `[c, c, c, c, 0, 0, 0, 0]`) as a cached full-width
+/// narrow splat so low and high halves share one `VMovi*` and drop `Vconst`.
+priv fn a64_lo_vmull_operand_vr(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    sv: backend.ir.Val,
+    src_arr: VecArr,
+    hi: bool,
+) -> backend.codegen.VReg {
+    if !a64_lo_is_vec_sym64(f, sv) {
+        let sty = f.ty_of(sv)
+        if a64_lo_vec_half_splat_const(f, sv, sty, hi) is .Some(raw) {
+            let bits = (raw & sty.lane_ty().mask64()).to_u32()
+            if src_arr != .S4 || a64_lo_is_cheap_u32(bits) {
+                return a64_lo_emit_narrow_splat(mut lc, src_arr, bits)
+            }
+        }
+    }
+    a64_lo_vr(lc, sv)
+}
+
+/// Match a single-use, same-block vector `IMul(a, b)`.
+priv fn a64_lo_match_vmul1(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    mv: backend.ir.Val,
+    ty: backend.ir.Ty,
+) -> Option<(backend.ir.Val, backend.ir.Val)> {
+    if lc.bufs.use_cnt[mv.idx()] != 1 { return .None }
+    let .Some(mid) = a64_lo_def_inst(f, mv) else { return .None }
+    if lc.bufs.inst_blk[mid.idx()] != lc.cur_blk { return .None }
+    let mi = f.insts[mid.idx()]
+    if mi.op != .IMul || mi.ty != ty || mi.a == backend.ir.NONE || mi.b == backend.ir.NONE { return .None }
+    let ma = backend.ir.Val { id: mi.a }
+    let mb = backend.ir.Val { id: mi.b }
+    if a64_lo_vr(lc, ma).is_none() || a64_lo_vr(lc, mb).is_none() { return .None }
+    .Some((ma, mb))
+}
+
+
+/// Try emitting `smlal`/`umlal` (or `smlsl`/`umlsl` when `is_sub`) or `mla`/`mls` for `acc +/- mv`.
+priv fn a64_lo_emit_vec_mac(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    arr: VecArr,
+    dst: backend.codegen.VReg,
+    acc: backend.codegen.VReg,
+    mv: backend.ir.Val,
+    is_sub: bool,
+) -> bool {
+    let .Some(mp) = a64_lo_match_vmul1(f, lc, mv, ty) else { return false }
+    let (ma, mb) = mp
+    if a64_lo_match_vmull(f, lc, ma, mb, ty) is .Some(wp) {
+        let (sa, sb, src_arr, signed, hi) = wp
+        let va = a64_lo_vmull_operand_vr(mut lc, f, sa, src_arr, hi)
+        let vb = a64_lo_vmull_operand_vr(mut lc, f, sb, src_arr, hi)
+        let mi: MInst = if is_sub { .VMlsl { src_arr, signed, hi } } else { .VMlal { src_arr, signed, hi } }
+        a64_lo_emit4(
+            mut lc,
+            mi,
+            backend.codegen.Operand.def_reuse(dst, 1),
+            backend.codegen.Operand.use_reg(acc),
+            backend.codegen.Operand.use_reg(va),
+            backend.codegen.Operand.use_reg(vb),
+        )
+        return true
+    }
+    if a64_lo_match_vmull_splat(f, lc, ma, mb, ty) is .Some(sp) {
+        let (sa, bits, src_arr, signed, hi) = sp
+        let cvr = a64_lo_emit_narrow_splat(mut lc, src_arr, bits)
+        let mi: MInst = if is_sub { .VMlsl { src_arr, signed, hi } } else { .VMlal { src_arr, signed, hi } }
+        a64_lo_emit4(
+            mut lc,
+            mi,
+            backend.codegen.Operand.def_reuse(dst, 1),
+            backend.codegen.Operand.use_reg(acc),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, sa)),
+            backend.codegen.Operand.use_reg(cvr),
+        )
+        return true
+    }
+    if arr != .D2 {
+        a64_lo_emit4(
+            mut lc,
+            .VMla { arr, is_sub },
+            backend.codegen.Operand.def_reuse(dst, 1),
+            backend.codegen.Operand.use_reg(acc),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, ma)),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, mb)),
+        )
+        return true
+    }
+    false
+}
+
+/// Match a fusible 128-bit integer `VWidenLo`/`VWidenHi` feeding `ty` (`I16x8`/`I32x4`/`I64x2`).
+priv fn a64_lo_match_vwiden_int(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    wv: backend.ir.Val,
+    ty: backend.ir.Ty,
+    want_src: backend.ir.Ty,
+) -> Option<(backend.codegen.VReg, Sign, VecHalf)> {
+    let .Some(wiid) = a64_lo_def_inst(f, wv) else { return .None }
+    if lc.bufs.skip_inst[wiid.idx()] { return .None }
+    if lc.bufs.use_cnt[wv.idx()] != 1 && lc.bufs.inst_blk[wiid.idx()] != lc.cur_blk { return .None }
+    let wi = f.insts[wiid.idx()]
+    if (wi.op != .VWidenLo && wi.op != .VWidenHi) || wi.ty != ty || wi.a == backend.ir.NONE { return .None }
+    let src = backend.ir.Val { id: wi.a }
+    if f.ty_of(src) != want_src { return .None }
+    let svr = a64_lo_vr(lc, src)
+    if svr.is_none() { return .None }
+    let sign: Sign = if (wi.flags & backend.ir.VWIDEN_SIGNED) != 0 { .Signed } else { .Unsigned }
+    let half: VecHalf = if wi.op == .VWidenHi { .Hi } else { .Lo }
+    .Some((svr, sign, half))
+}
+
+/// Emit widening/wide NEON `saddl`/`uaddl`/`ssubl`/`usubl` or
+/// `saddw`/`uaddw`/`ssubw`/`usubw` (and `*2`) for 128-bit `IAdd`/`ISub`.
+priv fn a64_lo_emit_vec_widen_arith(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    is_sub: bool,
+) -> bool {
+    let .Some(ws) = a64_lo_widen_int_src(ty) else { return false }
+    let (want_src, src_arr) = ws
+    let ma = a64_lo_match_vwiden_int(f, lc, av, ty, want_src)
+    let mb = a64_lo_match_vwiden_int(f, lc, bv, ty, want_src)
+    let d = backend.codegen.Operand.def_reg(dst)
+    if mb is .Some(wb) {
+        let (sb, sign_b, half_b) = wb
+        if ma is .Some(wa) {
+            let (sa, sign_a, half_a) = wa
+            if sign_a == sign_b && half_a == half_b {
+                let op: VecWidenOp = if is_sub { .SubLong } else { .AddLong }
+                a64_lo_emit3(mut lc, .VWidenArith { op, src_arr, sign: sign_a, half: half_a }, d, backend.codegen.Operand.use_reg(sa), backend.codegen.Operand.use_reg(sb))
+                return true
+            }
+        }
+        let op: VecWidenOp = if is_sub { .SubWide } else { .AddWide }
+        let va = a64_lo_vr(lc, av)
+        a64_lo_emit3(mut lc, .VWidenArith { op, src_arr, sign: sign_b, half: half_b }, d, backend.codegen.Operand.use_reg(va), backend.codegen.Operand.use_reg(sb))
+        return true
+    }
+    // `IAdd` is commutative; `ISub` is not (never fold `widen(a) - wide_b` into `*subw`).
+    if !is_sub {
+        if ma is .Some(wa) {
+            let (sa, sign_a, half_a) = wa
+            let vb = a64_lo_vr(lc, bv)
+            a64_lo_emit3(mut lc, .VWidenArith { op: .AddWide, src_arr, sign: sign_a, half: half_a }, d, backend.codegen.Operand.use_reg(vb), backend.codegen.Operand.use_reg(sa))
+            return true
+        }
+    }
+    false
+}
+
+priv fn a64_lo_lower_vec_int_bin(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    dst: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let ty = inst.ty
+    let arr = ty_to_vec_arr(ty)
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    let a = a64_lo_vr(lc, av)
+    let b = a64_lo_vr(lc, bv)
+    let d = backend.codegen.Operand.def_reg(dst)
+    let ua = backend.codegen.Operand.use_reg(a)
+    let ub = backend.codegen.Operand.use_reg(b)
+    match inst.op {
+        .IAdd => {
+            if a64_lo_match_addp(f, lc, av, bv, ty) is .Some(pair) {
+                let (sa, sb) = pair
+                a64_lo_emit3(
+                    mut lc,
+                    .VBin { arr, op: .Addp },
+                    d,
+                    backend.codegen.Operand.use_reg(a64_lo_vr(lc, sa)),
+                    backend.codegen.Operand.use_reg(a64_lo_vr(lc, sb)),
+                )
+            } else if a64_lo_emit_vec_mac(mut lc, f, ty, arr, dst, a, bv, false) {
+                return
+            } else if a64_lo_emit_vec_mac(mut lc, f, ty, arr, dst, b, av, false) {
+                return
+            } else if a64_lo_emit_vec_widen_arith(mut lc, f, ty, dst, av, bv, false) {
+                return
+            } else {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .Add }, d, ua, ub)
+            }
+        }
+        .ISub => {
+            if a64_lo_emit_vec_mac(mut lc, f, ty, arr, dst, a, bv, true) {
+                return
+            } else if a64_lo_emit_vec_widen_arith(mut lc, f, ty, dst, av, bv, true) {
+                return
+            } else {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .Sub }, d, ua, ub)
+            }
+        }
+        .IMul => {
+            if a64_lo_match_vmull(f, lc, av, bv, ty) is .Some(mp) {
+                let (sa, sb, src_arr, signed, hi) = mp
+                let va = a64_lo_vmull_operand_vr(mut lc, f, sa, src_arr, hi)
+                let vb = a64_lo_vmull_operand_vr(mut lc, f, sb, src_arr, hi)
+                a64_lo_emit3(
+                    mut lc,
+                    .VMull { src_arr, signed, hi },
+                    d,
+                    backend.codegen.Operand.use_reg(va),
+                    backend.codegen.Operand.use_reg(vb),
+                )
+            } else if a64_lo_match_vmull_splat(f, lc, av, bv, ty) is .Some(sp) {
+                let (sa, bits, src_arr, signed, hi) = sp
+                let cvr = a64_lo_emit_narrow_splat(mut lc, src_arr, bits)
+                a64_lo_emit3(
+                    mut lc,
+                    .VMull { src_arr, signed, hi },
+                    d,
+                    backend.codegen.Operand.use_reg(a64_lo_vr(lc, sa)),
+                    backend.codegen.Operand.use_reg(cvr),
+                )
+            } else if arr == .D2 {
+                a64_lo_scalarize(mut lc, .IMul, ty, dst, a, .IntBin { b, div_safe: false })?
+            } else {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .Mul }, d, ua, ub)
+            }
+        }
+        .And => {
+            if a64_lo_match_not(f, lc, bv, ty) is .Some(nb) {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .Bic }, d, ua, backend.codegen.Operand.use_reg(a64_lo_vr(lc, nb)))
+            } else if a64_lo_match_not(f, lc, av, ty) is .Some(na) {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .Bic }, d, ub, backend.codegen.Operand.use_reg(a64_lo_vr(lc, na)))
+            } else {
+                a64_lo_emit3(mut lc, .VBin { arr, op: .And }, d, ua, ub)
+            }
+        }
+        .Or => a64_lo_emit3(mut lc, .VBin { arr, op: .Orr }, d, ua, ub),
+        .Xor => a64_lo_emit3(mut lc, .VBin { arr, op: .Eor }, d, ua, ub),
+        .SMin => a64_lo_emit3(mut lc, .VBin { arr, op: .SMin }, d, ua, ub),
+        .SMax => a64_lo_emit3(mut lc, .VBin { arr, op: .SMax }, d, ua, ub),
+        .UMin => a64_lo_emit3(mut lc, .VBin { arr, op: .UMin }, d, ua, ub),
+        .UMax => a64_lo_emit3(mut lc, .VBin { arr, op: .UMax }, d, ua, ub),
+        .SAddSat => a64_lo_emit3(mut lc, .VBin { arr, op: .SqAdd }, d, ua, ub),
+        .UAddSat => a64_lo_emit3(mut lc, .VBin { arr, op: .UqAdd }, d, ua, ub),
+        .SSubSat => a64_lo_emit3(mut lc, .VBin { arr, op: .SqSub }, d, ua, ub),
+        .USubSat => a64_lo_emit3(mut lc, .VBin { arr, op: .UqSub }, d, ua, ub),
+        .Shl | .LShr | .AShr => {
+            let sop: VShiftOp = match inst.op { .Shl => .Shl, .LShr => .LShr, _ => .AShr }
+            if a64_lo_vec_splat_const(f, bv, ty) is .Some(k) {
+                let mask = (ty.lane_ty().bits() - 1).to_u64()
+                let amt = (k & mask).to_u8()
+                if sop == .Shl && amt > 0 {
+                    if a64_lo_match_vwiden_shl(f, lc, av, ty, amt) is .Some(wp) {
+                        let (svr, src_arr, signed, hi) = wp
+                        a64_lo_emit2(
+                            mut lc,
+                            .VWiden { src_arr, is_float: false, signed, hi, shift: amt },
+                            d,
+                            backend.codegen.Operand.use_reg(svr),
+                        )
+                        return
+                    }
+                }
+                a64_lo_emit2(mut lc, .VShiftImm { arr, op: sop, amt }, d, ua)
+            } else {
+                a64_lo_emit3(mut lc, .VShiftReg { arr, op: sop }, d, ua, ub)
+            }
+        }
+        _ => {
+            let safe = (inst.flags & backend.ir.FLAG_DIV_SAFE) != 0
+            a64_lo_scalarize(mut lc, inst.op, ty, dst, a, .IntBin { b, div_safe: safe })?
+        }
+    }
+}
+
+priv fn a64_lo_match_vrot16(m: [u8]) -> Option<u8> {
+    if m.len() != 16 { return .None }
+    let r = m[0]
+    if r >= 16 { return .None }
+    for k in 0..16 {
+        if m[k] != ((k.to_u8() + r) & 15) { return .None }
+    }
+    .Some(r)
+}
+
+priv fn a64_lo_match_vext16(lo: [u8], hi: [u8]) -> Option<u8> {
+    if lo.len() != 16 || hi.len() != 16 { return .None }
+    let r = lo[0]
+    if r == 0 || r >= 16 { return .None }
+    let split: u64 = (16 - r).to_u64()
+    for k in 0..16 {
+        if k < split {
+            if lo[k] != (k.to_u8() + r) || hi[k] != 0x80 { return .None }
+        } else {
+            if lo[k] != 0x80 || hi[k] != (k - split).to_u8() { return .None }
+        }
+    }
+    .Some(r)
+}
+
+@derive(Copy, Eq)
+priv enum PermMode {
+    Direct,
+    Swapped,
+    SelfOnly,
+}
+
+priv fn a64_lo_vperm_lane(op: VPermOp, n: u64, i: u64) -> u64 {
+    let h = n / 2
+    match op {
+        .Zip1 => if (i & 1) == 0 { i / 2 } else { n + i / 2 },
+        .Zip2 => if (i & 1) == 0 { h + i / 2 } else { n + h + i / 2 },
+        .Uzp1 => i * 2,
+        .Uzp2 => i * 2 + 1,
+        .Trn1 => if (i & 1) == 0 { i } else { n + i - 1 },
+        .Trn2 => if (i & 1) == 0 { i + 1 } else { n + i },
+    }
+}
+
+priv fn a64_lo_vperm_matches(
+    mask: [u8],
+    src_lanes: u64,
+    out_lanes: u64,
+    op: VPermOp,
+    mode: PermMode,
+    rhs_zero: bool,
+) -> bool {
+    for i in 0..out_lanes {
+        let mk = mask[i]
+        let want = a64_lo_vperm_lane(op, out_lanes, i)
+        if mk == 0xFF {
+            // 0xFF is an explicit zero lane (never undef); only match when the
+            // selected source is the second permute operand and it is all-zero.
+            if !rhs_zero || want < out_lanes || mode == .SelfOnly { return false }
+            continue
+        }
+        let mi = mk.to_u64()
+        if mi >= src_lanes * 2 { return false }
+        match mode {
+            .Direct => {
+                let exp = if want < out_lanes { want } else { src_lanes + (want - out_lanes) }
+                if mi != exp { return false }
+            }
+            .Swapped => {
+                let exp = if want < out_lanes { src_lanes + want } else { want - out_lanes }
+                if mi != exp { return false }
+            }
+            .SelfOnly => {
+                if (mi % src_lanes) != (want % out_lanes) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn a64_lo_match_vperm(
+    mask: [u8],
+    src_lanes: u64,
+    out_lanes: u64,
+    mode: PermMode,
+    rhs_zero: bool,
+) -> Option<VPermOp> {
+    if mask.len() != src_lanes || out_lanes < 2 || out_lanes > src_lanes || (out_lanes & 1) != 0 {
+        return .None
+    }
+    if out_lanes != src_lanes && (out_lanes * 2 != src_lanes || (src_lanes != 4 && src_lanes != 8 && src_lanes != 16)) {
+        return .None
+    }
+    for i in out_lanes..src_lanes {
+        if mask[i] != 0xFF { return .None }
+    }
+    let ops: [VPermOp; 6] = [.Zip1, .Zip2, .Uzp1, .Uzp2, .Trn1, .Trn2]
+    for i in 0..6 {
+        let op = ops[i]
+        if a64_lo_vperm_matches(mask, src_lanes, out_lanes, op, mode, rhs_zero) { return .Some(op) }
+    }
+    .None
+}
+
+priv fn a64_lo_emit_vins_elem(
+    mut lc: A64LowerState,
+    arr: VecArr,
+    dst_lane: u8,
+    src_lane: u8,
+    dst: backend.codegen.VReg,
+    lhs: backend.codegen.VReg,
+    rhs: backend.codegen.VReg,
+) {
+    a64_lo_emit3(mut lc, .VInsElem { arr, dst_lane, src_lane }, backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(lhs), backend.codegen.Operand.use_reg(rhs))
+}
+
+priv fn a64_lo_emit_vshuffle_pair_perm(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    mask: [u8],
+    dst: backend.codegen.VReg,
+) -> bool {
+    let n = ty.lanes().to_u64()
+    if mask.len() != n { return false }
+    let arr = ty_to_vec_arr(ty)
+    if a64_lo_emit_vperm_pair(mut lc, f, ty, arr, n, av, bv, mask, dst, false) { return true }
+    if n == 2 {
+        let a = a64_lo_vr(lc, av)
+        let b = a64_lo_vr(lc, bv)
+        if mask[0] == 0 && mask[1] == 3 {
+            a64_lo_emit_vins_elem(mut lc, .D2, 1, 1, dst, a, b)
+            return true
+        }
+        if mask[0] == 2 && mask[1] == 1 {
+            a64_lo_emit_vins_elem(mut lc, .D2, 1, 1, dst, b, a)
+            return true
+        }
+    }
+    a64_lo_emit_vperm_pair(mut lc, f, ty, arr, n, av, bv, mask, dst, true)
+}
+
+priv fn a64_lo_emit_vshuffle_one_perm(
+    mut lc: A64LowerState,
+    ty: backend.ir.Ty,
+    src: backend.codegen.VReg,
+    mask: [u8],
+    dst: backend.codegen.VReg,
+) -> bool {
+    let n = ty.lanes().to_u64()
+    if a64_lo_match_vperm(mask, n, n, .SelfOnly, false) is .Some(op) {
+        let arr = ty_to_vec_arr(ty)
+        a64_lo_emit3(mut lc, .VPerm { arr, op }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src), backend.codegen.Operand.use_reg(src))
+        return true
+    }
+    false
+}
+
+priv fn a64_lo_emit_vperm_pair(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    arr: VecArr,
+    n: u64,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    mask: [u8],
+    dst: backend.codegen.VReg,
+    is_64: bool,
+) -> bool {
+    let out_lanes = if is_64 { n / 2 } else { n }
+    let a = a64_lo_vr(lc, av)
+    let b = a64_lo_vr(lc, bv)
+    let b_zero = a64_lo_is_vec_zero(f, bv, ty)
+    if a64_lo_match_vperm(mask, n, out_lanes, .Direct, b_zero) is .Some(op) {
+        let mi: MInst = if is_64 { .VPerm64 { arr, op } } else { .VPerm { arr, op } }
+        a64_lo_emit3(mut lc, mi, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a), backend.codegen.Operand.use_reg(b))
+        return true
+    }
+    let a_zero = a64_lo_is_vec_zero(f, av, ty)
+    if a64_lo_match_vperm(mask, n, out_lanes, .Swapped, a_zero) is .Some(op) {
+        let mi: MInst = if is_64 { .VPerm64 { arr, op } } else { .VPerm { arr, op } }
+        a64_lo_emit3(mut lc, mi, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(b), backend.codegen.Operand.use_reg(a))
+        return true
+    }
+    false
+}
+
+priv fn a64_lo_match_vhalf_zero_upper(m: [u8], base: u8) -> bool {
+    if m.len() != 16 { return false }
+    for k in 0..8 {
+        if m[k] != base + k.to_u8() { return false }
+    }
+    for k in 8..16 {
+        if m[k] != 0x80 { return false }
+    }
+    true
+}
+
+priv fn a64_lo_is_vdup_esz(m: [u8], esz: u64) -> Option<u8> {
+    let base = m[0].to_u64()
+    if base >= 16 || (base % esz) != 0 { return .None }
+    for k in 0..16 {
+        if m[k].to_u64() != base + (k % esz) { return .None }
+    }
+    .Some((base / esz).to_u8())
+}
+
+priv fn a64_lo_match_vdup_elem(m: [u8]) -> Option<(VecArr, u8)> {
+    if m.len() != 16 { return .None }
+    if a64_lo_is_vdup_esz(m, 8) is .Some(lane) { return .Some((.D2, lane)) }
+    if a64_lo_is_vdup_esz(m, 4) is .Some(lane) { return .Some((.S4, lane)) }
+    if a64_lo_is_vdup_esz(m, 2) is .Some(lane) { return .Some((.H8, lane)) }
+    if a64_lo_is_vdup_esz(m, 1) is .Some(lane) { return .Some((.B16, lane)) }
+    .None
+}
+
+/// Classify one 8-byte output half (`off` = 0 or 8) as `0=lo(a), 1=hi(a), 2=lo(b), 3=hi(b), 255=other`.
+priv fn a64_lo_half_src(m1: [u8], m2: [u8], off: u64) -> u8 {
+    let a0 = m1[off]
+    let b0 = m2[off]
+    if (a0 == 0 || a0 == 8) && b0 == 0x80 {
+        for k in 0..8 {
+            if m1[off + k] != a0 + k.to_u8() || m2[off + k] != 0x80 { return 255 }
+        }
+        return if a0 == 0 { 0 } else { 1 }
+    }
+    if (b0 == 0 || b0 == 8) && a0 == 0x80 {
+        for k in 0..8 {
+            if m2[off + k] != b0 + k.to_u8() || m1[off + k] != 0x80 { return 255 }
+        }
+        return if b0 == 0 { 2 } else { 3 }
+    }
+    255
+}
+
+@derive(Copy)
+priv enum A64NarrowHalf {
+    Unary { op: VNarrowOp, src: backend.codegen.VReg },
+    HighNarrow { op: VecHnOp, lhs: backend.codegen.VReg, rhs: backend.codegen.VReg },
+}
+
+priv fn a64_lo_emit_narrow_lo(mut lc: A64LowerState, dst_arr: VecArr, nh: A64NarrowHalf, dst: backend.codegen.VReg) {
+    let d = backend.codegen.Operand.def_reg(dst)
+    match nh {
+        .Unary { op, src } => a64_lo_emit2(mut lc, .VNarrowLo { dst_arr, op }, d, backend.codegen.Operand.use_reg(src)),
+        .HighNarrow { op, lhs, rhs } => a64_lo_emit3(mut lc, .VAddSubHnLo { dst_arr, op }, d, backend.codegen.Operand.use_reg(lhs), backend.codegen.Operand.use_reg(rhs)),
+    }
+}
+
+priv fn a64_lo_emit_narrow_hi(mut lc: A64LowerState, dst_arr: VecArr, nh: A64NarrowHalf, lo_vr: backend.codegen.VReg, dst: backend.codegen.VReg) {
+    let d = backend.codegen.Operand.def_reuse(dst, 1)
+    let lo = backend.codegen.Operand.use_reg(lo_vr)
+    match nh {
+        .Unary { op, src } => a64_lo_emit3(mut lc, .VNarrowHi { dst_arr, op }, d, lo, backend.codegen.Operand.use_reg(src)),
+        .HighNarrow { op, lhs, rhs } => a64_lo_emit4(mut lc, .VAddSubHnHi { dst_arr, op }, d, lo, backend.codegen.Operand.use_reg(lhs), backend.codegen.Operand.use_reg(rhs)),
+    }
+}
+
+/// Match a single-use, same-block integer `VNarrow` (peeling single-use 128-bit
+/// `Bitcast`/`Copy`) whose low 64 bits can fuse into `xtn2`/`shrn2`/`rshrn2`/`sqrshrun2`/`*hn2`.
+priv fn a64_lo_match_vnarrow_hi_src(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+) -> Option<(VecArr, A64NarrowHalf)> {
+    let cur = v
+    for _ in 0..3 {
+        if lc.bufs.use_cnt[cur.idx()] != 1 { return .None }
+        let .Some(did) = a64_lo_def_inst(f, cur) else { return .None }
+        if lc.bufs.inst_blk[did.idx()] != lc.cur_blk { return .None }
+        let di = f.insts[did.idx()]
+        if (di.op == .Bitcast || di.op == .Copy) && di.a != backend.ir.NONE && di.ty.bytes() == 16 {
+            let nxt = backend.ir.Val { id: di.a }
+            if f.ty_of(nxt).bytes() != 16 { return .None }
+            cur = nxt
+            continue
+        }
+        if di.op != .VNarrow || di.a == backend.ir.NONE { return .None }
+        let av = backend.ir.Val { id: di.a }
+        let src_ty = f.ty_of(av)
+        let is_int = (src_ty == .I16x8 && di.ty == .I8x16) ||
+            (src_ty == .I32x4 && di.ty == .I16x8) ||
+            (src_ty == .I64x2 && di.ty == .I32x4)
+        if !is_int { return .None }
+        let dst_bits = di.ty.lane_ty().bits().to_u64()
+        // Do not unfuse a `sqdmulh` pattern into `xtn2`.
+        if (di.ty == .I16x8 || di.ty == .I32x4) &&
+           (a64_lo_match_sqdmulh_half(f, lc, av, src_ty, dst_bits, false) is .Some(_)) {
+            return .None
+        }
+        let hi = a64_lo_match_vnarrow_half(f, lc, av, src_ty, dst_bits)
+        if hi is .Unary { op: _, src } {
+            if src.is_none() { return .None }
+        }
+        return .Some((ty_to_vec_arr(di.ty), hi))
+    }
+    .None
+}
+
+/// Peel same-block 128-bit vector `Bitcast`/`Copy` and half-copying `VShuffle`
+/// (such as `vget_high`/`vget_low` extracts) to find the underlying
+/// `(vreg, half, single_use)` supplying 64-bit `half` of `v`.
+priv fn a64_lo_peel_vhalf(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    half: VecHalf,
+) -> (backend.codegen.VReg, VecHalf, bool) {
+    let cur = v
+    let cur_h = half
+    let cur_vr = a64_lo_vr(lc, v)
+    let single = true
+    for _ in 0..4 {
+        let .Some(did) = a64_lo_def_inst(f, cur) else { break }
+        if lc.bufs.inst_blk[did.idx()] != lc.cur_blk { break }
+        let di = f.insts[did.idx()]
+        if (di.op == .Bitcast || di.op == .Copy) && di.a != backend.ir.NONE && di.ty.is_vec() && di.ty.bytes() == 16 {
+            let nxt = backend.ir.Val { id: di.a }
+            let nty = f.ty_of(nxt)
+            if !nty.is_vec() || nty.bytes() != 16 { break }
+            let nvr = a64_lo_vr(lc, nxt)
+            if nvr.is_none() { break }
+            if lc.bufs.use_cnt[cur.idx()] != 1 { single = false }
+            cur = nxt
+            cur_vr = nvr
+            continue
+        }
+        if di.op != .VShuffle || lc.bufs.skip_inst[did.idx()] || di.a == backend.ir.NONE || di.b == backend.ir.NONE { break }
+        if !di.ty.is_vec() || di.ty.bytes() != 16 { break }
+        let ca = backend.ir.Val { id: di.a }
+        let cb = backend.ir.Val { id: di.b }
+        let aty = f.ty_of(ca)
+        let bty = f.ty_of(cb)
+        if !aty.is_vec() || aty.bytes() != 16 || !bty.is_vec() || bty.bytes() != 16 { break }
+        if aty.lanes() != di.ty.lanes() || bty.lanes() != di.ty.lanes() { break }
+        let cid = di.c.to_u64()
+        if cid >= f.consts.len() { break }
+        let cm = f.consts[cid].bytes.view_of()
+        let (cm1, cm2, _, _) = a64_vshuffle_masks(di.ty, aty.lanes().to_u64(), cm, ca == cb)
+        let off: u64 = if cur_h == .Hi { 8 } else { 0 }
+        let hs = a64_lo_half_src(cm1.view_of(), cm2.view_of(), off)
+        if hs == 255 { break }
+        let nxt = if hs < 2 { ca } else { cb }
+        let nvr = a64_lo_vr(lc, nxt)
+        if nvr.is_none() { break }
+        if lc.bufs.use_cnt[cur.idx()] != 1 { single = false }
+        let nxt_h: VecHalf = if (hs & 1) == 1 { .Hi } else { .Lo }
+        cur = nxt
+        cur_vr = nvr
+        cur_h = nxt_h
+    }
+    (cur_vr, cur_h, single)
+}
+
+priv fn a64_lo_emit_vshuffle_halves(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    m1: [u8],
+    m2: [u8],
+    dst: backend.codegen.VReg,
+) -> bool {
+    let lo_h = a64_lo_half_src(m1, m2, 0)
+    let hi_h = a64_lo_half_src(m1, m2, 8)
+    if lo_h == 255 || hi_h == 255 { return false }
+    let lo_v = if lo_h < 2 { av } else { bv }
+    let hi_v = if hi_h < 2 { av } else { bv }
+    let lo_init: VecHalf = if (lo_h & 1) == 1 { .Hi } else { .Lo }
+    let hi_init: VecHalf = if (hi_h & 1) == 1 { .Hi } else { .Lo }
+    // Preserve fused `*2` narrowing (`xtn2`/`rshrn2`/`addhn2`) on `vcombine(lo, narrow)`.
+    if lo_init == .Lo && hi_init == .Lo {
+        if a64_lo_match_vnarrow_hi_src(f, lc, hi_v) is .Some(nh) {
+            let (dst_arr, hi) = nh
+            a64_lo_emit_narrow_hi(mut lc, dst_arr, hi, a64_lo_vr(lc, lo_v), dst)
+            return true
+        }
+    }
+    let (lvr, lh, _) = a64_lo_peel_vhalf(f, lc, lo_v, lo_init)
+    let (hvr, hh, h_single) = a64_lo_peel_vhalf(f, lc, hi_v, hi_init)
+    let d = backend.codegen.Operand.def_reg(dst)
+    if lh == .Lo && hh == .Lo {
+        a64_lo_emit3(mut lc, .VPerm { arr: .D2, op: .Zip1 }, d, backend.codegen.Operand.use_reg(lvr), backend.codegen.Operand.use_reg(hvr))
+    } else if lh == .Hi && hh == .Hi {
+        a64_lo_emit3(mut lc, .VPerm { arr: .D2, op: .Zip2 }, d, backend.codegen.Operand.use_reg(lvr), backend.codegen.Operand.use_reg(hvr))
+    } else if lh == .Hi {
+        a64_lo_emit3(mut lc, .VExt { imm: 8 }, d, backend.codegen.Operand.use_reg(lvr), backend.codegen.Operand.use_reg(hvr))
+    } else if lvr.id == hvr.id {
+        a64_lo_emit_copy(mut lc, dst, lvr, .I64x2)
+    } else if hi_init == .Hi || h_single {
+        a64_lo_emit3(mut lc, .VInsElem { arr: .D2, dst_lane: 1, src_lane: 1 }, backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(lvr), backend.codegen.Operand.use_reg(hvr))
+    } else {
+        // Keep 3-address `zip1.2d` when peeling a shared `hi_v` would force a tied copy.
+        a64_lo_emit3(mut lc, .VPerm { arr: .D2, op: .Zip1 }, d, backend.codegen.Operand.use_reg(lvr), backend.codegen.Operand.use_reg(a64_lo_vr(lc, hi_v)))
+    }
+    true
+}
+
+/// Coarsen 16-byte `(m1, m2)` shuffle masks into `16 / esz` aligned lanes of
+/// width `esz` (2 or 4 bytes), encoding all-zero lanes as `0xFF`.
+priv fn a64_lo_coarsen_mask(m1: [u8], m2: [u8], esz: u64) -> Option<Vec<u8>> {
+    if m1.len() != 16 || m2.len() != 16 { return .None }
+    let n = 16 / esz
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let off = i * esz
+        let a0 = m1[off]
+        let b0 = m2[off]
+        if a0 == 0x80 && b0 == 0x80 {
+            for k in 1..esz {
+                if m1[off + k] != 0x80 || m2[off + k] != 0x80 { return .None }
+            }
+            out.push(0xFF)
+        } else if a0 < 16 && (a0.to_u64() % esz) == 0 && b0 == 0x80 {
+            for k in 1..esz {
+                if m1[off + k] != a0 + k.to_u8() || m2[off + k] != 0x80 { return .None }
+            }
+            out.push((a0.to_u64() / esz).to_u8())
+        } else if b0 < 16 && (b0.to_u64() % esz) == 0 && a0 == 0x80 {
+            for k in 1..esz {
+                if m2[off + k] != b0 + k.to_u8() || m1[off + k] != 0x80 { return .None }
+            }
+            out.push((n + b0.to_u64() / esz).to_u8())
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// Emit `1..=max_ins` `VInsElem` instructions when `mask` (no zero lanes) differs
+/// from `base` (`a` when `!base_is_b`, `b` when `base_is_b`) in at most `max_ins`
+/// lanes without a write-before-read cycle on `base`.
+priv fn a64_lo_emit_vshuffle_ins_from(
+    mut lc: A64LowerState,
+    arr: VecArr,
+    mask: [u8],
+    a: backend.codegen.VReg,
+    b: backend.codegen.VReg,
+    base_is_b: bool,
+    max_ins: u64,
+    dst: backend.codegen.VReg,
+) -> bool {
+    let n = mask.len()
+    let base_off: u64 = if base_is_b { n } else { 0 }
+    let other_off: u64 = if base_is_b { 0 } else { n }
+    let base = if base_is_b { b } else { a }
+    let other = if base_is_b { a } else { b }
+    let diffs: Vec<u64> = []
+    for i in 0..n {
+        let mk = mask[i].to_u64()
+        if mk >= n * 2 { return false }
+        if mk != base_off + i {
+            if diffs.len() >= max_ins { return false }
+            diffs.push(i)
+        }
+    }
+    let nd = diffs.len()
+    if nd == 0 {
+        a64_lo_emit_copy(mut lc, dst, base, .I8x16)
+        return true
+    }
+    if nd == 1 {
+        let dl = diffs[0]
+        let mk = mask[dl].to_u64()
+        let (sv, sl) = if mk < n { (a, mk) } else { (b, mk - n) }
+        a64_lo_emit_vins_elem(mut lc, arr, dl.to_u8(), sl.to_u8(), dst, base, sv)
+        return true
+    }
+    if nd == 2 {
+        let d0 = diffs[0]
+        let d1 = diffs[1]
+        let m0 = mask[d0].to_u64()
+        let m1 = mask[d1].to_u64()
+        if m1 == base_off + d0 {
+            if m0 == base_off + d1 { return false }
+            let td = d0
+            d0 = d1
+            d1 = td
+            let tm = m0
+            m0 = m1
+            m1 = tm
+        }
+        let t = a64_lo_new_vr(mut lc, .I8x16)
+        let (sv0, sl0) = if m0 < n { (a, m0) } else { (b, m0 - n) }
+        a64_lo_emit_vins_elem(mut lc, arr, d0.to_u8(), sl0.to_u8(), t, base, sv0)
+        let from_base1 = m1 >= base_off && m1 < base_off + n
+        let sv1 = if from_base1 { t } else { other }
+        let sl1 = if from_base1 { m1 - base_off } else { m1 - other_off }
+        a64_lo_emit_vins_elem(mut lc, arr, d1.to_u8(), sl1.to_u8(), dst, t, sv1)
+        return true
+    }
+    // For 3+ inserts, require every inserted lane to come from `other` (no `base` aliasing).
+    for k in 0..nd {
+        let mk = mask[diffs[k]].to_u64()
+        if mk < other_off || mk >= other_off + n { return false }
+    }
+    let acc = base
+    for k in 0..nd {
+        let dl = diffs[k]
+        let sl = mask[dl].to_u64() - other_off
+        let out = if k + 1 == nd { dst } else { a64_lo_new_vr(mut lc, .I8x16) }
+        a64_lo_emit_vins_elem(mut lc, arr, dl.to_u8(), sl.to_u8(), out, acc, other)
+        acc = out
+    }
+    true
+}
+
+priv const A64_S4_BASE_COUNT: u64 = 30
+
+priv fn a64_lo_s4_perm_op(k: u64) -> VPermOp {
+    match k {
+        0 => .Zip1,
+        1 => .Zip2,
+        2 => .Uzp1,
+        3 => .Uzp2,
+        4 => .Trn1,
+        _ => .Trn2,
+    }
+}
+
+/// Packed 4-bit-per-lane output (lane 0 in bits 0..3) of 3-address 1-insn NEON
+/// 4-lane bases over `(a, b)`: 0..12 `VPerm .S4`, 12..16 `zip1/2.2d`,
+/// 16..28 `ext` by 4/8/12 over `(a,b)/(b,a)/(a,a)/(b,b)`, 28..30 `rev64.4s`.
+@overflow(wrap)
+priv fn a64_lo_s4_base_pat(idx: u64) -> u64 {
+    if idx < 12 {
+        let base: u64 = match idx >> 1 {
+            0 => 0x5140,
+            1 => 0x7362,
+            2 => 0x6420,
+            3 => 0x7531,
+            4 => 0x6240,
+            _ => 0x7351,
+        }
+        return if (idx & 1) == 0 { base } else { base ^ 0x4444 }
+    }
+    if idx < 16 {
+        let base: u64 = if idx < 14 { 0x5410 } else { 0x7632 }
+        return if (idx & 1) == 0 { base } else { base ^ 0x4444 }
+    }
+    if idx < 28 {
+        let e = idx - 16
+        let pair = e / 3
+        let r = (e % 3) + 1
+        let lo_off: u64 = if pair == 1 || pair == 3 { 4 } else { 0 }
+        let hi_off: u64 = if pair == 0 || pair == 3 { 4 } else { 0 }
+        let pat: u64 = 0
+        for i in 0..4 {
+            let j = i + r
+            let lane = if j < 4 { lo_off + j } else { hi_off + (j - 4) }
+            pat = pat | (lane << (i * 4))
+        }
+        return pat
+    }
+    if idx == 28 { 0x2301 } else { 0x6745 }
+}
+
+/// Canonical 4-lane 32-bit NEON permute ops over `(x, y)`:
+/// 0..6 `VPerm .S4`, 6..8 `zip1/2.2d`, 8..11 `ext #4/#8/#12`, 11 `rev64.4s(x)`,
+/// 12 `ins.d x[1], y[1]`, 13 `ins.d x[0], y[0]` (12..14 reuse a fresh `x`).
+priv fn a64_lo_s4_op_minst(op: u8) -> MInst {
+    if op < 6 { return .VPerm { arr: .S4, op: a64_lo_s4_perm_op(op.to_u64()) } }
+    if op < 8 {
+        let po: VPermOp = if op == 6 { .Zip1 } else { .Zip2 }
+        return .VPerm { arr: .D2, op: po }
+    }
+    if op < 11 { return .VExt { imm: (op - 7) * 4 } }
+    if op == 11 { return .VUn { arr: .D2, op: .Rev64S } }
+    let dl: u8 = if op == 12 { 1 } else { 0 }
+    .VInsElem { arr: .D2, dst_lane: dl, src_lane: dl }
+}
+
+priv fn a64_lo_emit_s4_op(
+    mut lc: A64LowerState,
+    op: u8,
+    x: backend.codegen.VReg,
+    y: backend.codegen.VReg,
+    dst: backend.codegen.VReg,
+) {
+    let mi = a64_lo_s4_op_minst(op)
+    if op == 11 {
+        a64_lo_emit2(mut lc, mi, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x))
+    } else if op >= 12 {
+        a64_lo_emit3(mut lc, mi, backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(x), backend.codegen.Operand.use_reg(y))
+    } else {
+        a64_lo_emit3(mut lc, mi, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x), backend.codegen.Operand.use_reg(y))
+    }
+}
+
+/// Apply canonical 4-lane 32-bit permute `op` (0..14) to packed 8-bit-per-lane tags.
+@overflow(wrap)
+priv fn a64_lo_s4_apply_op(op: u8, x: u32, y: u32) -> u32 {
+    match op {
+        0 => (x & 0x0000_00FF) | ((y & 0x0000_00FF) << 8) | ((x & 0x0000_FF00) << 8) | ((y & 0x0000_FF00) << 16),
+        1 => ((x >> 16) & 0x0000_00FF) | ((y & 0x00FF_0000) >> 8) | ((x & 0xFF00_0000) >> 8) | (y & 0xFF00_0000),
+        2 => (x & 0x0000_00FF) | ((x & 0x00FF_0000) >> 8) | ((y & 0x0000_00FF) << 16) | ((y & 0x00FF_0000) << 8),
+        3 => ((x & 0x0000_FF00) >> 8) | ((x & 0xFF00_0000) >> 16) | ((y & 0x0000_FF00) << 8) | (y & 0xFF00_0000),
+        4 => (x & 0x00FF_00FF) | ((y & 0x00FF_00FF) << 8),
+        5 => ((x & 0xFF00_FF00) >> 8) | (y & 0xFF00_FF00),
+        6 => (x & 0x0000_FFFF) | ((y & 0x0000_FFFF) << 16),
+        7 => (x >> 16) | (y & 0xFFFF_0000),
+        8 => (x >> 8) | ((y & 0x0000_00FF) << 24),
+        9 => (x >> 16) | ((y & 0x0000_FFFF) << 16),
+        10 => (x >> 24) | ((y & 0x00FF_FFFF) << 8),
+        11 => ((x & 0x00FF_00FF) << 8) | ((x & 0xFF00_FF00) >> 8),
+        12 => (x & 0x0000_FFFF) | (y & 0xFFFF_0000),
+        _ => (y & 0x0000_FFFF) | (x & 0xFFFF_0000),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct A64S4PairPlan {
+    priv op1: u8,
+    priv a: u8,
+    priv b: u8,
+    priv op2: u8,
+    priv u: u8,
+    priv v: u8,
+    priv miss: u8,
+}
+
+@overflow(wrap)
+priv fn a64_lo_s4_pack_mask(mask: [u8], lane_mask: u8) -> Option<u32> {
+    if mask.len() < 4 || mask[0] >= 8 || mask[1] >= 8 || mask[2] >= 8 || mask[3] >= 8 { return .None }
+    .Some((mask[0] & lane_mask).to_u32() | ((mask[1] & lane_mask).to_u32() << 8) |
+        ((mask[2] & lane_mask).to_u32() << 16) | ((mask[3] & lane_mask).to_u32() << 24))
+}
+
+@overflow(wrap)
+priv fn a64_lo_s4_src_vec(si: u64) -> u32 {
+    ((si.to_u32() << 2) * 0x0101_0101) | 0x0302_0100
+}
+
+priv fn a64_lo_s4_diff_lane(got: u32, want: u32) -> u8 {
+    let x = got ^ want
+    if x == 0 { return 4 }
+    let miss: u8 = 5
+    if (x & 0x0000_00FF) != 0 { miss = 0 }
+    if (x & 0x0000_FF00) != 0 {
+        if miss != 5 { return 5 }
+        miss = 1
+    }
+    if (x & 0x00FF_0000) != 0 {
+        if miss != 5 { return 5 }
+        miss = 2
+    }
+    if (x & 0xFF00_0000) != 0 {
+        if miss != 5 { return 5 }
+        miss = 3
+    }
+    miss
+}
+
+/// Scan `op2` in `0..op2_end` on packed `(uv, vv)`. Returns `(op2 << 8) | miss`
+/// (`miss == 4` for exact, `0..4` for one mismatched lane), or `0xFFFF` on miss.
+@overflow(wrap)
+priv fn a64_lo_s4_match_op2(uv: u32, vv: u32, op2_end: u64, want: u32, want_near: bool) -> u32 {
+    let near: u32 = 0xFFFF
+    for op2 in 0..op2_end {
+        let got = a64_lo_s4_apply_op(op2.to_u8(), uv, vv)
+        if got == want { return (op2.to_u32() << 8) | 4 }
+        if want_near && near == 0xFFFF {
+            let m = a64_lo_s4_diff_lane(got, want)
+            if m < 4 { near = (op2.to_u32() << 8) | m.to_u32() }
+        }
+    }
+    near
+}
+
+/// Zero-allocation search for `t = op1(s_a, s_b); dst = op2(u, v)` (`u`/`v` = 4
+/// names fresh `t`) over `ns <= 4` sources. Rejects zero/out-of-range tags.
+/// With `allow_miss`, returns a 3-of-4-lane match (`miss < 4`) if no exact exists.
+@overflow(wrap)
+priv fn a64_lo_s4_find_pair2(want: u32, ns: u64, allow_miss: bool) -> Option<A64S4PairPlan> {
+    if ns == 0 || ns > 4 || (want & 0xF0F0_F0F0) != 0 { return .None }
+    let one: u32 = 1
+    let need: u32 = (one << ((want & 0x0C) >> 2)) |
+        (one << (((want >> 8) & 0x0C) >> 2)) |
+        (one << (((want >> 16) & 0x0C) >> 2)) |
+        (one << (((want >> 24) & 0x0C) >> 2))
+    let valid: u32 = (one << ns.to_u32()) - 1
+    if (need & (valid ^ 0xF)) != 0 { return .None }
+    if need == 0xF && !allow_miss { return .None }
+    let near: Option<A64S4PairPlan> = .None
+    for ai in 0..ns {
+        let sa = a64_lo_s4_src_vec(ai)
+        for bi in 0..ns {
+            let have1 = (one << ai.to_u32()) | (one << bi.to_u32())
+            let rem1 = need & (have1 ^ 0xF)
+            if !(allow_miss && near.is_none()) && rem1 != 0 && (rem1 & (rem1 - 1)) != 0 { continue }
+            let sb = a64_lo_s4_src_vec(bi)
+            let op1_end: u64 = if ai == bi { 12 } else { 11 }
+            for op1 in 0..op1_end {
+                let t = a64_lo_s4_apply_op(op1.to_u8(), sa, sb)
+                let wn0 = allow_miss && near.is_none()
+                if rem1 == 0 || (wn0 && (rem1 & (rem1 - 1)) == 0) {
+                    let h0 = a64_lo_s4_match_op2(t, t, 12, want, wn0)
+                    if h0 != 0xFFFF {
+                        let p = A64S4PairPlan { op1: op1.to_u8(), a: ai.to_u8(), b: bi.to_u8(), op2: (h0 >> 8).to_u8(), u: 4, v: 4, miss: (h0 & 0xFF).to_u8() }
+                        if p.miss == 4 || need == 0xF { return .Some(p) }
+                        near = .Some(p)
+                    }
+                }
+                for ci in 0..ns {
+                    let rem2 = need & ((have1 | (one << ci.to_u32())) ^ 0xF)
+                    let wn1 = allow_miss && near.is_none()
+                    if rem2 != 0 && (!wn1 || (rem2 & (rem2 - 1)) != 0) { continue }
+                    let sc = a64_lo_s4_src_vec(ci)
+                    let h1 = a64_lo_s4_match_op2(t, sc, 14, want, wn1)
+                    if h1 != 0xFFFF {
+                        let p = A64S4PairPlan { op1: op1.to_u8(), a: ai.to_u8(), b: bi.to_u8(), op2: (h1 >> 8).to_u8(), u: 4, v: ci.to_u8(), miss: (h1 & 0xFF).to_u8() }
+                        if p.miss == 4 || need == 0xF { return .Some(p) }
+                        near = .Some(p)
+                    }
+                    let wn2 = allow_miss && near.is_none()
+                    let h2 = a64_lo_s4_match_op2(sc, t, 11, want, wn2)
+                    if h2 != 0xFFFF {
+                        let p = A64S4PairPlan { op1: op1.to_u8(), a: ai.to_u8(), b: bi.to_u8(), op2: (h2 >> 8).to_u8(), u: ci.to_u8(), v: 4, miss: (h2 & 0xFF).to_u8() }
+                        if p.miss == 4 || need == 0xF { return .Some(p) }
+                        near = .Some(p)
+                    }
+                }
+            }
+        }
+    }
+    near
+}
+
+@overflow(wrap)
+priv fn a64_lo_emit_s4_pair_plan(
+    mut lc: A64LowerState,
+    p: A64S4PairPlan,
+    want: u32,
+    srcs: [backend.codegen.VReg],
+    dst: backend.codegen.VReg,
+) {
+    let t = a64_lo_new_vr(mut lc, .I32x4)
+    a64_lo_emit_s4_op(mut lc, p.op1, srcs[p.a.to_u64()], srcs[p.b.to_u64()], t)
+    let uv = if p.u == 4 { t } else { srcs[p.u.to_u64()] }
+    let vv = if p.v == 4 { t } else { srcs[p.v.to_u64()] }
+    if p.miss == 4 {
+        a64_lo_emit_s4_op(mut lc, p.op2, uv, vv, dst)
+        return
+    }
+    let t2 = a64_lo_new_vr(mut lc, .I32x4)
+    a64_lo_emit_s4_op(mut lc, p.op2, uv, vv, t2)
+    let tag = ((want >> (p.miss.to_u32() * 8)) & 0xFF).to_u64()
+    a64_lo_emit_vins_elem(mut lc, .S4, p.miss, (tag & 3).to_u8(), dst, t2, srcs[tag >> 2])
+}
+
+priv fn a64_lo_emit_s4_base(
+    mut lc: A64LowerState,
+    idx: u64,
+    a: backend.codegen.VReg,
+    b: backend.codegen.VReg,
+    dst: backend.codegen.VReg,
+) {
+    if idx < 16 {
+        let (lhs, rhs) = if (idx & 1) == 0 { (a, b) } else { (b, a) }
+        a64_lo_emit_s4_op(mut lc, (idx >> 1).to_u8(), lhs, rhs, dst)
+        return
+    }
+    if idx < 28 {
+        let e = idx - 16
+        let pair = e / 3
+        let lo = if pair == 1 || pair == 3 { b } else { a }
+        let hi = if pair == 0 || pair == 3 { b } else { a }
+        a64_lo_emit_s4_op(mut lc, (8 + (e % 3)).to_u8(), lo, hi, dst)
+        return
+    }
+    let src = if idx == 28 { a } else { b }
+    a64_lo_emit_s4_op(mut lc, 11, src, src, dst)
+}
+
+@overflow(wrap)
+priv fn a64_lo_emit_s4_base_ins(
+    mut lc: A64LowerState,
+    idx: u64,
+    pat: u64,
+    mask: [u8],
+    a: backend.codegen.VReg,
+    b: backend.codegen.VReg,
+    dst: backend.codegen.VReg,
+) {
+    let last_i: u64 = 0
+    for i in 0..4 {
+        let pl = ((pat >> (i * 4)) & 0xF).to_u8()
+        if mask[i] != pl { last_i = i }
+    }
+    let acc = a64_lo_new_vr(mut lc, .I32x4)
+    a64_lo_emit_s4_base(mut lc, idx, a, b, acc)
+    for i in 0..4 {
+        let pl = ((pat >> (i * 4)) & 0xF).to_u8()
+        let mi = mask[i]
+        if mi == pl { continue }
+        let (sv, sl) = if mi < 4 { (a, mi) } else { (b, mi - 4) }
+        let out = if i == last_i { dst } else { a64_lo_new_vr(mut lc, .I32x4) }
+        a64_lo_emit_vins_elem(mut lc, .S4, i.to_u8(), sl, out, acc, sv)
+        acc = out
+    }
+}
+
+priv fn a64_lo_emit_s4_dup_ins(
+    mut lc: A64LowerState,
+    mask: [u8],
+    a: backend.codegen.VReg,
+    b: backend.codegen.VReg,
+    fill: u8,
+    dst: backend.codegen.VReg,
+) {
+    let last_i: u64 = 0
+    for i in 0..4 {
+        if mask[i] != fill { last_i = i }
+    }
+    let (s0, l0) = if fill < 4 { (a, fill) } else { (b, fill - 4) }
+    let acc = a64_lo_new_vr(mut lc, .I32x4)
+    a64_lo_emit2(mut lc, .VDupElem { arr: .S4, lane: l0 }, backend.codegen.Operand.def_reg(acc), backend.codegen.Operand.use_reg(s0))
+    for i in 0..4 {
+        let mi = mask[i]
+        if mi == fill { continue }
+        let (sv, sl) = if mi < 4 { (a, mi) } else { (b, mi - 4) }
+        let out = if i == last_i { dst } else { a64_lo_new_vr(mut lc, .I32x4) }
+        a64_lo_emit_vins_elem(mut lc, .S4, i.to_u8(), sl, out, acc, sv)
+        acc = out
+    }
+}
+
+/// Lower a 4-lane two-source shuffle (no zero lanes) without `tbl` + `tbl` + `orr`
+/// constant-pool mask loads (1 to 4 register-only NEON instructions vs 7 with masks).
+@overflow(wrap)
+priv fn a64_lo_emit_vshuffle_s4_pair(
+    mut lc: A64LowerState,
+    mask: [u8],
+    a: backend.codegen.VReg,
+    b: backend.codegen.VReg,
+    dst: backend.codegen.VReg,
+) -> bool {
+    if mask.len() != 4 { return false }
+    for i in 0..4 {
+        if mask[i] >= 8 { return false }
+    }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, false, 1, dst) { return true }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, true, 1, dst) { return true }
+    let best_m = mask[0]
+    let best_cnt: u64 = 1
+    for i in 0..4 {
+        let cand = mask[i]
+        let cnt: u64 = 0
+        for j in 0..4 {
+            if mask[j] == cand { cnt += 1 }
+        }
+        if cnt > best_cnt {
+            best_cnt = cnt
+            best_m = cand
+        }
+    }
+    if best_cnt == 4 { return false }
+    if best_cnt == 3 {
+        a64_lo_emit_s4_dup_ins(mut lc, mask, a, b, best_m, dst)
+        return true
+    }
+    let want: u64 = mask[0].to_u64() | (mask[1].to_u64() << 4) |
+        (mask[2].to_u64() << 8) | (mask[3].to_u64() << 12)
+    let best2: u64 = A64_S4_BASE_COUNT
+    let best2_pat: u64 = 0
+    let r_end: u64 = 4
+    for idx in 0..A64_S4_BASE_COUNT {
+        let pat = a64_lo_s4_base_pat(idx)
+        let x = pat ^ want
+        let dc: u64 = 0
+        if (x & 0x000F) != 0 { dc += 1 }
+        if (x & 0x00F0) != 0 { dc += 1 }
+        if (x & 0x0F00) != 0 { dc += 1 }
+        if (x & 0xF000) != 0 { dc += 1 }
+        if dc == 0 {
+            a64_lo_emit_s4_base(mut lc, idx, a, b, dst)
+            return true
+        }
+        if dc == 1 {
+            a64_lo_emit_s4_base_ins(mut lc, idx, pat, mask, a, b, dst)
+            return true
+        }
+        let rev = ((pat & 0x0F0F) << 4) | ((pat & 0xF0F0) >> 4)
+        if rev == want {
+            let t = a64_lo_new_vr(mut lc, .I32x4)
+            a64_lo_emit_s4_base(mut lc, idx, a, b, t)
+            a64_lo_emit2(mut lc, .VUn { arr: .D2, op: .Rev64S }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(t))
+            return true
+        }
+        for r in 1..r_end {
+            let sh = r * 4
+            let rot = ((pat >> sh) | (pat << (16 - sh))) & 0xFFFF
+            if rot == want {
+                let t = a64_lo_new_vr(mut lc, .I32x4)
+                a64_lo_emit_s4_base(mut lc, idx, a, b, t)
+                a64_lo_emit3(mut lc, .VExt { imm: sh.to_u8() }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(t), backend.codegen.Operand.use_reg(t))
+                return true
+            }
+        }
+        if dc == 2 && best2 == A64_S4_BASE_COUNT {
+            best2 = idx
+            best2_pat = pat
+        }
+    }
+    let same_ab = a.id == b.id
+    let lm: u8 = if same_ab { 3 } else { 7 }
+    let ns2: u64 = if same_ab { 1 } else { 2 }
+    let want32: u32 = 0
+    let plan2: Option<A64S4PairPlan> = .None
+    if a64_lo_s4_pack_mask(mask, lm) is .Some(w) {
+        want32 = w
+        plan2 = a64_lo_s4_find_pair2(want32, ns2, best_cnt < 2 && best2 == A64_S4_BASE_COUNT)
+    }
+    if plan2 is .Some(p) {
+        if p.miss == 4 {
+            let sv: [backend.codegen.VReg; 2] = [a, b]
+            a64_lo_emit_s4_pair_plan(mut lc, p, want32, sv[0..2], dst)
+            return true
+        }
+    }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, false, 2, dst) { return true }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, true, 2, dst) { return true }
+    if best_cnt == 2 {
+        a64_lo_emit_s4_dup_ins(mut lc, mask, a, b, best_m, dst)
+        return true
+    }
+    if best2 < A64_S4_BASE_COUNT {
+        a64_lo_emit_s4_base_ins(mut lc, best2, best2_pat, mask, a, b, dst)
+        return true
+    }
+    if plan2 is .Some(p) {
+        let sv: [backend.codegen.VReg; 2] = [a, b]
+        a64_lo_emit_s4_pair_plan(mut lc, p, want32, sv[0..2], dst)
+        return true
+    }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, false, 3, dst) { return true }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, .S4, mask, a, b, true, 3, dst) { return true }
+    a64_lo_emit_s4_dup_ins(mut lc, mask, a, b, best_m, dst)
+    true
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct A64S4Lane {
+    priv vr: backend.codegen.VReg,
+    priv lane: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct A64S4Child {
+    priv iid: u32,
+    priv a: backend.codegen.VReg,
+    priv b: backend.codegen.VReg,
+    priv m0: u8,
+    priv m1: u8,
+    priv m2: u8,
+    priv m3: u8,
+    priv saved: u64,
+    priv dup_pair: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum A64S4SrcKind {
+    Same,
+    PairLive,
+    PairDeadA,
+    PairDeadB,
+    PairDeadBoth,
+}
+
+priv fn a64_lo_s4_src_kind(
+    lc: A64LowerState,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    avr: backend.codegen.VReg,
+    bvr: backend.codegen.VReg,
+) -> A64S4SrcKind {
+    if avr.id == bvr.id { return .Same }
+    let da = lc.bufs.use_cnt[av.idx()] == 1
+    let db = lc.bufs.use_cnt[bv.idx()] == 1
+    if da && db { return .PairDeadBoth }
+    if da { return .PairDeadA }
+    if db { return .PairDeadB }
+    .PairLive
+}
+
+/// Estimate the standalone NEON instruction count of a 4-lane 32-bit `VShuffle`
+/// with all four mask entries in `0..8` (no zero lanes).
+@overflow(wrap)
+priv fn a64_lo_s4_mask_cost(mask: [u8], kind: A64S4SrcKind) -> u64 {
+    let uses_a = mask[0] < 4 || mask[1] < 4 || mask[2] < 4 || mask[3] < 4
+    let uses_b = mask[0] >= 4 || mask[1] >= 4 || mask[2] >= 4 || mask[3] >= 4
+    let one_src = kind == .Same || !uses_a || !uses_b
+    let lane_mask: u8 = if one_src { 3 } else { 7 }
+    let m0: u64 = (mask[0] & lane_mask).to_u64()
+    let m1: u64 = (mask[1] & lane_mask).to_u64()
+    let m2: u64 = (mask[2] & lane_mask).to_u64()
+    let m3: u64 = (mask[3] & lane_mask).to_u64()
+    let want: u64 = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12)
+    let n4: u64 = 4
+    let da: u64 = 0
+    let db: u64 = 0
+    let best_cnt: u64 = 1
+    for i in 0..n4 {
+        let mi = (want >> (i * 4)) & 0xF
+        if mi != i { da += 1 }
+        if !one_src && mi != i + 4 { db += 1 }
+        let cnt: u64 = 0
+        for j in 0..n4 {
+            if ((want >> (j * 4)) & 0xF) == mi { cnt += 1 }
+        }
+        if cnt > best_cnt { best_cnt = cnt }
+    }
+    if da == 0 || (!one_src && db == 0) { return 0 }
+    if best_cnt == 4 { return 1 }
+    let a_dead = kind == .PairDeadA || kind == .PairDeadBoth
+    let b_dead = kind == .PairDeadB || kind == .PairDeadBoth
+    let d0_dead = if !uses_a && uses_b { b_dead } else { a_dead }
+    let best: u64 = 1 + (4 - best_cnt)
+    let ca: u64 = if d0_dead { da } else { da + 1 }
+    if ca < best { best = ca }
+    if !one_src {
+        let cb: u64 = if b_dead { db } else { db + 1 }
+        if cb < best { best = cb }
+    }
+    for idx in 0..A64_S4_BASE_COUNT {
+        let raw = a64_lo_s4_base_pat(idx)
+        let pat = if one_src { raw & 0x3333 } else { raw }
+        let x = pat ^ want
+        let dc: u64 = 0
+        if (x & 0x000F) != 0 { dc += 1 }
+        if (x & 0x00F0) != 0 { dc += 1 }
+        if (x & 0x0F00) != 0 { dc += 1 }
+        if (x & 0xF000) != 0 { dc += 1 }
+        if dc == 0 { return 1 }
+        if 1 + dc < best { best = 1 + dc }
+        let rev = ((pat & 0x0F0F) << 4) | ((pat & 0xF0F0) >> 4)
+        if rev == want && 2 < best { best = 2 }
+        for r in 1..n4 {
+            let sh = r * 4
+            let rot = ((pat >> sh) | (pat << (16 - sh))) & 0xFFFF
+            if rot == want && 2 < best { best = 2 }
+        }
+    }
+    best
+}
+
+/// Match a same-block 4-lane 32-bit `VShuffle` child (no zero lanes) eligible
+/// to be folded into a parent `VShuffle`: either single-use, or a two-source
+/// `[x, x, y, y]` half-splat pair (which always costs 3 NEON insns on its own
+/// and has `saved = 0` when shared so it only folds if the parent does not grow).
+priv fn a64_lo_s4_peel_child(f: backend.ir.Func, lc: A64LowerState, v: backend.ir.Val) -> Option<A64S4Child> {
+    if v.is_none() { return .None }
+    let cur = v
+    let single = lc.bufs.use_cnt[cur.idx()] == 1
+    let steps: u64 = 0
+    while steps < 8 {
+        steps += 1
+        let .Some(wid) = a64_lo_def_inst(f, cur) else { break }
+        let wi = f.insts[wid.idx()]
+        if wi.a == backend.ir.NONE { break }
+        if wi.op == .Copy {
+            cur = backend.ir.Val { id: wi.a }
+            if lc.bufs.use_cnt[cur.idx()] != 1 { single = false }
+            continue
+        }
+        if wi.op == .Bitcast && (wi.ty == .I32x4 || wi.ty == .F32x4) {
+            let src = backend.ir.Val { id: wi.a }
+            let sty = f.ty_of(src)
+            if sty == .I32x4 || sty == .F32x4 {
+                cur = src
+                if lc.bufs.use_cnt[cur.idx()] != 1 { single = false }
+                continue
+            }
+        }
+        break
+    }
+    let .Some(iid) = a64_lo_def_inst(f, cur) else { return .None }
+    if lc.bufs.skip_inst[iid.idx()] || lc.bufs.inst_blk[iid.idx()] != lc.cur_blk { return .None }
+    let ci = f.insts[iid.idx()]
+    if ci.op != .VShuffle || (ci.ty != .I32x4 && ci.ty != .F32x4) { return .None }
+    if ci.a == backend.ir.NONE || ci.b == backend.ir.NONE { return .None }
+    let ca = backend.ir.Val { id: ci.a }
+    let cb = backend.ir.Val { id: ci.b }
+    let aty = f.ty_of(ca)
+    let bty = f.ty_of(cb)
+    if (aty != .I32x4 && aty != .F32x4) || (bty != .I32x4 && bty != .F32x4) { return .None }
+    let cid = ci.c.to_u64()
+    if cid >= f.consts.len() { return .None }
+    let cm = f.consts[cid].bytes.view_of()
+    if cm.len() != 4 { return .None }
+    if cm[0] >= 8 || cm[1] >= 8 || cm[2] >= 8 || cm[3] >= 8 { return .None }
+    let avr = a64_lo_vr(lc, ca)
+    let bvr = a64_lo_vr(lc, cb)
+    if avr.is_none() || bvr.is_none() { return .None }
+    let dup_pair = avr.id != bvr.id && cm[0] == cm[1] && cm[2] == cm[3] && (cm[0] < 4) != (cm[2] < 4)
+    if !single && !dup_pair { return .None }
+    let saved: u64 = if single {
+        let kind = a64_lo_s4_src_kind(lc, ca, cb, avr, bvr)
+        a64_lo_s4_mask_cost(cm, kind)
+    } else {
+        0
+    }
+    .Some(A64S4Child {
+        iid: iid.id,
+        a: avr,
+        b: bvr,
+        m0: cm[0],
+        m1: cm[1],
+        m2: cm[2],
+        m3: cm[3],
+        saved,
+        dup_pair,
+    })
+}
+
+priv fn a64_lo_s4_child_lane(ch: A64S4Child, k: u8) -> A64S4Lane {
+    let mk: u8 = match k {
+        0 => ch.m0,
+        1 => ch.m1,
+        2 => ch.m2,
+        _ => ch.m3,
+    }
+    if mk < 4 {
+        A64S4Lane { vr: ch.a, lane: mk }
+    } else {
+        A64S4Lane { vr: ch.b, lane: mk - 4 }
+    }
+}
+
+@overflow(wrap)
+priv fn a64_lo_emit_s4_lanes_ins(
+    mut lc: A64LowerState,
+    init: backend.codegen.VReg,
+    lanes: [A64S4Lane],
+    skip_mask: u64,
+    dst: backend.codegen.VReg,
+) {
+    // Emit inserts reading from `init` first so `init` can die on the first
+    // insert and coalesce when it has no later uses; SSA keeps `init` intact
+    // if a second insert also reads it.
+    let n4: u64 = 4
+    let one: u64 = 1
+    let order: Vec<u64> = []
+    for i in 0..n4 {
+        if (skip_mask & (one << i)) == 0 && lanes[i].vr.id == init.id {
+            order.push(i)
+        }
+    }
+    for i in 0..n4 {
+        if (skip_mask & (one << i)) == 0 && lanes[i].vr.id != init.id {
+            order.push(i)
+        }
+    }
+    let n = order.len()
+    let acc = init
+    for k in 0..n {
+        let i = order[k]
+        let out = if k + 1 == n { dst } else { a64_lo_new_vr(mut lc, .I32x4) }
+        a64_lo_emit_vins_elem(mut lc, .S4, i.to_u8(), lanes[i].lane, out, acc, lanes[i].vr)
+        acc = out
+    }
+}
+
+/// Look through same-block 4-lane `I32x4`/`F32x4` `VShuffle` children (such as
+/// 3- and 4-source `[l0, l0, 4+l1, 4+l1]` trees) and emit the shortest NEON
+/// sequence directly from the leaf vectors (in-place `ins`, 3-address 1-insn
+/// `zip`/`uzp`/`trn`/`ext`/`rev64` base + `ins`, or `dup` + `ins`).
+/// Dead intermediate `VShuffle`s are removed by pre-RA DCE.
+@overflow(wrap)
+priv fn a64_lo_emit_vshuffle_s4_tree(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    mask: [u8],
+    dst: backend.codegen.VReg,
+) -> bool {
+    if mask.len() != 4 { return false }
+    if mask[0] >= 8 || mask[1] >= 8 || mask[2] >= 8 || mask[3] >= 8 { return false }
+    let avr = a64_lo_vr(lc, av)
+    let bvr = a64_lo_vr(lc, bv)
+    if avr.is_none() || bvr.is_none() { return false }
+    let uses_a = mask[0] < 4 || mask[1] < 4 || mask[2] < 4 || mask[3] < 4
+    let uses_b = mask[0] >= 4 || mask[1] >= 4 || mask[2] >= 4 || mask[3] >= 4
+    let ca: Option<A64S4Child> = if uses_a { a64_lo_s4_peel_child(f, lc, av) } else { .None }
+    let cb: Option<A64S4Child> = if uses_b { a64_lo_s4_peel_child(f, lc, bv) } else { .None }
+    if ca.is_none() && cb.is_none() { return false }
+
+    let n4: u64 = 4
+    let one: u64 = 1
+    let lanes: Vec<A64S4Lane> = []
+    let srcs: Vec<backend.codegen.VReg> = []
+    for i in 0..n4 {
+        let mk = mask[i]
+        let ln = if mk < 4 {
+            if ca is .Some(ch) { a64_lo_s4_child_lane(ch, mk) } else { A64S4Lane { vr: avr, lane: mk } }
+        } else {
+            let k = mk - 4
+            if cb is .Some(ch) { a64_lo_s4_child_lane(ch, k) } else { A64S4Lane { vr: bvr, lane: k } }
+        }
+        lanes.push(ln)
+        let seen = for si in 0..srcs.len() {
+            if srcs[si].id == ln.vr.id { break true }
+        } else { false }
+        if !seen { srcs.push(ln.vr) }
+    }
+    let lv = lanes.view_of()
+
+    let root_kind = a64_lo_s4_src_kind(lc, av, bv, avr, bvr)
+    let root_cost = a64_lo_s4_mask_cost(mask, root_kind)
+    let saved: u64 = 0
+    let peeled_dup_pair = false
+    let ca_iid: u32 = backend.ir.NONE
+    if ca is .Some(ch) {
+        saved += ch.saved
+        if ch.dup_pair { peeled_dup_pair = true }
+        ca_iid = ch.iid
+    }
+    if cb is .Some(ch) {
+        if ch.iid != ca_iid { saved += ch.saved }
+        if ch.dup_pair { peeled_dup_pair = true }
+    }
+    let unfused = root_cost + saved
+
+    let best_ip_vr = srcs[0]
+    let best_ip_dc: u64 = 5
+    let best_ip_skip: u64 = 0
+    for si in 0..srcs.len() {
+        let sv = srcs[si]
+        let dc: u64 = 0
+        let skip: u64 = 0
+        for i in 0..n4 {
+            if lv[i].vr.id == sv.id && lv[i].lane == i.to_u8() {
+                skip = skip | (one << i)
+            } else {
+                dc += 1
+            }
+        }
+        if dc < best_ip_dc {
+            best_ip_dc = dc
+            best_ip_vr = sv
+            best_ip_skip = skip
+        }
+    }
+
+    let best_dup = lv[0]
+    let best_dup_cnt: u64 = 0
+    let best_dup_skip: u64 = 0
+    for i in 0..n4 {
+        let cand = lv[i]
+        let cnt: u64 = 0
+        let skip: u64 = 0
+        for j in 0..n4 {
+            if lv[j].vr.id == cand.vr.id && lv[j].lane == cand.lane {
+                cnt += 1
+                skip = skip | (one << j)
+            }
+        }
+        if cnt > best_dup_cnt {
+            best_dup_cnt = cnt
+            best_dup = cand
+            best_dup_skip = skip
+        }
+    }
+
+    let best_base_dc: u64 = 5
+    let best_base_idx: u64 = 0
+    let best_base_a = srcs[0]
+    let best_base_b = srcs[0]
+    let best_base_skip: u64 = 0
+    let ns = srcs.len()
+    for ai in 0..ns {
+        let sa = srcs[ai]
+        for bi in ai..ns {
+            let sb = srcs[bi]
+            for idx in 0..A64_S4_BASE_COUNT {
+                let pat = a64_lo_s4_base_pat(idx)
+                let dc: u64 = 0
+                let skip: u64 = 0
+                for k in 0..n4 {
+                    let pl = ((pat >> (k * 4)) & 0xF).to_u8()
+                    let pv = if pl < 4 { sa } else { sb }
+                    let pk = pl & 3
+                    if lv[k].vr.id == pv.id && lv[k].lane == pk {
+                        skip = skip | (one << k)
+                    } else {
+                        dc += 1
+                    }
+                }
+                if dc < best_base_dc {
+                    best_base_dc = dc
+                    best_base_idx = idx
+                    best_base_a = sa
+                    best_base_b = sb
+                    best_base_skip = skip
+                    if dc == 0 { break }
+                }
+            }
+            if best_base_dc == 0 { break }
+        }
+        if best_base_dc == 0 { break }
+    }
+
+    let m2: Vec<u8> = []
+    let pair2_cost: u64 = 5
+    if ns == 2 && best_base_dc > 1 && best_dup_cnt < 3 && best_ip_dc > 1 {
+        let s0 = srcs[0].id
+        for i in 0..n4 {
+            let off: u8 = if lv[i].vr.id == s0 { 0 } else { 4 }
+            m2.push(lv[i].lane + off)
+        }
+        pair2_cost = a64_lo_s4_mask_cost(m2.view_of(), .PairLive)
+    }
+
+    let a_dead = root_kind == .PairDeadA || root_kind == .PairDeadBoth
+    let b_dead = root_kind == .PairDeadB || root_kind == .PairDeadBoth
+    let ip_dead = (ca.is_none() && a_dead && best_ip_vr.id == avr.id) ||
+                  (cb.is_none() && b_dead && best_ip_vr.id == bvr.id)
+    let ip_cost: u64 = if best_ip_dc == 0 { 0 } else if ip_dead { best_ip_dc } else { 1 + best_ip_dc }
+    let dup_cost: u64 = 1 + (4 - best_dup_cnt)
+    let base_cost: u64 = 1 + best_base_dc
+    let fused = ip_cost
+    if dup_cost < fused { fused = dup_cost }
+    if base_cost < fused { fused = base_cost }
+    if pair2_cost < fused { fused = pair2_cost }
+    let want32: u32 = 0
+    let plan2: Option<A64S4PairPlan> = .None
+    if fused >= 3 && ns <= 4 {
+        let ok = true
+        for i in 0..n4 {
+            let sid: Option<u64> = for si in 0..ns {
+                if srcs[si].id == lv[i].vr.id { break .Some(si) }
+            } else { .None }
+            if sid is .Some(si) && lv[i].lane < 4 {
+                let tag: u32 = ((si << 2) | lv[i].lane.to_u64()).to_u32()
+                want32 = want32 | (tag << (i * 8).to_u32())
+            } else {
+                ok = false
+            }
+        }
+        if ok {
+            plan2 = a64_lo_s4_find_pair2(want32, ns, fused >= 4)
+            if plan2 is .Some(p) {
+                let pc: u64 = if p.miss == 4 { 2 } else { 3 }
+                if pc < fused { fused = pc }
+            }
+        }
+    }
+    // Keep parallel 1-insn shuffle trees (e.g. zip1+zip1+zip1.2d) on ties;
+    // break ties toward fusing only when peeling a 3-insn half-splat pair so
+    // shared pairs can drop to zero uses and be removed by pre-RA DCE.
+    if !(fused < unfused || (peeled_dup_pair && fused <= unfused)) { return false }
+
+    if best_ip_dc == 0 {
+        a64_lo_emit_copy(mut lc, dst, best_ip_vr, ty)
+        return true
+    }
+    if best_dup_cnt == 4 {
+        a64_lo_emit2(mut lc, .VDupElem { arr: .S4, lane: best_dup.lane }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(best_dup.vr))
+        return true
+    }
+    if best_base_dc == 0 {
+        a64_lo_emit_s4_base(mut lc, best_base_idx, best_base_a, best_base_b, dst)
+        return true
+    }
+    if best_ip_dc == 1 {
+        a64_lo_emit_s4_lanes_ins(mut lc, best_ip_vr, lv, best_ip_skip, dst)
+        return true
+    }
+    if best_dup_cnt == 3 {
+        let acc = a64_lo_new_vr(mut lc, .I32x4)
+        a64_lo_emit2(mut lc, .VDupElem { arr: .S4, lane: best_dup.lane }, backend.codegen.Operand.def_reg(acc), backend.codegen.Operand.use_reg(best_dup.vr))
+        a64_lo_emit_s4_lanes_ins(mut lc, acc, lv, best_dup_skip, dst)
+        return true
+    }
+    if best_base_dc == 1 {
+        let acc = a64_lo_new_vr(mut lc, .I32x4)
+        a64_lo_emit_s4_base(mut lc, best_base_idx, best_base_a, best_base_b, acc)
+        a64_lo_emit_s4_lanes_ins(mut lc, acc, lv, best_base_skip, dst)
+        return true
+    }
+    if pair2_cost == 2 && a64_lo_emit_vshuffle_s4_pair(mut lc, m2.view_of(), srcs[0], srcs[1], dst) {
+        return true
+    }
+    if plan2 is .Some(p) {
+        if p.miss == 4 {
+            a64_lo_emit_s4_pair_plan(mut lc, p, want32, srcs.view_of(), dst)
+            return true
+        }
+    }
+    if best_ip_dc == 2 {
+        a64_lo_emit_s4_lanes_ins(mut lc, best_ip_vr, lv, best_ip_skip, dst)
+        return true
+    }
+    if best_dup_cnt == 2 {
+        let acc = a64_lo_new_vr(mut lc, .I32x4)
+        a64_lo_emit2(mut lc, .VDupElem { arr: .S4, lane: best_dup.lane }, backend.codegen.Operand.def_reg(acc), backend.codegen.Operand.use_reg(best_dup.vr))
+        a64_lo_emit_s4_lanes_ins(mut lc, acc, lv, best_dup_skip, dst)
+        return true
+    }
+    if best_base_dc == 2 {
+        let acc = a64_lo_new_vr(mut lc, .I32x4)
+        a64_lo_emit_s4_base(mut lc, best_base_idx, best_base_a, best_base_b, acc)
+        a64_lo_emit_s4_lanes_ins(mut lc, acc, lv, best_base_skip, dst)
+        return true
+    }
+    if plan2 is .Some(p) {
+        a64_lo_emit_s4_pair_plan(mut lc, p, want32, srcs.view_of(), dst)
+        return true
+    }
+    if best_ip_dc == 3 {
+        a64_lo_emit_s4_lanes_ins(mut lc, best_ip_vr, lv, best_ip_skip, dst)
+        return true
+    }
+    let acc = a64_lo_new_vr(mut lc, .I32x4)
+    a64_lo_emit2(mut lc, .VDupElem { arr: .S4, lane: best_dup.lane }, backend.codegen.Operand.def_reg(acc), backend.codegen.Operand.use_reg(best_dup.vr))
+    a64_lo_emit_s4_lanes_ins(mut lc, acc, lv, best_dup_skip, dst)
+    true
+}
+
+/// Match wider-element `VPerm` or short `VInsElem` sequences for a two-source
+/// 128-bit `VShuffle` before falling back to dual `VTbl1` + `Orr`.
+priv fn a64_lo_emit_vshuffle_pair_reg(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    same_lanes: bool,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    m1: [u8],
+    m2: [u8],
+    mask: [u8],
+    dst: backend.codegen.VReg,
+) -> bool {
+    let a = a64_lo_vr(lc, av)
+    let b = a64_lo_vr(lc, bv)
+    let lb = ty.lane_ty().bytes()
+    if lb < 4 {
+        if a64_lo_coarsen_mask(m1, m2, 4) is .Some(cm4) {
+            let cv = cm4.view_of()
+            if a64_lo_emit_vperm_pair(mut lc, f, ty, .S4, 4, av, bv, cv, dst, false) { return true }
+            if a64_lo_emit_vshuffle_s4_pair(mut lc, cv, a, b, dst) { return true }
+        }
+    }
+    if lb < 2 {
+        if a64_lo_coarsen_mask(m1, m2, 2) is .Some(cm2) {
+            let cv = cm2.view_of()
+            if a64_lo_emit_vperm_pair(mut lc, f, ty, .H8, 8, av, bv, cv, dst, false) { return true }
+            if a64_lo_emit_vshuffle_ins_from(mut lc, .H8, cv, a, b, false, 1, dst) { return true }
+            if a64_lo_emit_vshuffle_ins_from(mut lc, .H8, cv, a, b, true, 1, dst) { return true }
+            if a64_lo_emit_vshuffle_ins_from(mut lc, .H8, cv, a, b, false, 2, dst) { return true }
+            if a64_lo_emit_vshuffle_ins_from(mut lc, .H8, cv, a, b, true, 2, dst) { return true }
+        }
+    }
+    if !same_lanes { return false }
+    let n = ty.lanes().to_u64()
+    if mask.len() != n { return false }
+    if n == 4 {
+        return a64_lo_emit_vshuffle_s4_pair(mut lc, mask, a, b, dst)
+    }
+    let arr = ty_to_vec_arr(ty)
+    if a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, a, b, false, 1, dst) { return true }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, a, b, true, 1, dst) { return true }
+    if a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, a, b, false, 2, dst) { return true }
+    a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, a, b, true, 2, dst)
+}
+
+priv fn a64_lo_is_vrev_s4_full(m: [u8]) -> bool {
+    if m.len() != 16 { return false }
+    for k in 0..16 {
+        if m[k] != (k.to_u8() ^ 12) { return false }
+    }
+    true
+}
+
+priv fn a64_lo_emit_vshuffle_one(
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    same_lanes: bool,
+    src: backend.codegen.VReg,
+    m: [u8],
+    dst: backend.codegen.VReg,
+) {
+    let ty = inst.ty
+    if a64_lo_match_vrot16(m) is .Some(r) {
+        if r == 0 {
+            a64_lo_emit_copy(mut lc, dst, src, ty)
+        } else {
+            a64_lo_emit3(mut lc, .VExt { imm: r }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src), backend.codegen.Operand.use_reg(src))
+        }
+        return
+    }
+    if a64_lo_match_vhalf_zero_upper(m, 0) {
+        a64_lo_emit2(mut lc, .VZeroUpper, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src))
+        return
+    }
+    if a64_lo_match_vhalf_zero_upper(m, 8) {
+        a64_lo_emit2(mut lc, .VDupD1, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src))
+        return
+    }
+    if a64_lo_match_vdup_elem(m) is .Some(dp) {
+        let (arr, lane) = dp
+        a64_lo_emit2(mut lc, .VDupElem { arr, lane }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src))
+        return
+    }
+    if a64_lo_match_vrev16(m) is .Some(rp) {
+        let (arr, op) = rp
+        a64_lo_emit2(mut lc, .VUn { arr, op }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src))
+        return
+    }
+    if same_lanes {
+        let mask = f.consts[inst.c.to_u64()].bytes.view_of()
+        if a64_lo_emit_vshuffle_one_perm(mut lc, ty, src, mask, dst) { return }
+        let n = ty.lanes().to_u64()
+        let arr = ty_to_vec_arr(ty)
+        if a64_lo_match_vperm(mask, n, n / 2, .SelfOnly, false) is .Some(op) {
+            a64_lo_emit3(mut lc, .VPerm64 { arr, op }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src), backend.codegen.Operand.use_reg(src))
+            return
+        }
+        let av = backend.ir.Val { id: inst.a }
+        let bv = backend.ir.Val { id: inst.b }
+        if a64_lo_emit_vshuffle_pair_perm(mut lc, f, ty, av, bv, mask, dst) { return }
+        if mask.len() == n {
+            if a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, src, src, false, 1, dst) { return }
+            if a64_lo_emit_vshuffle_ins_from(mut lc, arr, mask, src, src, true, 1, dst) { return }
+        }
+    }
+    if a64_lo_is_vrev_s4_full(m) {
+        let t = a64_lo_new_vr(mut lc, .I32x4)
+        a64_lo_emit2(mut lc, .VUn { arr: .D2, op: .Rev64S }, backend.codegen.Operand.def_reg(t), backend.codegen.Operand.use_reg(src))
+        a64_lo_emit3(mut lc, .VExt { imm: 8 }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(t), backend.codegen.Operand.use_reg(t))
+        return
+    }
+    if same_lanes && (ty == .I32x4 || ty == .F32x4) {
+        let mask = f.consts[inst.c.to_u64()].bytes.view_of()
+        if mask.len() == 4 {
+            if a64_lo_s4_pack_mask(mask, 3) is .Some(want32) {
+                if a64_lo_s4_find_pair2(want32, 1, false) is .Some(p) {
+                    let sv: [backend.codegen.VReg; 1] = [src]
+                    a64_lo_emit_s4_pair_plan(mut lc, p, want32, sv[0..1], dst)
+                    return
+                }
+            }
+        }
+    }
+    let sym = mctx.intern_cst16(m)
+    let mv = a64_lo_get_vconst_vr(mut lc, sym)
+    a64_lo_emit3(mut lc, .VTbl1, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(src), backend.codegen.Operand.use_reg(mv))
+}
+
+priv fn a64_lo_lower_vshuffle(mut mctx: backend.codegen.ModuleState, mut lc: A64LowerState, f: backend.ir.Func, inst: backend.ir.Inst, dst: backend.codegen.VReg) {
+    let ty = inst.ty
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    let src_ty = f.ty_of(av)
+    let a = a64_lo_vr(lc, av)
+    let b = a64_lo_vr(lc, bv)
+    let src_lanes = src_ty.lanes().to_u64()
+    let dst_lanes = ty.lanes().to_u64()
+    let mask = f.consts[inst.c.to_u64()].bytes.view_of()
+    if ty.bytes() == 16 && src_ty.bytes() == 16 {
+        let (m1, m2, uses_a, uses_b) = a64_vshuffle_masks(ty, src_lanes, mask, av == bv)
+        let same_lanes = src_lanes == dst_lanes
+        if !uses_a && !uses_b {
+            a64_lo_emit_vzero_dst(mut lc, dst)
+        } else if same_lanes && (ty == .I32x4 || ty == .F32x4) &&
+                  a64_lo_emit_vshuffle_s4_tree(mut lc, f, ty, av, bv, mask, dst) {
+            // Fused 4-lane VShuffle tree from leaf vectors; pre-RA DCE drops dead children.
+        } else if uses_a && !uses_b {
+            a64_lo_emit_vshuffle_one(mut mctx, mut lc, f, inst, same_lanes, a, m1.view_of(), dst)
+        } else if !uses_a && uses_b {
+            a64_lo_emit_vshuffle_one(mut mctx, mut lc, f, inst, same_lanes, b, m2.view_of(), dst)
+        } else if a64_lo_match_vext16(m1.view_of(), m2.view_of()) is .Some(r) {
+            a64_lo_emit3(mut lc, .VExt { imm: r }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a), backend.codegen.Operand.use_reg(b))
+        } else if a64_lo_match_vext16(m2.view_of(), m1.view_of()) is .Some(r) {
+            a64_lo_emit3(mut lc, .VExt { imm: r }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(b), backend.codegen.Operand.use_reg(a))
+        } else if a64_lo_emit_vshuffle_halves(mut lc, f, av, bv, m1.view_of(), m2.view_of(), dst) {
+            // Emitted 64-bit half combine (`zip1.2d`/`zip2.2d`/`ins.d[1]` or fused `*2` narrow).
+        } else if same_lanes && a64_lo_emit_vshuffle_pair_perm(mut lc, f, ty, av, bv, mask, dst) {
+            // Emitted 128-bit two-source permute, 2D `ins`, or 64-bit (Q=0) permute.
+        } else if a64_lo_emit_vshuffle_pair_reg(mut lc, f, ty, same_lanes, av, bv, m1.view_of(), m2.view_of(), mask, dst) {
+            // Emitted widened permute or register-only `VInsElem`/`VDupElem` sequence.
+        } else {
+            let sym1 = mctx.intern_cst16(m1.view_of())
+            let sym2 = mctx.intern_cst16(m2.view_of())
+            let mv1 = a64_lo_get_vconst_vr(mut lc, sym1)
+            let mv2 = a64_lo_get_vconst_vr(mut lc, sym2)
+            let t1 = a64_lo_new_vr(mut lc, ty)
+            let t2 = a64_lo_new_vr(mut lc, ty)
+            a64_lo_emit3(mut lc, .VTbl1, backend.codegen.Operand.def_reg(t1), backend.codegen.Operand.use_reg(a), backend.codegen.Operand.use_reg(mv1))
+            a64_lo_emit3(mut lc, .VTbl1, backend.codegen.Operand.def_reg(t2), backend.codegen.Operand.use_reg(b), backend.codegen.Operand.use_reg(mv2))
+            a64_lo_emit3(mut lc, .VBin { arr: .B16, op: .Orr }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(t1), backend.codegen.Operand.use_reg(t2))
+        }
+        return
+    }
+    let acc = a64_lo_emit_vzero(mut lc, ty)
+    for i in 0..dst_lanes {
+        if i >= mask.len() { break }
+        let m = mask[i]
+        if m == 0xFF { continue }
+        let mi = m.to_u64()
+        if mi < src_lanes {
+            let lv = a64_lo_emit_vextract(mut lc, src_ty, a, mi.to_u8())
+            acc = a64_lo_emit_vinsert(mut lc, ty, acc, lv, i.to_u8())
+        } else if mi < src_lanes * 2 {
+            let lv = a64_lo_emit_vextract(mut lc, src_ty, b, (mi - src_lanes).to_u8())
+            acc = a64_lo_emit_vinsert(mut lc, ty, acc, lv, i.to_u8())
+        }
+    }
+    a64_lo_emit_copy(mut lc, dst, acc, ty)
+}
+
+/// Match a same-block `VExtractLane` (peeling same-width `Bitcast`/`Copy`) from a
+/// 128-bit vector with matching lane byte width so `VInsertLane` and `VSplat` stay
+/// in NEON registers (`ins`/`dup` element).
+priv fn a64_lo_match_vextract_lane(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    lane_bytes: u32,
+) -> Option<(backend.codegen.VReg, u8)> {
+    if v.is_none() { return .None }
+    let cur = f.resolve(v)
+    for _ in 0..3 {
+        let .Some(eiid) = a64_lo_def_inst(f, cur) else { return .None }
+        if lc.bufs.inst_blk[eiid.idx()] != lc.cur_blk { return .None }
+        let ei = f.insts[eiid.idx()]
+        if (ei.op == .Bitcast || ei.op == .Copy) && ei.a != backend.ir.NONE && ei.ty.bytes() == lane_bytes {
+            let nxt = f.resolve(backend.ir.Val { id: ei.a })
+            if f.ty_of(nxt).bytes() != lane_bytes { return .None }
+            cur = nxt
+            continue
+        }
+        if ei.op != .VExtractLane || ei.a == backend.ir.NONE { return .None }
+        let sv = backend.ir.Val { id: ei.a }
+        let sty = f.ty_of(sv)
+        if !sty.is_vec() || sty.bytes() != 16 || sty.lane_ty().bytes() != lane_bytes {
+            return .None
+        }
+        if ei.extra.to_u32() >= sty.lanes() { return .None }
+        let svr = a64_lo_vr(lc, sv)
+        if svr.is_none() { return .None }
+        return .Some((svr, ei.extra))
+    }
+    .None
+}
+
+priv fn a64_lo_lower_vec_lane_op(
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+) fails { backend.codegen.Error } {
+    let ty = inst.ty
+    match inst.op {
+        .VSplat => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let srcv = backend.ir.Val { id: inst.a }
+            let is_zero = false
+            if ty.is_vec_float() {
+                if f.as_fconst(srcv) is .Some(fbits) {
+                    if (fbits & ty.lane_ty().mask64()) == 0 { is_zero = true }
+                }
+            } else {
+                if f.as_iconst(srcv) is .Some(raw) {
+                    if (raw & ty.lane_ty().mask64()) == 0 { is_zero = true }
+                }
+            }
+            if is_zero {
+                a64_lo_emit_vzero_dst(mut lc, dst)
+            } else {
+                if ty.is_vec_float() {
+                    if f.as_fconst(srcv) is .Some(fbits) {
+                        if ty == .F32x4 {
+                            if f32_imm8((fbits & 0xFFFF_FFFF).to_u32()) is .Some(imm8) {
+                                a64_lo_emit1(mut lc, .VFmovImm { is_f64: false, imm8 }, backend.codegen.Operand.def_reg(dst))
+                                return
+                            }
+                        } else if ty == .F64x2 {
+                            if f64_imm8(fbits) is .Some(imm8) {
+                                a64_lo_emit1(mut lc, .VFmovImm { is_f64: true, imm8 }, backend.codegen.Operand.def_reg(dst))
+                                return
+                            }
+                        }
+                    }
+                } else if f.as_iconst(srcv) is .Some(raw) {
+                    if ty == .I8x16 {
+                        a64_lo_emit1(mut lc, .VMoviB { imm: (raw & 0xFF).to_u8() }, backend.codegen.Operand.def_reg(dst))
+                        return
+                    }
+                    if ty == .I16x8 {
+                        a64_lo_emit1(mut lc, .VMoviH { imm: (raw & 0xFFFF).to_u16() }, backend.codegen.Operand.def_reg(dst))
+                        return
+                    }
+                    if ty == .I32x4 {
+                        let w = (raw & 0xFFFF_FFFF).to_u32()
+                        if a64_lo_is_movi_s4(w) {
+                            a64_lo_emit1(mut lc, .VMoviS { imm: w }, backend.codegen.Operand.def_reg(dst))
+                            return
+                        }
+                        if f32_imm8(w) is .Some(imm8) {
+                            a64_lo_emit1(mut lc, .VFmovImm { is_f64: false, imm8 }, backend.codegen.Operand.def_reg(dst))
+                            return
+                        }
+                    }
+                    if ty == .I64x2 {
+                        if movi_d2_imm8(raw) is .Some(imm8) {
+                            a64_lo_emit1(mut lc, .VMoviD { imm8 }, backend.codegen.Operand.def_reg(dst))
+                            return
+                        }
+                    }
+                }
+                if ty.bytes() == 16 {
+                    if a64_lo_match_vextract_lane(f, lc, srcv, ty.lane_ty().bytes()) is .Some(ep) {
+                        let (svr, sl) = ep
+                        a64_lo_emit2(
+                            mut lc,
+                            .VDupElem { arr: ty_to_vec_arr(ty), lane: sl },
+                            backend.codegen.Operand.def_reg(dst),
+                            backend.codegen.Operand.use_reg(svr),
+                        )
+                        return
+                    }
+                }
+                let src = a64_lo_vr(lc, srcv)
+                a64_lo_emit2(
+                    mut lc,
+                    .VSplat { arr: ty_to_vec_arr(ty), is_float: ty.is_vec_float() },
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(src),
+                )
+            }
+        }
+
+        .VExtractLane => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let av = backend.ir.Val { id: inst.a }
+            let src_ty = f.ty_of(av)
+            let lane = inst.extra
+            if lane.to_u32() >= src_ty.lanes() {
+                fail .Internal { item: "arm64 lower", what: "VExtractLane index out of range" }
+            }
+            let is_float = ty.is_float()
+            // Hint coalescing for lane 0 of FP vectors (0 insns when dst == src).
+            let fl: u8 = if lane == 0 && is_float { backend.codegen.RA_INST_COPY } else { 0 }
+            let avr = a64_lo_vr(lc, av)
+            a64_lo_emit2_flags(
+                mut lc,
+                .VExtract { arr: ty_to_vec_arr(src_ty), is_float, lane },
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(avr),
+                fl,
+            )
+        }
+
+        .VInsertLane => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let lane = inst.extra
+            if lane.to_u32() >= ty.lanes() {
+                fail .Internal { item: "arm64 lower", what: "VInsertLane index out of range" }
+            }
+            let fl_id = lc.bufs.sext_fold_load[iid.idx()]
+            if fl_id != backend.ir.NONE {
+                // Folded `VInsertLane(zero, 0, load64)` -> `ldr dN, [addr]` (zeroes bits 64..127).
+                let li = f.insts[fl_id.to_u64()]
+                let (addr, bvr, ivr) = a64_lo_match_addr(f, lc, backend.ir.Val { id: li.a }, li.b.to_i32(), 3)
+                let notrap = a64_lo_load_notrap(li)
+                a64_lo_emit_addr_inst(mut lc, .Load { ty: .F64, addr, notrap, vol: false }, backend.codegen.Operand.def_reg(dst), bvr, ivr)
+                return
+            }
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            let ext_src: Option<(backend.codegen.VReg, u8)> = if ty.bytes() == 16 {
+                a64_lo_match_vextract_lane(f, lc, bv, ty.lane_ty().bytes())
+            } else {
+                .None
+            }
+            if lane == 0 && (ty == .I64x2 || ty == .I32x4) && a64_lo_is_vec_zero(f, av, ty) {
+                if ext_src is .Some(ep) {
+                    if ty == .I64x2 {
+                        let (svr, sl) = ep
+                        let mi: MInst = if sl == 0 { .VZeroUpper } else { .VDupD1 }
+                        a64_lo_emit2(mut lc, mi, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(svr))
+                        return
+                    }
+                } else {
+                    // `fmov dN, xM` / `fmov sN, wM` architecturally zeroes upper bits of Vn.
+                    let sc = a64_lo_vr(lc, bv)
+                    a64_lo_emit2(
+                        mut lc,
+                        .FMovGpr { is_f64: ty == .I64x2, to_gpr: false },
+                        backend.codegen.Operand.def_reg(dst),
+                        backend.codegen.Operand.use_reg(sc),
+                    )
+                    return
+                }
+            }
+            let vec = a64_lo_vr(lc, av)
+            // For `F64x2` `VInsertLane(VSplat(a), b, 1)`, lane 1 is overwritten and `a`
+            // already occupies `va.d[0]`, so reuse `a` directly and let pre-RA DCE drop `dup`.
+            if ty == .F64x2 && lane == 1 && lc.bufs.use_cnt[av.idx()] == 1 {
+                if a64_lo_def_inst(f, av) is .Some(siid) {
+                    let si = f.insts[siid.idx()]
+                    if si.op == .VSplat && si.ty == .F64x2 && si.a != backend.ir.NONE {
+                        let sa = backend.ir.Val { id: si.a }
+                        if f.ty_of(sa) == .F64 {
+                            let svr = a64_lo_vr(lc, sa)
+                            if !svr.is_none() { vec = svr }
+                        }
+                    }
+                }
+            }
+            if ext_src is .Some(ep) {
+                let (svr, sl) = ep
+                a64_lo_emit_vins_elem(mut lc, ty_to_vec_arr(ty), lane, sl, dst, vec, svr)
+                return
+            }
+            let sc = a64_lo_vr(lc, bv)
+            a64_lo_emit3(
+                mut lc,
+                .VInsert { arr: ty_to_vec_arr(ty), is_float: ty.is_vec_float(), lane },
+                backend.codegen.Operand.def_reuse(dst, 1),
+                backend.codegen.Operand.use_reg(vec),
+                backend.codegen.Operand.use_reg(sc),
+            )
+        }
+
+        .VShuffle => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            a64_lo_lower_vshuffle(mut mctx, mut lc, f, inst, dst)
+        }
+
+        .VBitmask => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let av = backend.ir.Val { id: inst.a }
+            let src_ty = f.ty_of(av)
+            a64_lo_emit2(
+                mut lc,
+                .VBitmask { arr: ty_to_vec_arr(src_ty) },
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(a64_lo_vr(lc, av)),
+            )
+        }
+
+        .VPshufb => {
+            a64_lo_lower_vpshufb(mut mctx, mut lc, f, inst)
+        }
+        _ => fail .Internal { item: "arm64 lower", what: "unexpected vector lane op" },
+    }
+}
+
+priv fn a64_lo_lower_vec_reduce(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+) fails { backend.codegen.Error } {
+    let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+    let av = backend.ir.Val { id: inst.a }
+    let src_ty = f.ty_of(av)
+    let v = a64_lo_vr(lc, av)
+    let lty = src_ty.lane_ty()
+    if !lty.is_float() && (inst.op == .VReduceAdd || inst.op == .VReduceAnd || inst.op == .VReduceOr || inst.op == .VReduceXor) {
+        let rop: VRedOp = match inst.op {
+            .VReduceAdd => .Add,
+            .VReduceAnd => .And,
+            .VReduceOr => .Or,
+            _ => .Xor,
+        }
+        a64_lo_emit2(mut lc, .VReduceInt { arr: ty_to_vec_arr(src_ty), op: rop }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(v))
+    } else if !lty.is_float() && (inst.op == .VReduceMin || inst.op == .VReduceMax) &&
+              (src_ty == .I8x16 || src_ty == .I16x8 || src_ty == .I32x4) {
+        // IR `VReduceMin`/`VReduceMax` on integer vectors are always signed (`FK_PLAIN`).
+        let rop: VRedOp = if inst.op == .VReduceMin { .SMin } else { .SMax }
+        a64_lo_emit2(mut lc, .VReduceInt { arr: ty_to_vec_arr(src_ty), op: rop }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(v))
+    } else if src_ty == .F64x2 && inst.op == .VReduceAdd {
+        a64_lo_emit2(mut lc, .VReduceFAddD2, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(v))
+    } else {
+        // Strict left-to-right reduction (preserves IEEE-754 order for F32x4).
+        let is_fp = lty.is_float()
+        let rop_opt: Option<backend.ir.Op> = if is_fp {
+            match inst.op {
+                .VReduceAdd => .Some(.FAdd),
+                .VReduceMin => .Some(.FMin),
+                .VReduceMax => .Some(.FMax),
+                _ => .None,
+            }
+        } else {
+            match inst.op {
+                .VReduceMin => .Some(.SMin),
+                .VReduceMax => .Some(.SMax),
+                _ => .None,
+            }
+        }
+        let .Some(rop) = rop_opt else {
+            let nm = inst.op.name()
+            if is_fp {
+                fail .Unsupported { item: f.name.clone(), what: "arm64 lower: unsupported float vector reduce $nm" }
+            }
+            fail .Unsupported { item: f.name.clone(), what: "arm64 lower: unsupported integer vector reduce $nm" }
+        }
+        let lanes = src_ty.lanes().to_u64()
+        let acc = a64_lo_emit_vextract(mut lc, src_ty, v, 0)
+        for i in 1..lanes {
+            let lv = a64_lo_emit_vextract(mut lc, src_ty, v, i.to_u8())
+            let nxt = if i + 1 == lanes { dst } else { a64_lo_new_vr(mut lc, lty) }
+            if is_fp {
+                a64_lo_emit_scalar_fp_bin_vr(mut lc, rop, lty, nxt, acc, lv)?
+            } else {
+                a64_lo_emit_scalar_int_bin_vr(mut lc, rop, lty, nxt, acc, lv, false)?
+            }
+            acc = nxt
+        }
+    }
+}
+
+priv fn a64_lo_match_comm_splat(f: backend.ir.Func, inst: backend.ir.Inst, vty: backend.ir.Ty, want: u64) -> Option<backend.ir.Val> {
+    if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return .None }
+    let lmask = vty.lane_ty().mask64()
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    if a64_lo_vec_splat_const(f, bv, vty) is .Some(cb) {
+        if (cb & lmask) == want { return .Some(av) }
+    }
+    if a64_lo_vec_splat_const(f, av, vty) is .Some(ca) {
+        if (ca & lmask) == want { return .Some(bv) }
+    }
+    .None
+}
+
+/// Match `SMin(SMax(x, lo), hi)` or `SMax(SMin(x, hi), lo)` on `src_ty`.
+priv fn a64_lo_match_clamp_splat(f: backend.ir.Func, ci: backend.ir.Inst, src_ty: backend.ir.Ty, lo: u64, hi: u64) -> Option<backend.ir.Val> {
+    if ci.op != .SMin && ci.op != .SMax { return .None }
+    let is_min = ci.op == .SMin
+    let outer_k = if is_min { hi } else { lo }
+    let inner_k = if is_min { lo } else { hi }
+    let inner_op: backend.ir.Op = if is_min { .SMax } else { .SMin }
+    let .Some(inner) = a64_lo_match_comm_splat(f, ci, src_ty, outer_k) else { return .None }
+    let .Some(iid) = a64_lo_def_inst(f, inner) else { return .None }
+    let ii = f.insts[iid.idx()]
+    if ii.op != inner_op || ii.ty != src_ty { return .None }
+    a64_lo_match_comm_splat(f, ii, src_ty, inner_k)
+}
+
+/// Match `clamp(round_ashr(a, imm), 0, (1 << dst_bits) - 1)` for `sqrshrun` (`1 <= imm <= dst_bits`).
+@overflow(wrap)
+priv fn a64_lo_match_sqrshrun(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    src_ty: backend.ir.Ty,
+    dst_bits: u64,
+) -> Option<(backend.codegen.VReg, u8)> {
+    let .Some(cid) = a64_lo_def_inst(f, v) else { return .None }
+    let ci = f.insts[cid.idx()]
+    if ci.ty != src_ty { return .None }
+    let one: u64 = 1
+    let max_u = (one << dst_bits) - 1
+    let .Some(tv) = a64_lo_match_clamp_splat(f, ci, src_ty, 0, max_u) else { return .None }
+    let src_bits = src_ty.lane_ty().bits().to_u64()
+    let .Some(tid) = a64_lo_def_inst(f, tv) else { return .None }
+    let ti = f.insts[tid.idx()]
+    if ti.op != .AShr || ti.ty != src_ty || ti.a == backend.ir.NONE || ti.b == backend.ir.NONE { return .None }
+    let .Some(rk1) = a64_lo_vec_splat_const(f, backend.ir.Val { id: ti.b }, src_ty) else { return .None }
+    if (rk1 & (src_bits - 1)) != 1 { return .None }
+    let .Some(sid) = a64_lo_def_inst(f, backend.ir.Val { id: ti.a }) else { return .None }
+    let si = f.insts[sid.idx()]
+    if si.ty != src_ty { return .None }
+    if si.op == .SAddSat {
+        let .Some(av) = a64_lo_match_comm_splat(f, si, src_ty, 1) else { return .None }
+        let avr = a64_lo_vr(lc, av)
+        if avr.is_none() { return .None }
+        return .Some((avr, 1))
+    }
+    if si.op == .IAdd {
+        let .Some(s1v) = a64_lo_match_comm_splat(f, si, src_ty, 1) else { return .None }
+        let .Some(s1id) = a64_lo_def_inst(f, s1v) else { return .None }
+        let s1i = f.insts[s1id.idx()]
+        if s1i.op != .AShr || s1i.ty != src_ty || s1i.a == backend.ir.NONE || s1i.b == backend.ir.NONE { return .None }
+        let .Some(rk2) = a64_lo_vec_splat_const(f, backend.ir.Val { id: s1i.b }, src_ty) else { return .None }
+        let k = rk2 & (src_bits - 1)
+        if k < 1 || k >= dst_bits { return .None }
+        let avr = a64_lo_vr(lc, backend.ir.Val { id: s1i.a })
+        if avr.is_none() { return .None }
+        return .Some((avr, (k + 1).to_u8()))
+    }
+    .None
+}
+
+/// Match `SMin(AShr(IMul(VWiden(a), VWiden(b)), w - 1), (1 << (w - 1)) - 1)` for `sqdmulh`.
+@overflow(wrap)
+priv fn a64_lo_match_sqdmulh_half(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    wide_ty: backend.ir.Ty,
+    dst_bits: u64,
+    want_hi: bool,
+) -> Option<(backend.ir.Val, backend.ir.Val)> {
+    let sh_amt = dst_bits - 1
+    let one: u64 = 1
+    let max_pos = (one << sh_amt) - 1
+    let .Some(cid) = a64_lo_def_inst(f, v) else { return .None }
+    let ci = f.insts[cid.idx()]
+    if ci.op != .SMin || ci.ty != wide_ty { return .None }
+    let .Some(dv) = a64_lo_match_comm_splat(f, ci, wide_ty, max_pos) else { return .None }
+    let .Some(did) = a64_lo_def_inst(f, dv) else { return .None }
+    let di = f.insts[did.idx()]
+    if di.op != .AShr || di.ty != wide_ty || di.a == backend.ir.NONE || di.b == backend.ir.NONE { return .None }
+    let wide_bits = wide_ty.lane_ty().bits().to_u64()
+    let .Some(rk) = a64_lo_vec_splat_const(f, backend.ir.Val { id: di.b }, wide_ty) else { return .None }
+    if (rk & (wide_bits - 1)) != sh_amt { return .None }
+    let .Some(pid) = a64_lo_def_inst(f, backend.ir.Val { id: di.a }) else { return .None }
+    let pi = f.insts[pid.idx()]
+    if pi.op != .IMul || pi.ty != wide_ty || pi.a == backend.ir.NONE || pi.b == backend.ir.NONE { return .None }
+    let .Some(mp) = a64_lo_match_vmull(f, lc, backend.ir.Val { id: pi.a }, backend.ir.Val { id: pi.b }, wide_ty) else {
+        return .None
+    }
+    let (sa, sb, _, signed, hi) = mp
+    if !signed { return .None }
+    if hi != want_hi && !(a64_lo_is_vec_sym64(f, sa) && a64_lo_is_vec_sym64(f, sb)) {
+        return .None
+    }
+    .Some((sa, sb))
+}
+
+priv fn a64_lo_emit_sqdmulh(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    src_ty: backend.ir.Ty,
+    dst_arr: VecArr,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    dst: backend.codegen.VReg,
+) -> bool {
+    if ty != .I16x8 && ty != .I32x4 { return false }
+    let dst_bits = ty.lane_ty().bits().to_u64()
+    let .Some(lo_ab) = a64_lo_match_sqdmulh_half(f, lc, av, src_ty, dst_bits, false) else {
+        return false
+    }
+    let (la, lb) = lo_ab
+    if a64_lo_is_vec_zero(f, bv, src_ty) {
+        a64_lo_emit3(
+            mut lc,
+            .VSqdmulh { arr: dst_arr, width: .W64 },
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, la)),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, lb)),
+        )
+        return true
+    }
+    let .Some(hi_ab) = a64_lo_match_sqdmulh_half(f, lc, bv, src_ty, dst_bits, true) else {
+        return false
+    }
+    let (ha, hb) = hi_ab
+    if (la == ha && lb == hb) || (la == hb && lb == ha) {
+        a64_lo_emit3(
+            mut lc,
+            .VSqdmulh { arr: dst_arr, width: .W128 },
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, la)),
+            backend.codegen.Operand.use_reg(a64_lo_vr(lc, lb)),
+        )
+        return true
+    }
+    false
+}
+
+/// Match `SMin(SMax(x, -(1 << (dst_bits-1))), (1 << (dst_bits-1)) - 1)` (either order) for `sqxtn`.
+@overflow(wrap)
+priv fn a64_lo_match_sqxtn(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    src_ty: backend.ir.Ty,
+    dst_bits: u64,
+) -> Option<backend.codegen.VReg> {
+    if dst_bits != 8 && dst_bits != 16 && dst_bits != 32 { return .None }
+    let .Some(cid) = a64_lo_def_inst(f, v) else { return .None }
+    let ci = f.insts[cid.idx()]
+    if ci.ty != src_ty { return .None }
+    let one: u64 = 1
+    let half = one << (dst_bits - 1)
+    let max_s = half - 1
+    let lmask = src_ty.lane_ty().mask64()
+    let min_s = (0 - half) & lmask
+    let .Some(xv) = a64_lo_match_clamp_splat(f, ci, src_ty, min_s, max_s) else { return .None }
+    let xvr = a64_lo_vr(lc, xv)
+    if xvr.is_none() { return .None }
+    .Some(xvr)
+}
+
+/// Match a single-use, same-block `IAdd`/`ISub` for `addhn`/`subhn`/`raddhn`/`rsubhn`.
+priv fn a64_lo_match_vhn(f: backend.ir.Func, lc: A64LowerState, yv: backend.ir.Val, src_ty: backend.ir.Ty, round: bool) -> Option<A64NarrowHalf> {
+    if lc.bufs.use_cnt[yv.idx()] != 1 { return .None }
+    let .Some(aid) = a64_lo_def_inst(f, yv) else { return .None }
+    if lc.bufs.inst_blk[aid.idx()] != lc.cur_blk { return .None }
+    let ai = f.insts[aid.idx()]
+    if (ai.op != .IAdd && ai.op != .ISub) || ai.ty != src_ty || ai.a == backend.ir.NONE || ai.b == backend.ir.NONE { return .None }
+    let lhs = backend.ir.Val { id: ai.a }
+    let rhs = backend.ir.Val { id: ai.b }
+    // Keep `addp`, `smlal`/`smlsl`/`mla`/`mls`, and `*addl`/`*subl` fusions intact.
+    if a64_lo_match_vmul1(f, lc, rhs, src_ty) is .Some(_) { return .None }
+    if ai.op == .IAdd && ((a64_lo_match_vmul1(f, lc, lhs, src_ty) is .Some(_)) || (a64_lo_match_addp(f, lc, lhs, rhs, src_ty) is .Some(_))) {
+        return .None
+    }
+    if lc.bufs.use_cnt[lhs.idx()] == 1 && lc.bufs.use_cnt[rhs.idx()] == 1 {
+        if a64_lo_widen_int_src(src_ty) is .Some(ws) {
+            let (want_src, _) = ws
+            if a64_lo_match_vwiden_int(f, lc, lhs, src_ty, want_src) is .Some(wa) {
+                if a64_lo_match_vwiden_int(f, lc, rhs, src_ty, want_src) is .Some(wb) {
+                    if wa.1 == wb.1 && wa.2 == wb.2 { return .None }
+                }
+            }
+        }
+    }
+    let lvr = a64_lo_vr(lc, lhs)
+    let rvr = a64_lo_vr(lc, rhs)
+    if lvr.is_none() || rvr.is_none() { return .None }
+    let op: VecHnOp = if ai.op == .IAdd && round { .RoundAdd } else if ai.op == .IAdd { .Add } else if round { .RoundSub } else { .Sub }
+    .Some(.HighNarrow { op, lhs: lvr, rhs: rvr })
+}
+
+@overflow(wrap)
+priv fn a64_lo_match_vnarrow_half(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    v: backend.ir.Val,
+    src_ty: backend.ir.Ty,
+    dst_bits: u64,
+) -> A64NarrowHalf {
+    let base: A64NarrowHalf = .Unary { op: .Trunc, src: a64_lo_vr(lc, v) }
+    if lc.bufs.use_cnt[v.idx()] != 1 { return base }
+    if a64_lo_match_sqrshrun(f, lc, v, src_ty, dst_bits) is .Some(sq) {
+        let (svr, shift) = sq
+        return .Unary { op: .Sqrshrun { shift }, src: svr }
+    }
+    if a64_lo_match_sqxtn(f, lc, v, src_ty, dst_bits) is .Some(qvr) {
+        return .Unary { op: .Sqxtn, src: qvr }
+    }
+    let .Some(sid) = a64_lo_def_inst(f, v) else { return base }
+    let si = f.insts[sid.idx()]
+    if (si.op != .LShr && si.op != .AShr) || si.ty != src_ty { return base }
+    if si.a == backend.ir.NONE || si.b == backend.ir.NONE { return base }
+    let .Some(raw_k) = a64_lo_vec_splat_const(f, backend.ir.Val { id: si.b }, src_ty) else { return base }
+    let src_bits = src_ty.lane_ty().bits().to_u64()
+    let amt = raw_k & (src_bits - 1)
+    if amt == 0 || amt > dst_bits { return base }
+    let xv = backend.ir.Val { id: si.a }
+    let xvr = a64_lo_vr(lc, xv)
+    if xvr.is_none() { return base }
+    // Since `amt <= dst_bits` and `src_bits == 2 * dst_bits`, bits `[amt + dst_bits - 1 : amt]`
+    // of wrapping `IAdd(y, 1 << (amt - 1))` equal non-saturating `rshrn` for all `y`.
+    let yv = xv
+    let yvr = xvr
+    let round = false
+    if lc.bufs.use_cnt[xv.idx()] == 1 {
+        if a64_lo_def_inst(f, xv) is .Some(aid) {
+            let ai = f.insts[aid.idx()]
+            if ai.op == .IAdd && ai.ty == src_ty {
+                let one: u64 = 1
+                let want = one << (amt - 1)
+                if a64_lo_match_comm_splat(f, ai, src_ty, want) is .Some(cand) {
+                    let cvr = a64_lo_vr(lc, cand)
+                    if !cvr.is_none() {
+                        yv = cand
+                        yvr = cvr
+                        round = true
+                    }
+                }
+            }
+        }
+    }
+    // At `amt == dst_bits`, bits `[2*dst_bits - 1 : dst_bits]` depend only on the wrapping
+    // `2*dst_bits` sum/diff (plus optional rounding bias), matching `addhn`/`subhn`/`r*hn`.
+    if amt == dst_bits {
+        if a64_lo_match_vhn(f, lc, yv, src_ty, round) is .Some(hn) { return hn }
+    }
+    let op: VNarrowOp = if round { .Rshrn { shift: amt.to_u8() } } else { .Shrn { shift: amt.to_u8() } }
+    .Unary { op, src: yvr }
+}
+
+/// Match `Shl(VWidenLo/Hi(src), amt)` where `0 < amt < narrow_bits` for `sshll`/`ushll`.
+priv fn a64_lo_match_vwiden_shl(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    av: backend.ir.Val,
+    ty: backend.ir.Ty,
+    amt: u8,
+) -> Option<(backend.codegen.VReg, VecArr, bool, bool)> {
+    let .Some(ws) = a64_lo_widen_int_src(ty) else { return .None }
+    let (want_src, src_arr) = ws
+    if amt.to_u64() >= want_src.lane_ty().bits().to_u64() { return .None }
+    let .Some(wm) = a64_lo_match_vwiden_int(f, lc, av, ty, want_src) else { return .None }
+    let (svr, sign, half) = wm
+    .Some((svr, src_arr, sign == .Signed, half == .Hi))
+}
+
+priv fn a64_lo_lower_vec_resize(mut lc: A64LowerState, f: backend.ir.Func, inst: backend.ir.Inst) fails { backend.codegen.Error } {
+    let ty = inst.ty
+    match inst.op {
+        .VWidenLo | .VWidenHi => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let av = backend.ir.Val { id: inst.a }
+            let src_ty = f.ty_of(av)
+            let a = a64_lo_vr(lc, av)
+            let hi = inst.op == .VWidenHi
+            let is_float = src_ty == .F32x4 && ty == .F64x2
+            let is_int = (src_ty == .I8x16 && ty == .I16x8) ||
+                (src_ty == .I16x8 && ty == .I32x4) ||
+                (src_ty == .I32x4 && ty == .I64x2)
+            if !is_float && !is_int {
+                fail .Unsupported { item: "arm64 lower", what: "unsupported VWiden type" }
+            }
+            let signed = is_int && (inst.flags & backend.ir.VWIDEN_SIGNED) != 0
+            a64_lo_emit2(
+                mut lc,
+                .VWiden { src_arr: ty_to_vec_arr(src_ty), is_float, signed, hi, shift: 0 },
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(a),
+            )
+        }
+
+        .VNarrow => {
+            let dst = a64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            let src_ty = f.ty_of(av)
+            let is_float = src_ty == .F64x2 && ty == .F32x4
+            let is_int = (src_ty == .I16x8 && ty == .I8x16) ||
+                (src_ty == .I32x4 && ty == .I16x8) ||
+                (src_ty == .I64x2 && ty == .I32x4)
+            if !is_float && !is_int {
+                fail .Unsupported { item: "arm64 lower", what: "unsupported VNarrow type" }
+            }
+            let dst_arr = ty_to_vec_arr(ty)
+            if is_int {
+                if a64_lo_emit_sqdmulh(mut lc, f, ty, src_ty, dst_arr, av, bv, dst) {
+                    return
+                }
+                let dst_bits = ty.lane_ty().bits().to_u64()
+                let lo = a64_lo_match_vnarrow_half(f, lc, av, src_ty, dst_bits)
+                if a64_lo_is_vec_zero(f, bv, src_ty) {
+                    a64_lo_emit_narrow_lo(mut lc, dst_arr, lo, dst)
+                    return
+                }
+                let hi = a64_lo_match_vnarrow_half(f, lc, bv, src_ty, dst_bits)
+                let both_unary = false
+                if lo is .Unary { op: lo_op, src: lo_vr } {
+                    if hi is .Unary { op: hi_op, src: hi_vr } {
+                        both_unary = true
+                        if lo_op != .Trunc || hi_op != .Trunc {
+                            a64_lo_emit3(mut lc, .VNarrowShr { dst_arr, lo_op, hi_op }, backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(lo_vr), backend.codegen.Operand.use_reg(hi_vr))
+                            return
+                        }
+                    }
+                }
+                if !both_unary {
+                    let tmp = lc.ra.new_vreg(.Float, 2)
+                    a64_lo_emit_narrow_lo(mut lc, dst_arr, lo, tmp)
+                    a64_lo_emit_narrow_hi(mut lc, dst_arr, hi, tmp, dst)
+                    return
+                }
+            }
+            let a = a64_lo_vr(lc, av)
+            let b = a64_lo_vr(lc, bv)
+            a64_lo_emit3(
+                mut lc,
+                .VNarrow { dst_arr, is_float },
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(a),
+                backend.codegen.Operand.use_reg(b),
+            )
+        }
+        _ => fail .Internal { item: "arm64 lower", what: "unexpected vector resize op" },
+    }
+}

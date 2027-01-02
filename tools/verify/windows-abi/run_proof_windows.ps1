@@ -14,7 +14,7 @@
       3. Case-insensitive Env.var ("PATH"/"Path"/"pAtH" + custom) & Unicode env round-trip.
       4. Clock.now monotonicity, Clock.wall real 2026+ UTC epoch ns, sub-15ms high-res Clock.sleep(5ms).
       5. Random.bytes cryptographic draws via BCryptGenRandom.
-      6. PoolTasks par_map/fork, Mutex contention, linear Channel/Sink (bounded+unbounded + last-Sink
+      6. Tasks.Live par_map/fork, Mutex contention, linear Channel/Sink (bounded+unbounded + last-Sink
          atomic close), and WaitFlag.wait_timeout (WaitOnAddress / WakeByAddressAll).
       7. Heavy Vec/str/Map/Arena/Slab (multi-1MiB chunks + slab_release + buf_resize_realloc +
          @align(32/64) + @align(64) recursive enum via @__blood_cell_alloc) across 10/10 normal

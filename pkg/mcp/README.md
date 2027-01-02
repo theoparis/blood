@@ -59,8 +59,9 @@ mutable local state, and `std.mem.Arena`.
   `call` and requiring strictly increasing finite `progress`), legacy `logging/setLevel` +
   `Session.log`, per-request `Session.log_call` (emits `Outbound.Kind.CallNotification(call)`;
   modern calls require `_meta["io.modelcontextprotocol/logLevel"]` and are suppressed when absent),
-  automatic `*/list_changed` on `Session.set_catalog`, and manual
-  `Session.notify_list_changed(ListKind)` for dynamic lists.
+  automatic `*/list_changed` on `Session.set_catalog`, manual
+  `Session.notify_list_changed(ListKind)` for dynamic lists, and handshake-era
+  `Session.notify_resource_updated(uri)` for `notifications/resources/updated`.
 - **Subscriptions (`2026-07-28` `subscriptions/listen`):** opt-in, sans-I/O helpers layered on
   `UnhandledRequestPolicy.Forward` + `Event.Request`: `parse_listen_request`, `SubscriptionFilter`
   (typed `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`,
@@ -74,8 +75,9 @@ mutable local state, and `std.mem.Arena`.
   `subscription_id_matches_call`. `server/discover` omits `listChanged` and `resources.subscribe`
   on `2026-07-28` by default; set `Session.Config.modern_subscriptions = true` (to advertise
   `listChanged: true` for `.Notify` domains) and `Session.Config.resource_subscriptions = true`
-  (to advertise `resources.subscribe: true`) when handling forwarded `subscriptions/listen`
-  requests.
+  (to advertise `resources.subscribe: true` in both `initialize` and `server/discover`) when
+  handling forwarded `resources/subscribe` / `resources/unsubscribe` (handshake era) and
+  `subscriptions/listen` (modern era) requests.
 - **Multi-round-trip requests (`input_required`, SEP-2322):** `2026-07-28` `tools/call`,
   `prompts/get`, and `resources/read` support single-shot `input_required` replies via
   `encode_input_required` and `Session.reply_input_required` (delegating to `Session.reply_raw`),
@@ -112,7 +114,8 @@ mutable local state, and `std.mem.Arena`.
   `Session.Config` also bounds `max_id_bytes` (1 KiB), `max_progress_token_bytes` (1 KiB),
   `max_cursor_bytes` (64 KiB), `max_outbound_messages` (256), and `max_outbound_bytes` (16 MiB);
   `0` fails `Session.new` with `InvalidConfig`. When the outbound queue is full, `log`, `log_call`,
-  and `notify_progress` drop and return `false`, `list_changed` coalesces to one pending frame per
+  `notify_progress`, and `notify_resource_updated` drop and return `false`, `list_changed` coalesces
+  to one pending frame per
   `ListKind`, and replies are never dropped (bounded by `max_in_flight`, default 64).
 
 ## Broken pipes and stderr

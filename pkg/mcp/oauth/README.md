@@ -4,12 +4,12 @@
 > **Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use them in
 > production.** APIs will change.
 >
-> PKCE `S256` uses `std.crypto.sha256` and callback `state` comparison uses `std.crypto.ct_eq`.
+> PKCE `S256` and callback `state` comparison require `crypto.Crypto` (`crypto.digest.sha256` and `crypto.ct_eq`).
 > When pairing this package with HTTPS transport, note that `pkg/tls` is also early pre-alpha and
 > unaudited. See the [security policy](../../../.github/SECURITY.md).
 
 Pure-Blood, zero-unsafe, sans-I/O **MCP Authorization (OAuth 2.1)** helpers targeting MCP protocol
-revision `2026-07-28` (`namespace mcp.oauth`, `caps: []`). Depends only on `std`.
+revision `2026-07-28` (`namespace mcp.oauth`, `caps: []`). Depends on `std` and `pkg/crypto`.
 
 ## What is included
 
@@ -71,7 +71,7 @@ manually to redact secrets (`client_secret`, `verifier`, `code_verifier`, `state
   `401`, and triggers on `403` only when a valid `Bearer` challenge carries
   `error="insufficient_scope"`. Generic `403` responses (such as policy denials) return `.None`.
 - **Strict RFC 9207 `iss` and `state` ordering:** `validate_callback` checks duplicate parameters,
-  `state` (via `std.crypto.ct_eq`), and `iss` (exact string comparison without URL normalization)
+  `state` (via `crypto.ct_eq`), and `iss` (exact string comparison without URL normalization)
   before returning either `Authorized` or `Denied`, so a mismatched callback never surfaces
   attacker-controlled `error` fields.
 - **Issuer-keyed `TokenKey`:** `TokenKey { issuer, resource }` binds cached tokens to both the

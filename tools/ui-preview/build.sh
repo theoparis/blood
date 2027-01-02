@@ -66,7 +66,7 @@ cp "$view" "$stage/pkg/preview/view.blood"
     # Content-hash filenames only. Bound scratch to the eight latest builds.
     ls -t modules/*.wasm | tail -n +9 | while read -r old; do rm -f "$old"; done
 )
-cp "$root/pkg/ui/web/js/"{abi.js,trap.js,host.js,window.js,render.js,editor.js} "$stage/surface.wasm" "$out/"
+cp "$root/pkg/ui/web/js/"{abi.js,trap.js,host.js,window.js,render.js,editor.js,viewport.js,touch.js} "$stage/surface.wasm" "$out/"
 if [[ "$view" -ef "$here/switches.blood" ]]; then
     cp "$here/index.html" "$out/"
 else

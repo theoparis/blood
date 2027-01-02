@@ -1423,9 +1423,43 @@ static bool test_live_key_parity(void) {
     return ok;
 }
 
+// Opens a hidden standard window, posts VK_F11, and dispatches it via poll_live so the
+// synchronous WM_SIZE live callback closes the shell mid-fullscreen-transition without crash or
+// UAF. Always closes the window before returning.
+static bool run_f11_live_close_cycle(void) {
+    static const uint8_t f11_title[] = "Blood F11 Live Close";
+    uint64_t f11_host = blood_ui_open(
+        320uLL, 200uLL, f11_title, sizeof(f11_title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    bool ok = false;
+    HWND f11_hw = f11_host != 0uLL ? (HWND)ui_win_hwnd_for_host(f11_host) : NULL;
+    if (f11_host != 0uLL && f11_hw != NULL) {
+        (void)PostMessageW(f11_hw, WM_KEYDOWN, (WPARAM)VK_F11, 0);
+        WmSizeProbe sp = { 0 };
+        sp.reentry_ok = true;
+        sp.close_target = true;
+        sp.send_second_wm_close = true;
+        sp.watched_hwnd = f11_hw;
+        HostEvent f11_evs[4];
+        uint64_t f11_rem = blood_ui_poll_live(
+            f11_host, 0uLL, f11_evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp
+        );
+        bool f11_gone = (ui_win_hwnd_for_host(f11_host) == NULL)
+                     && !IsWindow(f11_hw)
+                     && (blood_ui_post_event(f11_host, 1uLL, 0uLL, 0, 0) == 0uLL);
+        ok = (sp.calls == 1uLL && sp.target == f11_host && sp.toggle_blocked
+           && sp.reentry_ok && sp.second_close_consumed
+           && sp.closed_still_window && f11_rem == 0uLL && f11_gone);
+    }
+    if (f11_host != 0uLL) (void)blood_ui_close(f11_host);
+    return ok;
+}
+
 static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     static const uint8_t title[] = "Blood Hidden DComp";
-    // Warm up one window cycle so one-time OS loader/DXGI/DComp/DWM handles settle.
+    // Warm up one window cycle and one VK_F11 live-close cycle so one-time OS loader, DXGI/DComp,
+    // DWM, and first-key/fullscreen handles settle before sampling h_before.
     uint64_t warm = blood_ui_open(256uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
     if (warm == 0uLL) {
         fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm blood_ui_open failed\n");
@@ -1438,7 +1472,12 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         (void)blood_ui_set_glass(warm, &warm_gk, 1uLL);
         (void)blood_ui_set_glass(warm, &warm_off, 1uLL);
     }
+    bool warm_f11_ok = run_f11_live_close_cycle();
     (void)blood_ui_close(warm);
+    if (!warm_f11_ok) {
+        fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm F11 live close failed\n");
+        return false;
+    }
 
     DWORD h_before = 0u, h_after = 0u;
     (void)GetProcessHandleCount(GetCurrentProcess(), &h_before);
@@ -1607,34 +1646,7 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
 
     // Posted VK_F11 toggles fullscreen via the borrowing ABI entry; its synchronous WM_SIZE
     // runs the live callback which closes the shell mid-transition without crash or UAF.
-    bool f11_live_close_ok = false;
-    {
-        static const uint8_t f11_title[] = "Blood F11 Live Close";
-        uint64_t f11_host = blood_ui_open(
-            320uLL, 200uLL, f11_title, sizeof(f11_title) - 1u,
-            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
-        );
-        HWND f11_hw = f11_host != 0uLL ? (HWND)ui_win_hwnd_for_host(f11_host) : NULL;
-        if (f11_host != 0uLL && f11_hw != NULL) {
-            (void)PostMessageW(f11_hw, WM_KEYDOWN, (WPARAM)VK_F11, 0);
-            WmSizeProbe sp = { 0 };
-            sp.reentry_ok = true;
-            sp.close_target = true;
-            sp.send_second_wm_close = true;
-            sp.watched_hwnd = f11_hw;
-            HostEvent f11_evs[4];
-            uint64_t f11_rem = blood_ui_poll_live(
-                f11_host, 0uLL, f11_evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp
-            );
-            bool f11_gone = (ui_win_hwnd_for_host(f11_host) == NULL)
-                         && !IsWindow(f11_hw)
-                         && (blood_ui_post_event(f11_host, 1uLL, 0uLL, 0, 0) == 0uLL);
-            f11_live_close_ok = (sp.calls == 1uLL && sp.target == f11_host && sp.toggle_blocked
-                              && sp.reentry_ok && sp.second_close_consumed
-                              && sp.closed_still_window && f11_rem == 0uLL && f11_gone);
-        }
-        if (f11_host != 0uLL) (void)blood_ui_close(f11_host);
-    }
+    bool f11_live_close_ok = run_f11_live_close_cycle();
 
     // Direct VK_F11 toggles fullscreen on and off cleanly on a live hidden HWND.
     bool f11_toggle_ok = false;

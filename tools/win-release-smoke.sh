@@ -149,7 +149,7 @@ blood-tools)
         *) fail "blood-tools status --json printed '$got'" ;;
     esac
     "$exe" shim --dir "$tmp/shims" > "$tmp/shim.out" || fail "blood-tools shim exited $?"
-    [ -f "$tmp/shims/rg" ] || fail "blood-tools shim wrote no rg shim"
+    [ -f "$tmp/shims/rg.exe" ] || fail "blood-tools shim wrote no rg.exe shim"
     ;;
 bpm)
     "$exe" --json --kernel --sort pid > "$tmp/bpm.json" || fail "bpm --json exited $?"

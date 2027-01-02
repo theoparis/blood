@@ -8,11 +8,11 @@ Euclidean and histogram distance, the crate's two stop rules — with validated 
 that do not depend on the thread count.
 
 ```blood
-let m = provide { std.tasks.PoolTasks } {
+let m = provide { std.tasks.Tasks.Live } {
     kmeans.fit(values, dims, kmeans.Options { k: 8, seed: 42 })?
 }
 // m.centroids (k * dims), m.labels, m.counts, m.distances, m.inertia, m.iterations, m.history
-let a = provide { std.tasks.PoolTasks } { kmeans.predict(m, more_values)? }
+let a = provide { std.tasks.Tasks.Live } { kmeans.predict(m, more_values)? }
 ```
 
 | Entry | Does |

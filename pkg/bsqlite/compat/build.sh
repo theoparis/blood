@@ -317,6 +317,11 @@ SHIM_OBJ="$TMP/sqlite3_shim.o"
     -I"$INC" -I"$SCRIPT_DIR" \
     -c "$SCRIPT_DIR/sqlite3_shim.c" -o "$SHIM_OBJ"
 
+# Verify reverse include order so mirrored macros match generated blood_sqlite.h.
+printf '#include "bsqlite_ext.h"\n#include "blood_sqlite.h"\n' | \
+    "$CLANG" -std=c11 -Wall -Wextra -Werror $SHARED_FLAGS -fsyntax-only \
+    -I"$INC" -I"$SCRIPT_DIR" -x c -
+
 # Build object list strictly from MANIFEST.txt + shim (avoiding stale files in OBJ_DIR).
 OBJ="$OBJ" awk '{ print ENVIRON["OBJ"] "/" $0 ".o" }' "$TMP/shards.list" >"$TMP/objs.list"
 sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p' "$MANIFEST" | while IFS= read -r c; do
@@ -342,7 +347,7 @@ if [ "$OS" = "Darwin" ]; then
             "$INC/blood_sqlite.h" >>"$EXP"
     fi
     "$CLANG" -dynamiclib -flto=thin $SHARED_FLAGS \
-        -Wl,-dead_strip \
+        -Wl,-dead_strip -Wl,-x \
         -Wl,-install_name,"$INSTALL_NAME" \
         -Wl,-compatibility_version,9.0.0 \
         -Wl,-current_version,9.6.0 \
@@ -375,6 +380,7 @@ else
     fi
 
     if [ -n "$FUSE_LD" ]; then
+        EXTRA_LD="$EXTRA_LD -Wl,--icf=safe"
         case " $BASE_CFLAGS " in
             *" -O3 "*) EXTRA_LD="$EXTRA_LD -Wl,--lto-O3" ;;
         esac
@@ -382,7 +388,7 @@ else
 
     echo "build.sh: linking $OUT (dual=$DUAL_EXPORT)"
     "$CLANG" -shared $FUSE_LD -flto=thin $SHARED_FLAGS \
-        -Wl,-O2 -Wl,--gc-sections \
+        -Wl,-O2 -Wl,--gc-sections -Wl,-s \
         -Wl,-soname,"$SONAME" \
         -Wl,-z,nodelete \
         -Wl,--no-undefined \

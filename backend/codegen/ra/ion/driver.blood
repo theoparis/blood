@@ -1,0 +1,810 @@
+namespace backend.codegen
+
+// Bundle-based backtracking register allocator (Ion/regalloc2-inspired) with
+// aggressive SSA coalescing, priority-queue eviction, per-block live-range
+// splitting (multi-vreg, loop-depth/hot-vs-cold, call-crossing, zero-use/half),
+// rematerialization, width-grouped spill-slot coloring, and exact
+// per-instruction constraint resolution.
+//
+// Core invariant:
+// - Every reachable `(vreg, block)` has at most one `IonLr` (strict SSA) with a
+//   single home `Loc` (`Reg`, `Stack`, or `Remat`) for that entire block.
+// - At every instruction boundary inside reachable block `b`, every live vreg
+//   `v` resides in `blk_home[v] = lr_loc[lr(v, b)]`. Any live-through vreg
+//   whose home register is temporarily disturbed by a `Use`, `Def`, `EarlyDef`,
+//   or `clobber` is evacuated to a free register or an aligned reusable
+//   per-instruction evacuation stack slot and restored in `after_edits` (or
+//   folded directly into outgoing `edge_edits` on `RA_INST_BRANCH`).
+// - On every CFG edge `b -> s`, a single `resolve_parallel_moves` transitions
+//   both `s.params` (from `succ_args`) and every `v` in `live_in[s]` from its
+//   exit location in `b` (or `branch_evacs` backup) to its entry location in `s`.
+
+priv const ION_MAX_WEIGHT: u64 = 1_000_000_000_000
+priv const ION_HINT_MAX_WEIGHT: u64 = 100_000_000
+priv const ION_META_MIN_WORDS: u64 = 8
+
+@derive(Eq)
+priv struct IonLr {
+    vreg: u32,
+    block: u32,
+    from: u32,
+    to: u32,
+    use_weight: u64,
+    use_count: u32,
+    op_uses: u32,
+    clobbers: PRegSet,
+    fixed_avoid: PRegSet,
+    fixed_req: PReg,
+    fixed_conflict: bool,
+    bundle: u32,
+    tier: u8,
+    crosses_call: bool,
+    is_live_in: bool,
+    is_live_out: bool,
+    is_param: bool,
+    has_def: bool,
+}
+
+@derive(Eq)
+priv struct IonBundle {
+    class: RegClass,
+    clobbers: PRegSet,
+    fixed_avoid: PRegSet,
+    fixed_req: PReg,
+    fixed_conflict: bool,
+    total_len: u64,
+    total_weight: u64,
+    total_uses: u32,
+    total_op_uses: u32,
+    spill_weight: u64,
+    prio: u64,
+    reg: PReg,
+    spilled: bool,
+    active: bool,
+    multi_vreg: bool,
+    first_vreg: u32,
+    crosses_call: bool,
+    has_def: bool,
+    is_remat: bool,
+    is_cheap_remat: bool,
+    min_tier: u8,
+    max_tier: u8,
+    evict_count: u32,
+    sum: IonSplitSummary,
+}
+
+@derive(Copy, Eq)
+priv struct IonNbrSummary {
+    in_count: u32,
+    in_spill_count: u32,
+    in_spill_w: u64,
+    in_total_w: u64,
+    max_in_tier: u8,
+    out_count: u32,
+    out_spill_w: u64,
+    out_total_w: u64,
+}
+
+@derive(Copy, Eq)
+priv struct IonOcc {
+    from: u32,
+    to: u32,
+    bundle: u32,
+}
+
+@derive(Copy, Eq)
+priv struct IonAff {
+    a: u32,
+    b: u32,
+    weight: u64,
+}
+
+@derive(Copy, Eq)
+priv struct IonFixedHintNode {
+    reg: PReg,
+    next: u32,
+    weight: u64,
+}
+
+@derive(Copy, Eq)
+priv struct IonCopyHintNode {
+    other: u32,
+    next: u32,
+    weight: u64,
+}
+
+@derive(Copy, Eq)
+priv struct IonAvoidNode {
+    other: u32,
+    next: u32,
+}
+
+@derive(Copy, Eq)
+priv struct IonHeapEntry {
+    prio: u64,
+    weight: u64,
+    id: u32,
+}
+
+@derive(Copy, Eq)
+priv struct IonLrKey {
+    k1: u32,
+    k2: u32,
+    id: u32,
+}
+
+priv struct IonRegPools {
+    int_regs: Vec<PReg>,
+    float_regs: Vec<PReg>,
+    int_mask: PRegSet,
+    float_mask: PRegSet,
+}
+
+priv struct IonLiveness {
+    reachable: Vec<bool>,
+    postorder: Vec<u32>,
+    has_warm_block: bool,
+    has_bfi: bool,
+    entry_weight: u64,
+    block_weight: Vec<u64>,
+    block_tier: Vec<u8>,
+    pred_start: Vec<u32>,
+    pred_list: Vec<u32>,
+    n_words: u64,
+    n_meta: u64,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+    live_in_meta: Vec<u64>,
+    live_out_meta: Vec<u64>,
+}
+
+priv fn ion_bfi_weights(live: IonLiveness) -> [u64] {
+    if live.has_bfi { live.block_weight.view_of() } else { live.block_weight[0..0] }
+}
+
+priv struct IonVregMeta {
+    blk_lr_start: Vec<u32>,
+    blk_livein_start: Vec<u32>,
+    blk_lr_end: Vec<u32>,
+    vreg_def_lr: Vec<u32>,
+    def_inst: Vec<u32>,
+    is_succ_arg: Vec<bool>,
+    can_remat: Vec<bool>,
+    max_u_u8: u8,
+    has_hi_preg: bool = true,
+    has_low64: bool,
+}
+
+priv struct IonHints {
+    fixed_head: Vec<u32>,
+    fixed_nodes: Vec<IonFixedHintNode>,
+    copy_head: Vec<u32>,
+    copy_nodes: Vec<IonCopyHintNode>,
+    avoid_head: Vec<u32>,
+    avoid_nodes: Vec<IonAvoidNode>,
+}
+
+priv fn ion_new_hints() -> IonHints {
+    IonHints {
+        fixed_head: [],
+        fixed_nodes: [],
+        copy_head: [],
+        copy_nodes: [],
+        avoid_head: [],
+        avoid_nodes: [],
+    }
+}
+
+priv fn ion_reset_hints(mut hints: IonHints, n_vregs: u64) {
+    backend.ir.fill_prefix_u32(mut hints.fixed_head, n_vregs, NO_REG)
+    hints.fixed_nodes.clear()
+    backend.ir.fill_prefix_u32(mut hints.copy_head, n_vregs, NO_REG)
+    hints.copy_nodes.clear()
+    backend.ir.fill_prefix_u32(mut hints.avoid_head, n_vregs, NO_REG)
+    hints.avoid_nodes.clear()
+}
+
+priv struct IonVlrIndex {
+    start: Vec<u32>,
+    ids: Vec<u32>,
+    blks: Vec<u32> = [],
+}
+
+priv struct IonVlrCache {
+    blk_stamp: Vec<u32>,
+    blk_lr: Vec<u32>,
+    cur_stamp: u32,
+    cached_v: u32,
+}
+
+priv struct IonBundles {
+    bundles: Vec<IonBundle>,
+    lr_pool: Vec<u32> = [],
+    lr_start: Vec<u32> = [],
+    lr_len: Vec<u32> = [],
+    heap: Vec<IonHeapEntry>,
+    lo_only: bool = false,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_bundle_lrs(bs: IonBundles, bi: u64) -> [u32] {
+    let s = bs.lr_start[bi].to_u64()
+    let e = s + bs.lr_len[bi].to_u64()
+    bs.lr_pool[s..e]
+}
+
+priv fn ion_bundle_push_lrs(mut bs: IonBundles, ids: [u32]) {
+    let s = bs.lr_pool.len().to_u32()
+    bs.lr_pool.reserve(ids.len())
+    for lid in ids { bs.lr_pool.push(lid) }
+    bs.lr_start.push(s)
+    bs.lr_len.push(ids.len().to_u32())
+}
+
+priv fn ion_bundle_clear_lrs(mut bs: IonBundles, bi: u64) {
+    bs.lr_len[bi] = 0
+}
+
+priv fn ion_new_vlr_cache() -> IonVlrCache {
+    IonVlrCache {
+        blk_stamp: [],
+        blk_lr: [],
+        cur_stamp: 0,
+        cached_v: NO_REG,
+    }
+}
+
+@inline(always)
+priv fn ion_vlr_cache_fill(
+    mut blk_stamp: Vec<u32>, mut blk_lr: Vec<u32>, n_blocks: u64,
+    st: u32, lo: u64, hi: u64, vlr_ids: [u32], vlr_blks: [u32],
+) {
+    let bs: [u32] = blk_stamp.slice_mut(0, n_blocks)
+    let bl: [u32] = blk_lr.slice_mut(0, n_blocks)
+    for k in lo..hi {
+        let b = vlr_blks[k].to_u64()
+        bs[b] = st
+        bl[b] = vlr_ids[k]
+    }
+}
+
+@overflow(wrap)
+priv fn ion_vlr_cache_prepare(
+    mut cache: IonVlrCache,
+    v: u32,
+    n_blocks: u64,
+    vlr_start: [u32],
+    vlr_ids: [u32],
+    vlr_blks: [u32],
+) -> u32 {
+    if cache.cached_v == v && cache.blk_stamp.len() >= n_blocks {
+        return cache.cur_stamp
+    }
+    backend.ir.grow_u32(mut cache.blk_stamp, n_blocks, 0)
+    backend.ir.grow_u32(mut cache.blk_lr, n_blocks, NO_REG)
+    let cur = cache.cur_stamp
+    let st = ion_next_stamp(mut cache.blk_stamp, mut cur)
+    cache.cur_stamp = cur
+    let vi = v.to_u64()
+    let lo = vlr_start[vi].to_u64()
+    let hi = vlr_start[vi + 1].to_u64()
+    if lo < hi {
+        ion_vlr_cache_fill(mut cache.blk_stamp, mut cache.blk_lr, n_blocks, st, lo, hi, vlr_ids, vlr_blks)
+    }
+    cache.cached_v = v
+    st
+}
+
+@inline(always)
+priv fn ion_vlr_lookup_lr(
+    blk_stamp: [u32],
+    blk_lr: [u32],
+    cache_st: u32,
+    blk: u32,
+    lo: u64,
+    hi: u64,
+    vlr_ids: [u32],
+    vlr_blks: [u32],
+) -> u32 {
+    if cache_st != 0 {
+        let bi = blk.to_u64()
+        if blk_stamp[bi] == cache_st { blk_lr[bi] } else { NO_REG }
+    } else {
+        ion_find_lr_range(blk, lo, hi, vlr_ids, vlr_blks)
+    }
+}
+
+@inline(always)
+priv fn ion_reset_u8(mut v: Vec<u8>, n: u64, val: u8) {
+    backend.ir.fill_prefix_u8(mut v, n, val)
+}
+
+@overflow(wrap)
+priv fn ion_reset_u64(mut v: Vec<u64>, n: u64, val: u64) {
+    let old = v.len()
+    if old >= n {
+        if n > 0 {
+            let s: [u64] = v.slice_mut(0, n)
+            for i in 0..n { s[i] = val }
+        }
+        return
+    }
+    if n >= 256 && n - old > old {
+        let fresh = Vec.filled<u64>(n, val)
+        let _ = std.mem.replace(mut v, move fresh)
+        return
+    }
+    if old > 0 {
+        let s: [u64] = v.slice_mut(0, old)
+        for i in 0..old { s[i] = val }
+    }
+    v.reserve(n - old)
+    for _ in old..n { v.push(val) }
+}
+
+priv fn ion_reset_i64(mut v: Vec<i64>, n: u64, val: i64) {
+    let old = v.len()
+    if old > n { v.truncate(n) }
+    for elem in mut v { elem = val }
+    if old < n {
+        v.reserve(n - old)
+        for _ in old..n { v.push(val) }
+    }
+}
+
+priv fn ion_reset_preg(mut v: Vec<PReg>, n: u64, val: PReg) {
+    let old = v.len()
+    let pre = if old < n { old } else { n }
+    if pre > 0 {
+        let s: [PReg] = v.slice_mut(0, pre)
+        for i in 0..pre { s[i] = val }
+    }
+    if old < n {
+        v.reserve(n - old)
+        for _ in old..n { v.push(val) }
+    }
+}
+
+@inline(always)
+priv fn ion_reset_vlr_cache(mut cache: IonVlrCache) {
+    cache.cached_v = NO_REG
+}
+
+priv struct IonLiveScratch {
+    dfs_stack: Vec<RaDfsFrame>,
+    is_cold: Vec<bool>,
+    pred_cur: Vec<u32>,
+    def_set: Vec<u64>,
+    visited: Vec<bool>,
+    in_wl: Vec<bool>,
+    wl: Vec<u32>,
+    reachable: Vec<bool>,
+    postorder: Vec<u32>,
+    block_weight: Vec<u64>,
+    block_tier: Vec<u8>,
+    pred_start: Vec<u32>,
+    pred_list: Vec<u32>,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+    live_in_meta: Vec<u64>,
+    live_out_meta: Vec<u64>,
+}
+
+priv fn ion_new_live_scratch() -> IonLiveScratch {
+    IonLiveScratch {
+        dfs_stack: [],
+        is_cold: [],
+        pred_cur: [],
+        def_set: [],
+        visited: [],
+        in_wl: [],
+        wl: [],
+        reachable: [],
+        postorder: [],
+        block_weight: [],
+        block_tier: [],
+        pred_start: [],
+        pred_list: [],
+        live_in: [],
+        live_out: [],
+        live_in_meta: [],
+        live_out_meta: [],
+    }
+}
+
+priv fn ion_recycle_liveness(mut live: IonLiveness, mut lsc: IonLiveScratch) {
+    let eb: Vec<bool> = []
+    lsc.reachable = std.mem.replace(mut live.reachable, move eb)
+    let ep: Vec<u32> = []
+    lsc.postorder = std.mem.replace(mut live.postorder, move ep)
+    let ebw: Vec<u64> = []
+    lsc.block_weight = std.mem.replace(mut live.block_weight, move ebw)
+    let ebt: Vec<u8> = []
+    lsc.block_tier = std.mem.replace(mut live.block_tier, move ebt)
+    let eps: Vec<u32> = []
+    lsc.pred_start = std.mem.replace(mut live.pred_start, move eps)
+    let epl: Vec<u32> = []
+    lsc.pred_list = std.mem.replace(mut live.pred_list, move epl)
+    let eli: Vec<u64> = []
+    lsc.live_in = std.mem.replace(mut live.live_in, move eli)
+    let elo: Vec<u64> = []
+    lsc.live_out = std.mem.replace(mut live.live_out, move elo)
+    let elim: Vec<u64> = []
+    lsc.live_in_meta = std.mem.replace(mut live.live_in_meta, move elim)
+    let elom: Vec<u64> = []
+    lsc.live_out_meta = std.mem.replace(mut live.live_out_meta, move elom)
+}
+
+priv struct IonRecolorScratch {
+    vreg_cur_reg: Vec<PReg>,
+    vreg_cur_bnd: Vec<u32>,
+    vreg_dirty: Vec<bool>,
+    hint_w: Vec<u64>,
+    cand_regs: Vec<PReg>,
+    swap_vregs: Vec<u32>,
+    vlr_cache: IonVlrCache,
+    swap_steps: u64,
+}
+
+priv fn ion_new_recolor_scratch() -> IonRecolorScratch {
+    IonRecolorScratch {
+        vreg_cur_reg: [],
+        vreg_cur_bnd: [],
+        vreg_dirty: [],
+        hint_w: [],
+        cand_regs: [],
+        swap_vregs: [],
+        vlr_cache: ion_new_vlr_cache(),
+        swap_steps: 0,
+    }
+}
+
+priv struct IonBundleScratch {
+    bundles: Vec<IonBundle>,
+    lr_pool: Vec<u32>,
+    lr_start: Vec<u32>,
+    lr_len: Vec<u32>,
+    heap: Vec<IonHeapEntry>,
+    vreg_init_bundle: Vec<u32>,
+    vlr_start: Vec<u32>,
+    vlr_cur: Vec<u32>,
+    vlr_ids: Vec<u32>,
+    vlr_blks: Vec<u32>,
+    uf: Vec<u32>,
+    stamps: Vec<u32>,
+    pending_bfi: Vec<IonPendingBfi>,
+}
+
+@derive(Copy)
+priv struct IonPendingBfi {
+    raw: u64,
+    raw_base_len: u64,
+    max_op_bw: u64,
+    max_uc_bw: u64,
+    bid: u32,
+}
+
+priv fn ion_new_bundle_scratch() -> IonBundleScratch {
+    IonBundleScratch {
+        bundles: [],
+        lr_pool: [],
+        lr_start: [],
+        lr_len: [],
+        heap: [],
+        vreg_init_bundle: [],
+        vlr_start: [],
+        vlr_cur: [],
+        vlr_ids: [],
+        vlr_blks: [],
+        uf: [],
+        stamps: [],
+        pending_bfi: [],
+    }
+}
+
+priv fn ion_recycle_bundles(
+    mut bs: IonBundles,
+    mut vlr: IonVlrIndex,
+    mut stamps: Vec<u32>,
+    mut bsc: IonBundleScratch,
+) {
+    let eb: Vec<IonBundle> = []
+    bsc.bundles = std.mem.replace(mut bs.bundles, move eb)
+    let elp: Vec<u32> = []
+    bsc.lr_pool = std.mem.replace(mut bs.lr_pool, move elp)
+    let els: Vec<u32> = []
+    bsc.lr_start = std.mem.replace(mut bs.lr_start, move els)
+    let ell: Vec<u32> = []
+    bsc.lr_len = std.mem.replace(mut bs.lr_len, move ell)
+    let eh: Vec<IonHeapEntry> = []
+    bsc.heap = std.mem.replace(mut bs.heap, move eh)
+    let evs: Vec<u32> = []
+    bsc.vlr_start = std.mem.replace(mut vlr.start, move evs)
+    let evi: Vec<u32> = []
+    bsc.vlr_ids = std.mem.replace(mut vlr.ids, move evi)
+    let evb: Vec<u32> = []
+    bsc.vlr_blks = std.mem.replace(mut vlr.blks, move evb)
+    let est: Vec<u32> = []
+    bsc.stamps = std.mem.replace(mut stamps, move est)
+}
+
+priv struct IonNbrWeights {
+    in_w: Vec<u64>,
+    out_w: Vec<u64>,
+    touched: Vec<u8>,
+}
+
+priv struct IonScoreWeights {
+    nbr: IonNbrWeights,
+    hint_delta: Vec<i64>,
+    hint_touched: Vec<u8>,
+}
+
+priv struct IonScratch {
+    int_regs: Vec<PReg>,
+    float_regs: Vec<PReg>,
+    live: IonLiveScratch,
+    open: IonOpenRanges,
+    hints: IonHints,
+    bnd: IonBundleScratch,
+    reg_occ: Vec<Vec<IonOcc>>,
+    blk_full: Vec<u64>,
+    blk_any: Vec<u64>,
+    blk_stale: Vec<u64>,
+    vreg_last_reg: Vec<PReg>,
+    vreg_is_split: Vec<bool>,
+    vreg_reg_cnt: Vec<u32>,
+    score: IonScoreWeights,
+    vlr_cache: IonVlrCache,
+    split: IonSplitScratch,
+    b_vregs: Vec<u32>,
+    cand_conflicts: Vec<u32>,
+    best_conflicts: Vec<u32>,
+    recolor: IonRecolorScratch,
+    spill: IonSpillScratch,
+    emit: IonEmitScratch,
+}
+
+priv fn ion_new_scratch() -> IonScratch {
+    IonScratch {
+        int_regs: [],
+        float_regs: [],
+        live: ion_new_live_scratch(),
+        open: ion_new_open_ranges(0),
+        hints: ion_new_hints(),
+        bnd: ion_new_bundle_scratch(),
+        reg_occ: [],
+        blk_full: [],
+        blk_any: [],
+        blk_stale: [],
+        vreg_last_reg: [],
+        vreg_is_split: [],
+        vreg_reg_cnt: [],
+        score: IonScoreWeights {
+            nbr: IonNbrWeights { in_w: [], out_w: [], touched: [] },
+            hint_delta: [],
+            hint_touched: [],
+        },
+        vlr_cache: ion_new_vlr_cache(),
+        split: ion_new_split_scratch(0),
+        b_vregs: [],
+        cand_conflicts: [],
+        best_conflicts: [],
+        recolor: ion_new_recolor_scratch(),
+        spill: ion_new_spill_scratch(),
+        emit: ion_new_emit_scratch(),
+    }
+}
+
+@derive(Copy, Eq)
+priv struct IonSplitLi {
+    lid: u32,
+    vreg: u32,
+    dst: Loc,
+}
+
+priv struct IonSpillState {
+    vreg_slot: Vec<u32>,
+    spill_at_def: Vec<bool>,
+    lr_loc: Vec<Loc>,
+    split_li_start: Vec<u32>,
+    split_li: Vec<IonSplitLi>,
+    hint_used: PRegSet,
+    base_spill: u32,
+    max_u: u32,
+    scratch_slot: u32,
+    evac_base: u32,
+    any_split: bool,
+    any_sad: bool,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_sat_mul(a: u64, b: u64, cap: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if (a | b) <= 0xFFFF_FFFF {
+        let p = a * b
+        return if p >= cap { cap } else { p }
+    }
+    if a >= cap || b >= cap { return cap }
+    if a > cap / b { return cap }
+    a * b
+}
+
+@inline(always)
+priv fn ion_eff_edge_w(other_w: u64, bw_nz: u64) -> u64 {
+    let ow = if other_w == 0 { 1 } else { other_w }
+    if ow < bw_nz { ow } else { bw_nz }
+}
+
+@overflow(wrap)
+priv fn ion_flow_share(flow: u64, w: u64, sum_w: u64) -> u64 {
+    if sum_w == 0 || w == 0 || flow == 0 { return 0 }
+    let q = if (flow | w) <= 0xFFFF_FFFF || flow <= 0xFFFF_FFFF_FFFF_FFFF / w {
+        (flow * w) / sum_w
+    } else {
+        ion_sat_mul(flow / sum_w, w, flow)
+    }
+    if q == 0 { 1 } else { q }
+}
+
+@overflow(wrap)
+priv fn ion_flow_share_ceil(flow: u64, w: u64, sum_w: u64) -> u64 {
+    if sum_w == 0 || w == 0 || flow == 0 { return 0 }
+    if (flow | w) <= 0xFFFF_FFFF || flow <= 0xFFFF_FFFF_FFFF_FFFF / w {
+        let prod = flow * w
+        let q = prod / sum_w
+        if prod % sum_w != 0 { q + 1 } else { q }
+    } else {
+        let q = ion_sat_mul(flow / sum_w, w, flow)
+        if q == 0 { 1 } else { q }
+    }
+}
+
+@inline(always)
+priv fn ion_in_vreg_list(v: u32, list: [u32]) -> bool {
+    let n = list.len()
+    if n == 1 { return list[0] == v }
+    if n == 0 { return false }
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ion_bundle_from_bounds(b_lrs: [u32], lrs: [IonLr]) -> (u32, u32) {
+    let n = b_lrs.len()
+    if n == 0 { return (0xFFFF_FFFF, 0) }
+    let f0 = lrs[b_lrs[0].to_u64()].from
+    if n == 1 { return (f0, f0) }
+    (f0, lrs[b_lrs[n - 1].to_u64()].from)
+}
+
+/// Bundle-based backtracking register allocator with live-range splitting,
+/// eviction, and aggressive SSA coalescing.
+priv fn alloc_ion(f: RaFunc, env: RegEnv, mut sc: IonScratch) -> RaResult fails { Error } {
+    ra_validate_func(f, "ra_ion")?
+    if f.blocks.is_empty() {
+        return ra_empty_result(f.insts.len(), f.operands.len())
+    }
+
+    let eir: Vec<PReg> = []
+    let int_regs = std.mem.replace(mut sc.int_regs, move eir)
+    let int_mask = ra_filter_regs_into(env.int_regs.view_of(), env, mut int_regs)
+    let efr: Vec<PReg> = []
+    let float_regs = std.mem.replace(mut sc.float_regs, move efr)
+    let float_mask = ra_filter_regs_into(env.float_regs.view_of(), env, mut float_regs)
+    let regs = IonRegPools {
+        int_regs: move int_regs,
+        float_regs: move float_regs,
+        int_mask,
+        float_mask,
+    }
+
+    // Step 1: Reachability, block weights/tiers, predecessor CSR, and liveness.
+    let live = ion_compute_liveness(f, mut sc.live)
+
+    // Step 2: Per-(vreg, block) live ranges, hints, affinities, and remat flags.
+    let hints = std.mem.replace(mut sc.hints, ion_new_hints())
+    let (lrs, vmeta, affs) = ion_build_lrs_into(f, env, live, mut sc.open, mut hints)
+
+    // Step 3a: Initial per-vreg bundles and work-budgeted SSA coalescing.
+    let (bs, vlr, stamps) = ion_init_and_coalesce_bundles(
+        f,
+        live,
+        mut lrs,
+        vmeta,
+        mut affs,
+        mut sc.bnd,
+        mut sc.split.sort_keys,
+    )
+
+    // Step 3b & 3b-post: Priority-queue allocation, eviction, splitting, and recoloring.
+    let vreg_is_split = ion_alloc_and_recolor(
+        f,
+        env,
+        regs,
+        live,
+        mut lrs,
+        vmeta,
+        hints,
+        vlr,
+        mut bs,
+        mut stamps,
+        mut sc,
+    )
+    sc.hints = move hints
+
+    // Step 3c: Spill-at-def, width-grouped slot coloring, passthrough demotion, and params.
+    let (spill, dead_insts, param_allocs, edge_edits) = ion_assign_spill_slots(
+        f,
+        env,
+        regs,
+        live,
+        lrs.view_of(),
+        vmeta,
+        vlr,
+        bs,
+        vreg_is_split.view_of(),
+        mut sc.spill,
+    )?
+    sc.vreg_is_split = move vreg_is_split
+    ion_recycle_bundles(mut bs, mut vlr, mut stamps, mut sc.bnd)
+
+    // Step 4: Per-instruction constraint resolution, edge edits, and block-local DSE.
+    let (allocs, before_edits, after_edits, stats, max_evac) = ion_emit_all(
+        f,
+        env,
+        regs,
+        live,
+        lrs.view_of(),
+        vmeta,
+        spill,
+        dead_insts.view_of(),
+        param_allocs.view_of(),
+        mut edge_edits,
+        mut sc.emit,
+    )?
+    let eir2: Vec<PReg> = []
+    sc.int_regs = std.mem.replace(mut regs.int_regs, move eir2)
+    let efr2: Vec<PReg> = []
+    sc.float_regs = std.mem.replace(mut regs.float_regs, move efr2)
+    ion_recycle_spill(mut spill, mut sc.spill)
+    ion_recycle_lrs(mut lrs, mut vmeta, mut affs, mut sc.open.buf)
+    ion_recycle_liveness(mut live, mut sc.live)
+
+    let used_regs = ra_collect_used_regs(
+        f,
+        env,
+        allocs.view_of(),
+        param_allocs.view_of(),
+        before_edits.view_of(),
+        after_edits.view_of(),
+        edge_edits.view_of(),
+    )
+    let spill_units = if spill.base_spill == 0 && max_evac == 0 && !stats.used_scratch {
+        0
+    } else if max_evac == 0 && !stats.used_scratch {
+        spill.base_spill
+    } else {
+        spill.evac_base + max_evac
+    }
+
+    RaResult {
+        allocs: move allocs,
+        param_allocs: move param_allocs,
+        before_edits: move before_edits,
+        after_edits: move after_edits,
+        edge_edits: move edge_edits,
+        spill_units,
+        used_regs,
+        dead_insts: move dead_insts,
+        num_spills: stats.spills,
+        num_reloads: stats.reloads,
+        num_moves: stats.moves,
+        num_remats: stats.remats,
+    }
+}

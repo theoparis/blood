@@ -1,0 +1,1226 @@
+namespace linker.macho
+
+// Clean-room Mach-O 64-bit arm64 emitter for `MH_EXECUTE` (`DynamicPie`) and
+// `MH_DYLIB` (`SharedLib`): option validation, `__LINKEDIT` construction
+// (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, `LC_FUNCTION_STARTS`,
+// `LC_DATA_IN_CODE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_CODE_SIGNATURE`),
+// deterministic content-hashed `LC_UUID` (SHA-256 digest truncated with RFC 4122
+// v5 version/variant bits), and always-on verification.
+
+priv const ME_MAX_HEADERPAD: u32 = 16_777_216 // 16 MiB
+priv const ME_MAX_STACK_SIZE: u64 = 0x4000_0000 // 1 GiB
+priv const ME_MAX_PATH_BYTES: u64 = 4_096
+priv const ME_MAX_DICE_ENTRIES: u64 = 1_048_576
+priv const ME_ARM64_NOP: u32 = 0xD503_201F
+priv const ME_DYLIB_TIMESTAMP: u32 = 2
+
+/// One resolved, exported global symbol (collected prior to layout for `has_exports`).
+@derive(Copy, Eq, Show)
+priv struct MachExportSym {
+    priv gid: linker.core.GlobalId,
+    priv atom: linker.core.AtomId,
+    priv off: u64,
+    priv is_abs: bool,
+    priv is_tlv: bool,
+    priv is_weak: bool,
+}
+
+/// One pending `nlist_64` entry before serialization into `LC_SYMTAB`.
+@derive(Copy, Eq, Show)
+priv struct MachSymRec {
+    priv name: linker.core.NameId, // `NameId.nil()` means synthetic `__mh_execute_header`
+    priv gid: linker.core.GlobalId,
+    priv n_type: u8,
+    priv n_sect: u8,
+    priv n_desc: u16,
+    priv n_value: u64,
+}
+
+/// One sortable `data_in_code_entry` (8 bytes).
+@derive(Copy, Eq, Ord, Show)
+priv struct MachDiceOut {
+    priv off: u32,
+    priv length: u16,
+    priv kind: u16,
+}
+
+priv fn me_sym_name(g: linker.core.Graph, r: MachSymRec) -> [u8] {
+    if r.name.is_nil() {
+        b"__mh_execute_header"
+    } else {
+        g.names.bytes_of(r.name)
+    }
+}
+
+/// Deterministic, stable sort of `MachSymRec` by name bytes.
+priv fn me_sort_syms_by_name(g: linker.core.Graph, mut items: Vec<MachSymRec>) {
+    items.sort_by { a, b => std.bytes.cmp(me_sym_name(g, a), me_sym_name(g, b)) }
+}
+
+priv fn me_check_path_bytes(raw: [u8], max_len: u64, what: str) -> () fails { linker.core.Error } {
+    if raw.is_empty() {
+        fail linker.core.Error.of(.BadOptions, what, "value must not be empty")
+    }
+    if raw.len() > max_len {
+        fail linker.core.Error.of(.BadOptions, what, "value exceeds maximum length $max_len")
+    }
+    if std.bytes.find_byte_opt(raw, 0) is .Some(_) {
+        fail linker.core.Error.of(.BadOptions, what, "value contains NUL byte")
+    }
+}
+
+
+priv fn me_copy_into(mut out: Vec<u8>, off: u64, src: [u8]) -> () fails { linker.core.Error } {
+    if src.is_empty() {
+        return
+    }
+    if !linker.core.range_ok(out.len(), off, src.len()) {
+        fail linker.core.Error.of(.Internal, "macho", "output write range out of bounds")
+    }
+    let dst = out.slice_mut(off, off + src.len())
+    let _ = std.slice.copy_from(mut dst, src)
+}
+
+/// Fill `[from, to)` inside `__TEXT,__text` with `word` on 4-byte-aligned words.
+priv fn me_fill_text_gap(mut out: Vec<u8>, from: u64, to: u64, word: u32) {
+    if from >= to {
+        return
+    }
+    let p = from
+    while p < to && (p & 3) != 0 {
+        p += 1
+    }
+    while to - p >= 4 {
+        put_u32_le(mut out, p, word)
+        p += 4
+    }
+}
+
+/// Resolve a live defined symbol's `(atom, off)` (returning `.None` if dead/dropped).
+priv fn me_live_atom_pos(g: linker.core.Graph, mt: linker.core.MergeTable, sy: linker.core.Symbol) -> Option<(linker.core.AtomId, u64)> {
+    if sy.place != .Atom || sy.atom.is_nil() || sy.atom.idx() >= g.atoms.len() {
+        return .None
+    }
+    let a = g.atoms[sy.atom.idx()]
+    if (a.flags & linker.core.ATOM_DISCARDED) != 0 {
+        return .None
+    }
+    if (a.flags & linker.core.ATOM_MERGED_OUT) != 0 {
+        let .Some((ca, co)) = mt.translate(sy.atom, sy.value) else {
+            return .None
+        }
+        if ca.is_nil() || ca.idx() >= g.atoms.len() || !mr_is_live_atom(g.atoms[ca.idx()]) {
+            return .None
+        }
+        return .Some((ca, co))
+    }
+    if (a.flags & linker.core.ATOM_LIVE) == 0 {
+        return .None
+    }
+    .Some((sy.atom, sy.value))
+}
+
+/// Collect exported globals (independent of virtual addresses).
+priv fn me_collect_exports(
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    is_exec: bool,
+) -> (Vec<MachExportSym>, bool, bool) {
+    let out: Vec<MachExportSym> = []
+    let has_weak_def = false
+    let has_mh_exec_def = false
+    for gi in 0..g.globals.len() {
+        let gl = g.globals[gi]
+        if gl.state != .DefGlobal && gl.state != .DefWeak && gl.state != .Common {
+            continue
+        }
+        if gl.vis != .Default {
+            continue
+        }
+        if !is_exec && !gl.export_dyn {
+            continue
+        }
+        if gl.def.is_nil() || gl.def.idx() >= g.symbols.len() {
+            continue
+        }
+        let nm = g.names.bytes_of(gl.name)
+        if nm.is_empty() {
+            continue
+        }
+        let ds = g.symbols[gl.def.idx()]
+        let is_weak = gl.state == .DefWeak
+        if gl.is_abs || ds.place == .Abs {
+            if is_weak {
+                has_weak_def = true
+            }
+            if is_exec && std.bytes.eq(nm, b"__mh_execute_header") {
+                has_mh_exec_def = true
+            }
+            out.push(MachExportSym {
+                gid: linker.core.GlobalId { raw: gi.to_u32() },
+                atom: linker.core.AtomId.nil(),
+                off: ds.value,
+                is_abs: true,
+                is_tlv: false,
+                is_weak,
+            })
+            continue
+        }
+        let .Some((aid, off)) = me_live_atom_pos(g, mt, ds) else {
+            continue
+        }
+        let ta = g.atoms[aid.idx()]
+        if is_tlv_template_atom(g, ta) {
+            continue
+        }
+        let is_tlv = is_tlv_vars_atom(g, ta)
+        if is_weak {
+            has_weak_def = true
+        }
+        if is_exec && std.bytes.eq(nm, b"__mh_execute_header") {
+            has_mh_exec_def = true
+        }
+        out.push(MachExportSym {
+            gid: linker.core.GlobalId { raw: gi.to_u32() },
+            atom: aid,
+            off,
+            is_abs: false,
+            is_tlv,
+            is_weak,
+        })
+    }
+    (out, has_weak_def, has_mh_exec_def)
+}
+
+/// Resolve and validate `LC_MAIN.entryoff` for `DynamicPie`.
+priv fn me_resolve_entry(
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    lay: MachLayout,
+    entry_gid: linker.core.GlobalId,
+) -> u64 fails { linker.core.Error } {
+    if entry_gid.is_nil() || entry_gid.idx() >= g.globals.len() {
+        fail linker.core.Error.of(.UndefinedSymbol, "_main", "missing entry symbol for Mach-O executable")
+    }
+    let gl = g.globals[entry_gid.idx()]
+    let nm = g.names.display(gl.name)
+    let entry_va: u64 = match gl.state {
+        .DefGlobal | .DefWeak | .Common => {
+            if gl.def.is_nil() || gl.def.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.UndefinedSymbol, nm, "entry symbol has no definition")
+            }
+            let ds = g.symbols[gl.def.idx()]
+            if gl.is_abs || ds.place == .Abs {
+                fail linker.core.Error.of(.BadOptions, nm, "entry symbol cannot be absolute")
+            }
+            let .Some((aid, off)) = me_live_atom_pos(g, mt, ds) else {
+                fail linker.core.Error.of(.UndefinedSymbol, nm, "entry symbol is not in a live atom")
+            }
+            let ta = g.atoms[aid.idx()]
+            if is_tlv_vars_atom(g, ta) || is_tlv_template_atom(g, ta) {
+                fail linker.core.Error.of(.TlsTypeMismatch, nm, "entry symbol cannot be a TLV symbol")
+            }
+            let .Some(va) = linker.core.checked_add(lay.atom_vaddr[aid.idx()], off) else {
+                fail linker.core.Error.of(.RelocOverflow, nm, "entry symbol address overflow")
+            }
+            va
+        }
+        .Synth => lay.synth_vaddr[entry_gid.idx()],
+        _ => fail linker.core.Error.of(.UndefinedSymbol, nm, "entry symbol is not defined in this image"),
+    }
+    if entry_va < lay.text_vmaddr || entry_va - lay.text_vmaddr >= lay.text_filesize {
+        fail linker.core.Error.of(.BadOptions, nm, "entry symbol must lie inside __TEXT")
+    }
+    let entryoff = entry_va - lay.text_vmaddr
+    if entryoff < lay.text_sec_off {
+        fail linker.core.Error.of(
+            .BadOptions,
+            nm,
+            "entry symbol cannot lie in Mach-O header or load commands",
+        )
+    }
+    if (entry_va & 3) != 0 {
+        fail linker.core.Error.of(.BadAlignment, nm, "entry symbol must be 4-byte aligned")
+    }
+    entryoff
+}
+
+/// Build 8-byte-padded `LC_FUNCTION_STARTS` payload.
+priv fn me_build_func_starts(
+    g: linker.core.Graph,
+    lay: MachLayout,
+    is_exec: bool,
+    entryoff: u64,
+    max_bytes: u64,
+) -> Vec<u8> fails { linker.core.Error } {
+    let offs: Vec<u64> = []
+    for sy in g.symbols.view_of() {
+        if sy.kind != .Func || sy.place != .Atom || sy.atom.is_nil() || sy.atom.idx() >= g.atoms.len() {
+            continue
+        }
+        let nm = g.names.bytes_of(sy.name)
+        if nm.is_empty() || nm[0] == 'l' || nm[0] == 'L' {
+            continue
+        }
+        let ai = sy.atom.idx()
+        if !mr_is_live_atom(g.atoms[ai]) || lay.atom_sect[ai] != 1 {
+            continue
+        }
+        let .Some(va) = linker.core.checked_add(lay.atom_vaddr[ai], sy.value) else {
+            continue
+        }
+        if va > lay.text_vmaddr && va - lay.text_vmaddr < lay.text_filesize {
+            offs.push(va - lay.text_vmaddr)
+        }
+    }
+    if is_exec && entryoff > 0 {
+        offs.push(entryoff)
+    }
+    offs.sort()
+    let out: Vec<u8> = []
+    let prev: u64 = 0
+    for o in offs.view_of() {
+        if o <= prev {
+            continue
+        }
+        push_uleb128(mut out, o - prev)
+        prev = o
+        if out.len() > max_bytes {
+            fail linker.core.Error.limit("macho", "LC_FUNCTION_STARTS exceeds max_output_bytes")
+        }
+    }
+    out.push(0)
+    pad_zero(mut out, 8)?
+    out
+}
+
+/// Build sorted `LC_DATA_IN_CODE` payload (8 bytes per entry; empty when none).
+priv fn me_build_data_in_code(g: linker.core.Graph, ctx: MachContext, lay: MachLayout, max_bytes: u64) -> Vec<u8> fails { linker.core.Error } {
+    let max_by_bytes = max_bytes / DICE_SIZE
+    let max_entries = if max_by_bytes < ME_MAX_DICE_ENTRIES { max_by_bytes } else { ME_MAX_DICE_ENTRIES }
+    let live_count: u64 = 0
+    for d in ctx.dice.view_of() {
+        if d.atom.is_nil() || d.atom.idx() >= g.atoms.len() {
+            continue
+        }
+        let ai = d.atom.idx()
+        if !mr_is_live_atom(g.atoms[ai]) || lay.atom_sect[ai] == 0 {
+            continue
+        }
+        if live_count >= max_entries {
+            fail linker.core.Error.limit("macho", "LC_DATA_IN_CODE exceeds limit")
+        }
+        live_count += 1
+    }
+    if live_count == 0 {
+        return []
+    }
+    let .Some(total) = linker.core.checked_mul(live_count, DICE_SIZE) else {
+        fail linker.core.Error.limit("macho", "LC_DATA_IN_CODE size overflow")
+    }
+    if total > max_bytes {
+        fail linker.core.Error.limit("macho", "LC_DATA_IN_CODE exceeds max_output_bytes")
+    }
+    let recs: Vec<MachDiceOut> = Vec.with_capacity(live_count)
+    for d in ctx.dice.view_of() {
+        if d.atom.is_nil() || d.atom.idx() >= g.atoms.len() {
+            continue
+        }
+        let ai = d.atom.idx()
+        let a = g.atoms[ai]
+        if !mr_is_live_atom(a) || lay.atom_sect[ai] == 0 {
+            continue
+        }
+        if !linker.core.range_ok(a.size, d.off.to_u64(), d.length.to_u64()) {
+            fail linker.core.Error.of(.MalformedObject, mr_atom_label(g, a), "data-in-code entry out of atom bounds")
+        }
+        let .Some(foff) = linker.core.checked_add(lay.atom_off[ai], d.off.to_u64()) else {
+            fail linker.core.Error.limit("macho", "data-in-code offset overflow")
+        }
+        if foff > 0xFFFF_FFFF {
+            fail linker.core.Error.limit("macho", "data-in-code offset exceeds u32")
+        }
+        recs.push(MachDiceOut { off: foff.to_u32(), length: d.length, kind: d.kind })
+    }
+    recs.sort()
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for r in recs.view_of() {
+        out.push_u32_le(r.off)
+        out.push_u16_le(r.length)
+        out.push_u16_le(r.kind)
+    }
+    out
+}
+
+priv fn me_push_str(mut strtab: Vec<u8>, nm: [u8], max_bytes: u64) -> u32 fails { linker.core.Error } {
+    if nm.is_empty() && strtab.len() >= 2 && strtab[1] == 0 {
+        return 1
+    }
+    if std.bytes.find_byte_opt(nm, 0) is .Some(_) {
+        fail linker.core.Error.of(.MalformedObject, "macho", "symbol name contains NUL byte")
+    }
+    let need = ml_add(ml_add(strtab.len(), nm.len(), "strtab size overflow")?, 1, "strtab size overflow")?
+    if need > max_bytes || need > 0xFFFF_FFFF {
+        fail linker.core.Error.limit("macho", "string table exceeds limit")
+    }
+    let off = strtab.len().to_u32()
+    strtab.push_bytes(nm)
+    strtab.push(0)
+    off
+}
+
+priv fn me_append_nlist(mut symtab: Vec<u8>, mut strtab: Vec<u8>, g: linker.core.Graph, r: MachSymRec, max_bytes: u64) -> () fails { linker.core.Error } {
+    let strx = me_push_str(mut strtab, me_sym_name(g, r), max_bytes)?
+    symtab.push_u32_le(strx)
+    symtab.push(r.n_type)
+    symtab.push(r.n_sect)
+    symtab.push_u16_le(r.n_desc)
+    symtab.push_u64_le(r.n_value)
+}
+
+priv fn me_write_linkedit_cmd(mut out: Vec<u8>, mut cur: u64, cmd: u32, dataoff: u64, datasize: u64) {
+    put_u32_le(mut out, cur, cmd)
+    put_u32_le(mut out, cur + 4, 16)
+    put_u32_le(mut out, cur + 8, dataoff.to_u32())
+    put_u32_le(mut out, cur + 12, datasize.to_u32())
+    cur += 16
+}
+
+priv fn me_write_dylib_cmd(
+    mut out: Vec<u8>,
+    mut cur: u64,
+    cmd: u32,
+    name: [u8],
+    current_ver: u32,
+    compat_ver: u32,
+) -> () fails { linker.core.Error } {
+    let csz = ml_cmd_str_size(24, name.len())?
+    put_u32_le(mut out, cur, cmd)
+    put_u32_le(mut out, cur + 4, csz.to_u32())
+    put_u32_le(mut out, cur + 8, 24)
+    put_u32_le(mut out, cur + 12, ME_DYLIB_TIMESTAMP)
+    put_u32_le(mut out, cur + 16, current_ver)
+    put_u32_le(mut out, cur + 20, compat_ver)
+    me_copy_into(mut out, cur + 24, name)?
+    cur += csz
+}
+
+priv fn me_write_str_cmd(mut out: Vec<u8>, mut cur: u64, cmd: u32, s: [u8]) -> () fails { linker.core.Error } {
+    let csz = ml_cmd_str_size(12, s.len())?
+    put_u32_le(mut out, cur, cmd)
+    put_u32_le(mut out, cur + 4, csz.to_u32())
+    put_u32_le(mut out, cur + 8, 12)
+    me_copy_into(mut out, cur + 12, s)?
+    cur += csz
+}
+
+/// Deduplicate `rpaths` preserving first-seen order using a lazy `hash_seed`-keyed
+/// SipHash-1-3 open-addressing set (max load 0.5).
+priv fn me_dedup_rpaths(raw_rpaths: [str], hash_seed: [u8; 16], max_out: u64) -> (Vec<Vec<u8>>, u64) fails { linker.core.Error } {
+    let rpaths: Vec<Vec<u8>> = []
+    let slots: Vec<u32> = []
+    let hashes: Vec<u64> = []
+    let k0 = std.bytes.load_u64_le(hash_seed[0..16], 0)
+    let k1 = std.bytes.load_u64_le(hash_seed[0..16], 8)
+    let cmd_bytes: u64 = 0
+    for i in 0..raw_rpaths.len() {
+        let rb = std.bytes.of_str(raw_rpaths[i])
+        me_check_path_bytes(rb.view_of(), ME_MAX_PATH_BYTES, "rpath")?
+        let h = std.crypto.siphash13(k0, k1, rb.view_of())
+        if !slots.is_empty() {
+            let mask = slots.len() - 1
+            let pos = h & mask
+            let dup = false
+            while slots[pos] != linker.core.NIL {
+                let idx = slots[pos].to_u64()
+                if hashes[idx] == h && std.bytes.eq(rpaths[idx].view_of(), rb.view_of()) {
+                    dup = true
+                    break
+                }
+                pos = (pos + 1) & mask
+            }
+            if dup {
+                continue
+            }
+        }
+        if rpaths.len() >= MAX_LOAD_CMDS {
+            fail linker.core.Error.limit("rpath", "rpath count exceeds Mach-O load command limit")
+        }
+        cmd_bytes = ml_add(cmd_bytes, ml_cmd_str_size(12, rb.len())?, "rpath cmdsize overflow")?
+        if cmd_bytes > max_out {
+            fail linker.core.Error.limit("rpath", "rpath load commands exceed max_output_bytes")
+        }
+        if (rpaths.len() + 1) * 2 > slots.len() {
+            let ncap = if slots.is_empty() { 16 } else { slots.len() * 2 }
+            let nmask = ncap - 1
+            let fresh: Vec<u32> = Vec.filled(ncap, linker.core.NIL)
+            for k in 0..rpaths.len() {
+                let p = hashes[k] & nmask
+                while fresh[p] != linker.core.NIL {
+                    p = (p + 1) & nmask
+                }
+                fresh[p] = k.to_u32()
+            }
+            slots = move fresh
+        }
+        let mask = slots.len() - 1
+        let pos = h & mask
+        while slots[pos] != linker.core.NIL {
+            pos = (pos + 1) & mask
+        }
+        slots[pos] = rpaths.len().to_u32()
+        hashes.push(h)
+        rpaths.push(move rb)
+    }
+    (rpaths, cmd_bytes)
+}
+
+/// Stamp a deterministic RFC 4122 v5 `LC_UUID` derived from the already-computed
+/// 4 KiB ad-hoc `LC_CODE_SIGNATURE` page hashes (computed with the 16-byte UUID
+/// payload zeroed) plus `code_limit`, then rehash only the 1-2 page(s) covering
+/// `[uuid_off, uuid_off + 16)`. Avoids a second full-image serial SHA-256 pass
+/// while keeping `emit_macho` and `emit_macho_par` byte-identical.
+priv fn me_stamp_uuid_from_page_hashes(
+    mut out: Vec<u8>,
+    cs_lay: CodeSignLayout,
+    uuid_off: u64,
+) -> () fails { linker.core.Error } {
+    if !linker.core.range_ok(cs_lay.data_off, uuid_off, 16) {
+        fail linker.core.Error.of(.Internal, "LC_UUID", "uuid_off lies outside code_limit")
+    }
+    let .Some(hbase) = linker.core.checked_add(cs_lay.cd_off, cs_lay.hash_off) else {
+        fail linker.core.Error.of(.Internal, "LC_UUID", "code signature page-hash offset overflow")
+    }
+    let .Some(hlen) = linker.core.checked_mul(cs_lay.n_pages, CS_HASH_LEN) else {
+        fail linker.core.Error.of(.Internal, "LC_UUID", "code signature page-hash length overflow")
+    }
+    if !linker.core.range_ok(out.len(), hbase, hlen) || (uuid_off + 15) / CS_PAGE_BYTES >= cs_lay.n_pages {
+        fail linker.core.Error.of(.Internal, "LC_UUID", "code signature page-hash table out of bounds")
+    }
+    let hdr: Vec<u8> = Vec.with_capacity(16)
+    hdr.push_bytes(b"BLDUUID1")
+    hdr.push_u64_le(cs_lay.data_off)
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(hdr.view_of())
+    hasher.update(out[hbase..hbase + hlen])
+    let digest = hasher.finish()
+    me_copy_into(mut out, uuid_off, digest[0..16])?
+    out[uuid_off + 6] = (out[uuid_off + 6] & 0x0F) | 0x50
+    out[uuid_off + 8] = (out[uuid_off + 8] & 0x3F) | 0x80
+    let p0 = (uuid_off / CS_PAGE_BYTES).to_u32()
+    let p1 = ((uuid_off + 15) / CS_PAGE_BYTES).to_u32()
+    let pages: [u32; 2] = [p0, p1]
+    let _ = cs_rehash_sorted(mut out, cs_lay, pages[0..2])
+}
+
+priv fn emit_macho_inner(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    entry_gid: linker.core.GlobalId,
+    options: linker.core.Options,
+    sign_now: bool,
+) -> (MachEmit, Option<CodeSignLayout>, Vec<u8>, u64, u64) fails { linker.core.Error } {
+    if options.target != .MachArm64 {
+        fail linker.core.Error.of(.Unsupported, "macho", "emit_macho requires Target.MachArm64")
+    }
+    if options.kind != .DynamicPie && options.kind != .SharedLib {
+        fail linker.core.Error.of(.Unsupported, "macho", "Mach-O supports only DynamicPie and SharedLib outputs")
+    }
+    if options.page_size != MACHO_PAGE_SIZE {
+        fail linker.core.Error.of(.BadOptions, "page_size", "arm64 Mach-O requires 16 KiB (0x4000) page size")
+    }
+    if options.macho.platform != PLATFORM_MACOS {
+        fail linker.core.Error.of(.Unsupported, "platform", "only PLATFORM_MACOS (1) is supported")
+    }
+    if options.macho.headerpad > ME_MAX_HEADERPAD {
+        fail linker.core.Error.of(.BadOptions, "headerpad", "headerpad exceeds 16 MiB limit")
+    }
+    if options.macho.stack_size != 0 {
+        if (options.macho.stack_size % MACHO_PAGE_SIZE) != 0 || options.macho.stack_size > ME_MAX_STACK_SIZE {
+            fail linker.core.Error.of(.BadOptions, "stack_size", "stack_size must be a 16 KiB multiple <= 1 GiB")
+        }
+    }
+
+    let minos = effective_minos(options.macho.minos, if ctx.has_obj_platform { ctx.max_obj_minos } else { 0 })
+    if minos < MIN_ARM64_MACOS {
+        fail linker.core.Error.of(.BadOptions, "minos", "arm64 macOS requires minimum OS >= 11.0")
+    }
+    let sdk = if options.macho.sdk != 0 { options.macho.sdk } else { ctx.max_obj_sdk }
+
+    let is_exec = options.kind == .DynamicPie
+    let install_name: Vec<u8> = if !is_exec {
+        let raw = if !options.soname.is_empty() { std.bytes.of_str(options.soname) } else { copy_bytes(b"libout.dylib") }
+        me_check_path_bytes(raw.view_of(), ME_MAX_PATH_BYTES, "install_name")?
+        raw
+    } else {
+        []
+    }
+    let dylinker: Vec<u8> = if is_exec {
+        let interp = options.effective_interp()
+        let raw = std.bytes.of_str(interp)
+        me_check_path_bytes(raw.view_of(), ME_MAX_PATH_BYTES, "dylinker")?
+        raw
+    } else {
+        []
+    }
+
+    let max_out = if options.limits.max_output_bytes < 0xFFFF_FFFF { options.limits.max_output_bytes } else { 0xFFFF_FFFF }
+    let (rpaths, rpath_cmd_bytes) = me_dedup_rpaths(options.macho.rpaths.view_of(), g.hash_seed, max_out)?
+
+    let ident = effective_codesign_ident(options)
+    me_check_path_bytes(ident.view_of(), MAX_CODESIGN_ID_BYTES, "codesign_id")?
+    let dmap = mr_build_dylib_map(g, ctx)?
+    let has_reexport_dylib = for dl in dmap.dylibs.view_of() {
+        if dl.reexport { break true }
+    } else {
+        false
+    }
+    if is_exec && has_reexport_dylib {
+        fail linker.core.Error.of(.BadOptions, "reexport", "re-exported dylibs are only supported for SharedLib (MH_DYLIB) output")
+    }
+    let scan = mr_scan_relocs(g, ctx, mt, dmap, options, minos)?
+    let (exp_syms, has_weak_defines, has_mh_exec_def) = me_collect_exports(g, mt, is_exec)
+    let has_exports = is_exec || !exp_syms.is_empty()
+    let emit_stabs = options.strip != .All && !options.strip_debug && !ctx.debug_files.is_empty()
+    // Keep option-level incremental guards aligned with `ld.incr_ineligible_reason`.
+    let pad_incr = options.pad == .Incremental && is_exec && options.strip != .Locals && !emit_stabs
+
+    let cfg = MachLayoutConfig {
+        is_exec,
+        has_exports,
+        emit_uuid: options.macho.emit_uuid,
+        adhoc_sign: options.macho.adhoc_sign,
+        pad_incr,
+        headerpad: options.macho.headerpad.to_u64(),
+        dylinker_len: dylinker.len(),
+        install_name_len: install_name.len(),
+        rpath_cmd_bytes,
+        rpath_count: rpaths.len(),
+        max_output_bytes: max_out,
+        max_bss_bytes: options.limits.max_bss_bytes,
+    }
+    let lay = ml_build_layout(g, ctx, mt, dmap, scan, cfg)?
+
+    let entryoff: u64 = if is_exec { me_resolve_entry(g, mt, lay, entry_gid)? } else { 0 }
+
+    // Build `LC_DYLD_CHAINED_FIXUPS`.
+    let writable_segs: Vec<FixupSeg> = []
+    if lay.dc_seg_idx != linker.core.NIL {
+        let si = lay.dc_seg_idx.to_u64()
+        if lay.segs[si].filesize > 0 {
+            writable_segs.push(FixupSeg {
+                seg_idx: lay.dc_seg_idx,
+                vm_off: lay.segs[si].vmaddr - lay.text_vmaddr,
+                file_off: lay.segs[si].fileoff,
+                file_size: lay.segs[si].filesize,
+            })
+        }
+    }
+    if lay.data_seg_idx != linker.core.NIL {
+        let si = lay.data_seg_idx.to_u64()
+        if lay.segs[si].filesize > 0 {
+            writable_segs.push(FixupSeg {
+                seg_idx: lay.data_seg_idx,
+                vm_off: lay.segs[si].vmaddr - lay.text_vmaddr,
+                file_off: lay.segs[si].fileoff,
+                file_size: lay.segs[si].filesize,
+            })
+        }
+    }
+    let fixup_sites = mr_collect_fixups(g, ctx, mt, dmap, scan, lay, !is_exec)?
+    let built_fixups = build_chained_fixups(
+        lay.segs.len(),
+        writable_segs.view_of(),
+        scan.imports.view_of(),
+        fixup_sites.view_of(),
+        max_out,
+    )?
+
+    // Build `LC_DYLD_EXPORTS_TRIE`.
+    let exports_trie: Vec<u8> = if has_exports {
+        let entries: Vec<ExportEntry> = Vec.with_capacity(exp_syms.len() + (if is_exec && !has_mh_exec_def { 1 } else { 0 }))
+        if is_exec && !has_mh_exec_def {
+            entries.push(ExportEntry { name: copy_bytes(b"__mh_execute_header"), flags: 0, value: 0 })
+        }
+        for es in exp_syms.view_of() {
+            let nm = g.names.bytes_of(g.globals[es.gid.idx()].name)
+            let (flags_base, val): (u64, u64) = if es.is_abs {
+                (EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE, es.off)
+            } else {
+                let .Some(va) = linker.core.checked_add(lay.atom_vaddr[es.atom.idx()], es.off) else {
+                    fail linker.core.Error.of(.RelocOverflow, g.names.display(g.globals[es.gid.idx()].name), "export address overflow")
+                }
+                if va < lay.text_vmaddr {
+                    fail linker.core.Error.of(.Internal, "emit", "symbol address below __TEXT")
+                }
+                let fk = if es.is_tlv { EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL } else { EXPORT_SYMBOL_FLAGS_KIND_REGULAR }
+                (fk, va - lay.text_vmaddr)
+            }
+            let flags = if es.is_weak { flags_base | EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION } else { flags_base }
+            entries.push(ExportEntry { name: copy_bytes(nm), flags, value: val })
+        }
+        encode_exports_trie(entries.view_of(), max_out)?
+    } else {
+        []
+    }
+
+    let func_starts = me_build_func_starts(g, lay, is_exec, entryoff, max_out)?
+    let dice_bytes = me_build_data_in_code(g, ctx, lay, max_out)?
+
+    // Build `LC_SYMTAB` / `LC_DYSYMTAB` / `indirectsyms` / `strtab`.
+    let locals: Vec<MachSymRec> = []
+    if options.strip == .Keep {
+        for sy in g.symbols.view_of() {
+            if sy.bind != .Local || sy.kind == .Section || sy.kind == .File {
+                continue
+            }
+            if sy.place != .Atom && sy.place != .Abs {
+                continue
+            }
+            let nm = g.names.bytes_of(sy.name)
+            if nm.is_empty() || nm[0] == 'l' || nm[0] == 'L' {
+                continue
+            }
+            if sy.place == .Abs {
+                locals.push(MachSymRec { name: sy.name, gid: linker.core.GlobalId.nil(), n_type: N_ABS, n_sect: NO_SECT, n_desc: 0, n_value: sy.value })
+            } else {
+                let .Some((aid, off)) = me_live_atom_pos(g, mt, sy) else {
+                    continue
+                }
+                let nsect = lay.atom_sect[aid.idx()]
+                if nsect == 0 {
+                    continue
+                }
+                let .Some(va) = linker.core.checked_add(lay.atom_vaddr[aid.idx()], off) else {
+                    fail linker.core.Error.of(.RelocOverflow, g.names.display(sy.name), "local symbol address overflow")
+                }
+                locals.push(MachSymRec { name: sy.name, gid: linker.core.GlobalId.nil(), n_type: N_SECT, n_sect: nsect, n_desc: 0, n_value: va })
+            }
+        }
+        for gi in 0..g.globals.len() {
+            let gl = g.globals[gi]
+            if gl.state != .DefGlobal && gl.state != .DefWeak && gl.state != .Common {
+                continue
+            }
+            let is_exported = gl.vis == .Default && (is_exec || gl.export_dyn)
+            if is_exported || gl.def.is_nil() || gl.def.idx() >= g.symbols.len() {
+                continue
+            }
+            if g.names.bytes_of(gl.name).is_empty() {
+                continue
+            }
+            let ds = g.symbols[gl.def.idx()]
+            let hgid = linker.core.GlobalId { raw: gi.to_u32() }
+            let desc: u16 = if gl.state == .DefWeak { N_WEAK_DEF } else { 0 }
+            if gl.is_abs || ds.place == .Abs {
+                locals.push(MachSymRec { name: gl.name, gid: hgid, n_type: N_ABS | N_PEXT, n_sect: NO_SECT, n_desc: desc, n_value: ds.value })
+            } else {
+                let .Some((aid, off)) = me_live_atom_pos(g, mt, ds) else {
+                    continue
+                }
+                let nsect = lay.atom_sect[aid.idx()]
+                if nsect == 0 {
+                    continue
+                }
+                let .Some(va) = linker.core.checked_add(lay.atom_vaddr[aid.idx()], off) else {
+                    fail linker.core.Error.of(.RelocOverflow, g.names.display(gl.name), "hidden symbol address overflow")
+                }
+                locals.push(MachSymRec { name: gl.name, gid: hgid, n_type: N_SECT | N_PEXT, n_sect: nsect, n_desc: desc, n_value: va })
+            }
+        }
+    }
+
+    // Track globals referenced by a stub/GOT `indirectsym` entry (for `strip == .All`).
+    let need_ext: Vec<bool> = if options.strip == .All { Vec.filled(g.globals.len(), false) } else { [] }
+    if options.strip == .All {
+        for st in scan.stubs.view_of() {
+            need_ext[st.gid.idx()] = true
+        }
+        for ge in scan.got.view_of() {
+            if ge.key is .Bind { gid } {
+                need_ext[gid.idx()] = true
+            }
+        }
+    }
+
+    let extdefs: Vec<MachSymRec> = []
+    if options.strip != .All && is_exec && !has_mh_exec_def {
+        extdefs.push(MachSymRec {
+            name: linker.core.NameId.nil(),
+            gid: linker.core.GlobalId.nil(),
+            n_type: N_SECT | N_EXT,
+            n_sect: 1,
+            n_desc: REFERENCED_DYNAMICALLY,
+            n_value: lay.text_vmaddr,
+        })
+    }
+    for es in exp_syms.view_of() {
+        if options.strip == .All && !need_ext[es.gid.idx()] {
+            continue
+        }
+        let gl = g.globals[es.gid.idx()]
+        let is_mh = is_exec && std.bytes.eq(g.names.bytes_of(gl.name), b"__mh_execute_header")
+        let desc: u16 = (if is_mh { REFERENCED_DYNAMICALLY } else { 0 }) | (if es.is_weak { N_WEAK_DEF } else { 0 })
+        if es.is_abs {
+            extdefs.push(MachSymRec { name: gl.name, gid: es.gid, n_type: N_ABS | N_EXT, n_sect: NO_SECT, n_desc: desc, n_value: es.off })
+        } else {
+            let nsect = lay.atom_sect[es.atom.idx()]
+            let va = lay.atom_vaddr[es.atom.idx()] + es.off
+            extdefs.push(MachSymRec { name: gl.name, gid: es.gid, n_type: N_SECT | N_EXT, n_sect: nsect, n_desc: desc, n_value: va })
+        }
+    }
+    me_sort_syms_by_name(g, mut extdefs)
+
+    let undefs: Vec<MachSymRec> = []
+    for gi in 0..g.globals.len() {
+        let gl = g.globals[gi]
+        let is_sh = gl.state == .Shared
+        let is_flat = gl.state == .Undef || gl.state == .UndefWeak || gl.state == .Lazy
+        if !is_sh && !is_flat {
+            continue
+        }
+        let in_imp = scan.import_by_global[gi] != linker.core.NIL
+        if !in_imp && !gl.live_strong_ref && !gl.live_weak_ref {
+            continue
+        }
+        if g.names.bytes_of(gl.name).is_empty() {
+            continue
+        }
+        let gid = linker.core.GlobalId { raw: gi.to_u32() }
+        let (ord_byte, weak_imp, is_wdef): (u16, bool, bool) = if is_flat {
+            (DYNAMIC_LOOKUP_ORDINAL, !gl.live_strong_ref && gl.live_weak_ref, false)
+        } else {
+            let .Some(did) = gl.dso else {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "live shared symbol missing retained dylib")
+            }
+            if did.idx() >= dmap.dso_ord.len() || dmap.dso_ord[did.idx()] == 0 {
+                fail linker.core.Error.of(.Internal, g.names.display(gl.name), "live shared symbol missing retained dylib")
+            }
+            let ord = dmap.dso_ord[did.idx()]
+            let dw = dmap.dylibs[(ord - 1).to_u64()].weak_dylib
+            (ord.to_u16(), (!gl.live_strong_ref && gl.live_weak_ref) || dw, is_shared_weak_def(ctx, gid))
+        }
+        let desc: u16 = (ord_byte << 8) | (if weak_imp { N_WEAK_REF } else { 0 }) | (if is_wdef { N_REF_TO_WEAK } else { 0 })
+        undefs.push(MachSymRec { name: gl.name, gid, n_type: N_UNDF | N_EXT, n_sect: NO_SECT, n_desc: desc, n_value: 0 })
+    }
+    me_sort_syms_by_name(g, mut undefs)
+
+    let stabs = if emit_stabs {
+        build_macho_stabs(g, ctx, mt, lay, max_out)?
+    } else {
+        macho_stabs_empty()
+    }
+    let nlocals = ml_add(locals.len(), stabs.recs.len(), "nlocals overflow")?
+    let nextdefs = extdefs.len()
+    let nundefs = undefs.len()
+    let nsyms = ml_add(ml_add(nlocals, nextdefs, "nsyms overflow")?, nundefs, "nsyms overflow")?
+    let .Some(sym_bytes) = linker.core.checked_mul(nsyms, NLIST64_SIZE) else {
+        fail linker.core.Error.limit("macho", "symtab size overflow")
+    }
+    if sym_bytes > max_out {
+        fail linker.core.Error.limit("macho", "symtab exceeds max_output_bytes")
+    }
+
+    let symtab: Vec<u8> = Vec.with_capacity(sym_bytes)
+    let strtab: Vec<u8> = Vec.with_capacity(64)
+    strtab.push(' ')
+    strtab.push(0)
+    let sym_idx_by_global: Vec<u32> = Vec.filled(g.globals.len(), linker.core.NIL)
+    for r in locals.view_of() {
+        me_append_nlist(mut symtab, mut strtab, g, r, max_out)?
+    }
+    if !stabs.recs.is_empty() {
+        append_macho_stabs(mut symtab, mut strtab, g, stabs, max_out)?
+    }
+    for i in 0..nextdefs {
+        let r = extdefs[i]
+        if !r.gid.is_nil() {
+            sym_idx_by_global[r.gid.idx()] = (nlocals + i).to_u32()
+        }
+        me_append_nlist(mut symtab, mut strtab, g, r, max_out)?
+    }
+    for i in 0..nundefs {
+        let r = undefs[i]
+        if !r.gid.is_nil() {
+            sym_idx_by_global[r.gid.idx()] = (nlocals + nextdefs + i).to_u32()
+        }
+        me_append_nlist(mut symtab, mut strtab, g, r, max_out)?
+    }
+    pad_zero(mut strtab, 8)?
+
+    let n_ind = scan.stubs.len() + scan.got.len()
+    let indirectsyms: Vec<u32> = Vec.with_capacity(n_ind)
+    for st in scan.stubs.view_of() {
+        let si = sym_idx_by_global[st.gid.idx()]
+        if si == linker.core.NIL {
+            fail linker.core.Error.of(.Internal, g.names.display(g.globals[st.gid.idx()].name), "missing symtab entry for stub")
+        }
+        indirectsyms.push(si)
+    }
+    for ge in scan.got.view_of() {
+        let entry: u32 = match ge.key {
+            .Bind { gid } => {
+                let si = sym_idx_by_global[gid.idx()]
+                if si == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, g.names.display(g.globals[gid.idx()].name), "missing symtab entry for GOT bind")
+                }
+                si
+            }
+            .Local | .Synth => INDIRECT_SYMBOL_LOCAL,
+            .Abs => INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS,
+        }
+        indirectsyms.push(entry)
+    }
+
+    // Strict canonical `__LINKEDIT` layout.
+    let le_cur = lay.linkedit_fileoff
+    let cf_off = le_cur
+    let cf_size = built_fixups.payload.len()
+    le_cur = ml_align(ml_add(le_cur, cf_size, "linkedit overflow")?, 8, "linkedit align overflow")?
+
+    let et_off = le_cur
+    let et_size = exports_trie.len()
+    if has_exports {
+        le_cur = ml_align(ml_add(le_cur, et_size, "linkedit overflow")?, 8, "linkedit align overflow")?
+    }
+
+    let fs_off = le_cur
+    let fs_size = func_starts.len()
+    le_cur = ml_align(ml_add(le_cur, fs_size, "linkedit overflow")?, 8, "linkedit align overflow")?
+
+    let dic_off = le_cur
+    let dic_size = dice_bytes.len()
+    le_cur = ml_align(ml_add(le_cur, dic_size, "linkedit overflow")?, 8, "linkedit align overflow")?
+
+    let sym_off = le_cur
+    le_cur = ml_add(le_cur, symtab.len(), "linkedit overflow")?
+
+    let ind_off: u64 = 0
+    if !indirectsyms.is_empty() {
+        ind_off = le_cur
+        let .Some(ind_bytes) = linker.core.checked_mul(indirectsyms.len(), 4) else {
+            fail linker.core.Error.limit("macho", "indirectsym size overflow")
+        }
+        le_cur = ml_align(ml_add(le_cur, ind_bytes, "linkedit overflow")?, 8, "linkedit align overflow")?
+    }
+
+    let str_off = le_cur
+    let str_size = strtab.len()
+    le_cur = ml_add(le_cur, str_size, "linkedit overflow")?
+
+    let code_limit = le_cur
+    let cs_lay = CodeSignLayout { data_off: 0, data_size: 0, blob_len: 0, cd_off: 0, cd_len: 0, ident_off: 0, hash_off: 0, n_pages: 0 }
+    let file_end = le_cur
+    if options.macho.adhoc_sign {
+        let cs_off = ml_align(le_cur, 16, "code signature alignment overflow")?
+        code_limit = cs_off
+        cs_lay = codesign_layout(cs_off, ident.view_of())?
+        file_end = ml_add(cs_off, cs_lay.data_size, "code signature end overflow")?
+    }
+    if file_end > max_out {
+        fail linker.core.Error.limit("macho", "output image ($file_end B) exceeds max_output_bytes")
+    }
+
+    let le_filesize = file_end - lay.linkedit_fileoff
+    let le_vmsize = if le_filesize == 0 { 0 } else { ml_align(le_filesize, MACHO_PAGE_SIZE, "__LINKEDIT vmsize overflow")? }
+    lay.segs[lay.le_seg_idx.to_u64()].filesize = le_filesize
+    lay.segs[lay.le_seg_idx.to_u64()].vmsize = le_vmsize
+
+    // Allocate and populate output image buffer.
+    let out: Vec<u8> = Vec.filled(file_end, 0)
+
+    let mh_flags: u32 = MH_DYLDLINK | MH_TWOLEVEL
+        | (if !scan.has_flat_undef { MH_NOUNDEFS } else { 0 })
+        | (if is_exec { MH_PIE } else if has_reexport_dylib { 0 } else { MH_NO_REEXPORTED_DYLIBS })
+        | (if has_weak_defines { MH_WEAK_DEFINES } else { 0 })
+        | (if scan.binds_to_weak { MH_BINDS_TO_WEAK } else { 0 })
+        | (if lay.has_tlv_vars { MH_HAS_TLV_DESCRIPTORS } else { 0 })
+
+    put_u32_le(mut out, 0, MH_MAGIC_64)
+    put_u32_le(mut out, 4, CPU_TYPE_ARM64)
+    put_u32_le(mut out, 8, CPU_SUBTYPE_ARM64_ALL)
+    put_u32_le(mut out, 12, if is_exec { MH_EXECUTE } else { MH_DYLIB })
+    put_u32_le(mut out, 16, lay.ncmds)
+    put_u32_le(mut out, 20, lay.sizeofcmds.to_u32())
+    put_u32_le(mut out, 24, mh_flags)
+    put_u32_le(mut out, 28, 0)
+
+    // Load commands.
+    let ccur: u64 = MHDR64_SIZE
+    for si in 0..lay.segs.len() {
+        let nsects = lay.segs[si].sec_count.to_u64()
+        let csz = SEG64_CMD_SIZE + nsects * SECT64_SIZE
+        put_u32_le(mut out, ccur, LC_SEGMENT_64)
+        put_u32_le(mut out, ccur + 4, csz.to_u32())
+        write_fixed16(mut out, ccur + 8, lay.segs[si].name.view_of())
+        put_u64_le(mut out, ccur + 24, lay.segs[si].vmaddr)
+        put_u64_le(mut out, ccur + 32, lay.segs[si].vmsize)
+        put_u64_le(mut out, ccur + 40, lay.segs[si].fileoff)
+        put_u64_le(mut out, ccur + 48, lay.segs[si].filesize)
+        put_u32_le(mut out, ccur + 56, lay.segs[si].maxprot)
+        put_u32_le(mut out, ccur + 60, lay.segs[si].initprot)
+        put_u32_le(mut out, ccur + 64, lay.segs[si].sec_count)
+        put_u32_le(mut out, ccur + 68, lay.segs[si].flags)
+        let sbase = lay.segs[si].sec_start.to_u64()
+        for k in 0..nsects {
+            let sp = ccur + SEG64_CMD_SIZE + k * SECT64_SIZE
+            let idx = sbase + k
+            write_fixed16(mut out, sp, lay.secs[idx].sectname.view_of())
+            write_fixed16(mut out, sp + 16, lay.secs[idx].segname.view_of())
+            put_u64_le(mut out, sp + 32, lay.secs[idx].addr)
+            put_u64_le(mut out, sp + 40, lay.secs[idx].size)
+            let soff: u32 = if lay.secs[idx].is_zerofill { 0 } else { lay.secs[idx].offset.to_u32() }
+            put_u32_le(mut out, sp + 48, soff)
+            put_u32_le(mut out, sp + 52, align_log2(lay.secs[idx].align))
+            put_u32_le(mut out, sp + 56, 0) // reloff
+            put_u32_le(mut out, sp + 60, 0) // nreloc
+            put_u32_le(mut out, sp + 64, lay.secs[idx].flags)
+            put_u32_le(mut out, sp + 68, lay.secs[idx].reserved1)
+            put_u32_le(mut out, sp + 72, lay.secs[idx].reserved2)
+            put_u32_le(mut out, sp + 76, 0) // reserved3
+        }
+        ccur += csz
+    }
+
+    me_write_linkedit_cmd(mut out, mut ccur, LC_DYLD_CHAINED_FIXUPS, cf_off, cf_size)
+    if has_exports {
+        me_write_linkedit_cmd(mut out, mut ccur, LC_DYLD_EXPORTS_TRIE, et_off, et_size)
+    }
+
+    // LC_SYMTAB (24 B)
+    put_u32_le(mut out, ccur, LC_SYMTAB)
+    put_u32_le(mut out, ccur + 4, 24)
+    put_u32_le(mut out, ccur + 8, sym_off.to_u32())
+    put_u32_le(mut out, ccur + 12, nsyms.to_u32())
+    put_u32_le(mut out, ccur + 16, str_off.to_u32())
+    put_u32_le(mut out, ccur + 20, str_size.to_u32())
+    ccur += 24
+
+    // LC_DYSYMTAB (80 B)
+    put_u32_le(mut out, ccur, LC_DYSYMTAB)
+    put_u32_le(mut out, ccur + 4, 80)
+    put_u32_le(mut out, ccur + 8, 0) // ilocalsym
+    put_u32_le(mut out, ccur + 12, nlocals.to_u32())
+    put_u32_le(mut out, ccur + 16, nlocals.to_u32()) // iextdefsym
+    put_u32_le(mut out, ccur + 20, nextdefs.to_u32())
+    put_u32_le(mut out, ccur + 24, (nlocals + nextdefs).to_u32()) // iundefsym
+    put_u32_le(mut out, ccur + 28, nundefs.to_u32())
+    put_u32_le(mut out, ccur + 56, ind_off.to_u32()) // indirectsymoff
+    put_u32_le(mut out, ccur + 60, indirectsyms.len().to_u32())
+    ccur += 80
+
+    if is_exec {
+        me_write_str_cmd(mut out, mut ccur, LC_LOAD_DYLINKER, dylinker.view_of())?
+    } else {
+        me_write_dylib_cmd(mut out, mut ccur, LC_ID_DYLIB, install_name.view_of(), options.macho.current_version, options.macho.compat_version)?
+    }
+
+    let uuid_off: u64 = 0
+    if options.macho.emit_uuid {
+        put_u32_le(mut out, ccur, LC_UUID)
+        put_u32_le(mut out, ccur + 4, 24)
+        uuid_off = ccur + 8
+        ccur += 24
+    }
+
+    // LC_BUILD_VERSION (24 B, ntools = 0)
+    put_u32_le(mut out, ccur, LC_BUILD_VERSION)
+    put_u32_le(mut out, ccur + 4, 24)
+    put_u32_le(mut out, ccur + 8, options.macho.platform)
+    put_u32_le(mut out, ccur + 12, minos)
+    put_u32_le(mut out, ccur + 16, sdk)
+    put_u32_le(mut out, ccur + 20, 0)
+    ccur += 24
+
+    // LC_SOURCE_VERSION (16 B)
+    put_u32_le(mut out, ccur, LC_SOURCE_VERSION)
+    put_u32_le(mut out, ccur + 4, 16)
+    put_u64_le(mut out, ccur + 8, options.macho.source_version)
+    ccur += 16
+
+    if is_exec {
+        put_u32_le(mut out, ccur, LC_MAIN)
+        put_u32_le(mut out, ccur + 4, 24)
+        put_u64_le(mut out, ccur + 8, entryoff)
+        put_u64_le(mut out, ccur + 16, options.macho.stack_size)
+        ccur += 24
+    }
+
+    for dl in dmap.dylibs.view_of() {
+        let cmd = if dl.reexport { LC_REEXPORT_DYLIB } else if dl.weak_dylib { LC_LOAD_WEAK_DYLIB } else { LC_LOAD_DYLIB }
+        me_write_dylib_cmd(mut out, mut ccur, cmd, g.names.bytes_of(dl.soname), dl.current_version, dl.compat_version)?
+    }
+    for i in 0..rpaths.len() {
+        me_write_str_cmd(mut out, mut ccur, LC_RPATH, rpaths[i].view_of())?
+    }
+
+    me_write_linkedit_cmd(mut out, mut ccur, LC_FUNCTION_STARTS, fs_off, fs_size)
+    me_write_linkedit_cmd(mut out, mut ccur, LC_DATA_IN_CODE, dic_off, dic_size)
+    if options.macho.adhoc_sign {
+        me_write_linkedit_cmd(mut out, mut ccur, LC_CODE_SIGNATURE, cs_lay.data_off, cs_lay.data_size)
+    }
+
+    if ccur != MHDR64_SIZE + lay.sizeofcmds {
+        fail linker.core.Error.of(.Internal, "macho", "serialized load command size mismatch")
+    }
+
+    // Fill `__TEXT,__text` alignment/slot gaps (and incremental tail slab), then copy all live atom payloads.
+    let text_fill: u32 = if pad_incr { linker.core.ARM64_BRK0 } else { ME_ARM64_NOP }
+    let prev_text_end = lay.text_sec_off
+    for aid in lay.text_atoms.view_of() {
+        let ao = lay.atom_off[aid.idx()]
+        me_fill_text_gap(mut out, prev_text_end, ao, text_fill)
+        prev_text_end = ao + g.atoms[aid.idx()].size
+    }
+    me_fill_text_gap(mut out, prev_text_end, lay.text_sec_off + lay.text_sec_size, text_fill)
+
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if !mr_is_live_atom(a) || (a.flags & linker.core.ATOM_NOBITS) != 0 || a.size == 0 {
+            continue
+        }
+        if scan.use_init_offsets && a.kind == .InitArray {
+            continue
+        }
+        me_copy_into(mut out, lay.atom_off[ai], g.atom_bytes(linker.core.AtomId { raw: ai.to_u32() }))?
+    }
+
+    if !lay.unwind_bytes.is_empty() {
+        me_copy_into(mut out, lay.unwind_off, lay.unwind_bytes.view_of())?
+    }
+    if !lay.eh_frame_bytes.is_empty() {
+        me_copy_into(mut out, lay.eh_frame_off, lay.eh_frame_bytes.view_of())?
+    }
+    if lay.has_objc_ii {
+        put_u32_le(mut out, lay.objc_ii_off, 0)
+        put_u32_le(mut out, lay.objc_ii_off + 4, ctx.objc_imageinfo.flags)
+    }
+
+    // Apply stubs, veneers, `__init_offsets`, absolute GOT slots, and static relocations.
+    let stats = mr_apply_relocs(mut out, g, ctx, mt, dmap, scan, lay, options)?
+
+    // Apply chained-fixup encoded pointer words.
+    for p in built_fixups.patches.view_of() {
+        if !linker.core.range_ok(out.len(), p.0, 8) {
+            fail linker.core.Error.of(.Internal, "macho", "chained fixup patch offset out of bounds")
+        }
+        put_u64_le(mut out, p.0, p.1)
+    }
+
+    // Copy `__LINKEDIT` payloads.
+    me_copy_into(mut out, cf_off, built_fixups.payload.view_of())?
+    if has_exports {
+        me_copy_into(mut out, et_off, exports_trie.view_of())?
+    }
+    me_copy_into(mut out, fs_off, func_starts.view_of())?
+    me_copy_into(mut out, dic_off, dice_bytes.view_of())?
+    me_copy_into(mut out, sym_off, symtab.view_of())?
+    for i in 0..indirectsyms.len() {
+        put_u32_le(mut out, ind_off + i * 4, indirectsyms[i])
+    }
+    me_copy_into(mut out, str_off, strtab.view_of())?
+
+    // Deterministic content-hashed `LC_UUID` (RFC 4122 v5 version/variant bits).
+    // When ad-hoc signing is enabled, leave the 16-byte UUID zeroed during page
+    // hashing, derive it from the 4 KiB page-hash table, and rehash only the
+    // 1-2 UUID page(s); unsigned images hash `[0..code_limit)` directly.
+    if options.macho.emit_uuid && !options.macho.adhoc_sign {
+        let digest = std.crypto.sha256(out[0..code_limit])
+        me_copy_into(mut out, uuid_off, digest[0..16])?
+        out[uuid_off + 6] = (out[uuid_off + 6] & 0x0F) | 0x50
+        out[uuid_off + 8] = (out[uuid_off + 8] & 0x3F) | 0x80
+    }
+
+    if sign_now {
+        // Embedded ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC | CS_LINKER_SIGNED`).
+        if options.macho.adhoc_sign {
+            write_adhoc_signature(mut out, cs_lay, ident.view_of(), 0, lay.text_filesize, is_exec)?
+            if options.macho.emit_uuid {
+                me_stamp_uuid_from_page_hashes(mut out, cs_lay, uuid_off)?
+            }
+        }
+
+        // Always-on structural post-emit verification (hashes were just written above).
+        let sig_check: CodeSigCheck = if options.macho.adhoc_sign { .StructureOnly } else { .Unsigned }
+        verify_emitted_inner(out.view_of(), options.kind, sig_check)?
+    }
+
+    let header_len = MHDR64_SIZE + lay.sizeofcmds
+    let incr_info: Option<MachIncrInfo> = if pad_incr && lay.veneers.is_empty() && header_len >= 64 && header_len <= 65_536 {
+        let (symtab_off, symtab_size): (u64, u64) = if options.strip == .Keep && nsyms > 0 {
+            (sym_off, nsyms * NLIST64_SIZE)
+        } else {
+            (0, 0)
+        }
+        let symtab_off_by_global = mi_build_symtab_offsets(
+            g.globals.len(), options.strip, sym_off, nlocals,
+            locals.view_of(), extdefs.view_of(), undefs.view_of(),
+        )
+        let meta = IncrImageMeta {
+            header_len,
+            code_limit: if options.macho.adhoc_sign { cs_lay.data_off } else { 0 },
+            uuid_off: if options.macho.emit_uuid { uuid_off } else { 0 },
+            symtab_off,
+            symtab_size,
+            entry_gid,
+            relax_got: options.relax == .Got,
+        }
+        .Some(mi_build_incr_info(g, ctx, mt, dmap, scan, lay, meta, move symtab_off_by_global)?)
+    } else {
+        .None
+    }
+
+    let em = MachEmit {
+        bytes: out,
+        relocs_applied: stats.applied,
+        relocs_relaxed: stats.relaxed,
+        got_slots: scan.got.len(),
+        plt_stubs: scan.stubs.len(),
+        dyn_relocs: built_fixups.patches.len(),
+        incr_info,
+    }
+    let cs_opt: Option<CodeSignLayout> = if options.macho.adhoc_sign { .Some(cs_lay) } else { .None }
+    let ret_uuid = if options.macho.emit_uuid { uuid_off } else { 0 }
+    (em, cs_opt, ident, lay.text_filesize, ret_uuid)
+}
+
+/// Emit a complete, deterministic, verified Mach-O 64-bit arm64 image
+/// (`MH_EXECUTE` for `DynamicPie`, `MH_DYLIB` for `SharedLib`).
+pub fn emit_macho(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    entry_gid: linker.core.GlobalId,
+    options: linker.core.Options,
+) -> MachEmit fails { linker.core.Error } {
+    let (em, _, _, _, _) = emit_macho_inner(g, ctx, mt, entry_gid, options, true)?
+    em
+}
+
+/// Emit a complete, deterministic, verified Mach-O 64-bit arm64 image,
+/// parallelizing ad-hoc `LC_CODE_SIGNATURE` page hashing across up to `threads`
+/// workers when enabled. Output bytes are strictly identical to `emit_macho`.
+pub fn emit_macho_par(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    mt: linker.core.MergeTable,
+    entry_gid: linker.core.GlobalId,
+    options: linker.core.Options,
+    threads: u32,
+) -> MachEmit needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if threads <= 1 || !options.macho.adhoc_sign {
+        return emit_macho(g, ctx, mt, entry_gid, options)?
+    }
+    let (em, cs_opt, ident, text_filesize, uuid_off) = emit_macho_inner(g, ctx, mt, entry_gid, options, false)?
+    let is_exec = options.kind == .DynamicPie
+    if cs_opt is .Some(cs_lay) {
+        write_adhoc_signature_par(mut em.bytes, cs_lay, ident.view_of(), 0, text_filesize, is_exec, threads)?
+        if uuid_off != 0 {
+            me_stamp_uuid_from_page_hashes(mut em.bytes, cs_lay, uuid_off)?
+        }
+    }
+    let sig_check: CodeSigCheck = if options.macho.adhoc_sign { .StructureOnly } else { .Unsigned }
+    verify_emitted_inner(em.bytes.view_of(), options.kind, sig_check)?
+    em
+}

@@ -1,0 +1,247 @@
+name: Schedule gate
+
+# Shared SHA-gate for hourly scheduled workflows on anomalyco/blood dev (ci.yml, ci-macos.yml).
+# Always inspects a SHA's own paginated scheduled-run history (`head_sha=<sha>`) so older runs that
+# were re-run after rolling off page 1 are never missed. Distinguishes real builds from skip-only
+# ticks via a caller-supplied sentinel job (which only executes when `run == 'true'`), and picks the
+# latest actual verdict per SHA by `(updated_at, id)` descending. Only completed runs with conclusion
+# `success` or `failure` count as tested (excluding cancelled, skipped, startup_failure, timed_out,
+# and action_required).
+#
+# On HEAD (run_attempt 1), after 20 consecutive skip-only ticks with no actual run found, the gate
+# intentionally returns `run=true` for a periodic refresh (about once per day on an idle SHA) so a
+# SHA cannot accumulate an unbounded skip streak. Baseline search uses a separate, larger
+# per-candidate budget (60, total 180) with per-run memoization, and distinguishes budget exhaustion
+# from a skip-only run. API/JSON errors exit 1 before the caller's sentinel job runs so the next
+# tick retries. When `find_prev_good` is true and all API calls succeed with no valid baseline
+# found, `bootstrap=true` is emitted so the caller runs a verified full-coverage bootstrap.
+on:
+  workflow_call:
+    inputs:
+      workflow_file:
+        description: "Workflow filename under .github/workflows/ (for example ci.yml)"
+        required: true
+        type: string
+      sentinel_job:
+        description: "Exact job name that runs only on a real (non-skip) execution of the caller"
+        required: true
+        type: string
+      find_prev_good:
+        description: "Also return the newest earlier SHA whose latest actual scheduled verdict is success"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      run:
+        description: "'true' when the caller should execute its jobs, 'false' when skipping a green SHA"
+        value: ${{ jobs.gate.outputs.run }}
+      prev_good_sha:
+        description: "40-hex SHA of the newest earlier green actual scheduled run, or empty"
+        value: ${{ jobs.gate.outputs.prev_good_sha }}
+      bootstrap:
+        description: "'true' when find_prev_good succeeded with zero valid baselines (caller must run full coverage)"
+        value: ${{ jobs.gate.outputs.bootstrap }}
+
+permissions:
+  actions: read
+
+jobs:
+  gate:
+    name: Check prior scheduled runs on dev
+    runs-on: ${{ vars.BLOOD_RUNNER_2VCPU || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      prev_good_sha: ${{ steps.gate.outputs.prev_good_sha }}
+      bootstrap: ${{ steps.gate.outputs.bootstrap }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          HEAD_SHA: ${{ github.sha }}
+          WORKFLOW_FILE: ${{ inputs.workflow_file }}
+          SENTINEL_JOB: ${{ inputs.sentinel_job }}
+          FIND_PREV_GOOD: ${{ inputs.find_prev_good }}
+        run: |
+          set -euo pipefail
+          emit() {
+            { echo "run=$1"; echo "prev_good_sha=$2"; echo "bootstrap=$3"; } >> "$GITHUB_OUTPUT"
+          }
+          if [ "$EVENT" != "schedule" ]; then
+            emit true "" false
+            exit 0
+          fi
+          [[ "$WORKFLOW_FILE" =~ ^[a-z0-9._-]+\.yml$ ]] || { echo "::error::schedule-gate: invalid workflow_file '$WORKFLOW_FILE'"; exit 1; }
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::schedule-gate: invalid run_id '$RUN_ID'"; exit 1; }
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::schedule-gate: invalid head_sha '$HEAD_SHA'"; exit 1; }
+          [ -n "$SENTINEL_JOB" ] || { echo "::error::schedule-gate: sentinel_job must not be empty"; exit 1; }
+
+          TMP_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/schedule-gate.XXXXXX")
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          MEMO_FILE="$TMP_DIR/actual.memo"
+          : > "$MEMO_FILE"
+
+          api_fail() {
+            emit false "" false
+            echo "::error::schedule-gate: $1 (sentinel job stays skipped so the next tick retries)."
+            exit 1
+          }
+
+          api_get() {
+            local out=""
+            if ! out=$(gh api "$1" 2>/dev/null) || [ -z "$out" ]; then
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+
+          # Fetches up to `max_pages` (100/page) of workflow runs for `query` into `out_file`
+          # (a single JSON array of run objects). Sets FETCH_TRUNCATED=true if the final page was full.
+          FETCH_TRUNCATED=false
+          fetch_runs_pages() {
+            local query="$1" max_pages="$2" out_file="$3" page=1 pj="" count=0
+            local pages_file="$TMP_DIR/pages.ndjson"
+            : > "$pages_file"
+            FETCH_TRUNCATED=false
+            while [ "$page" -le "$max_pages" ]; do
+              pj=$(api_get "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?${query}&per_page=100&page=${page}") \
+                || api_fail "failed to query runs (${query}, page ${page})"
+              count=$(jq -e '.workflow_runs | if type == "array" then length else error("not array") end' <<< "$pj" 2>/dev/null) \
+                || api_fail "invalid runs JSON (${query}, page ${page})"
+              jq -c '.workflow_runs[]' <<< "$pj" >> "$pages_file"
+              if [ "$count" -lt 100 ]; then
+                break
+              fi
+              if [ "$page" -eq "$max_pages" ]; then
+                FETCH_TRUNCATED=true
+                break
+              fi
+              page=$((page + 1))
+            done
+            jq -s '.' "$pages_file" > "$out_file"
+          }
+
+          total_job_calls=0
+          total_job_cap=180
+          cand_job_calls=0
+          cand_job_cap=20
+          # Returns: 0 = actual run, 1 = skip-only run, 2 = lookup budget exhausted.
+          # Memoizes results by run ID so a run is never fetched twice.
+          is_actual_run() {
+            local rid="$1" cached="" jj="" res=1
+            cached=$(awk -v id="$rid" '$1 == id { print $2; exit }' "$MEMO_FILE")
+            if [ "$cached" = "0" ]; then return 0; fi
+            if [ "$cached" = "1" ]; then return 1; fi
+            if [ "$cand_job_calls" -ge "$cand_job_cap" ] || [ "$total_job_calls" -ge "$total_job_cap" ]; then
+              return 2
+            fi
+            cand_job_calls=$((cand_job_calls + 1))
+            total_job_calls=$((total_job_calls + 1))
+            jj=$(api_get "repos/$REPO/actions/runs/$rid/jobs?per_page=50") || api_fail "failed to fetch jobs for run $rid"
+            jq -e '.jobs | type == "array"' <<< "$jj" >/dev/null 2>&1 || api_fail "invalid jobs JSON for run $rid"
+            if jq -e --arg sj "$SENTINEL_JOB" \
+              '[.jobs[] | select(.name == $sj and .status == "completed" and .conclusion != "skipped")] | length > 0' \
+              <<< "$jj" >/dev/null 2>&1; then
+              res=0
+            fi
+            printf '%s %s\n' "$rid" "$res" >> "$MEMO_FILE"
+            return "$res"
+          }
+
+          VERDICT_ID=""
+          VERDICT_CONC=""
+          # Queries `sha`'s own paginated scheduled-run history and sets VERDICT_ID/VERDICT_CONC to
+          # the latest actual (non-skip) completed success/failure run by (updated_at, id) desc.
+          # Returns: 0 = found actual verdict, 1 = no actual run, 2 = budget exhausted or truncated.
+          latest_actual_verdict_for_sha() {
+            local sha="$1" cap="$2" sf="$TMP_DIR/sha.json" rows="" cid="" cconc="" rc=0
+            VERDICT_ID=""
+            VERDICT_CONC=""
+            cand_job_calls=0
+            cand_job_cap="$cap"
+            fetch_runs_pages "event=schedule&branch=dev&head_sha=${sha}" 5 "$sf"
+            if [ "$FETCH_TRUNCATED" = "true" ]; then
+              echo "::warning::schedule-gate: run history for ${sha:0:9} exceeded 500 scheduled runs; treating verdict as indeterminate."
+              return 2
+            fi
+            rows=$(jq -r --argjson rid "$RUN_ID" --arg sha "$sha" '
+              [.[]
+                | select(.id != $rid and .head_sha == $sha and .status == "completed"
+                         and (.conclusion == "success" or .conclusion == "failure"))]
+              | sort_by([.updated_at, .id]) | reverse
+              | .[] | "\(.id)\t\(.conclusion)"
+            ' "$sf" 2>/dev/null) || api_fail "failed to parse runs for $sha"
+            while IFS=$'\t' read -r cid cconc; do
+              [ -n "$cid" ] || continue
+              rc=0
+              is_actual_run "$cid" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                VERDICT_ID="$cid"
+                VERDICT_CONC="$cconc"
+                return 0
+              elif [ "$rc" -eq 2 ]; then
+                return 2
+              fi
+            done <<< "$rows"
+            return 1
+          }
+
+          if [ "$RUN_ATTEMPT" = "1" ]; then
+            hrc=0
+            latest_actual_verdict_for_sha "$HEAD_SHA" 20 || hrc=$?
+            if [ "$hrc" -eq 0 ]; then
+              if [ "$VERDICT_CONC" = "success" ]; then
+                emit false "" false
+                echo "dev is still at ${HEAD_SHA:0:9}, already passed scheduled run https://github.com/$REPO/actions/runs/$VERDICT_ID." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              emit false "" false
+              echo "::error::dev is still at ${HEAD_SHA:0:9}, which failed scheduled run $VERDICT_ID (skipping duplicate hourly run; re-run or dispatch manually to retry)."
+              echo "dev is still at ${HEAD_SHA:0:9}, which failed prior scheduled run https://github.com/$REPO/actions/runs/$VERDICT_ID. Skipping duplicate hourly run; re-run or dispatch manually to retry." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            elif [ "$hrc" -eq 2 ]; then
+              echo "::notice::schedule-gate: ${HEAD_SHA:0:9} reached the 20-lookup skip window (or truncated history); running a fresh build."
+            fi
+          fi
+
+          prev_good=""
+          bootstrap=false
+          if [ "$FIND_PREV_GOOD" = "true" ]; then
+            total_job_calls=0
+            ok_file="$TMP_DIR/ok.json"
+            fetch_runs_pages "event=schedule&branch=dev&status=success" 3 "$ok_file"
+            cands=$(jq -r --argjson rid "$RUN_ID" --arg sha "$HEAD_SHA" '
+              [.[]
+                | select(.id < $rid and .head_sha != $sha and .status == "completed" and .conclusion == "success")]
+              | group_by(.head_sha)
+              | sort_by(map(.id) | max) | reverse
+              | .[] | .[0].head_sha
+            ' "$ok_file" 2>/dev/null) || api_fail "failed to extract candidate baseline SHAs"
+            while IFS= read -r csha; do
+              [[ "$csha" =~ ^[0-9a-f]{40}$ ]] || continue
+              if [ "$total_job_calls" -ge "$total_job_cap" ]; then
+                echo "::warning::schedule-gate: baseline lookup hit total job-call cap ($total_job_cap); falling back to full-coverage bootstrap."
+                break
+              fi
+              crc=0
+              latest_actual_verdict_for_sha "$csha" 60 || crc=$?
+              if [ "$crc" -eq 0 ] && [ "$VERDICT_CONC" = "success" ]; then
+                prev_good="$csha"
+                break
+              elif [ "$crc" -eq 2 ]; then
+                echo "::warning::schedule-gate: could not verify ${csha:0:9} within per-candidate budget (60); trying next older candidate."
+              fi
+            done <<< "$cands"
+            if [ -z "$prev_good" ]; then
+              bootstrap=true
+              echo "::notice::schedule-gate: no verified prior green scheduled baseline found; requesting full-coverage bootstrap."
+            fi
+          fi
+
+          emit true "$prev_good" "$bootstrap"

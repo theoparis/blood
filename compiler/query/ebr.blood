@@ -1,0 +1,708 @@
+/// Epoch-reclaimed versioned tables (`EbrMap`) and retired-box bags (`DagBag`) for DAG reads.
+namespace blood.query
+
+/// One published version of an `EbrMap`: the raw `Shared<EbrTable>` box it was published in, or 0
+/// for a map that lends nothing, and the version its entries are read at.
+@derive(Copy, std.Eq)
+struct EbrView { priv table: u64 = 0, priv ver: u64 = 0 }
+
+/// Smallest slot count and chunk directory an `EbrTable` starts with (powers of two).
+priv const EBR_MIN_CAP: u64 = 64
+priv const EBR_MIN_DIR: u64 = 64
+/// The most entries one chunk holds and the most chunks one map seals between resets: a slot word
+/// keeps a 23-bit entry index and a 24-bit chunk index (`ebr_pack`).
+priv const EBR_CHUNK_ROWS: u64 = 0x80_0000u64
+priv const EBR_DIR_MAX: u64 = 0x100_0000u64
+/// The most staged writes whose `ops`, `plan` and `gone` blocks an `EbrMap` keeps for the next
+/// `publish`: a larger one-off burst frees them instead of pinning them.
+priv const EBR_SCRATCH_MAX: u64 = 8192
+
+/// One `EbrMap` table: open-addressed `slots`, each 0 (empty, ending a probe) or a packed word
+/// naming one entry (`ebr_pack`), and the raw `Shared<Vec<EbrEntry<K, V>>>` chunk behind each chunk
+/// index. Thread 0 alone writes it, only ever filling an empty cell and keeping a quarter of the
+/// slots empty, so the probe chain a reader walks only grows and always ends.
+priv struct EbrTable {
+    priv mask: u64
+    priv chunks: Vec<std.sync.Atomic<u64>>
+    priv slots: Vec<std.sync.Atomic<u64>>
+}
+
+/// One row an `EbrMap` sealed: versions from `born` up to, not including, `dead` (0 while it
+/// lives) read it. `hash` is the key's `ebr_mix`.
+priv struct EbrEntry<K, V> {
+    priv key: K
+    priv hash: u64
+    priv born: u64
+    priv dead: std.sync.Atomic<u64>
+    priv val: V
+}
+
+/// The key hash an `EbrTable` probes with: its top 16 bits tag a slot word, its low bits start the
+/// probe.
+@inline
+priv fn ebr_mix(h: u64) -> u64 {
+    let x = (h ^ (h >> 31)).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    x ^ (x >> 29)
+}
+
+/// The slot word for entry `row` of chunk index `chunk` under hash `h`: `h`'s 16-bit tag, the chunk
+/// index, the entry index and a set low bit.
+@inline
+priv fn ebr_pack(h: u64, chunk: u64, row: u64) -> u64 { ((h >> 48) << 48) | (chunk << 24) | (row << 1) | 1 }
+
+@inline
+priv fn ebr_chunk(w: u64) -> u64 { (w >> 24) & (EBR_DIR_MAX - 1) }
+
+@inline
+priv fn ebr_row(w: u64) -> u64 { (w >> 1) & (EBR_CHUNK_ROWS - 1) }
+
+/// Zero-allocation empty table passed as an unused placeholder when `EbrView.table == 0`.
+@inline
+priv fn ebr_empty_table() -> EbrTable {
+    EbrTable { mask: 0, chunks: Vec.new<std.sync.Atomic<u64>>(), slots: Vec.new<std.sync.Atomic<u64>>() }
+}
+
+/// Traps a map that would seal more chunks than a slot word indexes.
+priv fn ebr_fits(ok: bool) requires ok {}
+
+/// Borrow the value `view` holds for `k` and hand it to `f`, whose result borrows nothing.
+/// Wait-free: uncounted borrows of the table and one chunk per tag match, valid while the epoch
+/// that published `view` is pinned (`DagSched.ep_live`). A caller copies a row out with a concrete
+/// `f` (`|v: T| -> T { v.clone() }`): a copy of an open `V` made here would keep its borrow of
+/// the box.
+priv fn ebr_with<
+    K: std.Eq + std.Hash + std.Portable + std.Shareable,
+    V: std.Portable + std.Shareable,
+    R: std.Storable,
+>(view: EbrView, k: K, f: |V| -> R from {}) -> Option<R> {
+    if view.table == 0 { return .None }
+    let h = ebr_mix(k.hash())
+    let ver = view.ver
+    // Resolve `(raw, row)` first so `f` runs directly inside `shared_with_at` instead of being
+    // forwarded into a nested `ebr_probe_at` callback (which `block_expand` refuses).
+    let hit = std.rt.shared_with_at<EbrTable, Option<(u64, EbrHit<K, V>, ())>>(
+        view.table,
+        |t: EbrTable| -> Option<(u64, EbrHit<K, V>, ())> {
+            ebr_probe_at<K, V, ()>(
+                t.slots.view_of(), t.chunks.view_of(), t.mask, h, ver,
+            ) { ek, _ => if ek == k { .Some(()) } else { .None } }
+        },
+    )
+    let .Some((raw, found, _)) = hit else { return .None }
+    let row = found.row
+    .Some(std.rt.shared_with_at<Vec<EbrEntry<K, V>>, R>(
+        raw, |es: Vec<EbrEntry<K, V>>| -> R { let ev = es.view_of(); f(ev[row].val) },
+    ))
+}
+
+/// Chunk backing and row index returned by [[ebr_probe_at]] and `ebr_find_def_backing`; empty
+/// backing means miss (or an engine that lends no backing, such as the BIR VM). Valid only while
+/// the caller's packet keeps `view`'s epoch pinned (not enforced by the type system; keep
+/// packet-scoped).
+@derive(Copy)
+priv struct EbrHit<K, V> {
+    priv backing: std.rt.BorrowBacking<EbrEntry<K, V>>
+    priv row: u64
+}
+
+/// Probe `view` for `id` (with pre-mixed hash `h = ebr_mix(id.hash())`) through [[ebr_probe_at]],
+/// returning the matching chunk's `BorrowBacking` and row index without a second chunk borrow.
+@inline
+priv fn ebr_find_def_backing<V: std.Portable + std.Shareable>(
+    view: EbrView, id: blood_core.DefId, h: u64,
+) -> EbrHit<blood_core.DefId, V> {
+    let empty = EbrHit { backing: std.rt.empty_backing<EbrEntry<blood_core.DefId, V>>(), row: 0 }
+    if view.table == 0 || std.perf.steps() > 0u64 { return empty }
+    let ver = view.ver
+    let hit = std.rt.shared_with_at<
+        EbrTable, Option<(u64, EbrHit<blood_core.DefId, V>, ())>,
+    >(view.table) { t =>
+        ebr_probe_at<blood_core.DefId, V, ()>(
+            t.slots.view_of(), t.chunks.view_of(), t.mask, h, ver,
+        ) { ek, _ => if ek == id { .Some(()) } else { .None } }
+    }
+    match hit {
+        .Some((_, found, _)) => found
+        .None => empty
+    }
+}
+
+/// Probe an already-borrowed `EbrTable`'s `slots` and `chunks` for mixed hash `h` at version
+/// `ver`, borrowing the chunk of each tag-matching slot once and returning `(raw, hit, out)` for
+/// the first `.Some(out)` from `visit` on a visible entry (`hash == h`, `born <= ver`, and
+/// `dead == 0 || ver < dead`). At most one entry of a key is visible at any version, and every
+/// entry a version reads stays in the table it was read through.
+@inline
+priv fn ebr_probe_at<
+    K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, R: std.Storable,
+>(
+    slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>],
+    mask: u64, h: u64, ver: u64, visit: |K, V| -> Option<R> from {},
+) -> Option<(u64, EbrHit<K, V>, R)> {
+    let p = h & mask
+    let w = slots[p].load(.Acquire)
+    while w != 0 {
+        if (w >> 48) == (h >> 48) {
+            let raw = chunks[ebr_chunk(w)].load(.Acquire)
+            let row = ebr_row(w)
+            let found = std.rt.shared_with_at<
+                Vec<EbrEntry<K, V>>, Option<(std.rt.BorrowBacking<EbrEntry<K, V>>, R)>,
+            >(raw) { es =>
+                let ev = es.view_of()
+                if ev[row].hash == h && ev[row].born <= ver {
+                    let dead = ev[row].dead.load(.Acquire)
+                    if dead == 0 || ver < dead {
+                        match visit(ev[row].key, ev[row].val) {
+                            .Some(out) => .Some((std.rt.vec_backing<EbrEntry<K, V>>(es), move out))
+                            .None => .None
+                        }
+                    } else { .None }
+                } else { .None }
+            }
+            if move found is .Some((backing, out)) {
+                return .Some((raw, EbrHit { backing, row }, move out))
+            }
+        }
+        p = (p + 1) & mask
+        w = slots[p].load(.Acquire)
+    }
+    .None
+}
+
+/// Like [[ebr_probe_at]], discarding the matching chunk pointer and row index.
+@inline
+priv fn ebr_probe_with<
+    K: std.Portable + std.Shareable, V: std.Portable + std.Shareable, R: std.Storable,
+>(
+    slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>],
+    mask: u64, h: u64, ver: u64, visit: |K, V| -> Option<R> from {},
+) -> Option<R> {
+    match ebr_probe_at<K, V, R>(slots, chunks, mask, h, ver, visit) {
+        .Some((_, _, out)) => .Some(out)
+        .None => .None
+    }
+}
+
+/// The digest `view` holds for `key`, copied out of its box.
+priv fn ebr_digest(view: EbrView, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
+    ebr_with<blood_core.OutputKey, blood_core.ContentDigest, blood_core.ContentDigest>(view, key, |d: blood_core.ContentDigest| -> blood_core.ContentDigest { d })
+}
+
+/// One retired `DagBag` box paired with the newest epoch that can still read it.
+@derive(Copy)
+priv struct RetiredBox { priv raw: u64, priv until: u64 }
+
+/// Every `Shared<T>` box an `EbrMap` lends to workers, by raw pointer. A box stays held until no
+/// pinned epoch can see it. Thread 0 alone touches it, and retires boxes at the current epoch, so
+/// `retired` runs oldest first and a reclaim pops a prefix of it.
+linear struct DagBag<T> {
+    priv boxes: Vec<std.sync.Shared<T>>
+    priv pos: Map<u64, u64>
+    // Retired boxes from `head` on, each paired with the newest epoch that can still read it.
+    priv retired: Vec<RetiredBox>
+    priv head: u64
+    // The oldest pinned epoch the last reclaim saw: nothing new frees until it moves.
+    priv floor: u64
+}
+
+fn DagBag.new<T>() -> DagBag<T> {
+    DagBag<T> { boxes: Vec.new(), pos: Map.new(), retired: [], head: 0, floor: 0 }
+}
+
+/// Box `value` and lend its raw pointer.
+fn DagBag.add<T: std.Portable + std.Shareable>(mut b: DagBag<T>, move value: T) -> u64 {
+    let sh = std.sync.Shared.new<T>(move value)
+    let raw = std.rt.shared_raw_ptr<T>(sh)
+    b.pos.insert(raw, b.boxes.len())
+    b.boxes.push(move sh)
+    raw
+}
+
+/// `raw` is superseded: epoch `last`, never older than an earlier retirement's, is the newest
+/// that can still read it.
+fn DagBag.retire<T>(mut b: DagBag<T>, raw: u64, last: u64) {
+    if raw == 0 || !b.pos.contains(raw) { return }
+    b.retired.push(RetiredBox { raw, until: last })
+}
+
+/// Release every retired box no epoch from `oldest` on can see.
+fn DagBag.reclaim<T: std.Portable + std.Shareable>(mut b: DagBag<T>, oldest: u64) {
+    if oldest <= b.floor { return }
+    b.floor = oldest
+    while b.head < b.retired.len() && b.retired[b.head].until < oldest {
+        let raw = b.retired[b.head].raw
+        b.release(raw)
+        b.head += 1
+    }
+    // Slide the live tail down in place, keeping the block.
+    if b.head >= 256 && b.head * 2 >= b.retired.len() {
+        let keep = b.retired.len() - b.head
+        for i in 0..keep {
+            b.retired[i] = b.retired[b.head + i]
+        }
+        b.retired.truncate(keep)
+        b.head = 0
+    }
+}
+
+/// Release the box at `raw`, moving the last held box into its slot.
+fn DagBag.release<T: std.Portable + std.Shareable>(mut b: DagBag<T>, raw: u64) {
+    let .Some(i) = b.pos.remove(raw) else { return }
+    let last = b.boxes.len() - 1
+    if i != last {
+        b.pos.insert(std.rt.shared_raw_ptr<T>(b.boxes[last]), i)
+    }
+    let removed = try b.boxes.swap_remove(i)
+    match move removed {
+        .Ok { value: sh } => std.sync.Shared.release<T>(move sh)
+        .Err(_) => ()
+    }
+}
+
+/// Fewest boxes worth forking to drop in `DagBag.close_par`.
+priv const DAG_CLOSE_PAR_MIN: u64 = 16
+
+fn DagBag.close<T: std.Portable + std.Shareable>(move b: DagBag<T>) {
+    let DagBag { boxes, .. } = move b
+    for sh in move boxes { std.sync.Shared.release<T>(move sh) }
+}
+
+/// Release every box across at most `workers` pool chunks once all readers have drained: uniquely
+/// owned boxes unwrap in place without copying `T` and drop in parallel; any box still shared
+/// releases directly on the caller.
+fn DagBag.close_par<T: std.Portable + std.Shareable + std.Storable>(move b: DagBag<T>, workers: u64) {
+    let DagBag { boxes, .. } = move b
+    if canonical_chunk(boxes.len(), DAG_CLOSE_PAR_MIN, workers) == 0 {
+        for sh in move boxes { std.sync.Shared.release<T>(move sh) }
+        return
+    }
+    let items: Vec<Option<T>> = Vec.with_capacity<Option<T>>(boxes.len())
+    for sh in move boxes {
+        match std.sync.Shared.try_unwrap<T>(move sh) {
+            .Ok(v) => items.push(.Some(move v))
+            .Err(held) => std.sync.Shared.release<T>(move held)
+        }
+    }
+    let chunk = canonical_chunk(items.len(), DAG_CLOSE_PAR_MIN, workers)
+    if chunk == 0 { return }
+    let all: [Option<T>] = items.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        std.tasks.par_for_chunks_mut<Option<T>>(mut all, chunk, |_c: u64, mut part: [Option<T>]| -> () {
+            for item in mut part { let _ = std.mem.replace<Option<T>>(mut item, .None) }
+        })
+    }
+}
+
+/// A wait-free epoch-reclaimed map: one open-addressed `EbrTable` over append-only value chunks,
+/// written in place by Thread 0 alone. Writes are staged and reach workers only through the next
+/// `publish`, which applies them at a new version; an `EbrView` reads the entries of its version.
+linear struct EbrMap<K, V> {
+    priv tables: DagBag<EbrTable>
+    priv chunks: DagBag<Vec<EbrEntry<K, V>>>
+    // The working table's raw box, 0 when the map lends nothing; its slot count, chunk directory
+    // size and how many chunk indexes are taken; how many slots are filled and how many of those
+    // entries still live.
+    priv table: u64
+    priv cap: u64
+    priv dir: u64
+    priv chunk_count: u64
+    priv used: u64
+    priv live: u64
+    // The version the last `publish` applied. It only grows, across resets too.
+    priv ver: u64
+    // The staged writes in order, `.Some(v)` to put or `.None` to remove the key, and how many put.
+    priv ops: Vec<(K, Option<V>)>
+    priv puts: u64
+    // `publish`'s per-write slot plan and removed keys, empty between publishes and kept only
+    // for their blocks.
+    priv plan: Vec<(u64, u64)>
+    priv gone: Vec<K>
+    // The raw chunks sealed since the last `reset`, which retires them.
+    priv sealed: Vec<u64>
+}
+
+fn EbrMap.new<K, V>() -> EbrMap<K, V> {
+    EbrMap<K, V> {
+        tables: DagBag.new(), chunks: DagBag.new()
+        table: 0, cap: 0, dir: 0, chunk_count: 0, used: 0, live: 0, ver: 0, ops: [], puts: 0, plan: [], gone: [], sealed: []
+    }
+}
+
+fn EbrMap.view<K, V>(m: EbrMap<K, V>) -> EbrView { EbrView { table: m.table, ver: m.ver } }
+
+/// How many writes are staged for the next `publish`.
+fn EbrMap.staged<K, V>(m: EbrMap<K, V>) -> u64 { m.ops.len() }
+
+fn EbrMap.put<K, V>(mut m: EbrMap<K, V>, move k: K, move v: V) {
+    m.ops.push((move k, .Some(move v)))
+    m.puts += 1
+}
+
+fn EbrMap.remove<K, V>(mut m: EbrMap<K, V>, move k: K) {
+    m.ops.push((move k, .None))
+}
+
+/// Apply the staged writes at a new version. The puts are sealed into a new chunk first, then
+/// each write reaches the table in staged order: a put names its entry in an empty slot and ends
+/// the key's live entry at this version, a remove ends it, so every older version still reads
+/// what it read. A table past three quarters full moves its live entries into a fresh one first,
+/// and the old table is retired at `last`, the newest epoch still reading it. `false`, changing
+/// nothing, when nothing was staged or only removes reach a map that lends nothing.
+fn EbrMap.publish<K: std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>, last: u64) -> bool {
+    if m.ops.len() == 0 { return false }
+    let puts = m.puts
+    m.puts = 0
+    let ops = std.mem.replace<Vec<(K, Option<V>)>>(mut m.ops, [])
+    let n = ops.len()
+    if m.table == 0 && puts == 0 {
+        ops.clear()
+        if n <= EBR_SCRATCH_MAX { m.ops = move ops }
+        return false
+    }
+    let ver = m.ver + 1
+    let add = (puts + EBR_CHUNK_ROWS - 1) / EBR_CHUNK_ROWS
+    if m.table == 0 || m.used + puts > m.cap - m.cap / 4 || m.chunk_count + add > m.dir { ebr_grow<K, V>(mut m, puts, add, last) }
+    // Each write's hash and either its entry's slot word (low bit set) or its key's index in
+    // `gone`, doubled. Every entry is sealed before any slot names it.
+    let plan = std.mem.replace<Vec<(u64, u64)>>(mut m.plan, [])
+    let gone = std.mem.replace<Vec<K>>(mut m.gone, [])
+    plan.reserve(n)
+    let rows: Vec<EbrEntry<K, V>> = Vec.with_capacity<EbrEntry<K, V>>(std.num.min(puts, EBR_CHUNK_ROWS))
+    // Popped from the back of the reversed list, so writes apply in staged order and `ops` keeps
+    // its block.
+    ops.reverse()
+    for _ in 0..n {
+        let .Some(op) = ops.try_pop() else { break }
+        let (k, put) = move op
+        let h = ebr_mix(k.hash())
+        match move put {
+            .Some(v) => {
+                if rows.len() == EBR_CHUNK_ROWS { ebr_seal<K, V>(mut m, std.mem.replace<Vec<EbrEntry<K, V>>>(mut rows, [])) }
+                plan.push((h, ebr_pack(h, m.chunk_count, rows.len())))
+                rows.push(EbrEntry<K, V> { key: move k, hash: h, born: ver, dead: std.sync.Atomic.new<u64>(0u64), val: move v })
+            }
+            .None => {
+                plan.push((h, gone.len() << 1))
+                gone.push(move k)
+            }
+        }
+    }
+    if rows.len() != 0 { ebr_seal<K, V>(mut m, move rows) }
+    let (added, ended) = std.rt.shared_with_at<EbrTable, (u64, u64)>(m.table, |t: EbrTable| -> (u64, u64) { ebr_apply<K, V>(t, plan.view_of(), gone.view_of(), ver) })
+    m.used += added
+    m.live = m.live + added - ended
+    m.ver = ver
+    if n <= EBR_SCRATCH_MAX {
+        plan.clear()
+        gone.clear()
+        m.ops = move ops
+        m.plan = move plan
+        m.gone = move gone
+    }
+    true
+}
+
+/// `n` zero-initialized `Atomic<u64>` cells: uses the bulk zeroed allocator natively, and
+/// explicit cells under the BIR VM so each slot is a distinct atomic cell.
+priv fn ebr_zero_atoms(n: u64) -> Vec<std.sync.Atomic<u64>> {
+    if std.perf.steps() == 0u64 { return Vec.zeroed_atomic_u64(n) }
+    let out: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(n)
+    for _ in 0..n { out.push(std.sync.Atomic.new<u64>(0u64)) }
+    out
+}
+
+/// Replace the table with one that keeps `puts` more entries under three quarters full and `add`
+/// more chunks. When only the chunk directory grows and `used + puts` still fits in the same slot
+/// capacity, slots copy verbatim without touching any chunk; otherwise `ebr_rehash` keeps only
+/// live entries under their old slot words in `O(old.slots.len())`.
+priv fn ebr_grow<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(
+    mut m: EbrMap<K, V>, puts: u64, add: u64, last: u64,
+) {
+    ebr_fits(m.chunk_count + add <= EBR_DIR_MAX)
+    let cap = EBR_MIN_CAP
+    while cap - cap / 4 < m.live + puts { cap = cap * 2 }
+    let dir = EBR_MIN_DIR
+    while dir < m.chunk_count + add { dir = dir * 2 }
+    let next = EbrTable { mask: cap - 1, chunks: ebr_zero_atoms(dir), slots: ebr_zero_atoms(cap) }
+    let used: u64 = 0
+    if m.table != 0 {
+        let count = m.chunk_count
+        if cap == m.cap && m.used + puts <= cap - cap / 4 {
+            std.rt.shared_with_at<EbrTable, ()>(
+                m.table, |old: EbrTable| -> () { ebr_copy_slots(old, next, count) },
+            )
+            used = m.used
+        } else {
+            used = std.rt.shared_with_at<EbrTable, u64>(
+                m.table, |old: EbrTable| -> u64 { ebr_rehash<K, V>(old, next, count) },
+            )
+        }
+    }
+    m.tables.retire(m.table, last)
+    m.table = m.tables.add(move next)
+    m.cap = cap
+    m.dir = dir
+    m.used = used
+}
+
+/// Copy `old`'s first `count` chunk pointers and its entire equal-sized `slots` array into the
+/// unpublished `next`. Any already-ended slot keeps `dead <= m.ver`, so probe chains stay exact for
+/// every version published in `next` (`>= m.ver + 1`).
+priv fn ebr_copy_slots(old: EbrTable, next: EbrTable, count: u64) {
+    let old_chunks = old.chunks.view_of()
+    let next_chunks = next.chunks.view_of()
+    for c in 0..count { next_chunks[c].store(old_chunks[c].load(.Relaxed), .Relaxed) }
+    let old_slots = old.slots.view_of()
+    let next_slots = next.slots.view_of()
+    for i in 0..old_slots.len() {
+        next_slots[i].store(old_slots[i].load(.Relaxed), .Relaxed)
+    }
+}
+
+/// Copy `old`'s first `count` chunk indexes and live slot words into the unpublished `next`:
+/// how many slots it filled.
+priv fn ebr_rehash<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(old: EbrTable, next: EbrTable, count: u64) -> u64 {
+    let old_chunks = old.chunks.view_of()
+    let next_chunks = next.chunks.view_of()
+    let old_slots = old.slots.view_of()
+    let next_slots = next.slots.view_of()
+    for c in 0..count { next_chunks[c].store(old_chunks[c].load(.Relaxed), .Relaxed) }
+    let moved: u64 = 0
+    for i in 0..old_slots.len() {
+        let w = old_slots[i].load(.Relaxed)
+        if w == 0 { continue }
+        let .Some(h) = ebr_live_hash<K, V>(old_chunks[ebr_chunk(w)].load(.Relaxed), ebr_row(w)) else { continue }
+        ebr_place(next_slots, next.mask, h, w)
+        moved += 1
+    }
+    moved
+}
+
+/// The hash of entry `row` of the chunk at `raw` while it lives.
+priv fn ebr_live_hash<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64) -> Option<u64> {
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, Option<u64>>(raw, |es: Vec<EbrEntry<K, V>>| -> Option<u64> {
+        let ev = es.view_of()
+        if ev[row].dead.load(.Relaxed) == 0 { .Some(ev[row].hash) } else { .None }
+    })
+}
+
+/// Store slot word `w` in the first empty slot of hash `h`'s probe in an unpublished table.
+priv fn ebr_place(slots: [std.sync.Atomic<u64>], mask: u64, h: u64, w: u64) {
+    let p = h & mask
+    while slots[p].load(.Relaxed) != 0 { p = (p + 1) & mask }
+    slots[p].store(w, .Relaxed)
+}
+
+/// Lend `rows` as the table's next chunk index.
+priv fn ebr_seal<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(mut m: EbrMap<K, V>, move rows: Vec<EbrEntry<K, V>>) {
+    let raw = m.chunks.add(move rows)
+    m.sealed.push(raw)
+    let at = m.chunk_count
+    std.rt.shared_with_at<EbrTable, ()>(m.table, |t: EbrTable| {
+        let chunks = t.chunks.view_of()
+        chunks[at].store(raw, .Release)
+    })
+    m.chunk_count += 1
+}
+
+/// Apply `plan` (`EbrMap.publish`) to `t` at version `ver` in staged order: how many slots it
+/// filled and how many live entries it ended.
+priv fn ebr_apply<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(t: EbrTable, plan: [(u64, u64)], gone: [K], ver: u64) -> (u64, u64) {
+    let slots = t.slots.view_of()
+    let chunks = t.chunks.view_of()
+    let added: u64 = 0
+    let ended: u64 = 0
+    for s in plan {
+        let (h, w) = s
+        if (w & 1) == 1 {
+            if ebr_put_at<K, V>(slots, chunks, t.mask, h, w, ver) { ended += 1 }
+            added += 1
+        } else if ebr_remove_at<K, V>(slots, chunks, t.mask, h, gone[w >> 1], ver) {
+            ended += 1
+        }
+    }
+    (added, ended)
+}
+
+/// Name the sealed entry of slot word `w` in the first empty slot of its probe, ending at `ver` the
+/// live entry of its key the probe passes: whether one was ended.
+priv fn ebr_put_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>], mask: u64, h: u64, w: u64, ver: u64) -> bool {
+    let raw = chunks[ebr_chunk(w)].load(.Relaxed)
+    let row = ebr_row(w)
+    let ended = false
+    let p = h & mask
+    let at = slots[p].load(.Relaxed)
+    while at != 0 {
+        if !ended && (at >> 48) == (h >> 48) {
+            ended = ebr_end_as<K, V>(chunks[ebr_chunk(at)].load(.Relaxed), ebr_row(at), h, raw, row, ver)
+        }
+        p = (p + 1) & mask
+        at = slots[p].load(.Relaxed)
+    }
+    slots[p].store(w, .Release)
+    ended
+}
+
+/// End at `ver` the live entry of key `k` in `slots`: whether there was one.
+priv fn ebr_remove_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>], mask: u64, h: u64, k: K, ver: u64) -> bool {
+    let p = h & mask
+    let at = slots[p].load(.Relaxed)
+    while at != 0 {
+        if (at >> 48) == (h >> 48) && ebr_end_at<K, V>(chunks[ebr_chunk(at)].load(.Relaxed), ebr_row(at), h, k, ver) { return true }
+        p = (p + 1) & mask
+        at = slots[p].load(.Relaxed)
+    }
+    false
+}
+
+/// `ebr_end_at` for the key of entry `key_row` of the chunk at `key_raw`.
+priv fn ebr_end_as<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64, h: u64, key_raw: u64, key_row: u64, ver: u64) -> bool {
+    if raw == key_raw {
+        return std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(raw, |es: Vec<EbrEntry<K, V>>| -> bool {
+            let ev = es.view_of()
+            let hit = ev[row].hash == h && ev[row].dead.load(.Relaxed) == 0 && ev[row].key == ev[key_row].key
+            if hit { ev[row].dead.store(ver, .Release) }
+            hit
+        })
+    }
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(key_raw, |ks: Vec<EbrEntry<K, V>>| -> bool {
+        let kv = ks.view_of()
+        ebr_end_at<K, V>(raw, row, h, kv[key_row].key, ver)
+    })
+}
+
+/// End entry `row` of the chunk at `raw` at version `ver` if it is a live entry of `k`: whether it was.
+priv fn ebr_end_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64, h: u64, k: K, ver: u64) -> bool {
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(raw, |es: Vec<EbrEntry<K, V>>| -> bool {
+        let ev = es.view_of()
+        let hit = ev[row].hash == h && ev[row].dead.load(.Relaxed) == 0 && ev[row].key == k
+        if hit { ev[row].dead.store(ver, .Release) }
+        hit
+    })
+}
+
+/// Withdraw every row: the next `publish` lends only what is staged after this. The table and
+/// every value chunk it reaches are retired at `last`, so a packet on an older epoch keeps reading
+/// them until none pins it. `false` when nothing was published.
+fn EbrMap.reset<K, V>(mut m: EbrMap<K, V>, last: u64) -> bool {
+    m.ops.clear()
+    m.puts = 0
+    if m.table == 0 { return false }
+    m.tables.retire(m.table, last)
+    m.table = 0
+    m.cap = 0
+    m.dir = 0
+    m.chunk_count = 0
+    m.used = 0
+    m.live = 0
+    for i in 0..m.sealed.len() { m.chunks.retire(m.sealed[i], last) }
+    m.sealed.clear()
+    true
+}
+
+/// Release every retired box no epoch from `oldest` on can see.
+fn EbrMap.reclaim<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(mut m: EbrMap<K, V>, oldest: u64) {
+    m.tables.reclaim(oldest)
+    m.chunks.reclaim(oldest)
+}
+
+/// Move every row `m`'s newest version holds into `out`, taking `m`'s value chunks: only once no
+/// packet reads any epoch. Those rows are exactly the live (`dead == 0`) entries of the chunks
+/// sealed since the last reset. Each `put` sealed an entry of its own, so each row moves out once,
+/// with no table probe. A chunk something still shares lends a copy instead, made by `copy_row`,
+/// concrete at the caller (`ebr_with`).
+priv fn ebr_drain_live<K: std.Copy + std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>, mut out: Map<K, V>, copy_key: |K| -> K, copy_row: |V| -> V) {
+    let kept = ebr_take_sealed<K, V>(mut m)
+    for sh in move kept {
+        match std.sync.Shared.try_unwrap<Vec<EbrEntry<K, V>>>(move sh) {
+            .Ok(entries) => {
+                for e in move entries {
+                    let EbrEntry { key, dead, val, .. } = move e
+                    if std.sync.Atomic.into_inner<u64>(move dead) == 0 { out.insert(key, move val) }
+                }
+            }
+            .Err(still) => ebr_copy_shared<K, V, V>(move still, mut out, copy_key, copy_row)
+        }
+    }
+}
+
+/// Move every live `DagPooled` row's inner entry into `out` once no packet reads any epoch.
+priv fn ebr_drain_pooled<T: std.Portable + std.Shareable + std.Storable>(
+    mut m: EbrMap<blood_core.DefId, DagPooled<T>>,
+    mut out: Map<blood_core.DefId, T>,
+    take_row: |move DagPooled<T>| -> T,
+    copy_row: |DagPooled<T>| -> T,
+) {
+    let kept = ebr_take_sealed<blood_core.DefId, DagPooled<T>>(mut m)
+    for sh in move kept {
+        match std.sync.Shared.try_unwrap<Vec<EbrEntry<blood_core.DefId, DagPooled<T>>>>(move sh) {
+            .Ok(entries) => {
+                for e in move entries {
+                    let EbrEntry { key, dead, val, .. } = move e
+                    if std.sync.Atomic.into_inner<u64>(move dead) == 0 {
+                        out.insert(key, take_row(move val))
+                    }
+                }
+            }
+            .Err(still) => ebr_copy_shared<blood_core.DefId, DagPooled<T>, T>(
+                move still, mut out,
+                |k: blood_core.DefId| -> blood_core.DefId { k }, copy_row,
+            )
+        }
+    }
+}
+
+/// Detach the chunks sealed since the last reset and clear `m`; retired chunks release here.
+priv fn ebr_take_sealed<K: std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>) -> Vec<std.sync.Shared<Vec<EbrEntry<K, V>>>> {
+    if m.table == 0 { return [] }
+    let chunks = std.mem.replace<DagBag<Vec<EbrEntry<K, V>>>>(mut m.chunks, DagBag.new<Vec<EbrEntry<K, V>>>())
+    let sealed: Set<u64> = Set.new()
+    for i in 0..m.sealed.len() { let _ = sealed.insert(m.sealed[i]) }
+    m.sealed.clear()
+    m.table = 0
+    m.cap = 0
+    m.dir = 0
+    m.chunk_count = 0
+    m.used = 0
+    m.live = 0
+    let DagBag { boxes, .. } = move chunks
+    let kept: Vec<std.sync.Shared<Vec<EbrEntry<K, V>>>> = []
+    for sh in move boxes {
+        // A chunk retired by an earlier reset holds no row of the newest version.
+        let current = sealed.contains(std.rt.shared_raw_ptr<Vec<EbrEntry<K, V>>>(sh))
+        if current { kept.push(move sh) } else { std.sync.Shared.release<Vec<EbrEntry<K, V>>>(move sh) }
+    }
+    kept
+}
+
+/// Copy each live row out of a still-shared chunk into `out`, then release the handle.
+priv fn ebr_copy_shared<K: std.Copy + std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable, U: std.Storable>(move still: std.sync.Shared<Vec<EbrEntry<K, V>>>, mut out: Map<K, U>, copy_key: |K| -> K, copy_row: |V| -> U) {
+    let raw = std.rt.shared_raw_ptr<Vec<EbrEntry<K, V>>>(still)
+    let rows = std.rt.shared_with_at<Vec<EbrEntry<K, V>>, Vec<(K, U)>>(
+        raw,
+        |es: Vec<EbrEntry<K, V>>| -> Vec<(K, U)> {
+            ebr_copy_live<K, V, U>(es, copy_key, copy_row)
+        },
+    )
+    std.sync.Shared.release<Vec<EbrEntry<K, V>>>(move still)
+    for r in move rows {
+        let (key, v) = move r
+        out.insert(key, move v)
+    }
+}
+
+/// A copy, made by `copy_row`, of each live row of a chunk something still shares.
+priv fn ebr_copy_live<K: std.Copy + std.Portable + std.Shareable, V: std.Portable + std.Shareable, U: std.Storable>(es: Vec<EbrEntry<K, V>>, copy_key: |K| -> K, copy_row: |V| -> U) -> Vec<(K, U)> {
+    let ev = es.view_of()
+    let rows: Vec<(K, U)> = []
+    for i in 0..ev.len() {
+        if ev[i].dead.load(.Acquire) == 0 { rows.push((copy_key(ev[i].key), copy_row(ev[i].val))) }
+    }
+    rows
+}
+
+fn EbrMap.close_par<K: std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(move m: EbrMap<K, V>, workers: u64) {
+    let EbrMap { tables, chunks, .. } = move m
+    DagBag.close_par<EbrTable>(move tables, workers)
+    DagBag.close_par<Vec<EbrEntry<K, V>>>(move chunks, workers)
+}

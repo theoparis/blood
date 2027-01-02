@@ -17,8 +17,7 @@ Each tool is its own app at `https://anoma.ly/release/<tool>` with its own versi
 
 A `stable` run also updates the `<tool>-bin` AUR package and the formula in
 [anomalyco/homebrew-tap](https://github.com/anomalyco/homebrew-tap), then tags the commit
-`<tool>-v<version>`. Pull requests that touch a tool build and check its archives without
-publishing. To fix a bad release, publish a new version or roll back with the release service's
+`<tool>-v<version>` and creates a GitHub Release (`--latest=false`) with `SHA256SUMS.txt`. To fix a bad release, publish a new version or roll back with the release service's
 `promote`.
 
 | Target | Runs on |
@@ -38,7 +37,7 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
    add a row to `tools/win-release-targets.tsv` and a smoke test to `tools/win-release-smoke.sh`.
 2. Add it to `.github/release/tools.json`: summary, homepage, targets, `depends` for tools it needs,
    and `aur_provides: false` if another AUR package owns the name.
-3. Add it to `release-tool.yml`: the `tool` choice and the `pull_request` paths.
+3. Add it to the `tool` choice in `release-tool.yml`.
 4. Ask a maintainer to register it on the release service.
 5. Release `dev`, then `stable`. The first stable run creates the AUR package and the formula.
 
@@ -145,7 +144,7 @@ In GitHub Actions:
 - uses: anomalyco/blood/.github/actions/setup-blood@v<version>
 ```
 
-It reads the `toolchain` pin and caches the compiler and fetched packages. Passing `token:` signs
+It reads `toolchain` and caches the compiler (`cache-packages` is opt-in). Passing `token:` signs
 `gh` in on the runner, so use that only on throwaway runners.
 
 Tool releases from before Anomaly Releases stay at `https://blood-lang.org/releases/<tool>/` so old

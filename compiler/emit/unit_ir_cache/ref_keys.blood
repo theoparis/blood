@@ -1,0 +1,625 @@
+/// Cached per-unit dev scan keys, `refs_key` digests, and deduplicated `DefRef.Unit` dependency
+/// CSR stored inside the existing MAC-authenticated `plan-stamps` v6 record (`CachedPlanStamps`).
+/// Lets warm lazy `--dev` builds skip loading and resolving `LinkUnit.refs` for unchanged units
+/// while staying bit-identical to eager `emit_scan_keys` and `emit_row_stamps`.
+namespace blood.emit;
+
+/// Minimum stale-row count before rewriting `plan-stamps` solely to refresh `scan_keys` when
+/// `env_key` still matches. Small edits re-key only their changed units without rewriting the table.
+priv const EMIT_SCAN_KEYS_REWRITE_MIN: u64 = 64u64
+/// Fixed-width `CachedScanKeys` header: `env_key (32) + n_units (4) + n_consts (4) + n_deps (4)`.
+priv const EMIT_SCAN_KEYS_HDR_BYTES: u64 = 44u64
+/// Fixed-width `CachedScanKeyRow`: `tag (32) + refs_key (32) + key (32)`.
+priv const EMIT_SCAN_KEYS_ROW_BYTES: u64 = 96u64
+
+@derive(Eq)
+priv struct CachedScanKeyRow {
+    priv tag: blood.Hash
+    priv refs_key: blood.Hash
+    priv key: blood.Hash
+}
+
+/// Fixed-width LE payload embedded as `CachedPlanStamps.scan_keys`. For each `i in 0..rows.len()`,
+/// `deps[dep_offs[i]..dep_offs[i + 1]]` holds strictly ascending indices `< rows.len() + n_consts`
+/// naming `prog.units[d].id` (`d < rows.len()`) or the `emit_hash_cmp`-sorted `const_by_hash` entry
+/// `const_ids[d - rows.len()]` (`d >= rows.len()`).
+priv struct CachedScanKeys {
+    priv env_key: blood.Hash
+    priv n_consts: u32
+    priv rows: Vec<CachedScanKeyRow>
+    priv dep_offs: Vec<u32>
+    priv deps: Vec<u32>
+}
+
+/// Borrow-free CSR handle carrying `DefRef.Unit` adjacency for still-lazy `DirectFnUnit` slots
+/// during `emit_row_stamps_impl`. Buffers are swapped in from
+/// `CachedScanKeys` and `LazyRefEnv` and restored afterward with zero cloning.
+priv struct LazyUnitDeps {
+    priv orig_idx: Vec<u32> = []
+    priv dep_offs: Vec<u32> = []
+    priv deps: Vec<u32> = []
+    priv unit_ids: Vec<blood.link.UnitId> = []
+    priv const_ids: Vec<blood.link.UnitId> = []
+}
+
+priv enum ScanKeysIn {
+    Off
+    Use { prior: Option<CachedScanKeys>, want_save: bool }
+}
+
+priv struct ScanKeysResult {
+    priv table: Option<CachedScanKeys> = .None
+    priv const_ids: Vec<blood.link.UnitId> = []
+    priv dirty: bool = false
+}
+
+@inline
+priv fn emit_lazy_dep_span(ld: LazyUnitDeps, fn_slot: u64) -> (u64, u64) {
+    let orig = ld.orig_idx[fn_slot].to_u64()
+    (ld.dep_offs[orig].to_u64(), ld.dep_offs[orig + 1u64].to_u64())
+}
+
+@inline
+priv fn emit_lazy_dep_id(ld: LazyUnitDeps, d: u32) -> blood.link.UnitId {
+    let di = d.to_u64()
+    let nu = ld.unit_ids.len()
+    if di < nu { ld.unit_ids[di] } else { ld.const_ids[di - nu] }
+}
+
+/// Shared cache-membership, signature-row lookup, and `need_resolved` decision for both eager
+/// (`emit_scan_key_one`) and cached lazy (`emit_scan_key_cached_span`) scan keying.
+@inline
+priv fn emit_scan_sig_decision(
+    prog: blood.query.ClosedBundle,
+    cu: blood.query.FinalUnit,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    cache_empty: bool,
+) -> (ScanSigAnswer, bool) {
+    if !cache_empty && cache.contains(cu.id) { return (ScanSigAnswer.NoRow, false) }
+    match emit_sig_row_for_unit(prog, cu.content) {
+        .Some(row) => (emit_scan_sig_answer_row(prog, cu, row), false)
+        .None => (ScanSigAnswer.NoRow, true)
+    }
+}
+
+priv fn emit_scan_keys_wire_len(n_units: u64, n_deps: u64) -> u64 {
+    let rows_b = std.u64.saturating_mul(n_units, EMIT_SCAN_KEYS_ROW_BYTES)
+    let offs_b = std.u64.saturating_mul(sat_add_u64(n_units, 1u64), 4u64)
+    let deps_b = std.u64.saturating_mul(n_deps, 4u64)
+    sat_add_u64(sat_add_u64(sat_add_u64(EMIT_SCAN_KEYS_HDR_BYTES, rows_b), offs_b), deps_b)
+}
+
+impl bind.Pack for CachedScanKeys {
+    fn pack(x: CachedScanKeys, mut out: buf<u8>) {
+        let nu = x.rows.len()
+        let nd = x.deps.len()
+        assert nu <= std.u32.MAX_U64 && nd <= std.u32.MAX_U64 && x.dep_offs.len() == nu + 1u64
+        out.reserve(emit_scan_keys_wire_len(nu, nd))
+        stage_put_hash(x.env_key, mut out)
+        bind.put_le(mut out, nu, 4)
+        bind.put_le(mut out, x.n_consts.to_u64(), 4)
+        bind.put_le(mut out, nd, 4)
+        for row in x.rows {
+            stage_put_hash(row.tag, mut out)
+            stage_put_hash(row.refs_key, mut out)
+            stage_put_hash(row.key, mut out)
+        }
+        for off in x.dep_offs { bind.put_le(mut out, off.to_u64(), 4) }
+        for d in x.deps { bind.put_le(mut out, d.to_u64(), 4) }
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CachedScanKeys fails { std.Malformed } {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let base = r.at
+        if base > bytes.len() || bytes.len() - base < EMIT_SCAN_KEYS_HDR_BYTES {
+            fail std.Malformed { at: base }
+        }
+        let env_key = blood.codec.slice_hash_at_checked(bytes, base)?
+        let nu = std.bytes.load_u32_le(bytes, base + 32u64).to_u64()
+        let n_consts = std.bytes.load_u32_le(bytes, base + 36u64)
+        let nd = std.bytes.load_u32_le(bytes, base + 40u64).to_u64()
+        let target_cap = nu + n_consts.to_u64()
+        if target_cap > std.u32.MAX_U64 { fail std.Malformed { at: base + 32u64 } }
+        let need = emit_scan_keys_wire_len(nu, nd)
+        if need > bytes.len() - base { fail std.Malformed { at: base } }
+        let cur = base + EMIT_SCAN_KEYS_HDR_BYTES
+        let rows: Vec<CachedScanKeyRow> = Vec.with_capacity(nu)
+        for _ in 0..nu {
+            rows.push(CachedScanKeyRow {
+                tag: blood.codec.slice_hash_at_checked(bytes, cur)?,
+                refs_key: blood.codec.slice_hash_at_checked(bytes, cur + 32u64)?,
+                key: blood.codec.slice_hash_at_checked(bytes, cur + 64u64)?,
+            })
+            cur += EMIT_SCAN_KEYS_ROW_BYTES
+        }
+        let dep_offs: Vec<u32> = Vec.with_capacity(nu + 1u64)
+        let prev_off: u32 = 0u32
+        for i in 0..(nu + 1u64) {
+            let off = std.bytes.load_u32_le(bytes, cur)
+            if (i == 0u64 && off != 0u32) || off < prev_off {
+                fail std.Malformed { at: cur }
+            }
+            dep_offs.push(off)
+            prev_off = off
+            cur += 4u64
+        }
+        if prev_off.to_u64() != nd { fail std.Malformed { at: cur - 4u64 } }
+        let deps: Vec<u32> = Vec.with_capacity(nd)
+        for i in 0..nu {
+            let lo = dep_offs[i].to_u64()
+            let hi = dep_offs[i + 1u64].to_u64()
+            let prev_d: u32 = 0u32
+            for k in lo..hi {
+                let d = std.bytes.load_u32_le(bytes, cur)
+                if d.to_u64() >= target_cap || (k > lo && d <= prev_d) {
+                    fail std.Malformed { at: cur }
+                }
+                deps.push(d)
+                prev_d = d
+                cur += 4u64
+            }
+        }
+        r.at = cur
+        CachedScanKeys { env_key, n_consts, rows, dep_offs, deps }
+    }
+}
+
+/// True iff `prog.unit_by_hash` is the exact bijection `prog.units[i].content -> i` for `0..n`.
+priv fn emit_unit_by_hash_exact(prog: blood.query.ClosedBundle) -> bool {
+    let n = prog.units.len()
+    let keys = prog.unit_by_hash.keys_view()
+    if keys.len() != n { return false }
+    let vals = prog.unit_by_hash.values_view()
+    for k in 0..n {
+        let idx = vals[k]
+        if idx >= n || !prog.units[idx].content.eq(keys[k]) { return false }
+    }
+    true
+}
+
+/// Bundle-wide environment digest binding every non-per-unit input to `emit_scan_key_one` and
+/// `emit_unit_refs_and_tags_with`, plus the canonical `emit_hash_cmp`-sorted `const_ids` table for
+/// `deps` CSR indices `>= prog.units.len()`. Returns `.None` when `unit_by_hash` or `unit_by_id` is
+/// not exact (synthetic fixtures) or counts exceed `u32`.
+priv fn emit_scan_keys_env(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    deps: ScanKeyDeps,
+    rt_dig: blood.Hash,
+    emitter_bytes: [u8],
+    collect_leaves: bool,
+) -> Option<(blood.Hash, Vec<blood.link.UnitId>)> {
+    let n = prog.units.len()
+    let nc = const_by_hash.len()
+    if n > std.u32.MAX_U64 || nc > std.u32.MAX_U64 - n { return .None }
+    if !emit_unit_by_hash_exact(prog) || !emit_bundle_index_exact(prog) { return .None }
+    let est = sat_add_u64(
+        sat_add_u64(std.u64.saturating_mul(n, 73u64), std.u64.saturating_mul(nc, 73u64)),
+        sat_add_u64(std.u64.saturating_mul(deps.nom_tags.len(), 33u64), 4096u64),
+    )
+    let buf: Vec<u8> = Vec.with_capacity_u8(est)
+    bind.Pack.pack(EMIT_SCAN_UNIT_KEY_DOMAIN, mut buf.items)
+    bind.Pack.pack(EMIT_PLAN_REFS_KEY_DOMAIN, mut buf.items)
+    bind.Pack.pack(blood.CLOSE_REFS_DOMAIN, mut buf.items)
+    blood.codec.put_hash(mut buf, rt_dig)
+    bind.Pack.pack(emitter_bytes.len(), mut buf.items)
+    buf.push_bytes(emitter_bytes)
+    buf.push(if collect_leaves { 1u8 } else { 0u8 })
+    buf.push(emit_target_os_key_byte(prog.target))
+    buf.push(if deps.const_disjoint_from_units { 1u8 } else { 0u8 })
+    buf.push(if deps.nom_first { 1u8 } else { 0u8 })
+    bind.put_le(mut buf.items, n, 8)
+    for cu in prog.units {
+        blood.codec.put_hash(mut buf, cu.content)
+        bind.Pack.pack(cu.id, mut buf.items)
+    }
+    let ckeys = const_by_hash.keys()
+    // cache-key: order-independent: const_by_hash map canonicalized by hash key
+    ckeys.sort_by(|x: blood.Hash, y: blood.Hash| -> Ordering { emit_hash_cmp(x, y) })
+    let const_ids: Vec<blood.link.UnitId> = Vec.with_capacity(nc)
+    bind.put_le(mut buf.items, ckeys.len(), 8)
+    for ck in ckeys {
+        let .Some(cid) = const_by_hash.get_cloned(ck) else { return .None }
+        blood.codec.put_hash(mut buf, ck)
+        bind.Pack.pack(cid, mut buf.items)
+        const_ids.push(cid)
+    }
+    let u8_keys = deps.const_u8.keys()
+    // cache-key: order-independent: const_u8 map canonicalized by UnitId
+    u8_keys.sort_by(|x: blood.link.UnitId, y: blood.link.UnitId| -> Ordering { emit_unit_id_cmp(x, y) })
+    bind.put_le(mut buf.items, u8_keys.len(), 8)
+    for id in u8_keys {
+        let .Some(v) = deps.const_u8.get_cloned(id) else { return .None }
+        bind.Pack.pack(id, mut buf.items)
+        buf.push(v)
+    }
+    let nom_keys = deps.nom_tags.keys()
+    // cache-key: order-independent: nom_tags map canonicalized by LayoutId hash
+    nom_keys.sort_by(|x: blood.link.LayoutId, y: blood.link.LayoutId| -> Ordering { emit_hash_cmp(x.hash, y.hash) })
+    bind.put_le(mut buf.items, nom_keys.len(), 8)
+    for lid in nom_keys {
+        let .Some(tag) = deps.nom_tags.get_cloned(lid) else { return .None }
+        blood.codec.put_hash(mut buf, lid.hash)
+        buf.push(tag)
+    }
+    let texts = deps.static_text.items()
+    // cache-key: order-independent: static_text set canonicalized by UnitId
+    texts.sort_by(|x: blood.link.UnitId, y: blood.link.UnitId| -> Ordering { emit_unit_id_cmp(x, y) })
+    bind.put_le(mut buf.items, texts.len(), 8)
+    for id in texts { bind.Pack.pack(id, mut buf.items) }
+    .Some((blood.digest(blood.SCAN_KEYS_ENV_DOMAIN, buf.view_of()), move const_ids))
+}
+
+/// Per-unit tag binding every unit-local input to `emit_scan_key_one`, including `quote_refs`
+/// explicitly because `raw_unit_content_digest` does not hash `blood.Unit.refs`.
+priv fn emit_scan_keys_row_tag(
+    cu: blood.query.FinalUnit,
+    content_digest: blood.Hash,
+    refs_digest: blood.Hash,
+    quote_refs: [u32],
+    need_resolved: bool,
+    mut buf: Vec<u8>,
+    mut hasher: blood.DomainHasher,
+) -> blood.Hash {
+    buf.clear()
+    bind.Pack.pack(cu.id, mut buf.items)
+    blood.codec.put_hash(mut buf, cu.content)
+    blood.codec.put_hash(mut buf, content_digest)
+    blood.codec.put_hash(mut buf, refs_digest)
+    buf.push(if need_resolved { 1u8 } else { 0u8 })
+    bind.Pack.pack(cu.unit.stub_marks, mut buf.items)
+    bind.put_le(mut buf.items, quote_refs.len(), 8)
+    for qi in quote_refs { bind.put_le(mut buf.items, qi.to_u64(), 4) }
+    hasher.digest(buf.view_of())
+}
+
+priv struct ScanKeyCachedPart {
+    priv start: u64
+    priv items: Vec<ScanKeyed>
+    priv lazy_misses: Vec<u64>
+    priv stale: u64
+}
+
+priv fn emit_scan_key_cached_span(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    deps: ScanKeyDeps,
+    rt_bytes: Vec<u8>,
+    emitter_bytes: Vec<u8>,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    collect_leaves: bool,
+    pk: CachedScanKeys,
+    span: ChunkSpan,
+) -> ScanKeyCachedPart {
+    let lo = span.start.to_u64()
+    let hi = span.end.to_u64()
+    let items: Vec<ScanKeyed> = Vec.with_capacity(hi - lo)
+    let lazy_misses: Vec<u64> = []
+    let stale: u64 = 0u64
+    let buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let tag_hasher = blood.scan_keys_row_hasher()
+    let cache_empty = cache.len() == 0u64
+    let i = lo
+    while i < hi {
+        let cu = prog.units[i]
+        if !cu.is_lazy() {
+            let run_lo = i
+            while i < hi && !prog.units[i].is_lazy() { i += 1u64 }
+            let keyed = emit_scan_key_range(
+                prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves,
+                ChunkSpan { worker: 0u32, start: run_lo.to_u32(), end: i.to_u32() },
+            )
+            let k = run_lo
+            for sk in move keyed {
+                let row = pk.rows[k]
+                if !sk.key.eq(row.key) || !sk.refs_key.eq(row.refs_key) { stale += 1u64 }
+                items.push(move sk)
+                k += 1u64
+            }
+            continue
+        }
+        let .Some(lb) = cu.lazy else { i += 1u64; continue }
+        if !cu.content_digest.eq(blood.zero_hash()) {
+            let (sig, need_resolved) = emit_scan_sig_decision(prog, cu, cache, cache_empty)
+            let tag = emit_scan_keys_row_tag(
+                cu, cu.content_digest, lb.refs_digest, lb.quote_refs.view_of(),
+                need_resolved, mut buf, mut tag_hasher,
+            )
+            let row = pk.rows[i]
+            if tag.eq(row.tag) {
+                items.push(ScanKeyed {
+                    refs: [], refs_key: row.refs_key, key: row.key, sig, need_resolved,
+                })
+                i += 1u64
+                continue
+            }
+        }
+        lazy_misses.push(i)
+        stale += 1u64
+        items.push(ScanKeyed {
+            refs: [], refs_key: blood.zero_hash(), key: blood.zero_hash(),
+            sig: .NoRow, need_resolved: false,
+        })
+        i += 1u64
+    }
+    ScanKeyCachedPart { start: lo, items, lazy_misses, stale }
+}
+
+priv fn emit_scan_key_rekey_misses(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    deps: ScanKeyDeps,
+    rt_bytes: Vec<u8>,
+    emitter_bytes: Vec<u8>,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    collect_leaves: bool,
+    misses: [u64],
+    starts: [u64],
+    w_n: u64,
+    mut parts: Vec<Vec<ScanKeyed>>,
+) {
+    let runs: Vec<ChunkSpan> = []
+    let m: u64 = 0u64
+    while m < misses.len() {
+        let rlo = misses[m]
+        let rhi = rlo + 1u64
+        m += 1u64
+        while m < misses.len() && misses[m] == rhi { rhi += 1u64; m += 1u64 }
+        runs.push(ChunkSpan { worker: 0u32, start: rlo.to_u32(), end: rhi.to_u32() })
+    }
+    let keyed_runs: Vec<Vec<ScanKeyed>> = if misses.len() >= EMIT_SCAN_PAR_MIN_MISSES && w_n > 1u64 && runs.len() >= 2u64 {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_map(runs.view_of(), |sp: ChunkSpan| -> Vec<ScanKeyed> {
+                emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, sp)
+            })
+        }
+    } else {
+        [emit_scan_key_range(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, sp) for sp in runs]
+    }
+    let pi: u64 = 0u64
+    let ri: u64 = 0u64
+    for kr in move keyed_runs {
+        let idx = runs[ri].start.to_u64()
+        ri += 1u64
+        for sk in move kr {
+            while pi + 1u64 < starts.len() && idx >= starts[pi + 1u64] { pi += 1u64 }
+            parts[pi][idx - starts[pi]] = move sk
+            idx += 1u64
+        }
+    }
+}
+
+priv struct ScanKeysBuildChunk {
+    priv rows: Vec<CachedScanKeyRow>
+    priv lens: Vec<u32>
+    priv deps: Vec<u32>
+}
+
+priv fn emit_scan_keys_build_part(
+    prog: blood.query.ClosedBundle,
+    part: [ScanKeyed],
+    base_idx: u64,
+    const_id_to_idx: Map<blood.link.UnitId, u32>,
+    prior: Option<CachedScanKeys>,
+) -> Option<ScanKeysBuildChunk> {
+    let m = part.len()
+    let rows: Vec<CachedScanKeyRow> = Vec.with_capacity(m)
+    let lens: Vec<u32> = Vec.with_capacity(m)
+    let deps: Vec<u32> = []
+    let row_deps: Vec<u32> = []
+    let qrefs: Vec<u32> = []
+    let rbuf: Vec<u8> = []
+    let tbuf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let tag_hasher = blood.scan_keys_row_hasher()
+    for j in 0..m {
+        let i = base_idx + j
+        let cu = prog.units[i]
+        if cu.is_lazy() {
+            let .Some(pk) = prior else { return .None }
+            let lo = pk.dep_offs[i].to_u64()
+            let hi = pk.dep_offs[i + 1u64].to_u64()
+            let pr = pk.rows[i]
+            rows.push(CachedScanKeyRow { tag: pr.tag, refs_key: pr.refs_key, key: pr.key })
+            lens.push((hi - lo).to_u32())
+            for k in lo..hi { deps.push(pk.deps[k]) }
+            continue
+        }
+        if !blood.query.collect_quote_refs_into(cu.unit.unit.refs.view_of(), mut qrefs) { return .None }
+        let cdig = if cu.content_digest.eq(blood.zero_hash()) {
+            blood.query.raw_unit_content_digest(cu.unit.unit)
+        } else {
+            cu.content_digest
+        }
+        let rdig = blood.query.resolved_refs_digest_into(cu.unit.refs.view_of(), mut rbuf)
+        let sk = part[j]
+        let tag = emit_scan_keys_row_tag(
+            cu, cdig, rdig, qrefs.view_of(), sk.need_resolved, mut tbuf, mut tag_hasher,
+        )
+        row_deps.clear()
+        for r in sk.refs {
+            let .Some(blood.link.DefRef.Unit { id }) = r else { continue }
+            match prog.unit_by_id.lookup(id) {
+                .Some(uidx) => row_deps.push(uidx.to_u32())
+                .None => match const_id_to_idx.lookup(id) {
+                    .Some(cidx) => row_deps.push(cidx)
+                    .None => return .None
+                }
+            }
+        }
+        // cache-key: order-independent: deduplicated DefRef.Unit adjacency set, never hashed
+        row_deps.sort()
+        let added: u64 = 0u64
+        let prev: u32 = 0u32
+        for k in 0..row_deps.len() {
+            let d = row_deps[k]
+            if k == 0u64 || d != prev {
+                deps.push(d)
+                prev = d
+                added += 1u64
+            }
+        }
+        if added > std.u32.MAX_U64 { return .None }
+        rows.push(CachedScanKeyRow { tag, refs_key: sk.refs_key, key: sk.key })
+        lens.push(added.to_u32())
+    }
+    .Some(ScanKeysBuildChunk { rows, lens, deps })
+}
+
+priv fn emit_scan_keys_build(
+    prog: blood.query.ClosedBundle,
+    parts: Vec<Vec<ScanKeyed>>,
+    const_ids: [blood.link.UnitId],
+    env_key: blood.Hash,
+    prior: Option<CachedScanKeys>,
+    w_n: u64,
+) -> Option<CachedScanKeys> {
+    let n = prog.units.len()
+    let nc = const_ids.len()
+    if n > std.u32.MAX_U64 || nc > std.u32.MAX_U64 - n { return .None }
+    let const_id_to_idx = Map.with_capacity<blood.link.UnitId, u32>(nc)
+    for ci in 0..nc { const_id_to_idx.insert(const_ids[ci], (n + ci).to_u32()) }
+    let bases: Vec<(u64, u64)> = Vec.with_capacity(parts.len())
+    let at: u64 = 0u64
+    for pi in 0..parts.len() {
+        bases.push((pi, at))
+        at += parts[pi].len()
+    }
+    if at != n { return .None }
+    let built: Vec<Option<ScanKeysBuildChunk>> = if n >= EMIT_SCAN_PAR_MIN_MISSES && w_n > 1u64 && bases.len() >= 2u64 {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_map(bases.view_of(), |pair: (u64, u64)| -> Option<ScanKeysBuildChunk> {
+                emit_scan_keys_build_part(prog, parts[pair.0].view_of(), pair.1, const_id_to_idx, prior)
+            })
+        }
+    } else {
+        [emit_scan_keys_build_part(prog, parts[pair.0].view_of(), pair.1, const_id_to_idx, prior) for pair in bases]
+    }
+    let total_deps: u64 = 0u64
+    for ch_opt in built {
+        let .Some(ch) = ch_opt else { return .None }
+        if ch.deps.len() > std.u32.MAX_U64 - total_deps { return .None }
+        total_deps += ch.deps.len()
+    }
+    if emit_scan_keys_wire_len(n, total_deps) > EMIT_PLAN_CACHE_MAX_BYTES - EMIT_PLAN_CACHE_HEADER_BYTES {
+        return .None
+    }
+    let rows: Vec<CachedScanKeyRow> = Vec.with_capacity(n)
+    let dep_offs: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let deps: Vec<u32> = Vec.with_capacity(total_deps)
+    let cur: u64 = 0u64
+    dep_offs.push(0u32)
+    for ch_opt in move built {
+        let .Some(ch) = move ch_opt else { return .None }
+        for row in move ch.rows { rows.push(move row) }
+        for ln in ch.lens { cur += ln.to_u64(); dep_offs.push(cur.to_u32()) }
+        for d in ch.deps { deps.push(d) }
+    }
+    .Some(CachedScanKeys { env_key, n_consts: nc.to_u32(), rows, dep_offs, deps })
+}
+
+priv fn emit_scan_keys_with_cache(
+    mut prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    deps: ScanKeyDeps,
+    rt_dig: blood.Hash,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    w_n: u64,
+    move sk_in: ScanKeysIn,
+) -> (Vec<Vec<ScanKeyed>>, ScanKeysResult) needs { std.os.Libc } fails { EmitFault } {
+    let .Use { prior, want_save } = move sk_in else {
+        if prog.has_body_store() { emit_materialize_all_bundle(mut prog)? }
+        return (emit_scan_keys(prog, const_by_hash, deps, rt_dig, cache, collect_leaves, emitter, w_n), ScanKeysResult {})
+    }
+    let n = prog.units.len()
+    let emitter_bytes = blood.codec.pack(emitter)
+    let env_opt = emit_scan_keys_env(prog, const_by_hash, deps, rt_dig, emitter_bytes.view_of(), collect_leaves)
+    let .Some((env_key, const_ids)) = move env_opt else {
+        if prog.has_body_store() { emit_materialize_all_bundle(mut prog)? }
+        return (emit_scan_keys(prog, const_by_hash, deps, rt_dig, cache, collect_leaves, emitter, w_n), ScanKeysResult {})
+    }
+    let matched: Option<CachedScanKeys> = match move prior {
+        .Some(pk) if pk.env_key.eq(env_key) && pk.rows.len() == n && pk.n_consts.to_u64() == const_ids.len() => .Some(move pk)
+        _ => .None
+    }
+    if prog.has_body_store() {
+        match std.mem.take(mut matched) {
+            .Some(pk) => {
+                let rt_bytes = blood.codec.pack(rt_dig)
+                let spans: Vec<ChunkSpan> = if n == 0u64 {
+                    []
+                } else if n >= EMIT_SCAN_PAR_MIN_MISSES && w_n > 1u64 {
+                    let weights: Vec<u64> = [
+                        if prog.units[i].is_lazy() { 1u64 } else { prog.units[i].unit.refs.len() + 8u64 }
+                        for i in 0..n
+                    ]
+                    balance_spans(weights, w_n)
+                } else {
+                    [ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }]
+                }
+                let raw_parts: Vec<ScanKeyCachedPart> = if spans.len() >= 2u64 {
+                    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+                        std.tasks.par_map(spans.view_of(), |sp: ChunkSpan| -> ScanKeyCachedPart {
+                            emit_scan_key_cached_span(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, pk, sp)
+                        })
+                    }
+                } else {
+                    [emit_scan_key_cached_span(prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves, pk, sp) for sp in spans]
+                }
+                let parts: Vec<Vec<ScanKeyed>> = Vec.with_capacity(raw_parts.len())
+                let starts: Vec<u64> = Vec.with_capacity(raw_parts.len())
+                let lazy_misses: Vec<u64> = []
+                let stale: u64 = 0u64
+                for rp in move raw_parts {
+                    starts.push(rp.start)
+                    stale += rp.stale
+                    for mi in rp.lazy_misses { lazy_misses.push(mi) }
+                    parts.push(move rp.items)
+                }
+                if !lazy_misses.is_empty() {
+                    emit_materialize_bundle_indices(mut prog, lazy_misses.view_of())?
+                    emit_scan_key_rekey_misses(
+                        prog, const_by_hash, deps, rt_bytes, emitter_bytes, cache, collect_leaves,
+                        lazy_misses.view_of(), starts.view_of(), w_n, mut parts,
+                    )
+                }
+                if want_save && stale >= EMIT_SCAN_KEYS_REWRITE_MIN {
+                    let held_opt: Option<CachedScanKeys> = .Some(move pk)
+                    // cache-key: order-independent: sorts only the unhashed DefRef.Unit adjacency set
+                    let fresh = emit_scan_keys_build(prog, parts, const_ids.view_of(), env_key, held_opt, w_n)
+                    match move fresh {
+                        .Some(f) => return (parts, ScanKeysResult { table: .Some(move f), const_ids, dirty: true })
+                        .None => return (parts, ScanKeysResult { table: move held_opt, const_ids, dirty: false })
+                    }
+                }
+                return (parts, ScanKeysResult { table: .Some(move pk), const_ids, dirty: false })
+            }
+            .None => emit_materialize_all_bundle(mut prog)?
+        }
+    }
+    let parts = emit_scan_keys(prog, const_by_hash, deps, rt_dig, cache, collect_leaves, emitter, w_n)
+    if !want_save { return (parts, ScanKeysResult {}) }
+    match move matched {
+        .Some(pk) => {
+            let stale: u64 = 0u64
+            let i: u64 = 0u64
+            for part in parts {
+                for sk in part {
+                    if !sk.key.eq(pk.rows[i].key) || !sk.refs_key.eq(pk.rows[i].refs_key) { stale += 1u64 }
+                    i += 1u64
+                }
+            }
+            if stale < EMIT_SCAN_KEYS_REWRITE_MIN {
+                return (parts, ScanKeysResult { table: .Some(move pk), const_ids, dirty: false })
+            }
+        }
+        .None => ()
+    }
+    let no_prior: Option<CachedScanKeys> = .None
+    // cache-key: order-independent: sorts only the unhashed DefRef.Unit adjacency set
+    let fresh = emit_scan_keys_build(prog, parts, const_ids.view_of(), env_key, no_prior, w_n)
+    let dirty = fresh is .Some(_)
+    (parts, ScanKeysResult { table: move fresh, const_ids, dirty })
+}

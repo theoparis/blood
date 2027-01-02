@@ -643,6 +643,8 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
     (void)ensure_shaped(t, (uint32_t)count);
     bool has_emoji = t->emoji.set && t->emoji_buf != NULL;
+    uint32_t failed_emoji_start = 0u;
+    uint32_t failed_emoji_end = 0u;
     bool truncated = false;
     uint32_t n = 0u;
     float w = 0.0f;
@@ -670,7 +672,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             }
             g = (Shaped){ .cluster = g.cluster, .adv = adv, .blank = true };
         } else {
-            if (has_emoji) {
+            if (has_emoji && !(g.cluster >= failed_emoji_start && g.cluster < failed_emoji_end)) {
                 uint32_t b0 = g.cluster;
                 uint32_t b1 = ui_emoji_span_end(s, len, b0, g.gid == 0u);
                 uint32_t next_off = ui_utf8_next_off(s, len, b0);
@@ -682,7 +684,8 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                         unsigned int en = 0;
                         const hb_glyph_info_t *ei = hb_buffer_get_glyph_infos(t->emoji_buf, &en);
                         const hb_glyph_position_t *ep = hb_buffer_get_glyph_positions(t->emoji_buf, &en);
-                        if (ui_emoji_shaped_ok(ei, en, s + b0, b1 - b0)) {
+                        uint32_t fail_end = ui_emoji_shape_fail_end(ei, en, s + b0, b1 - b0);
+                        if (fail_end == 0u) {
                             for (unsigned int k = 0; k < en; k++) {
                                 if (n == UINT32_MAX || ensure_shaped(t, n + 1u) <= n) {
                                     truncated = true;
@@ -706,6 +709,8 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                             while (i < (uint32_t)count && info[i].cluster >= b0 && info[i].cluster < b1) i++;
                             continue;
                         }
+                        failed_emoji_start = b0;
+                        failed_emoji_end = b0 + fail_end;
                     }
                 }
             }

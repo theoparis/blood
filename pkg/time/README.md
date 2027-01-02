@@ -20,5 +20,5 @@ Pure-Blood RFC 8536 / RFC 9636 TZif (v1–v4) reader, POSIX TZ footer evaluator,
 
 ```sh
 blood check pkg/time/
-blood test pkg/time/tzif_tests.blood pkg/time/load_tests.blood
+blood test pkg/time/tzif_tests.blood pkg/time/posix_tz_tests.blood pkg/time/load_tests.blood
 ```

@@ -141,7 +141,7 @@ static inline float ui_run_scale_y(const TextRun *tr, float scale_x) {
 }
 
 // Decodes Font.run_style's baseline pitch (1/16 pt, bits 19..30) and untrimmed flag (bit 31)
-// from indexed, banded TextRun clip lane 1 (matches pkg/ui/slab/slab.blood and host/text.blood).
+// from indexed, banded TextRun clip lane 1 (matches pkg/ui/slab/slab.blood and slab/host_text.blood).
 static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
     if (out_untrimmed) *out_untrimmed = false;
     if (!tr || (tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) !=

@@ -1,0 +1,1130 @@
+namespace linker.core
+
+// Parallel `SHF_MERGE` eligibility collection, piece splitting, symbol-to-piece
+// lookup, 64-shard SipHash-1-3 deduplication, and canonical-bucket emission.
+//
+// Kept strictly separate from 1T `merge_finish` / `bucket_intern` so parallel
+// closures never trigger interprocedural buffer-staticness deoptimization on
+// the 1T path. Output (including `NameId`s, canonical atom order, byte layout,
+// `MergeTable`, and first-error order) is strictly identical to `merge_sections`.
+
+priv const MP_SHARDS: u64 = 64
+priv const MP_SHARD_SHIFT: u64 = 58
+priv const MP_BIG_STR_MIN: u64 = 65_536
+priv const MP_SPLIT_CAP: u64 = MAX_MERGE_PIECES * 2
+priv const MP_PAR_COPY_MIN: u64 = 131_072
+
+@inline(always)
+priv fn mp_chunk_len(n: u64, w_max: u64, min_cl: u64, align: u64) -> u64 {
+    let raw = (n - 1) / w_max + 1
+    let base = if raw < min_cl { min_cl } else { raw }
+    let mask = align - 1
+    (base + mask) & ~mask
+}
+
+priv struct MpSymPart {
+    syms: Vec<u32>,
+    disq: Vec<u32>,
+    globs: Vec<u32>,
+    any_sec: bool,
+}
+
+priv fn mp_sym_part_empty() -> MpSymPart {
+    MpSymPart { syms: [], disq: [], globs: [], any_sec: false }
+}
+
+priv fn merge_collect_elig_par(g: Graph, w: u64) -> Option<MergePrep> from {} needs { std.tasks.Tasks } fails { Error } {
+    let n_orig = g.atoms.len()
+    let aw = std.num.min(w, std.num.max(1u64, n_orig / 1024))
+    let abase = n_orig / aw
+    let arem = n_orig % aw
+    let aparts = std.tasks.run_workers<Result<(Vec<u32>, bool), Error>>(aw, |wi: u64| -> Result<(Vec<u32>, bool), Error> {
+        let lo = wi * abase + (if wi < arem { wi } else { arem })
+        let hi = lo + abase + (if wi < arem { 1u64 } else { 0u64 })
+        let out: Vec<u32> = []
+        let named = false
+        for ai in lo..hi {
+            if (g.atoms[ai].flags & ATOM_MERGE) == 0 { continue }
+            match try check_merge_candidate(g, AtomId { raw: ai.to_u32() }) {
+                .Err(e) => return .Err(e),
+                .Ok(ok) => if !ok { continue },
+            }
+            if g.atoms[ai].align <= 64 {
+                out.push(ai.to_u32())
+                if !g.atoms[ai].name.is_empty() { named = true }
+            }
+        }
+        .Ok((out, named))
+    })
+    let tot_ea: u64 = 0
+    let any_named_elig = false
+    let ok_aparts: Vec<Vec<u32>> = Vec.with_capacity(aw)
+    for res in move aparts {
+        let (v, nm) = res?
+        tot_ea += v.len()
+        if nm { any_named_elig = true }
+        ok_aparts.push(move v)
+    }
+    if tot_ea == 0 {
+        return .None
+    }
+    let eligible: Vec<bool> = Vec.filled(n_orig, false)
+    let elig_atoms: Vec<u32> = Vec.with_capacity(tot_ea)
+    for v in ok_aparts.view_of() {
+        for au in v.view_of() {
+            eligible[au.to_u64()] = true
+            elig_atoms.push(au)
+        }
+    }
+
+    let n_syms = g.symbols.len()
+    let sw = bitset_words(n_syms)
+    let sym_elig: Vec<u64> = Vec.filled(sw, 0)
+    let elig_syms: Vec<u32> = []
+    let global_elig: Vec<u64> = []
+    let elig_globals: Vec<u32> = []
+    let any_global_in_elig = false
+    let any_sec_in_elig = false
+    if sw > 0 {
+        let wcl = mp_chunk_len(sw, w, 64, 1)
+        let n_sc = (sw - 1) / wcl + 1
+        let init_sp: Vec<MpSymPart> = Vec.with_capacity(n_sc)
+        for _ in 0..n_sc { init_sp.push(mp_sym_part_empty()) }
+        let sp_mu = std.sync.Mutex.new(move init_sp)
+        let ev = eligible.view_of()
+        {
+            let ssl = sym_elig.slice_mut(0, sw)
+            std.tasks.par_for_chunks_mut<u64>(mut ssl, wcl, |ci: u64, mut chunk: [u64]| -> () {
+                let wbase = ci * wcl
+                let part = mp_sym_part_empty()
+                for wj in 0..chunk.len() {
+                    let sbase = (wbase + wj) << 6
+                    let lim = std.num.min(64u64, n_syms - sbase)
+                    let word: u64 = 0
+                    for b in 0..lim {
+                        let si = sbase + b
+                        let sy = g.symbols[si]
+                        if sy.place == .Atom && sy.atom.idx() < n_orig && ev[sy.atom.idx()] {
+                            if sy.kind == .Section {
+                                if sy.value != 0 {
+                                    part.disq.push(sy.atom.raw)
+                                } else {
+                                    part.any_sec = true
+                                    word |= 1u64 << b
+                                    if sy.bind != .Local && !sy.global.is_nil() {
+                                        part.globs.push(sy.global.raw)
+                                    }
+                                }
+                            } else if sy.value >= g.atoms[sy.atom.idx()].size {
+                                part.disq.push(sy.atom.raw)
+                            } else {
+                                part.syms.push(si.to_u32())
+                                word |= 1u64 << b
+                                if sy.bind != .Local && !sy.global.is_nil() {
+                                    part.globs.push(sy.global.raw)
+                                }
+                            }
+                        }
+                    }
+                    if word != 0 { chunk[wj] = word }
+                }
+                if !part.syms.is_empty() || !part.disq.is_empty() || !part.globs.is_empty() || part.any_sec {
+                    let holder: Vec<MpSymPart> = [move part]
+                    sp_mu.with(|mut all: Vec<MpSymPart>| -> () {
+                        all[ci] = std.mem.replace(mut holder[0], mp_sym_part_empty())
+                    })
+                }
+            })
+        }
+        let sparts = sp_mu.into_inner()
+        let tot_es: u64 = 0
+        let tot_gl: u64 = 0
+        for ci in 0..sparts.len() {
+            for du in sparts[ci].disq.view_of() { eligible[du.to_u64()] = false }
+            if sparts[ci].any_sec { any_sec_in_elig = true }
+            tot_es += sparts[ci].syms.len()
+            tot_gl += sparts[ci].globs.len()
+        }
+        if tot_es > 0 {
+            elig_syms.reserve(tot_es)
+            for ci in 0..sparts.len() {
+                for su in sparts[ci].syms.view_of() { elig_syms.push(su) }
+            }
+        }
+        if tot_gl > 0 {
+            any_global_in_elig = true
+            global_elig = Vec.filled(bitset_words(g.globals.len()), 0)
+            elig_globals.reserve(tot_gl)
+            for ci in 0..sparts.len() {
+                for gu in sparts[ci].globs.view_of() {
+                    if !bitset_test_set(mut global_elig, gu.to_u64()) {
+                        elig_globals.push(gu)
+                    }
+                }
+            }
+        }
+    }
+    .Some(MergePrep {
+        n_orig, sw, eligible, elig_atoms, sym_elig, elig_syms,
+        global_elig, elig_globals, any_named_elig, any_global_in_elig, any_sec_in_elig,
+    })
+}
+
+@derive(Copy, Eq)
+priv struct MpSplitTask {
+    ai: u32,
+    ent: u32,
+    lo: u32,
+    hi: u32,
+}
+
+priv struct MpSplitOut {
+    first_off: u32,
+    ends: Vec<u32>,
+    too_many: bool,
+}
+
+@derive(Copy, Eq)
+priv struct MpBucketMeta {
+    kind: AtomKind,
+    name: NameId,
+    ent_size: u32,
+    is_strings: bool,
+    align: u64,
+    input_bytes: u64,
+    canon_atom: AtomId,
+}
+
+@derive(Copy, Eq)
+priv struct MpAtomPlan {
+    ai: u32,
+    bi: u32,
+    p_start: u32,
+    p_len: u32,
+}
+
+@derive(Copy, Eq)
+priv struct MpFillSeg {
+    p_start: u32,
+    p_len: u32,
+    task_idx: u32, // NIL for fixed-ent non-string atoms
+    fixed_ent: u32,
+}
+
+@derive(Copy, Eq)
+priv struct MpRef {
+    hash: u64,
+    pi: u32,
+    mi: u32,
+}
+
+priv struct MpStripe {
+    refs: Vec<MpRef>,
+    offs: [u32; 65],
+}
+
+@inline(always)
+priv fn mp_find_piece_cursor(pieces: [PieceMap], rng: AtomMergeRange, in_off: u64, ai: u64, mut last_ai: u64, mut last_pi: u64) -> u64 {
+    if rng.fixed_ent != 0 { return find_piece(pieces, rng, in_off) }
+    if ai == last_ai {
+        let pe = rng.start.to_u64() + rng.len.to_u64()
+        let nxt = last_pi + 1
+        if nxt < pe {
+            let pn = pieces[nxt]
+            if in_off >= pn.in_off && in_off < pn.in_off + pn.in_len {
+                last_pi = nxt
+                return nxt
+            }
+        }
+        if last_pi < pe {
+            let pc = pieces[last_pi]
+            if in_off >= pc.in_off && in_off < pc.in_off + pc.in_len {
+                return last_pi
+            }
+        }
+    }
+    let pi = find_piece(pieces, rng, in_off)
+    if pi != std.u64.MAX {
+        last_ai = ai
+        last_pi = pi
+    }
+    pi
+}
+
+priv fn mp_find_seg(segs: [MpFillSeg], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = segs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if segs[mid].p_start.to_u64() <= target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn mp_find_plan(plans: [MpAtomPlan], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = plans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if plans[mid].p_start.to_u64() <= target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn mp_find_win_at_off(wins: [(u32, u32)], pieces: [PieceMap], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = wins.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pieces[wins[mid].0.to_u64()].out_off <= target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn mp_find_hit_ge(hits: [(u32, u32)], si: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = hits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hits[mid].0 < si { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn mp_run_split_task(raw: [u8], t: MpSplitTask, tc_v: [std.sync.Atomic<u64>]) -> MpSplitOut {
+    let rlen = raw.len()
+    let lo = t.lo.to_u64()
+    let hi = t.hi.to_u64()
+    let ent = t.ent.to_u64()
+    let s: u64 = if lo == 0 {
+        0
+    } else if raw[lo - 1] == 0 {
+        lo
+    } else {
+        let nul = std.bytes.find_byte(raw, lo, rlen, 0)
+        nul + 1
+    }
+    if s >= hi {
+        return MpSplitOut { first_off: 0, ends: [], too_many: false }
+    }
+    let first_off = s.to_u32()
+    let est = std.num.min(MAX_MERGE_PIECES, std.num.max(8u64, (hi - s) / 32))
+    let ends: Vec<u32> = Vec.with_capacity(est)
+    let charged: u64 = 0
+    if ent == 1 {
+        while s < hi {
+            let el = ends.len()
+            if el >= MAX_MERGE_PIECES {
+                if charged > 0 { let _ = tc_v[1].fetch_sub(charged, .Relaxed) }
+                return MpSplitOut { first_off, ends: [], too_many: true }
+            }
+            if el > 0 && (el & 0x3FFF) == 0 {
+                if tc_v[2].load(.Relaxed) != 0 {
+                    return MpSplitOut { first_off, ends: [], too_many: false }
+                }
+                let prev = tc_v[1].fetch_add(0x4000, .Relaxed)
+                charged += 0x4000
+                if prev > MP_SPLIT_CAP || 0x4000 > MP_SPLIT_CAP - prev {
+                    tc_v[2].store(1, .Relaxed)
+                    return MpSplitOut { first_off, ends: [], too_many: false }
+                }
+            }
+            let nul = std.bytes.find_byte(raw, s, rlen, 0)
+            let nxt = nul + 1
+            ends.push(nxt.to_u32())
+            s = nxt
+        }
+    } else {
+        while s < hi {
+            let el = ends.len()
+            if el >= MAX_MERGE_PIECES {
+                if charged > 0 { let _ = tc_v[1].fetch_sub(charged, .Relaxed) }
+                return MpSplitOut { first_off, ends: [], too_many: true }
+            }
+            if el > 0 && (el & 0x3FFF) == 0 {
+                if tc_v[2].load(.Relaxed) != 0 {
+                    return MpSplitOut { first_off, ends: [], too_many: false }
+                }
+                let prev = tc_v[1].fetch_add(0x4000, .Relaxed)
+                charged += 0x4000
+                if prev > MP_SPLIT_CAP || 0x4000 > MP_SPLIT_CAP - prev {
+                    tc_v[2].store(1, .Relaxed)
+                    return MpSplitOut { first_off, ends: [], too_many: false }
+                }
+            }
+            let e = s
+            while e < rlen && !is_zero_unit(raw, e, ent) {
+                e += ent
+            }
+            let nxt = e + ent
+            ends.push(nxt.to_u32())
+            s = nxt
+        }
+    }
+    let rem = ends.len() - charged
+    if rem > 0 {
+        let prev = tc_v[1].fetch_add(rem, .Relaxed)
+        if prev > MP_SPLIT_CAP || rem > MP_SPLIT_CAP - prev {
+            tc_v[2].store(1, .Relaxed)
+            return MpSplitOut { first_off, ends: [], too_many: false }
+        }
+    }
+    MpSplitOut { first_off, ends, too_many: false }
+}
+
+priv fn mp_dedup_pieces_ro(
+    g: Graph,
+    plans: [MpAtomPlan],
+    by_atom: [AtomMergeRange],
+    pieces: [PieceMap],
+    piece_live: [std.sync.Atomic<u64>],
+    gc_pieces: bool,
+    k0: u64,
+    k1: u64,
+    w: u64,
+) -> Vec<std.sync.Atomic<u32>> from {} needs { std.tasks.Tasks } {
+    let tot_pieces = pieces.len()
+    let first_pi = Vec.zeroed_atomic_u32(tot_pieces)
+    if tot_pieces == 0 {
+        return first_pi
+    }
+    let slices: Vec<[u8]> = Vec.with_capacity(plans.len())
+    for pl in plans {
+        slices.push(g.atom_bytes(AtomId { raw: pl.ai }))
+    }
+    let sv = slices.view_of()
+    let n_plans = plans.len()
+    let hw = std.num.min(w, std.num.max(1u64, tot_pieces / 512))
+    let hbase = tot_pieces / hw
+    let hrem = tot_pieces % hw
+
+    // Step 3a: hash live pieces and partition into 64 shards per stripe (ascending `pi`).
+    let stripes = std.tasks.run_workers<MpStripe>(hw, |wi: u64| -> MpStripe {
+        let lo = wi * hbase + (if wi < hrem { wi } else { hrem })
+        let hi = lo + hbase + (if wi < hrem { 1u64 } else { 0u64 })
+        let tmp: Vec<MpRef> = Vec.with_capacity(hi - lo)
+        let hist: [u32; 64] = [0; 64]
+        let mi = if lo < hi { mp_find_plan(plans, lo) } else { n_plans }
+        let pi = lo
+        while pi < hi && mi < n_plans {
+            let pl = plans[mi]
+            let pe = pl.p_start.to_u64() + pl.p_len.to_u64()
+            if pi >= pe { mi += 1; continue }
+            let stop = std.num.min(hi, pe)
+            if by_atom[pl.ai.to_u64()].merged {
+                let raw = sv[mi]
+                let mi32 = mi.to_u32()
+                while pi < stop {
+                    if !gc_pieces || atomic_bitset_test(piece_live, pi) {
+                        let p = pieces[pi]
+                        let h = std.crypto.siphash13(k0, k1, raw[p.in_off..p.in_off + p.in_len])
+                        hist[h >> MP_SHARD_SHIFT] += 1
+                        tmp.push(MpRef { hash: h, pi: pi.to_u32(), mi: mi32 })
+                    }
+                    pi += 1
+                }
+            } else {
+                pi = stop
+            }
+            mi += 1
+        }
+        let offs: [u32; 65] = [0; 65]
+        let cur: [u32; 64] = [0; 64]
+        let acc: u32 = 0
+        for sh in 0..MP_SHARDS {
+            offs[sh] = acc
+            cur[sh] = acc
+            acc += hist[sh]
+        }
+        offs[MP_SHARDS] = acc
+        let refs: Vec<MpRef> = Vec.filled(tmp.len(), MpRef { hash: 0, pi: 0, mi: 0 })
+        for r in tmp.view_of() {
+            let sh = r.hash >> MP_SHARD_SHIFT
+            let dst = cur[sh].to_u64()
+            cur[sh] += 1
+            refs[dst] = r
+        }
+        MpStripe { refs, offs }
+    })
+
+    // Step 3b: per-shard exact deduplication keyed by `(bucket_idx, bytes)` in ascending `pi`.
+    let st_v = stripes.view_of()
+    let fp_v = first_pi.view_of()
+    let spc = (MP_SHARDS + w - 1) / w
+    let n_grps = (MP_SHARDS + spc - 1) / spc
+    let _ = std.tasks.run_workers<()>(n_grps, |gi: u64| -> () {
+        let sh_lo = gi * spc
+        let sh_hi = std.num.min(MP_SHARDS, sh_lo + spc)
+        let slots: Vec<u64> = []
+        let ents: Vec<(u32, u32, u32)> = [] // (pi, mi, bi)
+        for sh in sh_lo..sh_hi {
+            let scnt: u64 = 0
+            for wi in 0..st_v.len() {
+                scnt += (st_v[wi].offs[sh + 1] - st_v[wi].offs[sh]).to_u64()
+            }
+            if scnt == 0 { continue }
+            let need = (scnt + 1) * 2
+            let cap: u64 = 64
+            while cap < need { cap <<= 1 }
+            if slots.len() < cap {
+                slots = Vec.filled(cap, 0)
+            } else {
+                let sl = slots.slice_mut(0, cap)
+                std.slice.fill(mut sl, 0u64)
+            }
+            ents.clear()
+            if ents.cap() < scnt { ents.reserve(scnt - ents.len()) }
+            let mask = cap - 1
+            for wi in 0..st_v.len() {
+                let rlo = st_v[wi].offs[sh].to_u64()
+                let rhi = st_v[wi].offs[sh + 1].to_u64()
+                if rlo >= rhi { continue }
+                let rv = st_v[wi].refs.view_of()
+                for ri in rlo..rhi {
+                    let r = rv[ri]
+                    let bi = plans[r.mi.to_u64()].bi
+                    let p = pieces[r.pi.to_u64()]
+                    let needle = sv[r.mi.to_u64()][p.in_off..p.in_off + p.in_len]
+                    let tag = r.hash & MSLOT_TAG_MASK
+                    let pos = r.hash & mask
+                    let hit_pi: u32 = NIL
+                    while true {
+                        let sl = slots[pos]
+                        if sl == 0 { break }
+                        if (sl & MSLOT_TAG_MASK) == tag {
+                            let e = ents[(sl & MSLOT_ID_MASK) - 1]
+                            if e.2 == bi {
+                                let ep = pieces[e.0.to_u64()]
+                                if ep.in_len == p.in_len && std.bytes.eq(sv[e.1.to_u64()][ep.in_off..ep.in_off + ep.in_len], needle) {
+                                    hit_pi = e.0
+                                    break
+                                }
+                            }
+                        }
+                        pos = (pos + 1) & mask
+                    }
+                    if hit_pi != NIL {
+                        fp_v[r.pi.to_u64()].store(hit_pi + 1, .Relaxed)
+                    } else {
+                        ents.push((r.pi, r.mi, bi))
+                        slots[pos] = tag | ents.len()
+                        fp_v[r.pi.to_u64()].store(r.pi + 1, .Relaxed)
+                    }
+                }
+            }
+        }
+    })
+    first_pi
+}
+
+priv fn mp_build_bucket_data_ro(
+    g: Graph,
+    plans: [MpAtomPlan],
+    pieces: [PieceMap],
+    wins: [(u32, u32)],
+    dlen: u64,
+    w: u64,
+) -> Vec<u8> from {} needs { std.tasks.Tasks } {
+    let data: Vec<u8> = Vec.filled(dlen, 0)
+    if dlen == 0 || wins.is_empty() {
+        return data
+    }
+    if dlen >= MP_PAR_COPY_MIN && w > 1 {
+        let cl = mp_chunk_len(dlen, w, 65_536, 4096)
+        let dsl = data.slice_mut(0, dlen)
+        let n_wins = wins.len()
+        std.tasks.par_for_chunks_mut<u8>(mut dsl, cl, |ci: u64, mut chunk: [u8]| -> () {
+            let clo = ci * cl
+            let chi = clo + chunk.len()
+            let i = mp_find_win_at_off(wins, pieces, clo)
+            let last_mi: u32 = NIL
+            let cur_raw: [u8] = b""
+            while i < n_wins {
+                let (pi_u, mi_u) = wins[i]
+                let p = pieces[pi_u.to_u64()]
+                let bo = p.out_off
+                if bo >= chi { break }
+                let be = bo + p.in_len
+                if be > clo {
+                    if mi_u != last_mi {
+                        cur_raw = g.atom_bytes(AtomId { raw: plans[mi_u.to_u64()].ai })
+                        last_mi = mi_u
+                    }
+                    let s_lo = if bo < clo { clo - bo } else { 0 }
+                    let d_lo = if bo < clo { 0 } else { bo - clo }
+                    let cnt = std.num.min(be, chi) - std.num.max(bo, clo)
+                    let so = p.in_off + s_lo
+                    let _ = std.slice.copy_bytes(mut chunk[d_lo..d_lo + cnt], cur_raw[so..so + cnt])
+                }
+                i += 1
+            }
+        })
+    } else {
+        let dsl = data.slice_mut(0, dlen)
+        let last_mi: u32 = NIL
+        let cur_raw: [u8] = b""
+        for win in wins {
+            let p = pieces[win.0.to_u64()]
+            if win.1 != last_mi {
+                cur_raw = g.atom_bytes(AtomId { raw: plans[win.1.to_u64()].ai })
+                last_mi = win.1
+            }
+            let _ = std.slice.copy_bytes(mut dsl[p.out_off..p.out_off + p.in_len], cur_raw[p.in_off..p.in_off + p.in_len])
+        }
+    }
+    data
+}
+
+priv fn mp_copy_sym_live(sl_a: [std.sync.Atomic<u64>], gc_pieces: bool) -> Vec<u64> {
+    if !gc_pieces { return [] }
+    let out: Vec<u64> = Vec.with_capacity(sl_a.len())
+    for wi in 0..sl_a.len() {
+        out.push(sl_a[wi].load(.Relaxed))
+    }
+    out
+}
+
+priv fn merge_finish_par(
+    mut g: Graph,
+    spec: MergeFinishSpec,
+    move eligible_in: Vec<bool>,
+    elig: MergeElig,
+    sl_a: [std.sync.Atomic<u64>],
+    sec_refs: [(u32, u64)],
+    keep_gids: [GlobalId],
+    w: u64,
+) -> MergeTable needs { std.tasks.Tasks } fails { Error } {
+    let n_orig = spec.n_orig
+    let any_named_elig = spec.any_named_elig
+    let any_global_in_elig = spec.any_global_in_elig
+    let gc_pieces = spec.gc_pieces
+    let elig_atoms = elig.atoms.view_of()
+    let elig_syms = elig.syms.view_of()
+    let elig_globals = elig.globals.view_of()
+    let eligible = move eligible_in
+    // Keep sections bounded by __start_/__stop_ intact (parallel scan on large global tables).
+    if any_named_elig {
+        let nn = g.names.len()
+        let ng = g.globals.len()
+        let bounded_sec: Vec<u8> = []
+        if ng >= 8192 && w > 1 {
+            let gbase = ng / w
+            let grem = ng % w
+            let bparts = std.tasks.run_workers<Vec<u32>>(w, |wi: u64| -> Vec<u32> {
+                let lo = wi * gbase + (if wi < grem { wi } else { grem })
+                let hi = lo + gbase + (if wi < grem { 1u64 } else { 0u64 })
+                let out: Vec<u32> = []
+                for gi in lo..hi {
+                    let gl = g.globals[gi]
+                    if gl.state == .Synth && (gl.synth == .SectionStart || gl.synth == .SectionStop) && !gl.synth_sec.is_nil() && gl.synth_sec.idx() < nn {
+                        out.push(gl.synth_sec.raw)
+                    }
+                }
+                out
+            })
+            for bp in bparts.view_of() {
+                for su in bp.view_of() {
+                    if bounded_sec.is_empty() { bounded_sec = Vec.filled(nn, 0) }
+                    bounded_sec[su.to_u64()] = 1
+                }
+            }
+        } else {
+            for gl in g.globals.view_of() {
+                if gl.state == .Synth && (gl.synth == .SectionStart || gl.synth == .SectionStop) && !gl.synth_sec.is_nil() && gl.synth_sec.idx() < nn {
+                    if bounded_sec.is_empty() { bounded_sec = Vec.filled(nn, 0) }
+                    bounded_sec[gl.synth_sec.idx()] = 1
+                }
+            }
+        }
+        if !bounded_sec.is_empty() {
+            for ai_u in elig_atoms {
+                let ai = ai_u.to_u64()
+                if eligible[ai] && !g.atoms[ai].name.is_empty() && g.atoms[ai].name.idx() < nn && bounded_sec[g.atoms[ai].name.idx()] != 0 {
+                    eligible[ai] = false
+                }
+            }
+        }
+    }
+
+    // Collect active atoms and check whether any string atom exceeds u32 offsets.
+    let active: Vec<u32> = Vec.with_capacity(elig_atoms.len())
+    let tasks: Vec<MpSplitTask> = []
+    let atom_tr: Vec<(u32, u32)> = Vec.with_capacity(elig_atoms.len())
+    let act_bytes: u64 = 0
+    let u32_max = std.u32.MAX.to_u64()
+    for ai_u in elig_atoms {
+        let ai = ai_u.to_u64()
+        if !eligible[ai] { continue }
+        let a = g.atoms[ai]
+        let is_str = (a.flags & ATOM_STRINGS) != 0
+        if is_str && a.size > u32_max {
+            let sl_v = mp_copy_sym_live(sl_a, gc_pieces)
+            return merge_finish(mut g, MergeFinishSpec { n_orig, any_named_elig: false, any_global_in_elig, gc_pieces }, move eligible, elig, move sl_v, sec_refs, keep_gids)?
+        }
+        act_bytes = if a.size > std.u64.MAX - act_bytes { std.u64.MAX } else { act_bytes + a.size }
+        let t_lo = tasks.len().to_u32()
+        if is_str {
+            if a.ent_size == 1 && a.size >= MP_BIG_STR_MIN && w > 1 {
+                let n_sub = std.num.min(w * 2, std.num.max(2u64, a.size / 32_768))
+                let step = (a.size - 1) / n_sub + 1
+                let cur: u64 = 0
+                while cur < a.size {
+                    let nxt = std.num.min(a.size, cur + step)
+                    tasks.push(MpSplitTask { ai: ai_u, ent: 1, lo: cur.to_u32(), hi: nxt.to_u32() })
+                    cur = nxt
+                }
+            } else {
+                tasks.push(MpSplitTask { ai: ai_u, ent: a.ent_size, lo: 0, hi: a.size.to_u32() })
+            }
+        }
+        let t_hi = tasks.len().to_u32()
+        active.push(ai_u)
+        atom_tr.push((t_lo, t_hi))
+    }
+    if act_bytes < 32_768 && elig_syms.len() < 1024 {
+        let sl_v = mp_copy_sym_live(sl_a, gc_pieces)
+        return merge_finish(mut g, MergeFinishSpec { n_orig, any_named_elig: false, any_global_in_elig, gc_pieces }, move eligible, elig, move sl_v, sec_refs, keep_gids)?
+    }
+
+    // Phase 1a: split `SHF_STRINGS` atoms in parallel (4 bytes per piece end).
+    let n_tasks = tasks.len()
+    let task_outs: Vec<MpSplitOut> = Vec.with_capacity(n_tasks)
+    for _ in 0..n_tasks { task_outs.push(MpSplitOut { first_off: 0, ends: [], too_many: false }) }
+    if n_tasks > 0 {
+        let tw = std.num.min(w, n_tasks)
+        let t_cur = Vec.zeroed_atomic_u64(3) // [0]=next task, [1]=total ends, [2]=bail
+        let tc_v = t_cur.view_of()
+        let tv = tasks.view_of()
+        let tparts = std.tasks.run_workers<Vec<(u64, MpSplitOut)>>(tw, |_: u64| -> Vec<(u64, MpSplitOut)> {
+            let out: Vec<(u64, MpSplitOut)> = []
+            while tc_v[2].load(.Relaxed) == 0 {
+                let ti = tc_v[0].fetch_add(1, .Relaxed)
+                if ti >= n_tasks { break }
+                let t = tv[ti]
+                let raw = g.atom_bytes(AtomId { raw: t.ai })
+                let so = mp_run_split_task(raw, t, tc_v)
+                if tc_v[2].load(.Relaxed) != 0 { break }
+                out.push((ti, move so))
+            }
+            out
+        })
+        if tc_v[2].load(.Relaxed) != 0 {
+            let sl_v = mp_copy_sym_live(sl_a, gc_pieces)
+            return merge_finish(mut g, MergeFinishSpec { n_orig, any_named_elig: false, any_global_in_elig, gc_pieces }, move eligible, elig, move sl_v, sec_refs, keep_gids)?
+        }
+        for part in move tparts {
+            for item in move part {
+                let (ti, so) = move item
+                task_outs[ti] = move so
+            }
+        }
+    }
+
+    // Phase 1b: exact 1T bucket and `MAX_MERGE_PIECES` admission in `elig_atoms` order.
+    let ro_name = g.names.intern(b".rodata.merged")?
+    let bseed = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let buckets: Vec<MpBucketMeta> = []
+    let bmap: Vec<u32> = Vec.filled(32, NIL)
+    let by_atom: Vec<AtomMergeRange> = Vec.filled(n_orig, AtomMergeRange { canon_atom: AtomId { raw: 0 }, start: 0, len: 0, fixed_ent: 0, merged: false })
+    let plans: Vec<MpAtomPlan> = Vec.with_capacity(active.len())
+    let fill_segs: Vec<MpFillSeg> = Vec.with_capacity(active.len() + n_tasks)
+    let tot_pieces: u64 = 0
+    for k in 0..active.len() {
+        let ai_u = active[k]
+        let ai = ai_u.to_u64()
+        let a = g.atoms[ai]
+        let is_str = (a.flags & ATOM_STRINGS) != 0
+        let bname = if a.kind == .CustomRo { a.name } else { ro_name }
+        let bh = bucket_key_hash(bseed, a.kind, bname, a.ent_size, is_str, a.align)
+        let bmask = bmap.len() - 1
+        let bpos = bh & bmask
+        let bi: u64 = buckets.len()
+        while bmap[bpos] != NIL {
+            let j = bmap[bpos].to_u64()
+            if buckets[j].kind == a.kind && buckets[j].name == bname && buckets[j].ent_size == a.ent_size && buckets[j].is_strings == is_str && buckets[j].align == a.align {
+                bi = j
+                break
+            }
+            bpos = (bpos + 1) & bmask
+        }
+        let ent = a.ent_size.to_u64()
+        if !is_str && a.size / ent > MAX_MERGE_PIECES - tot_pieces { continue }
+        if is_str && tot_pieces >= MAX_MERGE_PIECES { continue }
+        if bi == buckets.len() && (buckets.len() >= MAX_MERGE_BUCKETS || g.atoms.len() + buckets.len() >= g.limits.max_total_atoms) {
+            continue
+        }
+        let (t_lo, t_hi) = atom_tr[k]
+        let p_len: u64 = if is_str {
+            let sum: u64 = 0
+            let bad = for ti in t_lo.to_u64()..t_hi.to_u64() {
+                if task_outs[ti].too_many { break true }
+                let cl = task_outs[ti].ends.len()
+                if cl > MAX_MERGE_PIECES - tot_pieces - sum { break true }
+                sum += cl
+            } else {
+                false
+            }
+            if bad { continue }
+            sum
+        } else {
+            a.size / ent
+        }
+        if bi == buckets.len() {
+            if (buckets.len() + 1) * 2 > bmap.len() {
+                let ncap = bmap.len() * 2
+                let nmask = ncap - 1
+                let fresh: Vec<u32> = Vec.filled(ncap, NIL)
+                for j in 0..buckets.len() {
+                    let kh = bucket_key_hash(bseed, buckets[j].kind, buckets[j].name, buckets[j].ent_size, buckets[j].is_strings, buckets[j].align)
+                    let kp = kh & nmask
+                    while fresh[kp] != NIL { kp = (kp + 1) & nmask }
+                    fresh[kp] = j.to_u32()
+                }
+                bmap = move fresh
+                bpos = bh & nmask
+                while bmap[bpos] != NIL { bpos = (bpos + 1) & nmask }
+            }
+            buckets.push(MpBucketMeta { kind: a.kind, name: bname, ent_size: a.ent_size, is_strings: is_str, align: a.align, input_bytes: 0, canon_atom: AtomId.nil() })
+            bmap[bpos] = bi.to_u32()
+        }
+        let p_start = tot_pieces
+        if is_str {
+            let sc = p_start
+            for ti in t_lo.to_u64()..t_hi.to_u64() {
+                let cl = task_outs[ti].ends.len()
+                if cl > 0 {
+                    fill_segs.push(MpFillSeg { p_start: sc.to_u32(), p_len: cl.to_u32(), task_idx: ti.to_u32(), fixed_ent: 0 })
+                    sc += cl
+                }
+            }
+        } else if p_len > 0 {
+            fill_segs.push(MpFillSeg { p_start: p_start.to_u32(), p_len: p_len.to_u32(), task_idx: NIL, fixed_ent: a.ent_size })
+        }
+        let fixed_ent: u32 = if is_str { 0 } else { a.ent_size }
+        by_atom[ai] = AtomMergeRange { canon_atom: AtomId.nil(), start: p_start.to_u32(), len: p_len.to_u32(), fixed_ent, merged: true }
+        plans.push(MpAtomPlan { ai: ai_u, bi: bi.to_u32(), p_start: p_start.to_u32(), p_len: p_len.to_u32() })
+        tot_pieces += p_len
+    }
+
+    // Phase 1c: populate flat `pieces` in parallel (all-zero init uses zeroing allocator).
+    let pieces: Vec<PieceMap> = Vec.filled(tot_pieces, PieceMap { in_off: 0, in_len: 0, out_off: 0 })
+    if tot_pieces > 0 {
+        let pcl = mp_chunk_len(tot_pieces, w, 2048, 256)
+        let fsv = fill_segs.view_of()
+        let tov = task_outs.view_of()
+        let n_segs = fsv.len()
+        let psl = pieces.slice_mut(0, tot_pieces)
+        std.tasks.par_for_chunks_mut<PieceMap>(mut psl, pcl, |ci: u64, mut chunk: [PieceMap]| -> () {
+            let clo = ci * pcl
+            let clen = chunk.len()
+            let si = mp_find_seg(fsv, clo)
+            let j: u64 = 0
+            while j < clen && si < n_segs {
+                let seg = fsv[si]
+                let sb = seg.p_start.to_u64()
+                let slen = seg.p_len.to_u64()
+                let gp = clo + j
+                if gp >= sb + slen { si += 1; continue }
+                let idx = gp - sb
+                let idx_end = std.num.min(slen, idx + (clen - j))
+                if seg.task_idx == NIL {
+                    let ent = seg.fixed_ent.to_u64()
+                    let off = idx * ent
+                    while idx < idx_end {
+                        chunk[j] = PieceMap { in_off: off, in_len: ent, out_off: DEAD_PIECE }
+                        off += ent
+                        idx += 1
+                        j += 1
+                    }
+                } else {
+                    let to = tov[seg.task_idx.to_u64()]
+                    let ev = to.ends.view_of()
+                    let prev = if idx == 0 { to.first_off.to_u64() } else { ev[idx - 1].to_u64() }
+                    while idx < idx_end {
+                        let en = ev[idx].to_u64()
+                        chunk[j] = PieceMap { in_off: prev, in_len: en - prev, out_off: DEAD_PIECE }
+                        prev = en
+                        idx += 1
+                        j += 1
+                    }
+                }
+                si += 1
+            }
+        })
+    }
+    task_outs = []
+
+    // Mark exported, entry, and kept globals in `sl_a`.
+    if gc_pieces && any_global_in_elig {
+        let neg = elig_globals.len()
+        if neg >= 4096 && w > 1 {
+            let gw = std.num.min(w, neg / 1024)
+            let gbase = neg / gw
+            let grem = neg % gw
+            let _ = std.tasks.run_workers<()>(gw, |wi: u64| -> () {
+                let lo = wi * gbase + (if wi < grem { wi } else { grem })
+                let hi = lo + gbase + (if wi < grem { 1u64 } else { 0u64 })
+                for k in lo..hi {
+                    let gl = g.globals[elig_globals[k].to_u64()]
+                    if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && (gl.export_dyn || gl.live_strong_ref || gl.live_weak_ref) && !gl.def.is_nil() {
+                        let _ = atomic_bitset_test_set(sl_a, gl.def.idx())
+                    }
+                }
+            })
+        } else {
+            for gi_u in elig_globals {
+                let gl = g.globals[gi_u.to_u64()]
+                if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && (gl.export_dyn || gl.live_strong_ref || gl.live_weak_ref) && !gl.def.is_nil() {
+                    let _ = atomic_bitset_test_set(sl_a, gl.def.idx())
+                }
+            }
+        }
+        for kg in keep_gids {
+            if !kg.is_nil() && kg.idx() < g.globals.len() {
+                let gl = g.globals[kg.idx()]
+                if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && !gl.def.is_nil() {
+                    let _ = atomic_bitset_test_set(sl_a, gl.def.idx())
+                }
+            }
+        }
+    }
+
+    // Phase 2: parallel `elig_syms` (with sequential cursor) and `sec_refs` lookup.
+    let piece_live = Vec.zeroed_atomic_u64(if gc_pieces { bitset_words(tot_pieces) } else { 0 })
+    let pl_v = piece_live.view_of()
+    let ba_v = by_atom.view_of()
+    let pv = pieces.view_of()
+    let nes = elig_syms.len()
+    let nsr = if gc_pieces { sec_refs.len() } else { 0 }
+    let p2w = std.num.min(w, std.num.max(1u64, (nes + nsr) / 1024))
+    let es_base = nes / p2w
+    let es_rem = nes % p2w
+    let sr_base = nsr / p2w
+    let sr_rem = nsr % p2w
+    let p2_parts = std.tasks.run_workers<(Vec<(u32, u32)>, Vec<u32>)>(p2w, |wi: u64| -> (Vec<(u32, u32)>, Vec<u32>) {
+        let lo = wi * es_base + (if wi < es_rem { wi } else { es_rem })
+        let hi = lo + es_base + (if wi < es_rem { 1u64 } else { 0u64 })
+        let hits: Vec<(u32, u32)> = Vec.with_capacity(hi - lo)
+        let disq: Vec<u32> = []
+        let last_ai: u64 = std.u64.MAX
+        let last_pi: u64 = 0
+        for k in lo..hi {
+            let si_u = elig_syms[k]
+            let si = si_u.to_u64()
+            let sy = g.symbols[si]
+            let ai = sy.atom.idx()
+            let rng = ba_v[ai]
+            if !rng.merged { continue }
+            let pi = mp_find_piece_cursor(pv, rng, sy.value, ai, mut last_ai, mut last_pi)
+            if pi == std.u64.MAX {
+                disq.push(ai.to_u32())
+                continue
+            }
+            if sy.size > 0 {
+                let p = pv[pi]
+                if sy.size > (p.in_off + p.in_len) - sy.value {
+                    disq.push(ai.to_u32())
+                    continue
+                }
+            }
+            if gc_pieces && atomic_bitset_test(sl_a, si) {
+                let _ = atomic_bitset_test_set(pl_v, pi)
+            }
+            hits.push((si_u, pi.to_u32()))
+        }
+        if nsr > 0 {
+            let slo = wi * sr_base + (if wi < sr_rem { wi } else { sr_rem })
+            let shi = slo + sr_base + (if wi < sr_rem { 1u64 } else { 0u64 })
+            for k in slo..shi {
+                let sr = sec_refs[k]
+                let rng = ba_v[sr.0.to_u64()]
+                if rng.merged {
+                    let pi = find_piece(pv, rng, sr.1)
+                    if pi != std.u64.MAX {
+                        let _ = atomic_bitset_test_set(pl_v, pi)
+                    }
+                }
+            }
+        }
+        (hits, disq)
+    })
+    let tot_hits: u64 = 0
+    for wi in 0..p2_parts.len() {
+        tot_hits += p2_parts[wi].0.len()
+        for du in p2_parts[wi].1.view_of() {
+            by_atom[du.to_u64()].merged = false
+        }
+    }
+    if gc_pieces {
+        let ag_len = g.atom_group.len()
+        for pl in plans.view_of() {
+            let ai = pl.ai.to_u64()
+            if !by_atom[ai].merged { continue }
+            let a = g.atoms[ai]
+            let in_grp = ai < ag_len && g.atom_group[ai] != NIL
+            if (a.flags & ATOM_RETAIN) != 0 || in_grp {
+                let ps = pl.p_start.to_u64()
+                let pe = ps + pl.p_len.to_u64()
+                for pi in ps..pe {
+                    let _ = atomic_bitset_test_set(pl_v, pi)
+                }
+            }
+        }
+    }
+
+    // Phase 3: parallel hash + 64-shard dedup, then deterministic `out_off` assignment.
+    let k0 = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed[0..16], 8)
+    let first_pi = mp_dedup_pieces_ro(g, plans.view_of(), by_atom.view_of(), pieces.view_of(), pl_v, gc_pieces, k0, k1, w)
+    let fp_v = first_pi.view_of()
+    let max_out = g.limits.max_output_bytes
+    let rem_out = max_out
+    let nb = buckets.len()
+    let b_cur: Vec<u64> = Vec.filled(nb, 0)
+    let b_wins: Vec<Vec<(u32, u32)>> = Vec.with_capacity(nb)
+    for _ in 0..nb { b_wins.push([]) }
+    for mi in 0..plans.len() {
+        let pl = plans[mi]
+        let ai = pl.ai.to_u64()
+        if !by_atom[ai].merged { continue }
+        let bi = pl.bi.to_u64()
+        let al = buckets[bi].align
+        let cur = b_cur[bi]
+        let mi32 = mi.to_u32()
+        let ps = pl.p_start.to_u64()
+        let pe = ps + pl.p_len.to_u64()
+        for pi in ps..pe {
+            let fp = fp_v[pi].load(.Relaxed)
+            if fp == 0 { continue }
+            let cpi = (fp - 1).to_u64()
+            if cpi == pi {
+                let (off, nxt) = merge_alloc_piece(cur, al, pieces[pi].in_len, mut rem_out)?
+                pieces[pi].out_off = off
+                cur = nxt
+                b_wins[bi].push((pi.to_u32(), mi32))
+            } else {
+                pieces[pi].out_off = pieces[cpi].out_off
+            }
+        }
+        b_cur[bi] = cur
+        buckets[bi].input_bytes += g.atoms[ai].size
+    }
+
+    // Phase 4: validate blob capacity, then materialize non-empty canonical merged atoms.
+    let non_empty: u64 = 0
+    for bi in 0..nb {
+        if b_cur[bi] > 0 { non_empty += 1 }
+    }
+    check_blob_room(g.blobs.len(), non_empty)?
+    let total_in: u64 = 0
+    let total_out = max_out - rem_out
+    for bi in 0..nb {
+        let dlen = b_cur[bi]
+        total_in += buckets[bi].input_bytes
+        if dlen == 0 { continue }
+        let data = mp_build_bucket_data_ro(g, plans.view_of(), pieces.view_of(), b_wins[bi].view_of(), dlen, w)
+        let blob = g.add_blob(move data)?
+        let aid = AtomId { raw: g.atoms.len().to_u32() }
+        g.atoms.push(Atom {
+            data_off: 0,
+            size: dlen,
+            align: buckets[bi].align,
+            file: FileId.nil(),
+            blob,
+            name: buckets[bi].name,
+            rel_start: 0,
+            rel_len: 0,
+            ent_size: 0,
+            flags: ATOM_ALLOC | ATOM_LIVE,
+            kind: buckets[bi].kind,
+        })
+        buckets[bi].canon_atom = aid
+    }
+    for pl in plans.view_of() {
+        let ai = pl.ai.to_u64()
+        if by_atom[ai].merged {
+            g.atoms[ai].flags |= ATOM_MERGED_OUT
+            by_atom[ai].canon_atom = buckets[pl.bi.to_u64()].canon_atom
+        }
+    }
+
+    // Phase 5: rewrite non-section symbols in live pieces straight to `(canon, off)`.
+    let saved = if total_in > total_out { total_in - total_out } else { 0 }
+    let mt = MergeTable { by_atom, pieces, bytes_saved: saved }
+    if tot_hits >= 8192 && w > 1 {
+        let all_hits: Vec<(u32, u32)> = Vec.with_capacity(tot_hits)
+        for wi in 0..p2_parts.len() {
+            for h in p2_parts[wi].0.view_of() { all_hits.push(h) }
+        }
+        let ns = g.symbols.len()
+        let scl = mp_chunk_len(ns, w, 4096, 64)
+        let n_sc = (ns - 1) / scl + 1
+        let init_gu: Vec<Vec<(u32, u32, u32)>> = Vec.with_capacity(n_sc)
+        for _ in 0..n_sc { init_gu.push([]) }
+        let gu_mu = std.sync.Mutex.new(move init_gu)
+        let hv = all_hits.view_of()
+        let mbv = mt.by_atom.view_of()
+        let mpv = mt.pieces.view_of()
+        {
+            let ssl = g.symbols.slice_mut(0, ns)
+            std.tasks.par_for_chunks_mut<Symbol>(mut ssl, scl, |ci: u64, mut chunk: [Symbol]| -> () {
+                let slo = ci * scl
+                let shi = slo + chunk.len()
+                let hi_idx = mp_find_hit_ge(hv, slo.to_u32())
+                let gupd: Vec<(u32, u32, u32)> = []
+                while hi_idx < hv.len() {
+                    let (si_u, pi_u) = hv[hi_idx]
+                    let si = si_u.to_u64()
+                    if si >= shi { break }
+                    hi_idx += 1
+                    let loc = si - slo
+                    let sy = chunk[loc]
+                    let rng = mbv[sy.atom.idx()]
+                    if !rng.merged || rng.canon_atom.is_nil() { continue }
+                    let p = mpv[pi_u.to_u64()]
+                    if p.out_off != DEAD_PIECE {
+                        chunk[loc].atom = rng.canon_atom
+                        chunk[loc].value = p.out_off + (sy.value - p.in_off)
+                        if sy.bind != .Local && !sy.global.is_nil() {
+                            gupd.push((sy.global.raw, si_u, rng.canon_atom.raw))
+                        }
+                    }
+                }
+                if !gupd.is_empty() {
+                    let holder: Vec<Vec<(u32, u32, u32)>> = [move gupd]
+                    gu_mu.with(|mut all: Vec<Vec<(u32, u32, u32)>>| -> () {
+                        all[ci] = std.mem.replace(mut holder[0], [])
+                    })
+                }
+            })
+        }
+        let gupds = gu_mu.into_inner()
+        for gv in gupds.view_of() {
+            for u in gv.view_of() {
+                let gi = u.0.to_u64()
+                if g.globals[gi].def.raw == u.1 {
+                    g.globals[gi].def_atom = AtomId { raw: u.2 }
+                }
+            }
+        }
+    } else {
+        for wi in 0..p2_parts.len() {
+            for hit in p2_parts[wi].0.view_of() {
+                let si = hit.0.to_u64()
+                let pi = hit.1.to_u64()
+                let sy = g.symbols[si]
+                let rng = mt.by_atom[sy.atom.idx()]
+                if !rng.merged || rng.canon_atom.is_nil() { continue }
+                let p = mt.pieces[pi]
+                if p.out_off != DEAD_PIECE {
+                    g.symbols[si].atom = rng.canon_atom
+                    g.symbols[si].value = p.out_off + (sy.value - p.in_off)
+                    if sy.bind != .Local && !sy.global.is_nil() && g.globals[sy.global.idx()].def.idx() == si {
+                        g.globals[sy.global.idx()].def_atom = rng.canon_atom
+                    }
+                }
+            }
+        }
+    }
+    mt
+}

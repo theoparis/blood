@@ -1,0 +1,662 @@
+namespace backend.opt
+
+// Scalar Replacement of Aggregates (SROA) entry point, work scan, and round driver.
+// Any escape, dynamic addressing, volatile/address-space access, out-of-bounds access, or
+// partial slice overlap leaves the slot untouched on the stack.
+
+// Slots up to SROA_DENSE_SLOT_MAX allow full slice and raw-gap splitting.
+// Larger slots up to SROA_MAX_SLOT_BYTES are promoted only when purely sparse
+// (scalar slices only, no raw gaps, bounded slice count and total byte width)
+// so large droppable struct copies with a few field reads disappear without
+// O(slot.size) work or unaligned raw sub-slot splits.
+priv const SROA_DENSE_SLOT_MAX: u32 = 512
+priv const SROA_DENSE_SLOT_MAX_NVPTX: u32 = 2048
+priv const SROA_MAX_SLOT_BYTES: u32 = 65536
+priv const SROA_MAX_SLICES: u64 = 64
+priv const SROA_MAX_SLICES_NVPTX: u64 = 256
+priv const SROA_MAX_WIDEN_CLUSTERS: u64 = 16
+priv const SROA_SPARSE_MAX_SLICES: u64 = 16
+priv const SROA_SPARSE_MAX_BYTES: u64 = 256
+
+// Bulk-memory escape class shared by `sroa_scan_work` and `sroa_classify_memop`.
+// `Volatile`/`Oversize` escape permanently; `DynLen` escapes for this round; `ConstLen` includes 0.
+@derive(Copy, Eq)
+priv enum SroaBulkEscape {
+    Volatile,
+    ConstLen(u64),
+    Oversize,
+    DynLen,
+}
+
+@derive(Copy)
+priv struct SroaLimits {
+    dense_max: u32 = SROA_DENSE_SLOT_MAX,
+    max_slices: u64 = SROA_MAX_SLICES,
+    max_widen_clusters: u64 = SROA_MAX_WIDEN_CLUSTERS,
+}
+
+@inline(always)
+priv fn sroa_limits_for(arch: Option<backend.ir.Arch>) -> SroaLimits {
+    if arch == .Some(.Nvptx64) {
+        SroaLimits { dense_max: SROA_DENSE_SLOT_MAX_NVPTX, max_slices: SROA_MAX_SLICES_NVPTX, max_widen_clusters: SROA_MAX_SLICES_NVPTX }
+    } else {
+        SroaLimits {}
+    }
+}
+
+@inline(always)
+priv fn sroa_mem_has_as(inst: backend.ir.Inst) -> bool {
+    (inst.op == .Load || inst.op == .Store) && (inst.flags & backend.ir.MEM_AS_MASK) != 0
+}
+
+@inline(always)
+priv fn sroa_bulk_escape(f: backend.ir.Func, inst: backend.ir.Inst) -> SroaBulkEscape {
+    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return .Volatile }
+    let .Some(len) = f.as_iconst(backend.ir.Val { id: inst.c }) else { return .DynLen }
+    if len <= SROA_DENSE_SLOT_MAX.to_u64() || (len <= SROA_MAX_SLOT_BYTES.to_u64() && inst.is_mem_droppable()) {
+        return .ConstLen(len)
+    }
+    .Oversize
+}
+
+priv fn sroa_has_eligible_slot(f: backend.ir.Func) -> bool {
+    let nslots = f.slots.len()
+    for si in 0..nslots {
+        if !f.slots[si].dead && f.slots[si].size <= SROA_MAX_SLOT_BYTES {
+            return true
+        }
+    }
+    false
+}
+
+// Conservative direct-origin check for fast-skipping functions whose eligible
+// slots are all visibly escaped before building a CFG or nvals-sized tables.
+@inline(always)
+@overflow(wrap)
+priv fn sroa_direct_stack_slot(insts: [backend.ir.Inst], vdef: [backend.ir.ValDef], raw: u32) -> u32 {
+    let cur = raw
+    let nvd = vdef.len()
+    let ni = insts.len()
+    for _ in 0..4 {
+        if cur == backend.ir.NONE { return backend.ir.NONE }
+        let vi = cur.to_u64()
+        if vi >= nvd { return backend.ir.NONE }
+        let d = vdef[vi]
+        if d.kind == .Alias {
+            cur = d.owner
+            continue
+        }
+        if d.kind != .Inst { return backend.ir.NONE }
+        let oi = d.owner.to_u64()
+        if oi >= ni { return backend.ir.NONE }
+        let inst = insts[oi]
+        if inst.op == .StackAddr { return inst.a }
+        if inst.op == .PtrAdd || (inst.op == .Copy && inst.ty == .Ptr) {
+            cur = inst.a
+            continue
+        }
+        return backend.ir.NONE
+    }
+    backend.ir.NONE
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sroa_mark_direct_esc(insts: [backend.ir.Inst], vty: [backend.ir.Ty], vdef: [backend.ir.ValDef], raw: u32, mut elig_esc: [bool], mut perm_esc: [bool], is_perm: bool, mut rem_elig: u64) {
+    if raw == backend.ir.NONE { return }
+    let vi = raw.to_u64()
+    if vi >= vty.len() || vty[vi] != .Ptr { return }
+    let si = sroa_direct_stack_slot(insts, vdef, raw)
+    if si != backend.ir.NONE {
+        let i = si.to_u64()
+        if i < elig_esc.len() {
+            if is_perm {
+                perm_esc[i] = true
+            }
+            if !elig_esc[i] {
+                elig_esc[i] = true
+                if rem_elig > 0 {
+                    rem_elig -= 1
+                }
+            }
+        }
+    }
+}
+
+// Escape-causing operands shared by the pre-scan and use classifier.
+// `Skip` is handled with no escaping operands; `Other` delegates to the caller.
+@derive(Copy, Eq)
+priv enum SroaEscapeOperands {
+    Skip,
+    Fixed { a: u32, b: u32, c: u32 },
+    Pool { head: u32, start: u64, len: u64 },
+    Other,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sroa_escape_operands(inst: backend.ir.Inst, vty: [backend.ir.Ty]) -> SroaEscapeOperands {
+    match inst.op {
+        .Call => .Pool { head: backend.ir.NONE, start: inst.b.to_u64(), len: inst.c.to_u64() },
+        .CallIndirect => .Pool { head: inst.a, start: inst.b.to_u64() + 1, len: inst.c.to_u64() },
+        .Ret => .Pool { head: backend.ir.NONE, start: inst.a.to_u64(), len: inst.b.to_u64() },
+        .PtrToInt | .Bitcast | .VaStart | .AtomicLoad | .CompilerBarrier | .VSplat => .Fixed { a: inst.a, b: backend.ir.NONE, c: backend.ir.NONE },
+        .AtomicStore | .AtomicRmw | .VInsertLane => .Fixed { a: inst.a, b: inst.b, c: backend.ir.NONE },
+        .AtomicCas => .Fixed { a: inst.a, b: inst.b, c: inst.c },
+        .Select => if inst.ty == .Ptr { .Fixed { a: inst.b, b: inst.c, c: backend.ir.NONE } } else { .Skip },
+        .ICmp => if inst.a != backend.ir.NONE && inst.a.to_u64() < vty.len() && vty[inst.a.to_u64()] == .Ptr {
+            .Fixed { a: inst.a, b: inst.b, c: backend.ir.NONE }
+        } else {
+            .Skip
+        },
+        _ => .Other,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sroa_scan_escape_inst(insts: [backend.ir.Inst], vty: [backend.ir.Ty], vdef: [backend.ir.ValDef], pool: [u32], inst: backend.ir.Inst, nslots: u64, plen: u64, mut has_addr: [bool], mut elig_esc: [bool], mut perm_esc: [bool], mut rem_elig: u64) {
+    if inst.op == .StackAddr {
+        let si = inst.a.to_u64()
+        if si < nslots && !elig_esc[si] {
+            has_addr[si] = true
+        }
+        return
+    }
+    match sroa_escape_operands(inst, vty) {
+        .Fixed { a, b, c } => {
+            sroa_mark_direct_esc(insts, vty, vdef, a, mut elig_esc, mut perm_esc, true, mut rem_elig)
+            if b != backend.ir.NONE { sroa_mark_direct_esc(insts, vty, vdef, b, mut elig_esc, mut perm_esc, true, mut rem_elig) }
+            if c != backend.ir.NONE { sroa_mark_direct_esc(insts, vty, vdef, c, mut elig_esc, mut perm_esc, true, mut rem_elig) }
+        }
+        .Pool { head, start, len } => {
+            if head != backend.ir.NONE { sroa_mark_direct_esc(insts, vty, vdef, head, mut elig_esc, mut perm_esc, true, mut rem_elig) }
+            if rem_elig > 0 && start <= plen && len <= plen - start {
+                for k in 0..len {
+                    sroa_mark_direct_esc(insts, vty, vdef, pool[start + k], mut elig_esc, mut perm_esc, true, mut rem_elig)
+                    if rem_elig == 0 { break }
+                }
+            }
+        }
+        .Skip | .Other => {}
+    }
+}
+
+// Single pre-scan over reachable blocks: collects blocks with lowerable tiny
+// memops, populates round-0 direct escapes (`elig_esc`) and permanent escapes
+// (`perm_esc`, which exclude storing a slot address into memory or dynamic-len
+// memops since promoting another slot can unlock them on a later round), and
+// stops as soon as `rem_elig == 0`. Returns true iff at least one eligible slot
+// has a reachable StackAddr and is not directly escaped.
+@overflow(wrap)
+priv fn sroa_scan_work(f: backend.ir.Func, cfg: backend.ir.FlowGraph, mut has_addr: Vec<bool>, mut memop_blks: Vec<u32>, mut dyn_memop_blks: Vec<u32>, mut elig_esc: Vec<bool>, mut perm_esc: Vec<bool>) -> bool {
+    let slots = f.slots.view_of()
+    let nslots = slots.len()
+    let rpo = cfg.rpo.view_of()
+    let nrp = rpo.len()
+    memop_blks.clear()
+    dyn_memop_blks.clear()
+    backend.ir.fill_bool(mut has_addr, nslots, false)
+    if elig_esc.len() > nslots { elig_esc.truncate(nslots) } else { backend.ir.grow_bool(mut elig_esc, nslots, false) }
+    if perm_esc.len() > nslots { perm_esc.truncate(nslots) } else { backend.ir.grow_bool(mut perm_esc, nslots, false) }
+    if nslots == 0 { return false }
+    let ha: [bool] = has_addr.slice_mut(0, nslots)
+    let ee: [bool] = elig_esc.slice_mut(0, nslots)
+    let pe: [bool] = perm_esc.slice_mut(0, nslots)
+    let rem_elig: u64 = 0
+    for si in 0..nslots {
+        let esc = slots[si].dead || slots[si].size > SROA_MAX_SLOT_BYTES
+        ee[si] = esc
+        pe[si] = esc
+        if !esc { rem_elig += 1 }
+    }
+    if rem_elig == 0 { return false }
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let vty = f.val_ty.view_of()
+    let vdef = f.val_def.view_of()
+    let pool = f.pool.view_of()
+    let plen = pool.len()
+    for ri in 0..nrp {
+        let bi = rpo[ri].idx()
+        let binsts = blocks[bi].insts.view_of()
+        let blk_memop = false
+        let blk_dyn_memop = false
+        for ii in 0..binsts.len() {
+            let iix = binsts[ii].idx()
+            let op = insts[iix].op
+            if op == .Nop || op == .Iconst || op == .PtrAdd || op == .Jump || op == .BrIf { continue }
+            if op == .Load {
+                if (insts[iix].flags & backend.ir.MEM_VOLATILE) != 0 || sroa_mem_has_as(insts[iix]) {
+                    sroa_mark_direct_esc(insts, vty, vdef, insts[iix].a, mut ee, mut pe, true, mut rem_elig)
+                    if rem_elig == 0 { return false }
+                }
+                continue
+            }
+            if op == .Store {
+                let is_ptr = insts[iix].ty == .Ptr
+                let is_slot_opaque = (insts[iix].flags & backend.ir.MEM_VOLATILE) != 0 || sroa_mem_has_as(insts[iix])
+                if is_ptr || is_slot_opaque {
+                    if is_ptr {
+                        sroa_mark_direct_esc(insts, vty, vdef, insts[iix].b, mut ee, mut pe, false, mut rem_elig)
+                    }
+                    if is_slot_opaque {
+                        sroa_mark_direct_esc(insts, vty, vdef, insts[iix].a, mut ee, mut pe, true, mut rem_elig)
+                    }
+                    if rem_elig == 0 { return false }
+                }
+                continue
+            }
+            let inst = insts[iix]
+            if op == .Memcpy || op == .Memmove || op == .Memset {
+                match sroa_bulk_escape(f, inst) {
+                    .Volatile | .Oversize => {
+                        sroa_mark_direct_esc(insts, vty, vdef, inst.a, mut ee, mut pe, true, mut rem_elig)
+                        if op != .Memset {
+                            sroa_mark_direct_esc(insts, vty, vdef, inst.b, mut ee, mut pe, true, mut rem_elig)
+                        }
+                    }
+                    .ConstLen(len) => {
+                        if !blk_memop && (len == 0 || (op != .Memset && (sroa_tiny_ty(len) is .Some(_)))) {
+                            memop_blks.push(bi.to_u32())
+                            blk_memop = true
+                        }
+                    }
+                    .DynLen => {
+                        if !blk_dyn_memop {
+                            dyn_memop_blks.push(bi.to_u32())
+                            blk_dyn_memop = true
+                        }
+                        sroa_mark_direct_esc(insts, vty, vdef, inst.a, mut ee, mut pe, false, mut rem_elig)
+                        if op != .Memset {
+                            sroa_mark_direct_esc(insts, vty, vdef, inst.b, mut ee, mut pe, false, mut rem_elig)
+                        }
+                    }
+                }
+            } else {
+                sroa_scan_escape_inst(insts, vty, vdef, pool, inst, nslots, plen, mut ha, mut ee, mut pe, mut rem_elig)
+            }
+            if rem_elig == 0 { return false }
+        }
+    }
+    for si in 0..nslots {
+        if ha[si] && !ee[si] { return true }
+    }
+    false
+}
+
+priv const SROA_VAL_PTR_RETAIN_CAP: u64 = 65536
+
+priv struct SroaScratch {
+    priv has_addr: Vec<bool>,
+    priv memop_blks: Vec<u32>,
+    priv dyn_memop_blks: Vec<u32>,
+    priv elig_esc: Vec<bool>,
+    priv perm_esc: Vec<bool>,
+    priv ps: SroaPtrState,
+    priv st: SroaUseState,
+    priv disc: SroaDiscScratch,
+    priv sp: SroaSlicePlan,
+    priv lp: SroaLocalPlan,
+    priv cand_stamp: Vec<u32>,
+    priv cand_gen: u32,
+    priv ssa: SroaSsaState,
+    priv rem_preds: Vec<u32>,
+    priv sealed: Vec<bool>,
+    priv rw: SroaRewriteState,
+    priv scrubbed_unreach: bool,
+    priv cfg_changed: bool,
+    priv need_resolve: bool,
+    priv used_ssa: bool,
+    priv any_load_replaced: bool,
+    priv converged: bool,
+    priv param_capped: bool,
+}
+
+priv fn sroa_scratch_new() -> SroaScratch {
+    SroaScratch {
+        has_addr: [],
+        memop_blks: [],
+        dyn_memop_blks: [],
+        elig_esc: [],
+        perm_esc: [],
+        ps: sroa_empty_ptr_state(),
+        st: sroa_empty_use_state(),
+        disc: sroa_empty_disc_scratch(),
+        sp: sroa_empty_slice_plan(),
+        lp: sroa_empty_local_plan(),
+        cand_stamp: [],
+        cand_gen: 0,
+        ssa: SroaSsaState { builder: backend.ir.SsaBuilder.new(), off: [], data: [], zero_ids: [], zero_tys: [], zero_vals: [] },
+        rem_preds: [],
+        sealed: [],
+        rw: SroaRewriteState {
+            dead_vals: [],
+            new_ids: [],
+            any_replaced: false,
+            had_alias: false,
+        },
+        scrubbed_unreach: false,
+        cfg_changed: false,
+        need_resolve: false,
+        used_ssa: false,
+        any_load_replaced: false,
+        converged: true,
+        param_capped: false,
+    }
+}
+
+priv fn sroa_reset_val_ptr(mut val_ptr: Vec<u32>, mut touched: Vec<u32>, nvals: u64) {
+    let cur = val_ptr.len()
+    let nt = touched.len()
+    if cur > 0 && nt > 0 {
+        let tv = touched.view_of()
+        let vp: [u32] = val_ptr.slice_mut(0, cur)
+        for i in 0..nt {
+            let vi = tv[i].to_u64()
+            if vi < cur { vp[vi] = backend.ir.NONE }
+        }
+    }
+    touched.clear()
+    if cur < nvals {
+        backend.ir.grow_u32(mut val_ptr, nvals, backend.ir.NONE)
+    } else if cur > SROA_VAL_PTR_RETAIN_CAP && nvals <= SROA_VAL_PTR_RETAIN_CAP {
+        val_ptr.truncate(SROA_VAL_PTR_RETAIN_CAP)
+    }
+}
+
+// Return true when adding at most one SSA block param per non-raw active slice
+// could push any block past `ir.MAX_BLOCK_PARAMS`.
+priv fn sroa_ssa_may_overflow(f: backend.ir.Func, sp: SroaSlicePlan) -> bool {
+    let n_vars: u64 = 0
+    for ai in 0..sp.active_slots.len() {
+        let si = sp.active_slots[ai].to_u64()
+        let cnt = sp.plan_slices[si].len()
+        for k in 0..cnt {
+            if sp.plan_slices[si][k].kind != .Raw {
+                n_vars += 1
+            }
+        }
+    }
+    if n_vars == 0 { return false }
+    if n_vars > backend.ir.MAX_BLOCK_PARAMS { return true }
+    let limit = backend.ir.MAX_BLOCK_PARAMS - n_vars
+    // Every block parameter is a distinct value in `f.val_ty` for valid IR.
+    if f.val_ty.len() <= limit { return false }
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].params.len() > limit { return true }
+    }
+    false
+}
+
+// Mark promoted slots dead, detach their debug-variable bindings, and extend
+// escape tables for any newly allocated raw sub-slots. Returns true when at
+// least one eligible non-permanently-escaped slot remains (including new raw
+// sub-slots when `raw_needs_replan` is set).
+priv fn sroa_retire_slots(mut f: backend.ir.Func, mut sc: SroaScratch, nslots: u64, raw_needs_replan: bool) -> bool {
+    let any_remaining = false
+    let any_promoted = false
+    for si in 0..nslots {
+        if sc.sp.plan_ok[si] {
+            f.slots[si].dead = true
+            any_promoted = true
+        } else if !f.slots[si].dead && f.slots[si].size <= SROA_MAX_SLOT_BYTES && !sc.perm_esc[si] {
+            any_remaining = true
+        }
+    }
+    if any_promoted && !f.debug_vars.is_empty() {
+        for vi in 0..f.debug_vars.len() {
+            let sl = f.debug_vars[vi].slot
+            if !sl.is_none() && sl.idx() < nslots && sc.sp.plan_ok[sl.idx()] {
+                f.debug_vars[vi].slot = backend.ir.SlotId.none()
+            }
+        }
+    }
+    let new_nslots = f.slots.len()
+    if new_nslots > nslots {
+        backend.ir.grow_bool(mut sc.perm_esc, new_nslots, false)
+        backend.ir.grow_bool(mut sc.elig_esc, new_nslots, false)
+        if raw_needs_replan {
+            any_remaining = true
+        }
+    }
+    any_remaining
+}
+
+// Outcome of a single `sroa_plan_and_promote` round.
+// `ParamCap` means SSA construction hit `ir.MAX_BLOCK_PARAMS` and `f`
+// was restored to its pre-round state; the input IR remains valid.
+@derive(Copy, Eq)
+priv enum SroaRoundOutcome {
+    Unchanged,
+    Promoted,
+    PromotedMore,
+    ParamCap,
+}
+
+priv fn sroa_plan_and_promote(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, round: u64, limits: SroaLimits, mut sc: SroaScratch) -> SroaRoundOutcome {
+    let nslots = f.slots.len()
+    let nvals = f.val_ty.len()
+    let nb = f.blocks.len()
+    let use_elig = round == 0
+
+    sc.ps.escaped.clear()
+    sc.ps.escaped.reserve(nslots)
+    let init_elig: u64 = 0
+    for si in 0..nslots {
+        let pre = if use_elig { sc.elig_esc[si] } else { sc.perm_esc[si] }
+        let esc = pre || f.slots[si].dead || f.slots[si].size > SROA_MAX_SLOT_BYTES
+        sc.ps.escaped.push(esc)
+        if !esc {
+            init_elig += 1
+        }
+    }
+    if init_elig == 0 {
+        return .Unchanged
+    }
+
+    // Compact sparse table: one u32 per Val indexing into `ptrs`, which only
+    // holds slot-derived pointer values; cleared sparsely across rounds and runs.
+    sroa_reset_val_ptr(mut sc.ps.val_ptr, mut sc.ps.touched, nvals)
+    sc.ps.ptrs.clear()
+    sc.ps.ptrs.reserve(nslots)
+    sc.ps.rem_elig = init_elig
+    sroa_reset_use_state(mut sc.st, nslots, nb)
+    if !sroa_discover_and_classify(f, cfg, mut sc) {
+        return .Unchanged
+    }
+
+    sroa_build_slices_into(f, sc.ps.escaped, sc.st, limits, mut sc.sp)
+    if sc.sp.active_slots.is_empty() {
+        return .Unchanged
+    }
+    let empty_sp = sroa_empty_slice_plan()
+    let sp = std.mem.replace(mut sc.sp, move empty_sp)
+    // Snapshot `f` only when a block could hit `ir.MAX_BLOCK_PARAMS` so normal
+    // functions pay zero clone cost and an overflow restores `f` intact.
+    let saved_f: Option<backend.ir.Func> = if sroa_ssa_may_overflow(f, sp) { .Some(f.clone()) } else { .None }
+    let prev_cfg_changed = sc.cfg_changed
+    let prev_scrubbed = sc.scrubbed_unreach
+    let prev_used_ssa = sc.used_ssa
+
+    let nrp = cfg.rpo.len()
+    if nrp < nb && !sc.scrubbed_unreach {
+        if opt_scrub_unreachable(mut f, cfg) {
+            sc.cfg_changed = true
+        }
+        sc.scrubbed_unreach = true
+    }
+
+    if sp.has_raw {
+        sroa_alloc_raw_slots(mut f, mut sp)
+    }
+
+    // Rewrite memcpy/memmove/memset touching promotable slots into slice loads/stores
+    // and sub-slot memops for large untouched raw gaps.
+    let memops_rewritten = false
+    let raw_needs_replan = false
+    if sc.st.memops.len() > 0 {
+        let (mr, rnr) = sroa_rewrite_memops(mut f, sc.st.memop_blks, sp, sc.ps.val_ptr, sc.ps.ptrs)
+        memops_rewritten = mr
+        raw_needs_replan = rnr
+    }
+
+    if sc.cand_gen == 0xFFFF_FFFF {
+        for elem in mut sc.cand_stamp { elem = 0 }
+        sc.cand_gen = 1
+    } else {
+        sc.cand_gen += 1
+    }
+    sroa_classify_locals_into(f, cfg, sp, mut sc)
+
+    // Promote cross-block slices to SSA values with Braun-style construction.
+    let has_entry = f.entry.is_some()
+    let need_ssa = sc.lp.need_ssa
+    if need_ssa {
+        sc.used_ssa = true
+        sc.ssa.builder.reset()
+        sroa_setup_ssa(mut f, cfg, sp, sc.lp.slot_local, mut sc.ssa, mut sc.rem_preds, mut sc.sealed)
+    }
+
+    sc.rw.dead_vals.clear()
+    sc.rw.new_ids.clear()
+    sc.rw.any_replaced = false
+    sc.rw.had_alias = f.has_pending_alias
+    let rpo = cfg.rpo.view_of()
+    if need_ssa {
+        let rem_preds = std.mem.replace(mut sc.rem_preds, [])
+        let sealed = std.mem.replace(mut sc.sealed, [])
+        {
+            let rp_s: [u32] = rem_preds.slice_mut(0, rem_preds.len())
+            let sl_s: [bool] = sealed.slice_mut(0, sealed.len())
+            for ri in 0..nrp {
+                let b = rpo[ri]
+                if sc.st.block_has_slot_op[b.idx()] {
+                    sroa_rewrite_block(mut f, b, sp, mut sc)
+                    if sc.ssa.builder.overflowed() { break }
+                }
+                sroa_finish_block_seal(mut sc.ssa.builder, mut f, cfg, b, mut rp_s, mut sl_s)
+                if sc.ssa.builder.overflowed() { break }
+            }
+        }
+        sc.rem_preds = move rem_preds
+        sc.sealed = move sealed
+    } else {
+        for ri in 0..nrp {
+            let b = rpo[ri]
+            if sc.st.block_has_slot_op[b.idx()] {
+                sroa_rewrite_block(mut f, b, sp, mut sc)
+            }
+        }
+    }
+    let load_replaced = sc.rw.any_replaced
+    if (!need_ssa || !sc.ssa.builder.overflowed()) && sc.st.saw_slot_ptr_param && sc.rw.dead_vals.len() > 0 && has_entry {
+        sroa_replace_dead_with_null(mut f, sc.rw.dead_vals)
+        sc.rw.any_replaced = true
+    }
+    if need_ssa {
+        if !sc.ssa.builder.finish(mut f) {
+            sc.ssa.builder.reset()
+            sc.cfg_changed = prev_cfg_changed
+            sc.scrubbed_unreach = prev_scrubbed
+            sc.used_ssa = prev_used_ssa
+            sc.sp = move sp
+            let .Some(orig_f) = saved_f else {
+                assert false
+                return .ParamCap
+            }
+            let restored = orig_f.clone()
+            let _ = std.mem.replace(mut f, move restored)
+            return .ParamCap
+        }
+        sc.need_resolve = false
+    } else if sc.rw.any_replaced {
+        sc.need_resolve = true
+    }
+    if load_replaced {
+        sc.any_load_replaced = true
+    }
+
+    sc.sp = move sp
+    let any_remaining = sroa_retire_slots(mut f, mut sc, nslots, raw_needs_replan)
+    let more = any_remaining && (memops_rewritten || sc.st.saw_slot_ptr_store || (sc.st.saw_dyn_dep && load_replaced) || sc.st.saw_slot_ptr_param)
+    if more { .PromotedMore } else { .Promoted }
+}
+
+priv fn run_sroa_cached(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, mut sc: SroaScratch) -> bool {
+    let limits = sroa_limits_for(m.arch())
+    sc.converged = true
+    sc.param_capped = false
+    let nslots = f.slots.len()
+    if f.has_returns_twice || nslots == 0 {
+        return false
+    }
+    if !sroa_has_eligible_slot(f) {
+        return false
+    }
+    ac.ensure_flow(f)
+    let should_promote = sroa_scan_work(f, ac.flow, mut sc.has_addr, mut sc.memop_blks, mut sc.dyn_memop_blks, mut sc.elig_esc, mut sc.perm_esc)
+    let any: bool = false
+    let cfg_changed: bool = false
+    let used_ssa: bool = false
+    if !sc.memop_blks.is_empty() {
+        if sroa_lower_memops(mut f, sc.memop_blks) {
+            any = true
+        }
+    }
+    if should_promote {
+        sc.scrubbed_unreach = false
+        sc.cfg_changed = false
+        sc.need_resolve = false
+        sc.used_ssa = false
+        sc.any_load_replaced = false
+        let converged: bool = for round in 0..3 {
+            let outcome = sroa_plan_and_promote(mut f, ac.flow, round, limits, mut sc)
+            if outcome == .ParamCap {
+                sc.param_capped = true
+                break false
+            }
+            if outcome == .Promoted || outcome == .PromotedMore {
+                any = true
+            }
+            if outcome != .PromotedMore {
+                break true
+            }
+        } else {
+            false
+        }
+        if sc.need_resolve {
+            f.resolve_all()
+        }
+        // Promoting a slot load can turn a dynamic-length memop into a tiny
+        // constant (0/1/2/4/8) that sroa_lower_memops missed before promotion.
+        if sc.any_load_replaced && !sc.dyn_memop_blks.is_empty() {
+            if sroa_lower_memops(mut f, sc.dyn_memop_blks) {
+                any = true
+                converged = false
+            }
+        }
+        sc.converged = converged
+        cfg_changed = sc.cfg_changed
+        used_ssa = sc.used_ssa
+    }
+    if any {
+        if cfg_changed {
+            f.bump_flow()
+            ac.invalidate_all()
+        } else {
+            // SsaBuilder adds block params and updates edge args in place without
+            // bumping cfg_epoch; keep the cached term_mask conservative.
+            if used_ssa && f.blocks.len() > 1 && ac.flow_valid {
+                ac.add_flow_terms(backend.ir.FLOW_HAS_NONENTRY_PARAMS)
+            }
+            f.bump()
+            ac.invalidate_values()
+        }
+    }
+    any
+}
+
+priv fn olib_sroa_noop(f: backend.ir.Func) -> bool {
+    f.has_returns_twice || f.slots.is_empty() || !sroa_has_eligible_slot(f)
+}

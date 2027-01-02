@@ -44,25 +44,66 @@
 #                      build parallelism does not amplify shared LLVM profile-counter contention while
 #                      still exercising multi-threaded paths (2 lanes x 2 threads = 4 at BLOOD_JOBS>=4).
 #   BLOOD_KEEP_WORK    1 keeps the work directory and prints its path.
-#   BLOOD_PREV_SIGS_DIR  previous API signature directory passed to stage-compiler-share.sh as --prev-dir.
-#   BLOOD_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to stage-compiler-share.sh.
+#   BLOOD_PREV_SIGS_DIR  previous API signature directory passed to blood-dev stage-compiler-share as --prev-dir.
+#   BLOOD_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to blood-dev stage-compiler-share.
 #   BLOOD_META_OUT     directory for UPGRADE.md, api-diff.txt and api-sigs.tar.gz (optional; omitted when empty).
 #   BLOOD_AARCH64_RUN_SYSROOT  aarch64 glibc 2.29+ sysroot for qemu-aarch64 during linux-arm64
 #                      std-store sealing (default: /usr/aarch64-linux-gnu from libc6-arm64-cross;
 #                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
 #   BLOOD_HOST_BLOOD   optional same-version host x86_64 blood binary used to cross-compile
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
-#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
-#                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
 #   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
-#                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
+#                      (ustar mtime limit enforced by blood-dev stage-compiler-share; default: 0).
 #
 # Zero Python. POSIX sh.
 set -eu
+unset IFS
 LC_ALL=C
 TZ=UTC
 export LC_ALL TZ
 umask 022
+
+# Check that the process environment holds only host essentials, shell-managed keys, and the
+# documented inputs above. Checking AWKPATH/AWKLIBPATH in sh before invoking awk distinguishes
+# caller-supplied values from gawk's own synthetic ENVIRON entries.
+release_input_vars='BLOOD_CLANG BLOOD_RELEASE_LTO BLOOD_RELEASE_PGO BLOOD_RELEASE_PROFDATA BLOOD_RELEASE_PROFDATA_OUT BLOOD_JOBS BLOOD_PGO_TRAIN_JOBS BLOOD_KEEP_WORK BLOOD_PREV_SIGS_DIR BLOOD_REQUIRE_UPGRADE BLOOD_META_OUT BLOOD_AARCH64_RUN_SYSROOT BLOOD_HOST_BLOOD'
+
+release_env_is_clean() {
+    [ -z "${AWKPATH+x}${AWKLIBPATH+x}" ] || return 1
+    awk -v inputs="$release_input_vars" 'BEGIN {
+        n = split("PATH LC_ALL TZ TMPDIR SOURCE_DATE_EPOCH PWD SHLVL _ AWKPATH AWKLIBPATH _BLOOD_RELEASE_REEXEC " inputs, a, " ")
+        for (i = 1; i <= n; i++) ok[a[i]] = 1
+        for (k in ENVIRON) if (!(k in ok)) exit 1
+    }'
+}
+
+# Re-exec once under `env -i` so no ambient uppercase, lowercase, mixed-case, or non-identifier
+# variable reaches any version probe, clang compilation, or compiler build.
+reexec_clean_env() {
+    if ! release_env_is_clean; then
+        if [ "${_BLOOD_RELEASE_REEXEC:-}" = 1 ]; then
+            printf 'build-linux-compiler-release: unexpected environment variable remained after env -i\n' >&2
+            exit 2
+        fi
+        set -- /bin/sh -- "$0" "$@"
+        # shellcheck disable=SC2086
+        for _v in TMPDIR SOURCE_DATE_EPOCH $release_input_vars; do
+            if eval "[ -n \"\${${_v}+x}\" ]"; then
+                _val=
+                eval "_val=\$${_v}"
+                set -- "${_v}=${_val}" "$@"
+            fi
+        done
+        exec env -i \
+            _BLOOD_RELEASE_REEXEC=1 \
+            PATH="${PATH:-/usr/bin:/bin}" \
+            LC_ALL=C \
+            TZ=UTC \
+            "$@"
+    fi
+    unset _BLOOD_RELEASE_REEXEC
+}
+reexec_clean_env "$@"
 
 usage() {
     awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
@@ -272,7 +313,7 @@ case $epoch in
     0) ;;
     '' | 0* | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a canonical non-negative integer (no leading zeros): '$epoch'" ;;
 esac
-# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching stage-compiler-share.sh.
+# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching blood-dev stage-compiler-share.
 if [ "${#epoch}" -gt 10 ] || ! awk -v e="$epoch" 'BEGIN { exit (e + 0 <= 8589934591) ? 0 : 1 }'; then
     die "SOURCE_DATE_EPOCH must be at most 8589934591 (ustar mtime limit): '$epoch'"
 fi
@@ -401,7 +442,7 @@ version_file=$root/compiler/ir/version.blood
 for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
-for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
 rt_prog=build-linux-compiler-release
@@ -437,7 +478,7 @@ case $seed in
     /*) ;;
     *) seed=$(CDPATH='' cd "$(dirname "$seed")" && pwd)/$(basename "$seed") || die "cannot resolve seed path" ;;
 esac
-seed_version=$("$seed" --version 2>&1 | head -n 1) ||
+seed_version=$(BLOOD_TOOLCHAIN=local "$seed" --version 2>&1 | head -n 1) ||
     die "the seed compiler cannot run on this host"
 case $seed_version in
     'blood '*) ;;
@@ -470,7 +511,10 @@ esac
 clang_version=$("$clang" --version 2>/dev/null | head -n 1) || die "cannot run $clang --version"
 clang_major=$(printf '%s\n' "$clang_version" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
 [ -n "$clang_major" ] || die "cannot read the clang major version from: $clang_version"
-[ "$clang_major" -ge 16 ] || die "Blood needs Clang 16+, found: $clang_version"
+min_clang_major=16
+if [ "$target" = linux-arm64 ]; then min_clang_major=18; fi
+[ "$clang_major" -ge "$min_clang_major" ] ||
+    die "Blood needs Clang ${min_clang_major}+ for $target, found: $clang_version"
 
 need() {
     command -v "$1" >/dev/null 2>&1 || die "missing $1; $2"
@@ -507,25 +551,11 @@ if [ "$cross" = 1 ]; then
             /*) ;;
             *) host_blood=$(CDPATH='' cd "$(dirname "$host_blood")" && pwd)/$(basename "$host_blood") || die "cannot resolve BLOOD_HOST_BLOOD" ;;
         esac
-        hb_raw=$("$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
+        hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
         hb_ver=$(printf '%s\n' "$hb_raw" | head -n 1)
         case $hb_ver in
             "blood $version "* | "blood $version") ;;
             *) die "BLOOD_HOST_BLOOD printed '$hb_ver', expected blood $version ..." ;;
-        esac
-    fi
-    host_bdev=${BLOOD_HOST_BDEV:-}
-    if [ -n "$host_bdev" ]; then
-        [ -f "$host_bdev" ] && [ ! -L "$host_bdev" ] && [ -x "$host_bdev" ] || die "BLOOD_HOST_BDEV is not an executable regular file: $host_bdev"
-        case $host_bdev in
-            /*) ;;
-            *) host_bdev=$(CDPATH='' cd "$(dirname "$host_bdev")" && pwd)/$(basename "$host_bdev") || die "cannot resolve BLOOD_HOST_BDEV" ;;
-        esac
-        hd_raw=$("$host_bdev" --version 2>&1) || die "BLOOD_HOST_BDEV --version failed"
-        hd_ver=$(printf '%s\n' "$hd_raw" | head -n 1)
-        case $hd_ver in
-            'bdev '* | 'blood-dev '*) ;;
-            *) die "BLOOD_HOST_BDEV printed '$hd_ver', expected bdev ... or blood-dev ..." ;;
         esac
     fi
 else
@@ -534,7 +564,6 @@ else
     qemu_arm=
     run_sysroot=
     host_blood=
-    host_bdev=
 fi
 need strings "install binutils"
 need file "install file"
@@ -588,7 +617,7 @@ resolve_pgo_train_jobs() {
         esac
         _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
         [ -n "$_rtj_val" ] || die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
-        # PoolTasks ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
+        # Tasks.Live ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
         if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
             die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
         fi
@@ -622,6 +651,15 @@ if [ "$tmpbase" = / ]; then work_target=/blood-compiler-release; else work_targe
 mkdir -m 0700 -- "$work_target" || die "cannot create $work_target (another build, or a kept work directory from BLOOD_KEEP_WORK=1 or a prior failure?)"
 work=$work_target
 mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" "$work/tmp" || die "cannot populate work directory"
+
+# Every documented input is now captured in lowercase shell variables; drop the forwarded input
+# exports and pin HOME/TMPDIR before staging or running the first clang compilation.
+clear_release_input_env() {
+    # shellcheck disable=SC2086
+    unset $release_input_vars
+}
+clear_release_input_env
+export HOME="$work/home" TMPDIR="$work/tmp"
 
 # Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
 # the pinned seed build. blood-dev and release docs are copied from $root below.
@@ -767,11 +805,6 @@ if [ "$use_lld" = 1 ]; then
     ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
 fi
 
-unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
-unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
-export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
@@ -1260,10 +1293,9 @@ printf '  blood-dev  %s\n' "$bdev_first"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
 
-# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
-# BLOOD_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+# gate_bdev is always built from this checkout's apps/bdev so share staging and release-check
+# never run an older externally supplied binary.
 gate_bdev=$stage/blood-dev
-share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_blood" ]; then
         phase blood-dev 'host compiler builds native host blood-dev for share staging and release-check'
@@ -1282,13 +1314,8 @@ exec "$BLOOD_RELEASE_QEMU" -L "$BLOOD_RELEASE_RUN_SYSROOT" "$BLOOD_RELEASE_STAGE
 RUN_BDEV
         chmod 0755 "$gate_bdev"
     fi
-    if [ -n "$host_bdev" ]; then
-        share_bdev=$host_bdev
-    else
-        share_bdev=$gate_bdev
-    fi
 fi
-set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
+set -- stage-compiler-share --stage --root "$root" --version "$version" \
     --share-out "$stage/share" --readme-out "$stage/README.md" --epoch "$epoch"
 if [ -n "$prev_sigs_dir" ]; then
     set -- "$@" --prev-dir "$prev_sigs_dir"
@@ -1301,10 +1328,10 @@ if [ -n "$meta_out" ]; then
     set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
         --sigs-tar-out "$meta_out/api-sigs.tar.gz"
 fi
-phase share 'tools/stage-compiler-share.sh --stage'
+phase share 'blood-dev stage-compiler-share --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
-    sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
+    "$gate_bdev" "$@" > "$work/logs/share.log" 2>&1; then
     tail -n 40 "$work/logs/share.log" >&2
     die "stage-compiler-share failed (log: $work/logs/share.log)"
 fi

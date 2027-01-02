@@ -1,0 +1,1021 @@
+namespace backend.codegen
+
+// O(N) fast register allocator with a block-local register cache.
+// Non-local vregs (params, succ args, cross-block values) live in dedicated,
+// aligned stack home slots and are written through after each Def. Vregs whose
+// def and all uses stay in one block stay in cached registers without a stack
+// home; a stack slot is allocated lazily only if the value must be spilled
+// before its last use. Also serves as the 100% safe fallback for
+// `has_returns_twice` (`_setjmp`) functions.
+
+@derive(Copy)
+priv struct RafInstSpan {
+    op_start: u64,
+    op_len: u64,
+    clob: PRegSet,
+    wide_clob: PRegSet,
+    cur_plus: u32,
+}
+
+priv struct RafRematBucket {
+    slots: Vec<u32>,
+    cur: u32,
+}
+
+priv struct RafRematSlots {
+    u1: RafRematBucket,
+    u2: RafRematBucket,
+    u4: RafRematBucket,
+    rt_slot: Vec<u32>,
+    dirty: bool,
+}
+
+priv struct RafSpillMeta {
+    scratch_slot: u32,
+    max_u: u32,
+    base_spill: u32,
+    stats: RaEditStats,
+    pmoves: Vec<ParMove>,
+    tmp_edits: Vec<Edit>,
+    deferred_homes: Vec<RaVRegLoc>,
+    remat: RafRematSlots,
+}
+
+priv struct RafPrepass {
+    nonlocal: Vec<bool>,
+    is_param: Vec<bool>,
+    needs_stack_remat: Vec<bool>,
+    def_inst: Vec<u32>,
+    last_use: Vec<u32>,
+}
+
+priv struct RafCache {
+    cache_vreg: Vec<u32>,
+    cw_reg: Vec<u32>,
+    cw_vreg: Vec<u32>,
+    cacheable: PRegSet,
+}
+
+// Read-only per-instruction view of homes, cached registers, and last uses.
+@derive(Copy)
+priv struct LocalState {
+    home: [Loc],
+    cache_vreg: [u32],
+    last_use: [u32],
+}
+
+priv fn raf_spill_overflow() -> Error {
+    .Internal { item: "ra_fast", what: "spill slot offset overflow" }
+}
+
+// Allocate an aligned spill slot using u64 math, keeping both the slot offset
+// and the returned next base strictly below NO_SLOT. Returns .None on overflow
+// so hot callers avoid carrying a full Error return value on every instruction.
+@inline(always)
+priv fn raf_alloc_spill_slot(base: u32, units: u8) -> Option<(u32, u32)> {
+    let uu = ra_norm_units(units).to_u64()
+    let off = align_up_u64(base.to_u64(), uu)
+    let next = off + uu
+    if next >= NO_SLOT.to_u64() { return .None }
+    .Some((off.to_u32(), next.to_u32()))
+}
+
+// Returns the updated spill base, or .None if allocating a slot overflows.
+@inline(always)
+priv fn raf_ensure_slot(mut home: Vec<Loc>, v: u32, units: u8, base: u32) -> Option<u32> {
+    let vi = v.to_u64()
+    if home[vi] is .Stack(_) { return .Some(base) }
+    let .Some((off, next)) = raf_alloc_spill_slot(base, units) else { return .None }
+    home[vi] = .Stack(off)
+    .Some(next)
+}
+
+priv fn raf_acquire_remat_bucket(
+    mut bucket: RafRematBucket,
+    base_spill: u32,
+    units: u8,
+) -> (u32, u32) fails { Error } {
+    let ci = bucket.cur.to_u64()
+    if ci < bucket.slots.len() {
+        bucket.cur = (ci + 1).to_u32()
+        return (bucket.slots[ci], base_spill)
+    }
+    let .Some((off, next)) = raf_alloc_spill_slot(base_spill, units) else { fail raf_spill_overflow() }
+    bucket.slots.push(off)
+    bucket.cur = (ci + 1).to_u32()
+    (off, next)
+}
+
+// Reuse a per-instruction temporary slot for a pressured non-local Remat .Any
+// use in O(1) via per-width cursor buckets (ra_norm_units yields 1, 2, or 4).
+// Under has_returns_twice, check_alloc forbids sharing any operand stack slot
+// across distinct vregs, so slots are owned persistently in a lazy vreg table.
+priv fn raf_acquire_remat_slot(
+    mut remat: RafRematSlots,
+    base_spill: u32,
+    vreg: u32,
+    n_vregs: u64,
+    units: u8,
+    returns_twice: bool,
+) -> (u32, u32) fails { Error } {
+    let uu = ra_norm_units(units)
+    if returns_twice {
+        if remat.rt_slot.is_empty() {
+            remat.rt_slot = Vec.filled<u32>(n_vregs, NO_SLOT)
+        }
+        let vi = vreg.to_u64()
+        let existing = remat.rt_slot[vi]
+        if existing != NO_SLOT {
+            return (existing, base_spill)
+        }
+        let .Some((off, next)) = raf_alloc_spill_slot(base_spill, uu) else { fail raf_spill_overflow() }
+        remat.rt_slot[vi] = off
+        return (off, next)
+    }
+    if uu == 1 {
+        let pair = raf_acquire_remat_bucket(mut remat.u1, base_spill, 1)?
+        remat.dirty = true
+        return pair
+    }
+    if uu == 2 {
+        let pair = raf_acquire_remat_bucket(mut remat.u2, base_spill, 2)?
+        remat.dirty = true
+        return pair
+    }
+    if uu == 4 {
+        let pair = raf_acquire_remat_bucket(mut remat.u4, base_spill, 4)?
+        remat.dirty = true
+        return pair
+    }
+    fail .Internal { item: "ra_fast", what: "unsupported remat spill slot width" }
+}
+
+priv fn raf_flush_moves(
+    env: RegEnv,
+    mut meta: RafSpillMeta,
+    mut out: Vec<Vec<Edit>>,
+    idx: u64,
+) fails { Error } {
+    if meta.pmoves.is_empty() { return }
+    let ss = meta.scratch_slot
+    let mu = meta.max_u
+    meta.tmp_edits.clear()
+    mv_resolve_for_env(meta.pmoves.view_of(), env, ss, mut meta.tmp_edits)?
+    for ei in 0..meta.tmp_edits.len() {
+        let e = meta.tmp_edits[ei]
+        ra_record_edit(e, ss, mu, mut meta.stats)
+        out[idx].push(e)
+    }
+}
+
+// 128 x NO_REG; alloc_local keeps no global live_reg map.
+priv const RAF_NO_LIVE: [u32; 128] = [
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+    0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF,
+]
+
+@derive(Copy)
+priv struct RafPick {
+    blocked: PRegSet,
+    bonus_set: PRegSet,
+    bonus: i64,
+    cur_penalty: i64,
+    prefer_vreg: u32,
+}
+
+@inline(always)
+priv fn raf_score_cached(cv: u32, state: LocalState, cur_plus: u32) -> i64 {
+    if cv == NO_REG { return 100 }
+    let sc: i64 = 0
+    let cvi = cv.to_u64()
+    if ra_loc_spilled(state.home[cvi]) { sc += 40 }
+    if state.last_use[cvi] <= cur_plus { sc += 30 }
+    sc
+}
+
+@inline(always)
+priv fn raf_pick_reg(
+    regs: [PReg],
+    state: LocalState,
+    cur_plus: u32,
+    pick: RafPick,
+) -> PReg {
+    let picked = PReg.none()
+    let best_sc: i64 = 0
+    for r in regs {
+        if pick.blocked.has(r) { continue }
+        let cv = state.cache_vreg[r.idx()]
+        let sc: i64 = if pick.prefer_vreg != NO_REG && cv == pick.prefer_vreg {
+            300
+        } else {
+            let base = raf_score_cached(cv, state, cur_plus)
+            if pick.cur_penalty != 0 && cv != NO_REG && state.last_use[cv.to_u64()] == cur_plus {
+                base += pick.cur_penalty
+            }
+            if pick.bonus != 0 && pick.bonus_set.has(r) { base += pick.bonus }
+            base
+        }
+        if picked.is_none() || sc > best_sc {
+            picked = r
+            best_sc = sc
+        }
+    }
+    picked
+}
+
+@inline(always)
+priv fn raf_cached_src(regs: [PReg], cache_vreg: [u32], vid: u32, fallback: Loc) -> Loc {
+    for q in regs {
+        if cache_vreg[q.idx()] == vid { return .Reg(q) }
+    }
+    fallback
+}
+
+// Pass 2: Reuse constraints (distinct regs when multiple Reuse defs exist).
+priv fn raf_assign_reuse(
+    f: RaFunc,
+    pools: RaPools,
+    state: LocalState,
+    span: RafInstSpan,
+    mut allocs: Vec<Loc>,
+    mut busy: RaBusy,
+) fails { Error } {
+    let op_start = span.op_start
+    let op_len = span.op_len
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.constraint is .Reuse(u_idx) {
+            let (uk, x, cls) = ra_check_reuse(f, op, u_idx, op_start, op_len, "ra_fast")?
+            if allocs[op_start + uk] is .Reg(p) {
+                if busy.def_busy.has(p) || busy.early_busy.has(p) {
+                    fail .Internal { item: "ra_fast", what: "Reuse conflicts with existing Def" }
+                }
+                allocs[op_start + k] = .Reg(p)
+                busy.def_busy.add(p)
+            } else {
+                let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
+                let xid = x.id
+                let blocked = busy.def_busy.union(busy.early_busy)
+                if !busy.use_busy.is_empty() {
+                    for r in regs {
+                        if !blocked.has(r) && busy.use_busy.has(r) && ra_use_owner(f, allocs.view_of(), op_start, op_len, r) != xid {
+                            blocked.add(r)
+                        }
+                    }
+                }
+                let pick = RafPick { blocked, bonus_set: PRegSet.empty(), bonus: 0, cur_penalty: 0, prefer_vreg: xid }
+                let picked = raf_pick_reg(regs, state, span.cur_plus, pick)
+                if picked.is_none() {
+                    fail .Internal { item: "ra_fast", what: "out of registers for Reuse operand" }
+                }
+                allocs[op_start + uk] = .Reg(picked)
+                allocs[op_start + k] = .Reg(picked)
+                busy.use_busy.add(picked)
+                busy.def_busy.add(picked)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RafUsePass {
+    RegOnly,
+    RegAndLastAny,
+    AnyOnly,
+}
+
+// Passes 3 and 5: Remaining Use operands. Run .RegOnly before .EarlyDef and
+// .AnyOnly after .EarlyDef so a flexible .Any operand cannot take the last
+// register needed by a .Reg use or an .EarlyDef. When no free .EarlyDef exists,
+// .RegAndLastAny places a lone trailing .Any operand directly in pass 1 (no
+// later .Reg use can follow it). Returns true if any .Any use was deferred.
+priv fn raf_assign_uses(
+    f: RaFunc,
+    pools: RaPools,
+    state: LocalState,
+    span: RafInstSpan,
+    pass: RafUsePass,
+    early_avoid: PRegSet,
+    mut allocs: Vec<Loc>,
+    mut busy: RaBusy,
+) -> bool fails { Error } {
+    let op_start = span.op_start
+    let op_len = span.op_len
+    let want_any = pass is .AnyOnly
+    let allow_last_any = pass is .RegAndLastAny
+    let prefer_avoid = !early_avoid.is_empty()
+    let has_any = false
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind != .Use || allocs[op_start + k] != .Unassigned { continue }
+        let is_any = op.constraint == .Any
+        if is_any != want_any {
+            if is_any {
+                if !(allow_last_any && !has_any && k + 1 == op_len) {
+                    has_any = true
+                    continue
+                }
+            } else {
+                continue
+            }
+        }
+        let v = op.vreg
+        let vi = v.idx()
+        let same = ra_find_same_use_reg(f, allocs.view_of(), op_start, op_len, v, busy.early_busy)
+        if same.is_some() {
+            allocs[op_start + k] = .Reg(same)
+            continue
+        }
+        let cls = f.vreg_class[vi]
+        let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
+        let cp = ra_find_cache_reg(
+            state.cache_vreg, regs, RAF_NO_LIVE, busy.early_busy, busy.use_busy,
+            f, allocs.view_of(), op_start, op_len, v,
+        )
+        if cp.is_some() && (is_any || !prefer_avoid || early_avoid.has(cp)) {
+            allocs[op_start + k] = .Reg(cp)
+            busy.use_busy.add(cp)
+            continue
+        }
+        if is_any {
+            if state.home[vi] is .Stack(_) {
+                allocs[op_start + k] = state.home[vi]
+                continue
+            }
+        }
+        let pick = RafPick {
+            blocked: busy.use_busy.union(busy.early_busy),
+            bonus_set: early_avoid,
+            bonus: if prefer_avoid { 200 } else { 0 },
+            cur_penalty: -20,
+            prefer_vreg: NO_REG,
+        }
+        let picked = raf_pick_reg(regs, state, span.cur_plus, pick)
+        let chosen = if cp.is_some() && (picked.is_none() || !early_avoid.has(picked)) { cp } else { picked }
+        if chosen.is_none() {
+            // Defer lazy spill-slot allocation for a cached block-local or
+            // rematerializable .Any use to raf_emit_before so the value is
+            // stored into a stack slot before this instruction.
+            if is_any && (state.home[vi] == .Unassigned || (state.home[vi] is .Remat(_))) {
+                continue
+            }
+            fail .Internal { item: "ra_fast", what: "out of registers for Use operand" }
+        }
+        allocs[op_start + k] = .Reg(chosen)
+        busy.use_busy.add(chosen)
+    }
+    has_any
+}
+
+// Passes 4 and 6: Remaining EarlyDef (disjoint from Use, Def, clobber) or Def operands.
+priv fn raf_assign_def_pass(
+    f: RaFunc,
+    pools: RaPools,
+    state: LocalState,
+    span: RafInstSpan,
+    kind: OpKind,
+    mut allocs: Vec<Loc>,
+    mut busy: RaBusy,
+) fails { Error } {
+    let op_start = span.op_start
+    let op_len = span.op_len
+    let is_early = kind == .EarlyDef
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind != kind || allocs[op_start + k] != .Unassigned { continue }
+        let vi = op.vreg.idx()
+        let cls = f.vreg_class[vi]
+        let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
+        let blocked = if is_early {
+            let b = busy.use_busy.union(busy.def_busy).union(busy.early_busy).union(span.clob)
+            if !span.wide_clob.is_empty() && f.vreg_units[vi] > 1 { b.union(span.wide_clob) } else { b }
+        } else {
+            busy.def_busy.union(busy.early_busy)
+        }
+        let pick = RafPick {
+            blocked,
+            bonus_set: busy.use_busy,
+            bonus: if is_early { 0 } else { 20 },
+            cur_penalty: 0,
+            prefer_vreg: NO_REG,
+        }
+        let picked = raf_pick_reg(regs, state, span.cur_plus, pick)
+        if picked.is_none() {
+            if op.constraint == .Any {
+                if state.home[vi] is .Stack(_) {
+                    allocs[op_start + k] = state.home[vi]
+                    continue
+                }
+            }
+            if is_early {
+                fail .Internal { item: "ra_fast", what: "out of registers for EarlyDef operand" }
+            }
+            fail .Internal { item: "ra_fast", what: "out of registers for Def operand" }
+        }
+        allocs[op_start + k] = .Reg(picked)
+        busy.def_busy.add(picked)
+        if is_early { busy.early_busy.add(picked) }
+    }
+}
+
+priv fn raf_assign_inst(
+    f: RaFunc,
+    env: RegEnv,
+    pools: RaPools,
+    state: LocalState,
+    inst_idx: u64,
+    mut allocs: Vec<Loc>,
+) -> RafInstSpan fails { Error } {
+    let inst = f.insts[inst_idx]
+    let op_start = inst.op_start.to_u64()
+    let op_len = inst.op_len.to_u64()
+    let clob = f.clobbers[inst.clobber.to_u64()]
+    if f.has_returns_twice && (inst.flags & RA_INST_CALL) != 0 {
+        for p in pools.int_regs.view_of() { clob.add(p) }
+        for p in pools.float_regs.view_of() { clob.add(p) }
+    }
+    let wide_clob = ra_call_wide_clobber(env, inst.flags)
+    let span = RafInstSpan {
+        op_start,
+        op_len,
+        clob,
+        wide_clob,
+        cur_plus: (inst_idx + 1).to_u32(),
+    }
+    let busy = ra_busy_empty()
+    let has_free_early = ra_assign_fixed(f, env, span.op_start, span.op_len, span.clob, span.wide_clob, "ra_fast", mut allocs, mut busy)?
+    raf_assign_reuse(f, pools, state, span, mut allocs, mut busy)?
+    let early_avoid = if has_free_early {
+        let ea = span.clob.union(busy.def_busy)
+        if !span.wide_clob.is_empty() { ea.union(span.wide_clob) } else { ea }
+    } else {
+        PRegSet.empty()
+    }
+    let first_pass: RafUsePass = if has_free_early { .RegOnly } else { .RegAndLastAny }
+    let has_any = raf_assign_uses(f, pools, state, span, first_pass, early_avoid, mut allocs, mut busy)?
+    if has_free_early {
+        raf_assign_def_pass(f, pools, state, span, .EarlyDef, mut allocs, mut busy)?
+    }
+    if has_any {
+        // Free EarlyDefs are already placed, so no longer bias toward excluded regs.
+        let _ = raf_assign_uses(f, pools, state, span, .AnyOnly, PRegSet.empty(), mut allocs, mut busy)?
+    }
+    raf_assign_def_pass(f, pools, state, span, .Def, mut allocs, mut busy)?
+    span
+}
+
+// Classify block-local vregs, def blocks, remat candidates, and last uses.
+// Caller must run `ra_validate_func` first.
+priv fn raf_prepass(f: RaFunc) -> RafPrepass {
+    let n_vregs = f.vreg_class.len()
+    let n_blocks = f.blocks.len()
+
+    let nonlocal = Vec.filled<bool>(n_vregs, false)
+    let is_param = Vec.filled<bool>(n_vregs, false)
+    let needs_stack_remat = Vec.filled<bool>(n_vregs, false)
+    let def_block = Vec.filled<u32>(n_vregs, NO_SLOT)
+    let def_inst = Vec.filled<u32>(n_vregs, NO_SLOT)
+    let last_use = Vec.filled<u32>(n_vregs, 0)
+    for b in 0..n_blocks {
+        let is_ = f.blocks[b].inst_start.to_u64()
+        let ie_ = f.blocks[b].inst_end.to_u64()
+        for pi in 0..f.blocks[b].params.len() {
+            let pv = f.blocks[b].params[pi]
+            nonlocal[pv.idx()] = true
+            is_param[pv.idx()] = true
+        }
+        for i in is_..ie_ {
+            let inst = f.insts[i]
+            let os = inst.op_start.to_u64()
+            let ol = inst.op_len.to_u64()
+            for k in 0..ol {
+                let op = f.operands[os + k]
+                let vi = op.vreg.idx()
+                if op.kind == .Def || op.kind == .EarlyDef {
+                    if def_block[vi] == NO_SLOT {
+                        def_inst[vi] = i.to_u32()
+                    } else {
+                        def_inst[vi] = NO_SLOT
+                    }
+                    def_block[vi] = b.to_u32()
+                    if op.constraint == .Any {
+                        nonlocal[vi] = true
+                    }
+                } else {
+                    let lm = (i + 1).to_u32()
+                    if lm > last_use[vi] { last_use[vi] = lm }
+                    if def_block[vi] != b.to_u32() {
+                        nonlocal[vi] = true
+                    }
+                    if op.constraint == .Any {
+                        needs_stack_remat[vi] = true
+                    }
+                }
+            }
+        }
+        for si in 0..f.blocks[b].succ_args.len() {
+            for ai in 0..f.blocks[b].succ_args[si].len() {
+                let av = f.blocks[b].succ_args[si][ai]
+                nonlocal[av.idx()] = true
+                needs_stack_remat[av.idx()] = true
+            }
+        }
+    }
+    RafPrepass {
+        nonlocal: move nonlocal,
+        is_param: move is_param,
+        needs_stack_remat: move needs_stack_remat,
+        def_inst: move def_inst,
+        last_use: move last_use,
+    }
+}
+
+// Reserve stack slot 0..max_u as the shared cycle-breaking scratch slot,
+// give safe-to-rematerialize vregs a Remat home (no stack slot or store),
+// and allocate eager stack homes only for remaining non-local vregs.
+priv fn raf_init_homes(
+    f: RaFunc,
+    env: RegEnv,
+    pools: RaPools,
+    pre: RafPrepass,
+    max_u: u32,
+) -> (Vec<Loc>, u32) fails { Error } {
+    if max_u >= NO_SLOT { fail raf_spill_overflow() }
+    let n_vregs = f.vreg_class.len()
+    let base_spill: u32 = max_u
+    let home = Vec.filled<Loc>(n_vregs, .Unassigned)
+    for v in 0..n_vregs {
+        let remat_ok = if !pre.is_param[v] && ra_can_remat_vreg(f, env, v, pre.def_inst[v], pre.needs_stack_remat[v]) {
+            if f.vreg_class[v] == .Int { !pools.int_regs.is_empty() } else { !pools.float_regs.is_empty() }
+        } else {
+            false
+        }
+        if remat_ok {
+            home[v] = .Remat(v.to_u32())
+        } else if pre.nonlocal[v] {
+            let .Some((off, next)) = raf_alloc_spill_slot(base_spill, f.vreg_units[v]) else { fail raf_spill_overflow() }
+            home[v] = .Stack(off)
+            base_spill = next
+        }
+    }
+    (move home, base_spill)
+}
+
+priv fn raf_spill_dirty_class(
+    f: RaFunc,
+    regs: [PReg],
+    dirty: PRegSet,
+    wide_clob: PRegSet,
+    later_lim: u32,
+    last_use: [u32],
+    cache_vreg: [u32],
+    mut home: Vec<Loc>,
+    mut base_spill: u32,
+    mut pmoves: Vec<ParMove>,
+) -> bool {
+    let has_wide = !wide_clob.is_empty()
+    for p in regs {
+        let is_dirty = dirty.has(p)
+        if is_dirty || (has_wide && wide_clob.has(p)) {
+            let u = cache_vreg[p.idx()]
+            if u != NO_REG {
+                let ui = u.to_u64()
+                if (is_dirty || f.vreg_units[ui] > 1) && !ra_loc_spilled(home[ui]) && last_use[ui] > later_lim {
+                    let uu = ra_norm_units(f.vreg_units[ui])
+                    let .Some(nb) = raf_ensure_slot(mut home, u, uu, base_spill) else { return false }
+                    base_spill = nb
+                    pmoves.push(ParMove {
+                        from: .Reg(p),
+                        to: home[ui],
+                        class: f.vreg_class[ui],
+                        units: uu,
+                    })
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn raf_emit_before(
+    f: RaFunc,
+    env: RegEnv,
+    pools: RaPools,
+    pre: RafPrepass,
+    i: u64,
+    span: RafInstSpan,
+    mut home: Vec<Loc>,
+    mut cache: RafCache,
+    mut res: RaResult,
+    mut meta: RafSpillMeta,
+) fails { Error } {
+    let op_start = span.op_start
+    let op_len = span.op_len
+    // Plan reloads/copies for missing cache entries.
+    meta.pmoves.clear()
+    if !meta.deferred_homes.is_empty() { meta.deferred_homes.clear() }
+    if meta.remat.dirty {
+        meta.remat.u1.cur = 0
+        meta.remat.u2.cur = 0
+        meta.remat.u4.cur = 0
+        meta.remat.dirty = false
+    }
+    cache.cw_reg.clear()
+    cache.cw_vreg.clear()
+    let before_to = PRegSet.empty()
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind != .Use { continue }
+        let loc = res.allocs[op_start + k]
+        if loc == .Unassigned {
+            let vi = op.vreg.idx()
+            let h = home[vi]
+            if h is .Stack(_) {
+                res.allocs[op_start + k] = h
+                continue
+            }
+            if h is .Remat(_) {
+                // Reuse a slot already materialized for an earlier .Any use of
+                // the same vreg in this instruction so pmoves has no duplicate dst.
+                let prev: Loc = for pk in 0..k {
+                    let pop = f.operands[op_start + pk]
+                    if pop.kind == .Use && pop.vreg.id == op.vreg.id && res.allocs[op_start + pk].is_stack() {
+                        break res.allocs[op_start + pk]
+                    }
+                } else { .Unassigned }
+                if prev.is_stack() {
+                    res.allocs[op_start + k] = prev
+                    continue
+                }
+            }
+            let cls = f.vreg_class[vi]
+            let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
+            let src = raf_cached_src(regs, cache.cache_vreg.view_of(), op.vreg.id, h)
+            if src == .Unassigned {
+                fail .Internal { item: "ra_fast", what: "missing value for use" }
+            }
+            let uu = ra_norm_units(f.vreg_units[vi])
+            let dst: Loc = if h is .Remat(_) {
+                if pre.nonlocal[vi] {
+                    // Keep a non-local Remat home intact so sibling blocks not
+                    // dominated by this instruction still rematerialize instead
+                    // of reading an uninitialized slot.
+                    let bs = meta.base_spill
+                    let (off, nb) = raf_acquire_remat_slot(
+                        mut meta.remat,
+                        bs,
+                        op.vreg.id,
+                        f.vreg_class.len(),
+                        uu,
+                        f.has_returns_twice,
+                    )?
+                    meta.base_spill = nb
+                    .Stack(off)
+                } else {
+                    // Defer promoting a local Remat home until all parallel
+                    // moves for this instruction are built so a later register
+                    // use of the same vreg reads .Remat, not the new slot.
+                    let .Some((off, nb)) = raf_alloc_spill_slot(meta.base_spill, uu) else { fail raf_spill_overflow() }
+                    meta.base_spill = nb
+                    let slot: Loc = .Stack(off)
+                    meta.deferred_homes.push(RaVRegLoc { vreg: op.vreg.id, loc: slot })
+                    slot
+                }
+            } else {
+                let .Some(nb) = raf_ensure_slot(mut home, op.vreg.id, uu, meta.base_spill) else { fail raf_spill_overflow() }
+                meta.base_spill = nb
+                home[vi]
+            }
+            meta.pmoves.push(ParMove { from: src, to: dst, class: cls, units: uu })
+            res.allocs[op_start + k] = dst
+            continue
+        }
+        if loc is .Reg(r) {
+            let vi = op.vreg.idx()
+            let ri = r.idx()
+            if cache.cacheable.has(r) && cache.cache_vreg[ri] == op.vreg.id {
+                continue
+            }
+            if before_to.has(r) { continue }
+            before_to.add(r)
+            let cls = f.vreg_class[vi]
+            let regs = if cls == .Int { pools.int_regs.view_of() } else { pools.float_regs.view_of() }
+            let src = raf_cached_src(regs, cache.cache_vreg.view_of(), op.vreg.id, home[vi])
+            if src is .Unassigned {
+                fail .Internal { item: "ra_fast", what: "missing value for use" }
+            }
+            meta.pmoves.push(ParMove {
+                from: src,
+                to: .Reg(r),
+                class: cls,
+                units: ra_norm_units(f.vreg_units[vi]),
+            })
+            if cache.cacheable.has(r) {
+                cache.cw_reg.push(ri.to_u32())
+                cache.cw_vreg.push(op.vreg.id)
+            }
+        }
+    }
+
+    // Spill dirty block-local cached values that are still needed later
+    // and whose register will be overwritten or clobbered here.
+    let written = before_to
+    for k in 0..op_len {
+        let op = f.operands[op_start + k]
+        if op.kind == .Def || op.kind == .EarlyDef {
+            if res.allocs[op_start + k] is .Reg(r) {
+                written.add(r)
+            }
+        }
+    }
+    let dirty = written.union(span.clob)
+    if !dirty.is_empty() || !span.wide_clob.is_empty() {
+        let bs = meta.base_spill
+        let ok_i = raf_spill_dirty_class(
+            f,
+            pools.int_regs.view_of(),
+            dirty,
+            span.wide_clob,
+            span.cur_plus,
+            pre.last_use.view_of(),
+            cache.cache_vreg.view_of(),
+            mut home,
+            mut bs,
+            mut meta.pmoves,
+        )
+        if !ok_i { fail raf_spill_overflow() }
+        let ok_f = raf_spill_dirty_class(
+            f,
+            pools.float_regs.view_of(),
+            dirty,
+            span.wide_clob,
+            span.cur_plus,
+            pre.last_use.view_of(),
+            cache.cache_vreg.view_of(),
+            mut home,
+            mut bs,
+            mut meta.pmoves,
+        )
+        if !ok_f { fail raf_spill_overflow() }
+        meta.base_spill = bs
+    }
+
+    raf_flush_moves(env, mut meta, mut res.before_edits, i)?
+    if !meta.deferred_homes.is_empty() {
+        for di in 0..meta.deferred_homes.len() {
+            let d = meta.deferred_homes[di]
+            home[d.vreg.to_u64()] = d.loc
+        }
+    }
+}
+
+@inline(always)
+priv fn raf_kill_clob_class(regs: [PReg], vreg_units: [u8], clob: PRegSet, wide_clob: PRegSet, mut cache_vreg: Vec<u32>) {
+    let has_wide = !wide_clob.is_empty()
+    for p in regs {
+        if clob.has(p) {
+            cache_vreg[p.idx()] = NO_REG
+        } else if has_wide && wide_clob.has(p) {
+            let cv = cache_vreg[p.idx()]
+            if cv != NO_REG && vreg_units[cv.to_u64()] > 1 { cache_vreg[p.idx()] = NO_REG }
+        }
+    }
+}
+
+priv fn raf_update_cache(
+    f: RaFunc,
+    pools: RaPools,
+    span: RafInstSpan,
+    allocs: [Loc],
+    mut cache: RafCache,
+) {
+    for wi in 0..cache.cw_reg.len() {
+        cache.cache_vreg[cache.cw_reg[wi].to_u64()] = cache.cw_vreg[wi]
+    }
+    if !span.clob.is_empty() || !span.wide_clob.is_empty() {
+        let vreg_units = f.vreg_units.view_of()
+        raf_kill_clob_class(pools.int_regs.view_of(), vreg_units, span.clob, span.wide_clob, mut cache.cache_vreg)
+        raf_kill_clob_class(pools.float_regs.view_of(), vreg_units, span.clob, span.wide_clob, mut cache.cache_vreg)
+    }
+    for k in 0..span.op_len {
+        let op = f.operands[span.op_start + k]
+        if op.kind == .Def || op.kind == .EarlyDef {
+            if allocs[span.op_start + k] is .Reg(r) {
+                if cache.cacheable.has(r) {
+                    cache.cache_vreg[r.idx()] = op.vreg.id
+                }
+            }
+        }
+    }
+}
+
+// Write through non-local defs (and any defs that cannot be cached).
+priv fn raf_emit_after(
+    f: RaFunc,
+    env: RegEnv,
+    pre: RafPrepass,
+    i: u64,
+    span: RafInstSpan,
+    cacheable: PRegSet,
+    mut home: Vec<Loc>,
+    mut res: RaResult,
+    mut meta: RafSpillMeta,
+) fails { Error } {
+    meta.pmoves.clear()
+    for k in 0..span.op_len {
+        let op = f.operands[span.op_start + k]
+        if op.kind == .Def || op.kind == .EarlyDef {
+            let vi = op.vreg.idx()
+            if home[vi] is .Remat(_) { continue }
+            let loc = res.allocs[span.op_start + k]
+            let need_store = pre.nonlocal[vi]
+            if loc is .Reg(r) {
+                if !cacheable.has(r) { need_store = true }
+            }
+            if need_store {
+                let uu = ra_norm_units(f.vreg_units[vi])
+                let .Some(nb) = raf_ensure_slot(mut home, op.vreg.id, uu, meta.base_spill) else { fail raf_spill_overflow() }
+                meta.base_spill = nb
+                if loc != home[vi] {
+                    meta.pmoves.push(ParMove {
+                        from: loc,
+                        to: home[vi],
+                        class: f.vreg_class[vi],
+                        units: uu,
+                    })
+                }
+            }
+        }
+    }
+    raf_flush_moves(env, mut meta, mut res.after_edits, i)?
+}
+
+// Emit edge moves: home(arg) -> home(param), folding any branch defs.
+priv fn raf_emit_edges(
+    f: RaFunc,
+    env: RegEnv,
+    b: u64,
+    home: [Loc],
+    branch_defs: [RaVRegLoc],
+    mut res: RaResult,
+    mut meta: RafSpillMeta,
+) fails { Error } {
+    let ns = f.blocks[b].succs.len()
+    for si in 0..ns {
+        let s = f.blocks[b].succs[si].to_u64()
+        let n_params = f.blocks[s].params.len()
+        meta.pmoves.clear()
+        for pi in 0..n_params {
+            let arg = f.blocks[b].succ_args[si][pi]
+            let param = f.blocks[s].params[pi]
+            let src = ra_find_vreg_loc(branch_defs, arg.id, home[arg.idx()])
+            let dst = home[param.idx()]
+            if src != dst {
+                meta.pmoves.push(ParMove {
+                    from: src,
+                    to: dst,
+                    class: f.vreg_class[param.idx()],
+                    units: ra_norm_units(f.vreg_units[param.idx()]),
+                })
+            }
+        }
+        for di in 0..branch_defs.len() {
+            let bd = branch_defs[di]
+            let vi = bd.vreg.to_u64()
+            if bd.loc != home[vi] {
+                meta.pmoves.push(ParMove {
+                    from: bd.loc,
+                    to: home[vi],
+                    class: f.vreg_class[vi],
+                    units: ra_norm_units(f.vreg_units[vi]),
+                })
+            }
+        }
+        if !meta.pmoves.is_empty() {
+            ra_ensure_edge_edits(mut res.edge_edits[b], ns)
+            raf_flush_moves(env, mut meta, mut res.edge_edits[b], si)?
+        }
+    }
+}
+
+/// O(N) cached fast register allocator with lazy spill slots for block-local values.
+priv fn alloc_local(f: RaFunc, env: RegEnv) -> RaResult fails { Error } {
+    ra_validate_func(f, "ra_fast")?
+    let n_vregs = f.vreg_class.len()
+    let n_insts = f.insts.len()
+    let n_blocks = f.blocks.len()
+
+    let pools = RaPools {
+        int_regs: ra_filter_regs(env.int_regs.view_of(), env),
+        float_regs: ra_filter_regs(env.float_regs.view_of(), env),
+    }
+    let cacheable = PRegSet.empty()
+    for p in pools.int_regs.view_of() { cacheable.add(p) }
+    for p in pools.float_regs.view_of() { cacheable.add(p) }
+
+    let max_u_u8 = ra_norm_units(env.max_vec_units)
+    for v in 0..n_vregs {
+        let u = ra_norm_units(f.vreg_units[v])
+        if u > max_u_u8 { max_u_u8 = u }
+    }
+    let max_u = max_u_u8.to_u32()
+
+    let pre = raf_prepass(f)
+    let (home, base_spill) = raf_init_homes(f, env, pools, pre, max_u)?
+    let dead_insts = Vec.filled<bool>(n_insts, false)
+    let res = ra_init_result(f, home.view_of(), move dead_insts, "ra_fast")?
+
+    let cache_vreg = Vec.filled<u32>(128, NO_REG)
+    let cache = RafCache { cache_vreg: move cache_vreg, cw_reg: [], cw_vreg: [], cacheable }
+    let meta = RafSpillMeta {
+        scratch_slot: 0,
+        max_u,
+        base_spill,
+        stats: RaEditStats { spills: 0, reloads: 0, moves: 0, remats: 0, used_scratch: false },
+        pmoves: [],
+        tmp_edits: [],
+        deferred_homes: [],
+        remat: RafRematSlots {
+            u1: RafRematBucket { slots: [], cur: 0 },
+            u2: RafRematBucket { slots: [], cur: 0 },
+            u4: RafRematBucket { slots: [], cur: 0 },
+            rt_slot: [],
+            dirty: false,
+        },
+    }
+
+    let branch_defs: Vec<RaVRegLoc> = []
+    for b in 0..n_blocks {
+        let i_start = f.blocks[b].inst_start.to_u64()
+        let i_end = f.blocks[b].inst_end.to_u64()
+        branch_defs.clear()
+        for r in 0..128 { cache.cache_vreg[r] = NO_REG }
+
+        for i in i_start..i_end {
+            let span = raf_assign_inst(
+                f,
+                env,
+                pools,
+                LocalState {
+                    home: home.view_of(),
+                    cache_vreg: cache.cache_vreg.view_of(),
+                    last_use: pre.last_use.view_of(),
+                },
+                i,
+                mut res.allocs,
+            )?
+            raf_emit_before(f, env, pools, pre, i, span, mut home, mut cache, mut res, mut meta)?
+            raf_update_cache(f, pools, span, res.allocs.view_of(), mut cache)
+
+            let flags = f.insts[i].flags
+            if (flags & RA_INST_RET) != 0 {
+                continue
+            }
+            if (flags & RA_INST_BRANCH) != 0 {
+                for k in 0..span.op_len {
+                    let op = f.operands[span.op_start + k]
+                    if op.kind == .Def || op.kind == .EarlyDef {
+                        let vi = op.vreg.idx()
+                        if pre.nonlocal[vi] {
+                            let loc = res.allocs[span.op_start + k]
+                            if loc != home[vi] {
+                                branch_defs.push(RaVRegLoc { vreg: op.vreg.id, loc })
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            raf_emit_after(f, env, pre, i, span, cacheable, mut home, mut res, mut meta)?
+        }
+
+        raf_emit_edges(f, env, b, home.view_of(), branch_defs.view_of(), mut res, mut meta)?
+    }
+
+    let used_regs = ra_collect_used_regs(
+        f,
+        env,
+        res.allocs.view_of(),
+        res.param_allocs.view_of(),
+        res.before_edits.view_of(),
+        res.after_edits.view_of(),
+        res.edge_edits.view_of(),
+    )
+    res.used_regs = used_regs
+    res.spill_units = if meta.base_spill == max_u && !meta.stats.used_scratch {
+        0
+    } else {
+        meta.base_spill
+    }
+    res.num_spills = meta.stats.spills
+    res.num_reloads = meta.stats.reloads
+    res.num_moves = meta.stats.moves
+    res.num_remats = meta.stats.remats
+    res
+}

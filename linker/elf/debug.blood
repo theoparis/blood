@@ -1,0 +1,781 @@
+namespace linker.elf
+
+// Clean-room ELF64 non-alloc `.debug_*` section collection, concatenation,
+// and relocation (x86-64 and AArch64) with DWARF tombstones for GC'd,
+// COMDAT-discarded, dead-merge-piece, and ICF-folded targets.
+//
+// Zero-copy: payloads and `SHT_RELA` tables stay in `Graph` blobs and are
+// copied and patched directly into the final output buffer after `alloc_file_end`.
+// Tombstone values follow the DWARF max-address convention (verified with
+// `dwarfdump --verify`, `readelf`, and `addr2line`):
+// - `0xFFFF_FFFF_FFFF_FFFE` (`-2`) in `.debug_ranges` and `.debug_loc`
+//   (avoiding both `(0, 0)` end-of-list and `(-1, base)` base-address selection).
+// - `0xFFFF_FFFF_FFFF_FFFF` (`-1`) in all other `.debug_*` sections (including
+//   DWARF 5 `.debug_rnglists` and `.debug_loclists`, which are opcode-tagged).
+// Addends are never added to a tombstone so dead `(begin, end)` pairs collapse
+// to an empty `(tomb, tomb)` range without wrapping.
+
+priv const DWARF_TOMBSTONE_DEFAULT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const DWARF_TOMBSTONE_RANGE: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+@inline(always)
+priv fn is_debug_or_zdebug_name(nm: [u8]) -> bool {
+    (nm.len() >= 7 && std.bytes.eq(nm[0..7], b".debug_"))
+        || (nm.len() >= 8 && std.bytes.eq(nm[0..8], b".zdebug_"))
+}
+
+/// Fast prefix probe in a section-header string table without scanning to NUL.
+/// Neither `.debug_` nor `.zdebug_` contains NUL, so a match cannot cross NUL.
+@inline(always)
+priv fn is_debug_or_zdebug_prefix(raw: [u8], shstr_off: u64, shstr_len: u64, name_off: u32) -> bool {
+    let no = name_off.to_u64()
+    if no >= shstr_len {
+        return false
+    }
+    let rem = shstr_len - no
+    if rem < 7 {
+        return false
+    }
+    let p = shstr_off + no
+    if raw[p] != '.' {
+        return false
+    }
+    let c1 = raw[p + 1]
+    if c1 == 'd' {
+        return std.bytes.eq(raw[p..p + 7], b".debug_")
+    }
+    c1 == 'z' && rem >= 8 && std.bytes.eq(raw[p..p + 8], b".zdebug_")
+}
+
+/// Blob, file, and section-header string-table coordinates for debug collection (32 B).
+@derive(Copy, Eq)
+priv struct DebugObjLoc {
+    priv base_off: u64,
+    priv shstr_off: u64,
+    priv shstr_len: u64,
+    priv blob: linker.core.BlobId,
+    priv fid: linker.core.FileId,
+}
+
+/// Read-only per-section views for collecting retained `.debug_*` sections (64 B).
+@derive(Copy)
+priv struct DebugSecViews {
+    priv shdrs: [RawShdr],
+    priv is_debug_sec: [bool],
+    priv sec_discarded: [bool],
+    priv rela_for_sec: [u32],
+}
+
+/// Record retained non-alloc `.debug_*` sections of one `ET_REL` object into
+/// `g.debug.secs` and return a `shnum`-length map `sh_idx -> debug_sec_idx` (`NIL` if absent).
+priv fn collect_debug_secs(
+    mut g: linker.core.Graph,
+    raw: [u8],
+    loc: DebugObjLoc,
+    secs: DebugSecViews,
+    mut obj_data: u64,
+    mut obj_relocs: u64,
+    mut cstr_rem: u64,
+    label: str,
+) -> Vec<u32> fails { linker.core.Error } {
+    let shnum = secs.shdrs.len()
+    let sec_to_dbg: Vec<u32> = Vec.filled(shnum, linker.core.NIL)
+    for i in 1..shnum {
+        if !secs.is_debug_sec[i] || secs.sec_discarded[i] {
+            continue
+        }
+        let sh = secs.shdrs[i]
+        let raw_nm = read_cstr(raw, loc.shstr_off, loc.shstr_len, sh.name, .MalformedObject, label)?
+        charge_cstr_scan(mut cstr_rem, raw_nm.len(), label)?
+        if raw_nm.len() >= 8 && std.bytes.eq(raw_nm[0..8], b".zdebug_") {
+            fail linker.core.Error.of(.Unsupported, label, "compressed .zdebug_* section '${linker.core.escape_bytes(raw_nm)}' is not supported")
+        }
+        if (sh.flags & SHF_COMPRESSED) != 0 {
+            fail linker.core.Error.of(.Unsupported, label, "SHF_COMPRESSED .debug_* section '${linker.core.escape_bytes(raw_nm)}' is not supported")
+        }
+        if (sh.flags & (SHF_WRITE | SHF_EXECINSTR | SHF_TLS)) != 0 {
+            fail linker.core.Error.of(.MalformedObject, label, "invalid section flags on non-alloc '${linker.core.escape_bytes(raw_nm)}'")
+        }
+        let .Some(al) = linker.core.norm_align(sh.addralign, g.limits.max_align) else {
+            fail linker.core.Error.of(.BadAlignment, label, "invalid sh_addralign ${sh.addralign} on '${linker.core.escape_bytes(raw_nm)}'")
+        }
+        g.charge_section_payload(mut obj_data, false, sh.size, label)?
+        if g.debug.secs.len() >= g.limits.max_total_atoms || g.debug.secs.len() >= linker.core.NIL.to_u64() {
+            fail linker.core.Error.limit(label, "total debug section count exceeds limit")
+        }
+        let rela_off: u64 = 0
+        let rela_cnt: u32 = 0
+        let ri = secs.rela_for_sec[i]
+        if ri != linker.core.NIL {
+            let rsh = secs.shdrs[ri.to_u64()]
+            let cnt = rsh.size / RELA_SIZE
+            g.charge_relocs(mut obj_relocs, cnt, label)?
+            rela_off = loc.base_off + rsh.offset
+            rela_cnt = cnt.to_u32()
+        }
+        let fl: u16 = (if (sh.flags & SHF_MERGE) != 0 { linker.core.ATOM_MERGE } else { 0 })
+            | (if (sh.flags & SHF_STRINGS) != 0 { linker.core.ATOM_STRINGS } else { 0 })
+        let es: u32 = if (sh.flags & SHF_MERGE) != 0 && sh.entsize <= std.u32.MAX.to_u64() {
+            sh.entsize.to_u32()
+        } else {
+            0
+        }
+        let nm_id = g.names.intern(raw_nm)?
+        let di = g.debug.secs.len().to_u32()
+        g.debug.secs.push(linker.core.DebugSec {
+            data_off: loc.base_off + sh.offset,
+            size: sh.size,
+            align: al,
+            rela_off,
+            rela_cnt,
+            file: loc.fid,
+            blob: loc.blob,
+            name: nm_id,
+            ent_size: es,
+            flags: fl,
+        })
+        sec_to_dbg[i] = di
+    }
+    sec_to_dbg
+}
+
+@derive(Copy, Eq)
+priv struct DebugGroup {
+    name: linker.core.NameId,
+    file_off: u64,
+    size: u64,
+    align: u64,
+    is_ranges_or_loc: bool,
+    is_merge_str1: bool,
+}
+
+priv struct DebugPlan {
+    groups: Vec<DebugGroup>,
+    sec_group: Vec<u32>,
+    sec_out_off: Vec<u64>,
+}
+
+priv fn debug_plan_empty() -> DebugPlan {
+    DebugPlan { groups: [], sec_group: [], sec_out_off: [] }
+}
+
+@inline(always)
+priv fn dbg_name_hash(k0: u64, k1: u64, nid: linker.core.NameId) -> u64 {
+    let x = nid.raw
+    let b: [u8; 4] = [
+        (x & 0xFF).to_u8(),
+        ((x >> 8) & 0xFF).to_u8(),
+        ((x >> 16) & 0xFF).to_u8(),
+        ((x >> 24) & 0xFF).to_u8(),
+    ]
+    std.crypto.siphash13(k0, k1, b[0..4])
+}
+
+priv fn dbg_rehash_groups(groups: [DebugGroup], k0: u64, k1: u64, cap: u64) -> Vec<u32> {
+    let slots: Vec<u32> = Vec.filled(cap, linker.core.NIL)
+    let mask = cap - 1
+    for gi in 0..groups.len() {
+        let pos = dbg_name_hash(k0, k1, groups[gi].name) & mask
+        while slots[pos] != linker.core.NIL {
+            pos = (pos + 1) & mask
+        }
+        slots[pos] = gi.to_u32()
+    }
+    slots
+}
+
+priv fn dbg_sec_is_merge_str1(g: linker.core.Graph, ds: linker.core.DebugSec) -> bool {
+    if ds.flags != (linker.core.ATOM_MERGE | linker.core.ATOM_STRINGS) || ds.ent_size != 1 {
+        return false
+    }
+    if ds.size == 0 {
+        return true
+    }
+    let raw = g.blob_bytes(ds.blob)
+    raw[ds.data_off + ds.size - 1] == 0
+}
+
+/// Group `g.debug.secs` by section name in deterministic first-seen order,
+/// concatenate inputs with their alignment, append non-alloc `OutShdr`s, and
+/// advance `tail_off` (bounded by `max_out` and `SHN_LORESERVE`).
+priv fn plan_debug_sections(
+    g: linker.core.Graph,
+    mut tail_off: u64,
+    mut shdrs: Vec<OutShdr>,
+    max_out: u64,
+) -> DebugPlan fails { linker.core.Error } {
+    let n = g.debug.secs.len()
+    if n == 0 {
+        return debug_plan_empty()
+    }
+    let k0 = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed[0..16], 8)
+    let groups: Vec<DebugGroup> = []
+    let slots: Vec<u32> = []
+    let sec_group: Vec<u32> = Vec.with_capacity(n)
+    let sec_out_off: Vec<u64> = Vec.with_capacity(n)
+    // Reserve 3 trailing headers (.symtab, .strtab, .shstrtab) that always
+    // follow emitted .debug_* sections (strip != .All), matching emit.blood.
+    let max_sh = SHN_LORESERVE.to_u64()
+    if shdrs.len() >= max_sh - 4 {
+        fail linker.core.Error.limit("emit", "output section header count exceeds 65279")
+    }
+    let max_groups = max_sh - 4 - shdrs.len()
+
+    for di in 0..n {
+        let ds = g.debug.secs[di]
+        if ds.file.idx() >= g.files.len() || !linker.core.is_pow2(ds.align) || ds.align > g.limits.max_align {
+            fail linker.core.Error.of(.Internal, "debug", "invalid debug section file or alignment")
+        }
+        if !g.blob_valid(ds.blob) || !linker.core.range_ok(g.blob_bytes(ds.blob).len(), ds.data_off, ds.size) {
+            fail linker.core.Error.of(.Internal, "debug", "debug section payload out of blob bounds")
+        }
+        let .Some(rbytes) = linker.core.checked_mul(ds.rela_cnt.to_u64(), RELA_SIZE) else {
+            fail linker.core.Error.of(.Internal, "debug", "debug relocation span overflow")
+        }
+        if ds.rela_cnt > 0 && !linker.core.range_ok(g.blob_bytes(ds.blob).len(), ds.rela_off, rbytes) {
+            fail linker.core.Error.of(.Internal, "debug", "debug relocation table out of blob bounds")
+        }
+        let gi_opt: u32 = if slots.is_empty() {
+            let found = linker.core.NIL
+            for k in 0..groups.len() {
+                if groups[k].name == ds.name {
+                    found = k.to_u32()
+                    break
+                }
+            }
+            found
+        } else {
+            let mask = slots.len() - 1
+            let pos = dbg_name_hash(k0, k1, ds.name) & mask
+            let found = linker.core.NIL
+            while slots[pos] != linker.core.NIL {
+                let cand = slots[pos]
+                if groups[cand.to_u64()].name == ds.name {
+                    found = cand
+                    break
+                }
+                pos = (pos + 1) & mask
+            }
+            found
+        }
+        let ms1 = dbg_sec_is_merge_str1(g, ds)
+        let gi: u64 = if gi_opt == linker.core.NIL {
+            if groups.len() >= max_groups {
+                fail linker.core.Error.limit("emit", "output section header count exceeds 65279")
+            }
+            let nm = g.names.bytes_of(ds.name)
+            let is_rl = std.bytes.eq(nm, b".debug_ranges") || std.bytes.eq(nm, b".debug_loc")
+            let idx = groups.len()
+            groups.push(DebugGroup {
+                name: ds.name,
+                file_off: 0,
+                size: 0,
+                align: ds.align,
+                is_ranges_or_loc: is_rl,
+                is_merge_str1: ms1,
+            })
+            if idx == 8 {
+                slots = dbg_rehash_groups(groups.view_of(), k0, k1, 32)
+            } else if !slots.is_empty() {
+                if (groups.len() + 1) * 2 > slots.len() {
+                    slots = dbg_rehash_groups(groups.view_of(), k0, k1, slots.len() * 2)
+                } else {
+                    let mask = slots.len() - 1
+                    let pos = dbg_name_hash(k0, k1, ds.name) & mask
+                    while slots[pos] != linker.core.NIL {
+                        pos = (pos + 1) & mask
+                    }
+                    slots[pos] = idx.to_u32()
+                }
+            }
+            idx
+        } else {
+            gi_opt.to_u64()
+        }
+        let cur_sz = groups[gi].size
+        let .Some(ooff) = linker.core.align_up(cur_sz, ds.align) else {
+            fail linker.core.Error.limit("debug", "debug section offset overflow")
+        }
+        let .Some(nsz) = linker.core.checked_add(ooff, ds.size) else {
+            fail linker.core.Error.limit("debug", "debug section size overflow")
+        }
+        if nsz > max_out {
+            fail linker.core.Error.limit("debug", "debug section exceeds max_output_bytes")
+        }
+        groups[gi].size = nsz
+        if ds.align > groups[gi].align {
+            groups[gi].align = ds.align
+        }
+        if !ms1 {
+            groups[gi].is_merge_str1 = false
+        }
+        sec_group.push(gi.to_u32())
+        sec_out_off.push(ooff)
+    }
+
+    for gi in 0..groups.len() {
+        let grp = groups[gi]
+        let .Some(fo) = linker.core.align_up(tail_off, grp.align) else {
+            fail linker.core.Error.limit("debug", "debug section file offset overflow")
+        }
+        let .Some(end_off) = linker.core.checked_add(fo, grp.size) else {
+            fail linker.core.Error.limit("debug", "debug section end offset overflow")
+        }
+        if end_off > max_out {
+            fail linker.core.Error.limit("emit", "output image with debug sections exceeds max_output_bytes")
+        }
+        groups[gi].file_off = fo
+        tail_off = end_off
+        let nm_raw = g.names.bytes_of(grp.name)
+        let nm_vec: Vec<u8> = Vec.with_capacity(nm_raw.len())
+        nm_vec.push_bytes(nm_raw)
+        let sh_flags: u64 = if grp.is_merge_str1 { SHF_MERGE | SHF_STRINGS } else { 0 }
+        let sh_entsize: u64 = if grp.is_merge_str1 { 1 } else { 0 }
+        shdrs.push(OutShdr {
+            name: move nm_vec,
+            sh_type: SHT_PROGBITS,
+            sh_flags,
+            sh_addr: 0,
+            sh_offset: fo,
+            sh_size: grp.size,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: grp.align,
+            sh_entsize,
+        })
+    }
+
+    DebugPlan { groups, sec_group, sec_out_off }
+}
+
+@derive(Copy, Eq)
+priv enum DbgRelKind {
+    Noop,
+    Abs64,
+    Abs32U,
+    Abs32S,
+    Abs32Any,
+    Pc32S,
+    Pc32Any,
+    Pc64,
+    Dtpoff32,
+    Dtpoff64,
+}
+
+@inline(always)
+priv fn decode_dbg_rel(is_arm64: bool, code: u32) -> Option<(DbgRelKind, u64)> {
+    if is_arm64 {
+        if code == R_AARCH64_NONE || code == R_AARCH64_NONE_256 { return .Some((.Noop, 0)) }
+        if code == R_AARCH64_ABS64 { return .Some((.Abs64, 8)) }
+        if code == R_AARCH64_ABS32 { return .Some((.Abs32Any, 4)) }
+        if code == R_AARCH64_PREL32 { return .Some((.Pc32Any, 4)) }
+        if code == R_AARCH64_PREL64 { return .Some((.Pc64, 8)) }
+        if code == R_AARCH64_TLS_DTPREL { return .Some((.Dtpoff64, 8)) }
+        .None
+    } else {
+        if code == R_X86_64_NONE { return .Some((.Noop, 0)) }
+        if code == R_X86_64_64 { return .Some((.Abs64, 8)) }
+        if code == R_X86_64_32 { return .Some((.Abs32U, 4)) }
+        if code == R_X86_64_32S { return .Some((.Abs32S, 4)) }
+        if code == R_X86_64_PC32 { return .Some((.Pc32S, 4)) }
+        if code == R_X86_64_PC64 { return .Some((.Pc64, 8)) }
+        if code == R_X86_64_DTPOFF32 { return .Some((.Dtpoff32, 4)) }
+        if code == R_X86_64_DTPOFF64 { return .Some((.Dtpoff64, 8)) }
+        .None
+    }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct DbgGlobal {
+    name_raw: u32,
+    is_weak: u8,
+    dbg_sec: u32,
+    value: u64,
+}
+
+@derive(Copy, Eq)
+priv enum DbgTarget {
+    Tombstone,
+    Val { s: u64, add: i64, dbg_group: u32, is_tls: bool },
+}
+
+priv fn find_dbg_sym_sec(sym_secs: [(u32, u32)], sid_raw: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = sym_secs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = sym_secs[mid].0
+        if k < sid_raw {
+            lo = mid + 1
+        } else if k > sid_raw {
+            hi = mid
+        } else {
+            return sym_secs[mid].1
+        }
+    }
+    linker.core.NIL
+}
+
+priv fn find_dbg_global(dgs: [DbgGlobal], name_raw: u32) -> Option<(u32, u64)> {
+    if dgs.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = dgs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dgs[mid].name_raw < name_raw {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < dgs.len() && dgs[lo].name_raw == name_raw {
+        .Some((dgs[lo].dbg_sec, dgs[lo].value))
+    } else {
+        .None
+    }
+}
+
+priv fn dbg_sec_target(plan: DebugPlan, tdi: u32, val: u64, add: i64) -> DbgTarget fails { linker.core.Error } {
+    let ti = tdi.to_u64()
+    let .Some(s) = linker.core.checked_add(plan.sec_out_off[ti], val) else {
+        fail linker.core.Error.of(.RelocOverflow, "debug", "debug section target offset overflow")
+    }
+    .Val { s, add, dbg_group: plan.sec_group[ti], is_tls: false }
+}
+
+priv fn resolve_dbg_def_sym(
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    sid: linker.core.SymId,
+    add: i64,
+    is_dtpoff: bool,
+    fid: linker.core.FileId,
+) -> DbgTarget fails { linker.core.Error } {
+    let sy = g.symbols[sid.idx()]
+    if sy.place == .Abs {
+        return .Val { s: sy.value, add, dbg_group: linker.core.NIL, is_tls: false }
+    }
+    if sy.place != .Atom || sy.atom.is_nil() {
+        return .Tombstone
+    }
+    let a = g.atoms[sy.atom.idx()]
+    let is_tls = (a.flags & linker.core.ATOM_TLS) != 0 || sy.kind == .Tls
+    if is_dtpoff != is_tls {
+        let msg = if is_dtpoff {
+            "debug DTPOFF relocation targets non-TLS symbol"
+        } else {
+            "non-TLS debug relocation targets TLS symbol"
+        }
+        fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, fid), msg)
+    }
+    if g.debug.is_icf_folded(sid) {
+        return .Tombstone
+    }
+    if (a.flags & linker.core.ATOM_DISCARDED) != 0 || (a.flags & linker.core.ATOM_LIVE) == 0 {
+        return .Tombstone
+    }
+    let (s, ea): (u64, i64) = if a.kind == .EhFrame {
+        if !lay.eh_frame.present {
+            return .Tombstone
+        }
+        if sy.kind == .Section {
+            if add < 0 { return .Tombstone }
+            let .Some(q) = linker.core.checked_add(sy.value, add.to_u64()) else { return .Tombstone }
+            let .Some(eoff) = eh_translate_sym(eh_out, sy.atom, q) else { return .Tombstone }
+            (lay.eh_frame.vaddr + eoff, 0)
+        } else {
+            let .Some(eoff) = eh_translate_sym(eh_out, sy.atom, sy.value) else { return .Tombstone }
+            (lay.eh_frame.vaddr + eoff, add)
+        }
+    } else if (a.flags & linker.core.ATOM_MERGED_OUT) != 0 {
+        if sy.kind == .Section {
+            if add < 0 { return .Tombstone }
+            let .Some(q) = linker.core.checked_add(sy.value, add.to_u64()) else { return .Tombstone }
+            let .Some((canon, coff)) = mt.translate(sy.atom, q) else { return .Tombstone }
+            (lay.atom_vaddr[canon.idx()] + coff, 0)
+        } else {
+            let .Some((canon, coff)) = mt.translate(sy.atom, sy.value) else { return .Tombstone }
+            (lay.atom_vaddr[canon.idx()] + coff, add)
+        }
+    } else {
+        (lay.atom_vaddr[sy.atom.idx()] + sy.value, add)
+    }
+    if is_tls {
+        // Non-alloc DWARF DTPOFF is always relative to the start of PT_TLS
+        // (even in executables where SHF_ALLOC TLSLD relaxes to LE).
+        if !lay.has_tls || s < lay.tls_vaddr {
+            fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, fid), "debug TLS symbol outside PT_TLS")
+        }
+        return .Val { s: s - lay.tls_vaddr, add: ea, dbg_group: linker.core.NIL, is_tls: true }
+    }
+    .Val { s, add: ea, dbg_group: linker.core.NIL, is_tls: false }
+}
+
+/// Scalar target coordinates for one `.debug_*` relocation (24 B).
+@derive(Copy, Eq)
+priv struct DbgRelocSite {
+    priv add: i64,
+    priv sid: linker.core.SymId,
+    priv r_sym: u32,
+    priv fid: linker.core.FileId,
+    priv is_dtpoff: bool,
+}
+
+priv fn resolve_dbg_target(
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    plan: DebugPlan,
+    sym_secs: [(u32, u32)],
+    dgs: [DbgGlobal],
+    site: DbgRelocSite,
+) -> DbgTarget fails { linker.core.Error } {
+    if site.r_sym == 0 {
+        return .Val { s: 0, add: site.add, dbg_group: linker.core.NIL, is_tls: false }
+    }
+    let sy = g.symbols[site.sid.idx()]
+    if sy.place == .SigOnly {
+        let tdi = find_dbg_sym_sec(sym_secs, site.sid.raw)
+        if tdi != linker.core.NIL {
+            if sy.bind != .Local && !sy.name.is_empty() {
+                if find_dbg_global(dgs, sy.name.raw) is .Some((wdi, wval)) {
+                    return dbg_sec_target(plan, wdi, wval, site.add)?
+                }
+            }
+            return dbg_sec_target(plan, tdi, sy.value, site.add)?
+        }
+        return .Tombstone
+    }
+    if sy.bind == .Local {
+        return resolve_dbg_def_sym(g, lay, mt, eh_out, site.sid, site.add, site.is_dtpoff, site.fid)?
+    }
+    if sy.place == .Discarded {
+        // Resolve cross-CU COMDAT debug symbols (e.g. `.debug_macro`) to the
+        // winning debug definition; tombstone discarded alloc COMDAT copies so
+        // their DIEs do not overlap the winning copy's address range.
+        if !sy.name.is_empty() {
+            if find_dbg_global(dgs, sy.name.raw) is .Some((wdi, wval)) {
+                return dbg_sec_target(plan, wdi, wval, site.add)?
+            }
+        }
+        return .Tombstone
+    }
+    if sy.global.is_nil() {
+        if !sy.name.is_empty() {
+            if find_dbg_global(dgs, sy.name.raw) is .Some((wdi, wval)) {
+                return dbg_sec_target(plan, wdi, wval, site.add)?
+            }
+        }
+        return .Tombstone
+    }
+    let gl = g.globals[sy.global.idx()]
+    match gl.state {
+        .DefGlobal | .DefWeak | .Common => {
+            if gl.def.is_nil() {
+                return .Tombstone
+            }
+            if site.is_dtpoff != linker.core.global_target_is_tls(g, gl) {
+                let msg = if site.is_dtpoff {
+                    "debug DTPOFF relocation targets non-TLS symbol"
+                } else {
+                    "non-TLS debug relocation targets TLS symbol"
+                }
+                fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, site.fid), msg)
+            }
+            resolve_dbg_def_sym(g, lay, mt, eh_out, gl.def, site.add, site.is_dtpoff, site.fid)?
+        }
+        .Synth => {
+            let sv = synth_vaddr(g, lay, gl.synth, gl.synth_sec)?
+            .Val { s: sv, add: site.add, dbg_group: linker.core.NIL, is_tls: false }
+        }
+        .Shared | .Undef | .UndefWeak | .Lazy => {
+            if !sy.name.is_empty() {
+                if find_dbg_global(dgs, sy.name.raw) is .Some((wdi, wval)) {
+                    return dbg_sec_target(plan, wdi, wval, site.add)?
+                }
+            }
+            .Tombstone
+        }
+    }
+}
+
+@inline(always)
+priv fn wide_to_u32_or_i32(d: linker.core.WideDelta) -> Option<u32> {
+    if d.to_u32() is .Some(v) {
+        .Some(v)
+    } else {
+        d.to_i32_bits()
+    }
+}
+
+/// Copy and relocate all planned `.debug_*` sections directly into `out`.
+/// Returns the number of non-`NONE` debug relocations applied.
+priv fn emit_debug_sections(
+    mut out: Vec<u8>,
+    g: linker.core.Graph,
+    lay: Layout,
+    mt: linker.core.MergeTable,
+    eh_out: EhOutput,
+    plan: DebugPlan,
+    is_arm64: bool,
+) -> u64 fails { linker.core.Error } {
+    if plan.groups.is_empty() {
+        return 0
+    }
+    let raw_ss = g.debug.sym_secs.view_of()
+    let sorted = for i in 1..raw_ss.len() {
+        if raw_ss[i].0 < raw_ss[i - 1].0 {
+            break false
+        }
+    } else { true }
+    let ss_copy: Vec<(u32, u32)> = []
+    if !sorted {
+        ss_copy.reserve(raw_ss.len())
+        for kv in raw_ss { ss_copy.push(kv) }
+        ss_copy.sort()
+    }
+    let sym_secs: [(u32, u32)] = if sorted { raw_ss } else { ss_copy.view_of() }
+
+    let dgs: Vec<DbgGlobal> = []
+    for kv in sym_secs {
+        if kv.0.to_u64() >= g.symbols.len() || kv.1.to_u64() >= g.debug.secs.len() {
+            fail linker.core.Error.of(.Internal, "debug", "debug symbol-section mapping out of bounds")
+        }
+        let sy = g.symbols[kv.0.to_u64()]
+        if sy.bind != .Local && !sy.name.is_empty() {
+            let iw: u8 = if sy.bind == .Weak { 1 } else { 0 }
+            dgs.push(DbgGlobal { name_raw: sy.name.raw, is_weak: iw, dbg_sec: kv.1, value: sy.value })
+        }
+    }
+    if dgs.len() > 1 {
+        dgs.sort()
+    }
+
+    let applied: u64 = 0
+    for di in 0..g.debug.secs.len() {
+        let ds = g.debug.secs[di]
+        let gi = plan.sec_group[di]
+        let grp = plan.groups[gi.to_u64()]
+        let sec_ooff = plan.sec_out_off[di]
+        let base_fo = grp.file_off + sec_ooff
+        let src = g.blob_bytes(ds.blob)
+        if ds.size > 0 {
+            out.copy_from_slice(base_fo, src, ds.data_off, ds.size)
+        }
+        if ds.rela_cnt == 0 {
+            continue
+        }
+        let fi = g.files[ds.file.idx()]
+        let tomb = if grp.is_ranges_or_loc { DWARF_TOMBSTONE_RANGE } else { DWARF_TOMBSTONE_DEFAULT }
+        let tomb32 = (tomb & 0xFFFF_FFFF).to_u32()
+        for j in 0..ds.rela_cnt.to_u64() {
+            let ro = ds.rela_off + j * RELA_SIZE
+            let r_off = std.bytes.load_u64_le(src, ro)
+            let r_info = std.bytes.load_u64_le(src, ro + 8)
+            let r_add = linker.core.bits_to_i64(std.bytes.load_u64_le(src, ro + 16))
+            let r_sym = (r_info >> 32).to_u32()
+            let r_type = (r_info & 0xFFFF_FFFF).to_u32()
+            if r_sym >= fi.sym_len {
+                fail linker.core.Error.of(.MalformedObject, file_label(g, ds.file), "debug relocation symbol index $r_sym out of bounds")
+            }
+            let .Some((rk, width)) = decode_dbg_rel(is_arm64, r_type) else {
+                fail linker.core.Error.of(.Unsupported, file_label(g, ds.file), "unsupported relocation type $r_type in '${g.names.display(ds.name)}'")
+            }
+            if rk == .Noop {
+                continue
+            }
+            if !linker.core.range_ok(ds.size, r_off, width) {
+                fail linker.core.Error.of(.RelocOutOfBounds, file_label(g, ds.file), "debug relocation at offset $r_off (width $width) exceeds section size ${ds.size}")
+            }
+            let is_dtpoff = rk == .Dtpoff32 || rk == .Dtpoff64
+            let sid = linker.core.SymId { raw: fi.sym_start + r_sym }
+            let site = DbgRelocSite { add: r_add, sid, r_sym, fid: ds.file, is_dtpoff }
+            let tgt = resolve_dbg_target(g, lay, mt, eh_out, plan, sym_secs, dgs.view_of(), site)?
+            let foff = base_fo + r_off
+            match tgt {
+                .Tombstone => {
+                    if width == 8 {
+                        out.put_u64_le(foff, tomb)
+                    } else {
+                        out.put_u32_le(foff, tomb32)
+                    }
+                }
+                .Val { s, add, dbg_group, is_tls } => {
+                    if is_dtpoff != is_tls {
+                        let msg = if is_dtpoff {
+                            "debug DTPOFF relocation targets non-TLS symbol"
+                        } else {
+                            "non-TLS debug relocation targets TLS symbol"
+                        }
+                        fail linker.core.Error.of(.TlsTypeMismatch, file_label(g, ds.file), msg)
+                    }
+                    match rk {
+                        .Noop => {}
+                        .Abs64 => {
+                            let .Some(w) = linker.core.WideDelta.eval(s, add, 0).to_word64() else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug 64-bit relocation overflow")
+                            }
+                            out.put_u64_le(foff, w)
+                        }
+                        .Abs32U => {
+                            let .Some(w) = linker.core.WideDelta.eval(s, add, 0).to_u32() else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug 32-bit unsigned relocation overflow")
+                            }
+                            out.put_u32_le(foff, w)
+                        }
+                        .Abs32S => {
+                            let .Some(w) = linker.core.WideDelta.eval(s, add, 0).to_i32_bits() else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug 32-bit signed relocation overflow")
+                            }
+                            out.put_u32_le(foff, w)
+                        }
+                        .Abs32Any => {
+                            let .Some(w) = wide_to_u32_or_i32(linker.core.WideDelta.eval(s, add, 0)) else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug ABS32 relocation overflow")
+                            }
+                            out.put_u32_le(foff, w)
+                        }
+                        .Pc32S | .Pc32Any | .Pc64 => {
+                            if dbg_group != gi {
+                                fail linker.core.Error.of(.Unsupported, file_label(g, ds.file), "PC-relative debug relocation must target the same output debug section")
+                            }
+                            let d = linker.core.WideDelta.eval(s, add, sec_ooff + r_off)
+                            if rk == .Pc64 {
+                                let .Some(w) = d.to_i64() else {
+                                    fail reloc_err_f(g, ds.file, r_type, "debug PC64 relocation overflow")
+                                }
+                                out.put_u64_le(foff, linker.core.i64_to_bits(w))
+                            } else {
+                                let opt = if rk == .Pc32S { d.to_i32_bits() } else { wide_to_u32_or_i32(d) }
+                                let .Some(w) = opt else {
+                                    fail reloc_err_f(g, ds.file, r_type, "debug PC32 relocation overflow")
+                                }
+                                out.put_u32_le(foff, w)
+                            }
+                        }
+                        .Dtpoff32 => {
+                            let .Some(w) = linker.core.WideDelta.eval(s, add, 0).to_i32_bits() else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug DTPOFF32 relocation overflow")
+                            }
+                            out.put_u32_le(foff, w)
+                        }
+                        .Dtpoff64 => {
+                            let .Some(w) = linker.core.WideDelta.eval(s, add, 0).to_i64() else {
+                                fail reloc_err_f(g, ds.file, r_type, "debug DTPOFF64 relocation overflow")
+                            }
+                            out.put_u64_le(foff, linker.core.i64_to_bits(w))
+                        }
+                    }
+                }
+            }
+            applied += 1
+        }
+    }
+    applied
+}

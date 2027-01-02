@@ -43,8 +43,11 @@ the bundled example, and trap-record decoding, not arbitrary views.
 
 - Wasm retains one `ui.web.Surface<Msg>` (`Scene`, `Window.headless`,
   and reusable projection buffers) with **zero Wasm imports**. Its clock comes
-  from `performance.now()`. The host schedules `requestAnimationFrame` only
-  while `Scene.wants_frame_now()` is true; when only a future `Cmds.after`
+  from `performance.now()`. The host schedules `requestAnimationFrame` to
+  coalesce dirty canvas paints across events (initial mount, resize,
+  interleaved layer toggles, `contextrestored`, and hosts without
+  `requestAnimationFrame` still paint synchronously)
+  and while `Scene.wants_frame_now()` is true; when only a future `Cmds.after`
   timer is queued, it sleeps with `setTimeout` until `Scene.next_deadline_ns()`.
 - `step_surface` writes a 128-byte (32-word) `FrameHeader` carrying exact
   counts for all 7 GPU planes (`quads`, `tris`, `icons`, `runs`, `glyphs`,

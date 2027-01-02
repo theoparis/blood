@@ -23,3 +23,5 @@ Reads standard input when `FILE` is omitted or `-` (use `-- -` for a literal `-`
 | `--unsafe-html` | Trust raw HTML, and all URL schemes with `--commonmark` or `--gfm` |
 | `--width N` | Wrap ANSI output at `N` columns (default `80`) |
 | `-V`, `--version` | Print version |
+| `-h`, `--help` | Print help |
+| `--completions SHELL` | Print shell completion script (`bash`, `zsh`, or `fish`) |

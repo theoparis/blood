@@ -1,0 +1,2534 @@
+namespace backend.opt
+
+// Jump threading: for reachable blocks with >= 2 predecessors that compute only a
+// few threadable instructions (pure non-trapping ops, plus bounded non-volatile
+// loads, TrapIf, Assume, and lifetime markers) and branch on a condition, evaluate
+// the branch per incoming edge by substituting block params with edge arguments and
+// folding constants (including exact-same-pointer recent stores in the predecessor).
+// When values defined in the block escape into reachable blocks, promote them to
+// block parameters of unique b-only-predecessor successors that dominate each use
+// (only after confirming at least one incoming edge is threadable). Then clone the
+// needed and must-clone instructions in exact original order into the predecessor
+// (when it ends in Jump, or when all cloned ops are pure non-trapping) or into a
+// dedicated trampoline block on the threaded edge, and retarget that edge to the
+// chosen successor. Bounded to <= 512 threads.
+
+@derive(Copy, Eq)
+priv enum JtFactKind {
+    CmpConst,
+    MaskEq,
+    Rel,
+}
+
+@derive(Copy)
+priv struct JtFact {
+    c: u64,
+    mask: u64,
+    val: u32,
+    other: u32,
+    kind: JtFactKind,
+    cond: backend.ir.ICond,
+}
+
+@derive(Copy)
+priv struct JtValFacts {
+    lim: PrvLimit,
+    km: u64,
+    kv: u64,
+    has_lim: bool,
+    has_ne: bool,
+}
+
+priv const JT_MAX_HOPS: u64 = 8
+priv const JT_MAX_LOADS: u64 = 3
+priv const JT_MAX_STORES: u64 = 1
+priv const JT_MAX_STORE_PREDS: u64 = 32
+priv const JT_MAX_STORE_SCAN: u64 = 12
+priv const JT_MAX_SWITCH_SCAN: u64 = 256
+priv const JT_MAX_SWITCH_DEF_FACTS: u64 = 16
+priv const JT_MAX_JOIN_PREDS: u64 = 16
+priv const JT_MAX_DOM_PREDS: u64 = 128
+priv const JT_MAX_THREADS: u64 = 512
+priv const JT_MAX_PLAN_EDGES: u64 = 64
+priv const JT_MAX_PARTIAL_EDGES: u64 = 16
+priv const JT_MAX_DT_ROUNDS: u64 = 12
+priv const JT_MAX_DT_PGO_BLOCKS: u64 = 16384
+priv const JT_MAX_DIAMOND_DOM_BLOCKS: u64 = 2048
+
+@derive(Copy, Eq)
+priv enum JtMode {
+    Standard,
+    Aggressive,
+}
+
+@derive(Copy, Eq)
+priv enum JtFactMode {
+    Standard,
+    Aggressive,
+    AggressiveDom,
+}
+
+@derive(Copy, Eq)
+priv enum JtPromote {
+    Blocked,
+    Clean,
+    Promoted,
+}
+
+@derive(Copy)
+priv enum JtFactStep {
+    Stop,
+    Edge(backend.ir.PredEdge),
+    Dom(backend.ir.BlockId),
+}
+
+@derive(Copy)
+priv struct JtDiamond {
+    s_t: backend.ir.BlockId,
+    s_f: backend.ir.BlockId,
+    join: backend.ir.BlockId,
+    cond_in_b: bool,
+}
+
+priv struct JtScratch {
+    def_blk: Vec<u32>,
+    esc: Vec<bool>,
+    vals: Vec<backend.ir.Val>,
+    facts: Vec<JtFact>,
+    cands: Vec<backend.ir.BlockId>,
+    next_cands: Vec<backend.ir.BlockId>,
+    in_next_stamp: Vec<u32>,
+    in_next_gen: u32,
+    dirty_stamp: Vec<u32>,
+    dirty_gen: u32,
+    plan_blks: Vec<backend.ir.BlockId>,
+    plan_off: Vec<u32>,
+    plan_chosen: Vec<backend.ir.EdgeId>,
+    dom_stack: Vec<backend.ir.BlockId>,
+    chosen: Vec<backend.ir.EdgeId>,
+    map_src: Vec<u32>,
+    map_dst: Vec<u32>,
+    need_stamp: Vec<u32>,
+    need_gen: u32,
+    need_inst: Vec<bool>,
+}
+
+priv fn jt_scratch_new() -> JtScratch {
+    JtScratch {
+        def_blk: [],
+        esc: [],
+        vals: [],
+        facts: [],
+        cands: [],
+        next_cands: [],
+        in_next_stamp: [],
+        in_next_gen: 0,
+        dirty_stamp: [],
+        dirty_gen: 0,
+        plan_blks: [],
+        plan_off: [],
+        plan_chosen: [],
+        dom_stack: [],
+        chosen: [],
+        map_src: [],
+        map_dst: [],
+        need_stamp: [],
+        need_gen: 0,
+        need_inst: [],
+    }
+}
+
+priv fn jt_next_need_gen(mut stamp: Vec<u32>, mut gen: u32, nv: u64) -> u32 {
+    let old = stamp.len()
+    if old < nv {
+        if nv >= 64 && nv - old > old {
+            let fresh = Vec.filled<u32>(nv, 0)
+            let _ = std.mem.replace(mut stamp, move fresh)
+            gen = 1
+            return 1
+        }
+        backend.ir.grow_u32(mut stamp, nv, 0)
+    }
+    if gen == 0xFFFF_FFFF {
+        let n = stamp.len()
+        if n > 0 {
+            let s: [u32] = stamp.slice_mut(0, n)
+            for i in 0..n { s[i] = 0 }
+        }
+        gen = 1
+    } else {
+        gen += 1
+    }
+    gen
+}
+
+@inline(always)
+priv fn jt_mark_esc(f: backend.ir.Func, has_alias: bool, ndb: u64, bid: u32, raw: u32, def_blk: [u32], mut esc: [bool]) {
+    let vi = raw.to_u64()
+    if vi >= ndb { return }
+    let rvi = vi
+    if has_alias && f.val_def[vi].kind == .Alias {
+        let rv = f.resolve(backend.ir.Val { id: raw })
+        if rv.is_none() { return }
+        rvi = rv.idx()
+        if rvi >= ndb { return }
+    }
+    let db = def_blk[rvi]
+    if db != backend.ir.NONE && db != bid {
+        esc[db.to_u64()] = true
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jt_mark_edge_esc(f: backend.ir.Func, edges: [backend.ir.Edge], pool: [u32], has_alias: bool, ndb: u64, nedges: u64, bid: u32, eid_raw: u32, def_blk: [u32], mut esc: [bool]) {
+    let ei = eid_raw.to_u64()
+    if ei >= nedges { return }
+    let e = edges[ei]
+    let n = e.args_len.to_u64()
+    if n == 0 { return }
+    let s = e.args_start.to_u64()
+    for i in 0..n {
+        jt_mark_esc(f, has_alias, ndb, bid, pool[s + i], def_blk, mut esc)
+    }
+}
+
+@overflow(wrap)
+priv fn jt_escape_flags_into(f: backend.ir.Func, flow: backend.ir.FlowGraph, def_blk: Vec<u32>, mut esc: Vec<bool>) {
+    let blocks = f.blocks.view_of()
+    let nb = blocks.len()
+    backend.ir.fill_bool(mut esc, nb, false)
+    if nb == 0 { return }
+    let esc_s: [bool] = esc.slice_mut(0, nb)
+    let db = def_blk.view_of()
+    let ndb = db.len()
+    let edges = f.edges.view_of()
+    let nedges = edges.len()
+    let pool = f.pool.view_of()
+    let has_alias = f.has_pending_alias
+    let insts = f.insts.view_of()
+    let rpo = flow.rpo.view_of()
+    let nr = rpo.len()
+    for ri in 0..nr {
+        let b = rpo[ri]
+        let bi = b.idx()
+        let bid = b.id
+        let binsts = blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let inst = insts[binsts[ii].idx()]
+            match inst.op.use_shape() {
+                .Nullary => {}
+                .Unary => jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s),
+                .PtrAdd | .Binary => {
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s)
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.b, db, mut esc_s)
+                }
+                .Ternary => {
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s)
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.b, db, mut esc_s)
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.c, db, mut esc_s)
+                }
+                .Jump => jt_mark_edge_esc(f, edges, pool, has_alias, ndb, nedges, bid, inst.a, db, mut esc_s),
+                .BrIf => {
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s)
+                    jt_mark_edge_esc(f, edges, pool, has_alias, ndb, nedges, bid, inst.b, db, mut esc_s)
+                    jt_mark_edge_esc(f, edges, pool, has_alias, ndb, nedges, bid, inst.c, db, mut esc_s)
+                }
+                .Call => {
+                    let s = inst.b.to_u64()
+                    let n = inst.c.to_u64()
+                    for i in 0..n { jt_mark_esc(f, has_alias, ndb, bid, pool[s + i], db, mut esc_s) }
+                }
+                .CallIndirect => {
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s)
+                    let s = inst.b.to_u64() + 1
+                    let n = inst.c.to_u64()
+                    for i in 0..n { jt_mark_esc(f, has_alias, ndb, bid, pool[s + i], db, mut esc_s) }
+                }
+                .Ret => {
+                    let s = inst.a.to_u64()
+                    let n = inst.b.to_u64()
+                    for i in 0..n { jt_mark_esc(f, has_alias, ndb, bid, pool[s + i], db, mut esc_s) }
+                }
+                .Switch => {
+                    jt_mark_esc(f, has_alias, ndb, bid, inst.a, db, mut esc_s)
+                    let swi = inst.b.to_u64()
+                    if swi < f.switches.len() {
+                        let cases = f.switches[swi].cases.view_of()
+                        for ci in 0..cases.len() {
+                            jt_mark_edge_esc(f, edges, pool, has_alias, ndb, nedges, bid, cases[ci].edge.id, db, mut esc_s)
+                        }
+                        jt_mark_edge_esc(f, edges, pool, has_alias, ndb, nedges, bid, f.switches[swi].default_edge.id, db, mut esc_s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn jt_inst_in_block(f: backend.ir.Func, b: backend.ir.BlockId, owner: u32) -> bool {
+    let bi = b.idx()
+    let ni = f.blocks[bi].insts.len()
+    for ii in 0..ni {
+        if f.blocks[bi].insts[ii].id == owner { return true }
+    }
+    false
+}
+
+// Conservative check: returns false only when `b` defines no values, or every
+// value defined in `b` is unaliased and `b` cannot dominate any successor (so
+// `b` dominates no reachable block other than itself).
+priv fn jt_block_may_escape(f: backend.ir.Func, flow: backend.ir.FlowGraph, b: backend.ir.BlockId) -> bool {
+    let bi = b.idx()
+    let nvd = f.val_def.len()
+    let np = f.blocks[bi].params.len()
+    let has_def = np > 0
+    let params_ok = for pi in 0..np {
+        let pv = f.blocks[bi].params[pi]
+        if pv.is_none() || pv.idx() >= nvd { break false }
+        let d = f.val_def[pv.idx()]
+        if d.kind != .Param || d.owner != b.id { break false }
+    } else {
+        true
+    }
+    if !params_ok { return true }
+    let ni = f.blocks[bi].insts.len()
+    for ii in 0..ni {
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop { continue }
+        if inst.res != backend.ir.NONE || inst.res2 != backend.ir.NONE {
+            has_def = true
+            if inst.res2 != backend.ir.NONE || inst.has_multi_res() { return true }
+            let ri = inst.res.to_u64()
+            if ri >= nvd { return true }
+            let d = f.val_def[ri]
+            if d.kind != .Inst || d.owner != iid.id { return true }
+        }
+    }
+    if !has_def { return false }
+    let bpos = flow.rpo_pos[bi]
+    let ss = flow.succs(b)
+    let ns = ss.len()
+    let rlen = flow.reachable.len()
+    for si in 0..ns {
+        let s = ss[si]
+        if s.is_none() || s.id == b.id || s.id == f.entry.id { continue }
+        let sidx = s.idx()
+        if sidx >= rlen || !flow.reachable[sidx] { continue }
+        if flow.rpo_pos[sidx] < bpos { continue }
+        let ps = flow.preds(s)
+        let nsp = ps.len()
+        let not_dom = for pi in 0..nsp {
+            let p = ps[pi].pred
+            if !p.is_none() && p.id != b.id && p.idx() < rlen && flow.reachable[p.idx()] && flow.rpo_pos[p.idx()] < bpos {
+                break true
+            }
+        } else {
+            false
+        }
+        if !not_dom { return true }
+    }
+    false
+}
+
+priv fn jt_has_nonentry_branch(f: backend.ir.Func) -> bool {
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let nb = blocks.len()
+    let eid = f.entry.id
+    for bi in 0..nb {
+        if bi.to_u32() == eid { continue }
+        let binsts = blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        if ni == 0 { continue }
+        let top = insts[binsts[ni - 1].idx()].op
+        if top == .BrIf || top == .Switch { return true }
+    }
+    false
+}
+
+priv fn jt_val_ty(f: backend.ir.Func, v0: backend.ir.Val) -> backend.ir.Ty {
+    let v = f.resolve(v0)
+    if v.is_none() { return .I64 }
+    f.ty_of(v)
+}
+
+priv fn jt_as_const(f: backend.ir.Func, v0: backend.ir.Val) -> Option<u64> {
+    // 7 copy peels plus the final def lookup preserves the 8-step bound.
+    let .Some((_, inst)) = opt_def_inst(f, f.peel_copy(v0, 7)) else { return .None }
+    if inst.op != .Iconst || (!inst.ty.is_int64_or_less() && inst.ty != .Ptr) { return .None }
+    .Some(inst.imm64() & inst.ty.mask64())
+}
+
+@inline(always)
+priv fn jt_fact_cmp(vid: u32, cond: backend.ir.ICond, c: u64) -> JtFact {
+    JtFact { c: c, mask: 0, val: vid, other: backend.ir.NONE, kind: .CmpConst, cond: cond }
+}
+
+priv fn jt_fact_eq(facts: Vec<JtFact>, vid: u32) -> Option<u64> {
+    let fs = facts.view_of()
+    for i in 0..fs.len() {
+        let ft = fs[i]
+        if ft.val == vid && ft.kind == .CmpConst && ft.cond == .Eq { return .Some(ft.c) }
+    }
+    .None
+}
+
+priv fn jt_fact_ne(facts: Vec<JtFact>, vid: u32, c: u64, mask: u64) -> bool {
+    let fs = facts.view_of()
+    let cm = c & mask
+    for i in 0..fs.len() {
+        let ft = fs[i]
+        if ft.val == vid && ft.kind == .CmpConst && ft.cond == .Ne && (ft.c & mask) == cm { return true }
+    }
+    false
+}
+
+priv fn jt_has_mask_fact(facts: Vec<JtFact>) -> bool {
+    let fs = facts.view_of()
+    for i in 0..fs.len() {
+        if fs[i].kind == .MaskEq { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn jt_limit_empty(lim: PrvLimit) -> bool {
+    lim.umin > lim.umax || lim.smin > lim.smax
+}
+
+@inline(always)
+priv fn jt_limit_contains(lim: PrvLimit, ty: backend.ir.Ty, c: u64) -> bool {
+    if c < lim.umin || c > lim.umax { return false }
+    let sc = ty.sext64(c)
+    sc >= lim.smin && sc <= lim.smax
+}
+
+@overflow(wrap)
+priv fn jt_narrow_limit(l0: PrvLimit, ty: backend.ir.Ty, cond: backend.ir.ICond, raw_c: u64) -> PrvLimit {
+    if jt_limit_empty(l0) { return prv_empty_lim() }
+    let full = prv_full(ty)
+    let c = raw_c & full.umax
+    let sc = ty.sext64(c)
+    let l = l0
+    match cond {
+        .Eq => {
+            if c > l.umin { l.umin = c }
+            if c < l.umax { l.umax = c }
+            if sc > l.smin { l.smin = sc }
+            if sc < l.smax { l.smax = sc }
+        }
+        .Ne => {
+            if l.umin == l.umax && l.umin == c { return prv_empty_lim() }
+            if l.smin == l.smax && l.smin == sc { return prv_empty_lim() }
+            if c == l.umin && l.umin < full.umax { l.umin += 1 }
+            if c == l.umax && l.umax > 0 { l.umax -= 1 }
+            if sc == l.smin && l.smin < full.smax { l.smin += 1 }
+            if sc == l.smax && l.smax > full.smin { l.smax -= 1 }
+        }
+        .Ult => {
+            if c == 0 { return prv_empty_lim() }
+            let hi = c - 1
+            if hi < l.umax { l.umax = hi }
+        }
+        .Ule => {
+            if c < l.umax { l.umax = c }
+        }
+        .Ugt => {
+            if c >= full.umax { return prv_empty_lim() }
+            let lo = c + 1
+            if lo > l.umin { l.umin = lo }
+        }
+        .Uge => {
+            if c > l.umin { l.umin = c }
+        }
+        .Slt => {
+            if sc <= full.smin { return prv_empty_lim() }
+            let hi = sc - 1
+            if hi < l.smax { l.smax = hi }
+        }
+        .Sle => {
+            if sc < l.smax { l.smax = sc }
+        }
+        .Sgt => {
+            if sc >= full.smax { return prv_empty_lim() }
+            let lo = sc + 1
+            if lo > l.smin { l.smin = lo }
+        }
+        .Sge => {
+            if sc > l.smin { l.smin = sc }
+        }
+    }
+    prv_norm(l, ty)
+}
+
+priv fn jt_eval_limit_icmp(lim: PrvLimit, ty: backend.ir.Ty, pred: backend.ir.ICond, c: u64) -> Option<bool> {
+    if jt_limit_empty(lim) { return .None }
+    let sc = ty.sext64(c)
+    match pred {
+        .Eq => {
+            if lim.umin == lim.umax { return .Some(lim.umin == c) }
+            if !jt_limit_contains(lim, ty, c) { return .Some(false) }
+            .None
+        }
+        .Ne => {
+            if lim.umin == lim.umax { return .Some(lim.umin != c) }
+            if !jt_limit_contains(lim, ty, c) { return .Some(true) }
+            .None
+        }
+        .Ult => if lim.umax < c { .Some(true) } else if lim.umin >= c { .Some(false) } else { .None },
+        .Ule => if lim.umax <= c { .Some(true) } else if lim.umin > c { .Some(false) } else { .None },
+        .Ugt => if lim.umin > c { .Some(true) } else if lim.umax <= c { .Some(false) } else { .None },
+        .Uge => if lim.umin >= c { .Some(true) } else if lim.umax < c { .Some(false) } else { .None },
+        .Slt => if lim.smax < sc { .Some(true) } else if lim.smin >= sc { .Some(false) } else { .None },
+        .Sle => if lim.smax <= sc { .Some(true) } else if lim.smin > sc { .Some(false) } else { .None },
+        .Sgt => if lim.smin > sc { .Some(true) } else if lim.smax <= sc { .Some(false) } else { .None },
+        .Sge => if lim.smin >= sc { .Some(true) } else if lim.smax < sc { .Some(false) } else { .None },
+    }
+}
+
+@inline(always)
+priv fn jt_merge_mask(mut km: u64, mut kv: u64, raw_mask: u64, raw_c: u64, om: u64) {
+    let m = raw_mask & om
+    let k = raw_c & m
+    if (kv & m) == (k & km) {
+        km = km | m
+        kv = kv | k
+    }
+}
+
+priv fn jt_gather_val_facts(facts: Vec<JtFact>, vid: u32, ty: backend.ir.Ty) -> JtValFacts {
+    let om = ty.mask64()
+    let lim = prv_full(ty)
+    let km: u64 = 0
+    let kv: u64 = 0
+    let has_lim = false
+    let has_ne = false
+    let fs = facts.view_of()
+    for i in 0..fs.len() {
+        let ft = fs[i]
+        if ft.val != vid { continue }
+        if ft.kind == .CmpConst {
+            if ft.cond == .Ne { has_ne = true }
+            lim = jt_narrow_limit(lim, ty, ft.cond, ft.c)
+            has_lim = true
+        } else if ft.kind == .MaskEq {
+            jt_merge_mask(mut km, mut kv, ft.mask, ft.c, om)
+        }
+    }
+    JtValFacts { lim: lim, km: km, kv: kv, has_lim: has_lim, has_ne: has_ne }
+}
+
+priv fn jt_eval_val_facts_icmp(facts: Vec<JtFact>, vid: u32, vf: JtValFacts, ty: backend.ir.Ty, pred: backend.ir.ICond, c: u64) -> Option<bool> {
+    let om = ty.mask64()
+    if vf.has_lim {
+        if jt_limit_empty(vf.lim) { return .None }
+        if jt_eval_limit_icmp(vf.lim, ty, pred, c) is .Some(r) { return .Some(r) }
+    }
+    if vf.has_ne && (pred == .Eq || pred == .Ne) && jt_fact_ne(facts, vid, c, om) {
+        return .Some(pred == .Ne)
+    }
+    if vf.km != 0 {
+        if vf.km == om {
+            if vf.has_lim && !jt_limit_contains(vf.lim, ty, vf.kv) { return .None }
+            return .Some(backend.ir.eval_icmp(pred, ty, vf.kv, c))
+        }
+        if (pred == .Eq || pred == .Ne) && (c & vf.km) != vf.kv {
+            return .Some(pred == .Ne)
+        }
+    }
+    .None
+}
+
+// Evaluate `zext(px) <pred> cval` in `oty` using incoming edge facts on `px`.
+priv fn jt_eval_zext_facts_icmp(f: backend.ir.Func, facts: Vec<JtFact>, px: backend.ir.Val, oty: backend.ir.Ty, pred: backend.ir.ICond, cval: u64) -> Option<bool> {
+    let pty = f.ty_of(px)
+    if !pty.is_int64_or_less() || pty.bits() > oty.bits() { return .None }
+    let pvf = jt_gather_val_facts(facts, px.id, pty)
+    if (!pvf.has_lim && pvf.km == 0) || (pvf.has_lim && jt_limit_empty(pvf.lim)) { return .None }
+    if pty.bits() == oty.bits() {
+        return jt_eval_val_facts_icmp(facts, px.id, pvf, oty, pred, cval)
+    }
+    let pm = pty.mask64()
+    let lo = pvf.lim.umin
+    let hi = pvf.lim.umax
+    let wlim = PrvLimit { smin: lo.to_i64(), smax: hi.to_i64(), umin: lo, umax: hi }
+    let wvf = JtValFacts { lim: wlim, km: pvf.km | (oty.mask64() ^ pm), kv: pvf.kv & pm, has_lim: pvf.has_lim, has_ne: pvf.has_ne }
+    jt_eval_val_facts_icmp(facts, px.id, wvf, oty, pred, cval)
+}
+
+priv fn jt_fact_mask(facts: Vec<JtFact>, vid: u32, om: u64) -> (u64, u64) {
+    let fs = facts.view_of()
+    let km: u64 = 0
+    let kv: u64 = 0
+    for i in 0..fs.len() {
+        let ft = fs[i]
+        if ft.val != vid { continue }
+        if ft.kind == .MaskEq {
+            jt_merge_mask(mut km, mut kv, ft.mask, ft.c, om)
+        } else if ft.kind == .CmpConst && ft.cond == .Eq {
+            jt_merge_mask(mut km, mut kv, om, ft.c, om)
+        }
+    }
+    (km, kv)
+}
+
+priv fn jt_eval_icmp_and_mask(facts: Vec<JtFact>, ty: backend.ir.Ty, pred: backend.ir.ICond, xid: u32, m2: u64, c: u64) -> Option<bool> {
+    let (km, kv) = jt_fact_mask(facts, xid, ty.mask64())
+    if km == 0 { return .None }
+    if (m2 & km) == m2 {
+        return .Some(backend.ir.eval_icmp(pred, ty, kv & m2, c))
+    }
+    if (pred == .Eq || pred == .Ne) && ((c & m2) != c || (kv & m2) != (c & km)) {
+        return .Some(pred == .Ne)
+    }
+    .None
+}
+
+// Partition of all (x, y) pairs across unsigned and signed order:
+// bit 0: x == y, bit 1: x <u y && x <s y, bit 2: x >u y && x >s y,
+// bit 3: x <u y && x >s y, bit 4: x >u y && x <s y.
+@inline(always)
+priv fn jt_icond_rel_mask(cond: backend.ir.ICond) -> u8 {
+    match cond {
+        .Eq => 1,
+        .Ne => 30,
+        .Ult => 10,
+        .Ule => 11,
+        .Ugt => 20,
+        .Uge => 21,
+        .Slt => 18,
+        .Sle => 19,
+        .Sgt => 12,
+        .Sge => 13,
+    }
+}
+
+priv fn jt_eval_icmp_rel(facts: Vec<JtFact>, pred: backend.ir.ICond, aid: u32, bid: u32) -> Option<bool> {
+    let fs = facts.view_of()
+    let possible: u8 = 31
+    for i in 0..fs.len() {
+        let ft = fs[i]
+        if ft.kind != .Rel { continue }
+        if ft.val == aid && ft.other == bid {
+            possible = possible & jt_icond_rel_mask(ft.cond)
+        } else if ft.val == bid && ft.other == aid {
+            possible = possible & jt_icond_rel_mask(ft.cond.swap())
+        }
+    }
+    if possible == 0 || possible == 31 { return .None }
+    let qm = jt_icond_rel_mask(pred)
+    if (possible & qm) == possible { return .Some(true) }
+    if (possible & qm) == 0 { return .Some(false) }
+    .None
+}
+
+@inline(always)
+priv fn jt_match_and_const(f: backend.ir.Func, v: backend.ir.Val, oty: backend.ir.Ty) -> Option<(backend.ir.Val, u64, u32)> {
+    if v.is_none() || v.idx() >= f.val_def.len() { return .None }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst || d.idx != 0 { return .None }
+    let ai = f.insts[d.owner.to_u64()]
+    if ai.op != .And || ai.ty != oty || ai.a == backend.ir.NONE || ai.b == backend.ir.NONE { return .None }
+    let aa = f.resolve(backend.ir.Val { id: ai.a })
+    let ab = f.resolve(backend.ir.Val { id: ai.b })
+    if aa.is_none() || ab.is_none() { return .None }
+    let om = oty.mask64()
+    if jt_as_const(f, ab) is .Some(mb) { return .Some((aa, mb & om, d.owner)) }
+    if jt_as_const(f, aa) is .Some(ma) { return .Some((ab, ma & om, d.owner)) }
+    .None
+}
+
+@overflow(wrap)
+priv fn jt_push_and_mask_fact(f: backend.ir.Func, v: backend.ir.Val, oty: backend.ir.Ty, is_eq: bool, k: u64, mut out: Vec<JtFact>) {
+    let .Some((x, m, _)) = jt_match_and_const(f, v, oty) else { return }
+    if m == 0 { return }
+    let kv: u64 = 0
+    if is_eq {
+        if (k & m) != k { return }
+        kv = k
+    } else {
+        // Single-bit mask: (x & m) can only be 0 or m.
+        if (m & (m - 1)) != 0 { return }
+        if k == 0 {
+            kv = m
+        } else if k == m {
+            kv = 0
+        } else {
+            return
+        }
+    }
+    if m == oty.mask64() {
+        out.push(jt_fact_cmp(x.id, .Eq, kv))
+    } else {
+        out.push(JtFact { c: kv, mask: m, val: x.id, other: backend.ir.NONE, kind: .MaskEq, cond: .Eq })
+    }
+}
+
+priv fn jt_push_cmp_const(f: backend.ir.Func, v: backend.ir.Val, oty: backend.ir.Ty, cond: backend.ir.ICond, raw_k: u64, mut out: Vec<JtFact>) {
+    let k = raw_k & oty.mask64()
+    if !oty.is_int64_or_less() {
+        if cond == .Eq || cond == .Ne {
+            out.push(jt_fact_cmp(v.id, cond, k))
+        }
+        return
+    }
+    if cond == .Eq {
+        out.push(jt_fact_cmp(v.id, .Eq, k))
+        jt_push_and_mask_fact(f, v, oty, true, k, mut out)
+        return
+    }
+    if cond == .Ne {
+        if oty == .I1 {
+            let eq_k = k ^ 1
+            out.push(jt_fact_cmp(v.id, .Eq, eq_k))
+            jt_push_and_mask_fact(f, v, oty, true, eq_k, mut out)
+            return
+        }
+        out.push(jt_fact_cmp(v.id, .Ne, k))
+        jt_push_and_mask_fact(f, v, oty, false, k, mut out)
+        return
+    }
+    let lim = jt_narrow_limit(prv_full(oty), oty, cond, k)
+    if jt_limit_empty(lim) { return }
+    if lim.umin == lim.umax {
+        out.push(jt_fact_cmp(v.id, .Eq, lim.umin))
+        jt_push_and_mask_fact(f, v, oty, true, lim.umin, mut out)
+        return
+    }
+    out.push(jt_fact_cmp(v.id, cond, k))
+}
+
+// Shared ancestor step for fact collection and same-round dirty tracking:
+// follows a unique incoming edge, or jumps from a merge to its idom (no edge fact).
+@inline(always)
+priv fn jt_step_fact_pred(flow: backend.ir.FlowGraph, idom: [backend.ir.BlockId], use_dt: bool, p: backend.ir.BlockId, b: backend.ir.BlockId, entry: backend.ir.BlockId) -> JtFactStep {
+    if p.id == b.id || p.id == entry.id { return .Stop }
+    let pp = flow.preds(p)
+    let np = pp.len()
+    if np == 1 {
+        if pp[0].pred.id == p.id { return .Stop }
+        return .Edge(pp[0])
+    }
+    if use_dt && np > 1 && np <= JT_MAX_DOM_PREDS && p.idx() < idom.len() {
+        let id = idom[p.idx()]
+        if !id.is_none() && id.id != p.id && id.id != b.id { return .Dom(id) }
+    }
+    .Stop
+}
+
+@inline
+priv fn jt_has_backedge_pred(flow: backend.ir.FlowGraph, b: backend.ir.BlockId) -> bool {
+    if !flow.has_backedge { return false }
+    let rpv = flow.rpo_pos.view_of()
+    let bi = b.idx()
+    if bi >= rpv.len() { return false }
+    let bpos = rpv[bi]
+    if bpos == backend.ir.NONE { return false }
+    let ps = flow.preds(b)
+    for pi in 0..ps.len() {
+        let pr = ps[pi].pred
+        if !pr.is_none() && pr.idx() < rpv.len() {
+            let ppos = rpv[pr.idx()]
+            if ppos != backend.ir.NONE && ppos >= bpos { return true }
+        }
+    }
+    false
+}
+
+priv fn jt_has_merge_pred(flow: backend.ir.FlowGraph, b: backend.ir.BlockId, entry: backend.ir.BlockId, nb: u64) -> bool {
+    let ps = flow.preds(b)
+    let no_idom: [backend.ir.BlockId] = []
+    for pi in 0..ps.len() {
+        let p = ps[pi].pred
+        for _ in 0..JT_MAX_HOPS {
+            if p.is_none() || p.idx() >= nb || p.id == b.id || p.id == entry.id { break }
+            let pnp = flow.preds(p).len()
+            if pnp > 1 {
+                if pnp <= JT_MAX_DOM_PREDS { return true }
+                break
+            }
+            let .Edge(pe) = jt_step_fact_pred(flow, no_idom, false, p, b, entry) else { break }
+            p = pe.pred
+        }
+    }
+    false
+}
+
+// Collect branch/switch facts that hold for SSA values in `start_pe.pred`'s scope
+// when traversing `start_pe` into `b`. Facts on values defined in `b` (from a
+// prior iteration when `start_pe` is a backedge) apply ONLY to that prior
+// iteration's values (e.g. passed as incoming edge args), never to values newly
+// defined in the next invocation of `b`.
+priv fn jt_collect_edge_facts(f: backend.ir.Func, cfg: backend.ir.FlowGraph, idom: [backend.ir.BlockId], fmode: JtFactMode, b: backend.ir.BlockId, start_pe: backend.ir.PredEdge, mut out: Vec<JtFact>) {
+    out.clear()
+    let aggr = fmode != .Standard
+    let use_dt = fmode == .AggressiveDom
+    let p = start_pe.pred
+    let cur_e = start_pe.edge
+    let hops: u64 = 0
+    let seen: [u32; 8] = [backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE]
+    while hops < JT_MAX_HOPS {
+        if p.is_none() || p.idx() >= f.blocks.len() { break }
+        let dup = for si in 0..hops {
+            if seen[si] == p.id { break true }
+        } else { false }
+        if dup { break }
+        seen[hops] = p.id
+        let term_opt: Option<backend.ir.InstId> = if cur_e.is_none() { .None } else { f.block_term(p) }
+        if term_opt is .Some(ptid) {
+            let ti = f.insts[ptid.idx()]
+            if ti.op == .BrIf && ti.b != ti.c && ti.a != backend.ir.NONE {
+                let is_t = cur_e.id == ti.b
+                let is_f = cur_e.id == ti.c
+                if is_t || is_f {
+                    let cv = f.resolve(backend.ir.Val { id: ti.a })
+                    if !cv.is_none() && cv.idx() < f.val_def.len() && f.ty_of(cv) == .I1 {
+                        out.push(jt_fact_cmp(cv.id, .Eq, if is_t { 1 } else { 0 }))
+                        let cd = f.val_def[cv.idx()]
+                        if cd.kind == .Inst && cd.idx == 0 {
+                            let ci = f.insts[cd.owner.to_u64()]
+                            if ci.op == .ICmp && ci.ty == .I1 && ci.a != backend.ir.NONE && ci.b != backend.ir.NONE {
+                                if backend.ir.ICond.decode(ci.flags) is .Some(p0) {
+                                    let la = f.resolve(backend.ir.Val { id: ci.a })
+                                    let lb = f.resolve(backend.ir.Val { id: ci.b })
+                                    if !la.is_none() && !lb.is_none() {
+                                        let oty = f.ty_of(la)
+                                        if (oty.is_int64_or_less() || oty == .Ptr) && f.ty_of(lb) == oty {
+                                            let eff = if is_t { p0 } else { p0.invert() }
+                                            if jt_as_const(f, lb) is .Some(k) {
+                                                jt_push_cmp_const(f, la, oty, eff, k, mut out)
+                                            } else if jt_as_const(f, la) is .Some(k2) {
+                                                jt_push_cmp_const(f, lb, oty, eff.swap(), k2, mut out)
+                                            } else if la.id != lb.id {
+                                                out.push(JtFact { c: 0, mask: 0, val: la.id, other: lb.id, kind: .Rel, cond: eff })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if ti.op == .Switch && ti.a != backend.ir.NONE {
+                let swi = ti.b.to_u64()
+                if swi < f.switches.len() && (aggr || f.switches[swi].default_edge.id != cur_e.id) {
+                    let sv = f.resolve(backend.ir.Val { id: ti.a })
+                    if !sv.is_none() {
+                        let sty = f.ty_of(sv)
+                        if sty.is_int64_or_less() {
+                            let sm = sty.mask64()
+                            let cases = f.switches[swi].cases.view_of()
+                            let nc = cases.len()
+                            // Verified IR assigns a unique EdgeId to every case and default_edge.
+                            if f.switches[swi].default_edge.id == cur_e.id {
+                                if nc <= JT_MAX_SWITCH_DEF_FACTS {
+                                    out.reserve(nc)
+                                    for ci in 0..nc { out.push(jt_fact_cmp(sv.id, .Ne, cases[ci].val & sm)) }
+                                }
+                            } else if nc <= JT_MAX_SWITCH_SCAN {
+                                for ci in 0..nc {
+                                    if cases[ci].edge.id == cur_e.id {
+                                        out.push(jt_fact_cmp(sv.id, .Eq, cases[ci].val & sm))
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match jt_step_fact_pred(cfg, idom, use_dt, p, b, f.entry) {
+            .Stop => break,
+            .Edge(pe) => {
+                p = pe.pred
+                cur_e = pe.edge
+            },
+            .Dom(id) => {
+                p = id
+                cur_e = backend.ir.EdgeId.none()
+            },
+        }
+        hops += 1
+    }
+}
+
+// Map a value referenced inside `b` to its SSA value in the predecessor's scope
+// on incoming `edge` (p -> b). Every non-none return value is either an incoming
+// edge argument for a param of `b` or a value defined strictly outside `b`
+// (hence strictly dominating `b`). Values defined in `b` itself return `none` so
+// callers never match a previous iteration's SSA value or edge fact.
+@derive(Copy, Eq)
+priv enum JtDefMode {
+    Local,
+    Table,
+}
+
+priv fn jt_incoming_param_arg(f: backend.ir.Func, edge: backend.ir.EdgeId, param: backend.ir.Val, param_idx: u16) -> backend.ir.Val {
+    let k = param_idx.to_u64()
+    let e = f.edges[edge.idx()]
+    if k >= e.args_len.to_u64() { return backend.ir.Val.none() }
+    let raw_arg = f.pool[e.args_start.to_u64() + k]
+    if raw_arg == backend.ir.NONE { return backend.ir.Val.none() }
+    let arg = cs_resolve(f, backend.ir.Val { id: raw_arg })
+    if arg.is_none() || arg.id == param.id { return backend.ir.Val.none() }
+    arg
+}
+
+priv fn jt_subst_val(f: backend.ir.Func, def_blk: Vec<u32>, mode: JtDefMode, b: backend.ir.BlockId, edge: backend.ir.EdgeId, v0: backend.ir.Val) -> backend.ir.Val {
+    if v0.is_none() { return backend.ir.Val.none() }
+    let v = cs_resolve(f, v0)
+    if v.is_none() || v.idx() >= f.val_def.len() { return backend.ir.Val.none() }
+    if mode == .Table && v.idx() >= def_blk.len() { return backend.ir.Val.none() }
+    if mode == .Local && v.idx() >= f.val_ty.len() { return backend.ir.Val.none() }
+    let d = f.val_def[v.idx()]
+    if d.kind == .Param && d.owner == b.id {
+        return jt_incoming_param_arg(f, edge, v, d.idx)
+    }
+    if d.kind != .Param && d.kind != .Inst { return backend.ir.Val.none() }
+    if mode == .Table {
+        let db = def_blk[v.idx()]
+        if db == b.id || db == backend.ir.NONE { return backend.ir.Val.none() }
+        return v
+    }
+    if d.kind == .Inst && jt_inst_in_block(f, b, d.owner) { return backend.ir.Val.none() }
+    v
+}
+
+priv fn jt_eval_val_mode(f: backend.ir.Func, def_blk: Vec<u32>, mode: JtDefMode, b: backend.ir.BlockId, pe: backend.ir.PredEdge, facts: Vec<JtFact>, v0: backend.ir.Val, depth: u64) -> Option<u64> {
+    if depth > 12 || v0.is_none() { return .None }
+    let v = cs_resolve(f, v0)
+    if v.is_none() || v.idx() >= f.val_def.len() { return .None }
+    let d = f.val_def[v.idx()]
+    if d.kind == .Param {
+        if d.owner == b.id {
+            let arg = jt_incoming_param_arg(f, pe.edge, v, d.idx)
+            if arg.is_none() { return .None }
+            if jt_as_const(f, arg) is .Some(c) { return .Some(c) }
+            return jt_fact_eq(facts, arg.id)
+        }
+        if mode == .Table && (v.idx() >= def_blk.len() || def_blk[v.idx()] == backend.ir.NONE || def_blk[v.idx()] == b.id) {
+            return .None
+        }
+        return jt_fact_eq(facts, v.id)
+    }
+    if d.kind == .Inst {
+        if mode == .Table {
+            if v.idx() >= def_blk.len() || def_blk[v.idx()] == backend.ir.NONE {
+                return jt_as_const(f, v)
+            }
+            if def_blk[v.idx()] == b.id {
+                if d.idx != 0 { return .None }
+                return jt_eval_inst(f, def_blk, mode, b, pe, facts, backend.ir.InstId { id: d.owner }, depth + 1)
+            }
+        } else if jt_inst_in_block(f, b, d.owner) {
+            if d.idx != 0 { return .None }
+            return jt_eval_inst(f, def_blk, mode, b, pe, facts, backend.ir.InstId { id: d.owner }, depth + 1)
+        }
+        if jt_as_const(f, v) is .Some(c) { return .Some(c) }
+        if jt_fact_eq(facts, v.id) is .Some(fc) { return .Some(fc) }
+        if depth == 0 && !facts.is_empty() && d.idx == 0 && f.insts[d.owner.to_u64()].op == .ICmp {
+            return jt_eval_inst(f, def_blk, mode, b, pe, facts, backend.ir.InstId { id: d.owner }, 1)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn jt_match_and_in_pred(
+    f: backend.ir.Func,
+    def_blk: Vec<u32>,
+    mode: JtDefMode,
+    b: backend.ir.BlockId,
+    edge: backend.ir.EdgeId,
+    rv: backend.ir.Val,
+    sv: backend.ir.Val,
+    oty: backend.ir.Ty,
+) -> Option<(u32, u64)> {
+    let in_pred = !sv.is_none()
+    let target = if in_pred { sv } else { rv }
+    let .Some((base, m, owner)) = jt_match_and_const(f, target, oty) else { return .None }
+    if !in_pred {
+        // Only unfold an `And` defined in `b` itself and map its base operand
+        // through `jt_subst_val` so prior-iteration facts never leak onto
+        // values newly defined in `b`.
+        if mode == .Table {
+            if target.idx() >= def_blk.len() || def_blk[target.idx()] != b.id { return .None }
+        } else if !jt_inst_in_block(f, b, owner) {
+            return .None
+        }
+    }
+    let sx = if in_pred { base } else { jt_subst_val(f, def_blk, mode, b, edge, base) }
+    if sx.is_none() { return .None }
+    .Some((sx.id, m))
+}
+
+
+// Forward an exact-same-pointer, offset, and type non-volatile store near the
+// end of `pe.pred` into a non-volatile load in `b` when no intervening write,
+// volatile/atomic access, call, side effect, or lifetime marker exists.
+priv fn jt_eval_load_from_pred(f: backend.ir.Func, def_blk: Vec<u32>, mode: JtDefMode, b: backend.ir.BlockId, pe: backend.ir.PredEdge, facts: Vec<JtFact>, iid: backend.ir.InstId) -> Option<u64> {
+    let ld = f.insts[iid.idx()]
+    if pe.pred.is_none() || (ld.flags & backend.ir.MEM_VOLATILE) != 0 || ld.a == backend.ir.NONE { return .None }
+    let sptr = jt_subst_val(f, def_blk, mode, b, pe.edge, backend.ir.Val { id: ld.a })
+    if sptr.is_none() { return .None }
+    let binsts = f.blocks[b.idx()].insts.view_of()
+    for bi in 0..binsts.len() {
+        let cur = binsts[bi]
+        if cur.id == iid.id { break }
+        let op = f.insts[cur.idx()].op
+        if op == .LifetimeStart || op == .LifetimeEnd || op.may_write_mem() { return .None }
+    }
+    let pinsts = f.blocks[pe.pred.idx()].insts.view_of()
+    let ri = pinsts.len()
+    if ri <= 1 { return .None }
+    ri -= 1
+    let seen: u64 = 0
+    while ri > 0 && seen < JT_MAX_STORE_SCAN {
+        ri -= 1
+        let pi = f.insts[pinsts[ri].idx()]
+        if pi.op == .Nop { continue }
+        seen += 1
+        if pi.op == .Store {
+            if (pi.flags & backend.ir.MEM_VOLATILE) != 0 || pi.ty != ld.ty || pi.c != ld.b || pi.a == backend.ir.NONE || pi.b == backend.ir.NONE ||
+                (pi.flags & backend.ir.MEM_AS_MASK) != (ld.flags & backend.ir.MEM_AS_MASK) {
+                return .None
+            }
+            let pa = cs_resolve(f, backend.ir.Val { id: pi.a })
+            if pa.is_none() || pa.id != sptr.id { return .None }
+            let sv = cs_resolve(f, backend.ir.Val { id: pi.b })
+            if sv.is_none() { return .None }
+            if jt_as_const(f, sv) is .Some(c) { return .Some(c & ld.ty.mask64()) }
+            return jt_fact_eq(facts, sv.id)
+        }
+        if pi.op == .Load {
+            if (pi.flags & backend.ir.MEM_VOLATILE) != 0 { return .None }
+            continue
+        }
+        if pi.op.may_write_mem() || pi.has_side_effect() { return .None }
+    }
+    .None
+}
+
+priv fn jt_is_shl_ge(f: backend.ir.Func, v0: backend.ir.Val, sty: backend.ir.Ty, w: u64, sbits: u64) -> bool {
+    let v = f.peel_copy(v0, 4)
+    if v.is_none() || v.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst || d.idx != 0 { return false }
+    let si = f.insts[d.owner.to_u64()]
+    if si.op != .Shl || si.ty != sty || si.b == backend.ir.NONE { return false }
+    let .Some(s) = jt_as_const(f, backend.ir.Val { id: si.b }) else { return false }
+    let sm = s & sty.mask64()
+    sm >= w && sm < sbits
+}
+
+// Exact low-bit constant for `Trunc.iW(Shl(x, s))` or `Trunc.iW(Or(Shl(x, s), c))`
+// when `W <= s < src_bits` (shifts mask by `src_bits - 1`).
+priv fn jt_eval_trunc_tag(f: backend.ir.Func, v0: backend.ir.Val, sty: backend.ir.Ty, dty: backend.ir.Ty) -> Option<u64> {
+    let w = dty.bits().to_u64()
+    let sbits = sty.bits().to_u64()
+    if w == 0 || w >= sbits { return .None }
+    let v = f.peel_copy(v0, 4)
+    if v.is_none() || v.idx() >= f.val_def.len() { return .None }
+    if jt_is_shl_ge(f, v, sty, w, sbits) { return .Some(0) }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst || d.idx != 0 { return .None }
+    let oi = f.insts[d.owner.to_u64()]
+    if oi.op != .Or || oi.ty != sty || oi.a == backend.ir.NONE || oi.b == backend.ir.NONE { return .None }
+    let oa = backend.ir.Val { id: oi.a }
+    let ob = backend.ir.Val { id: oi.b }
+    if jt_as_const(f, ob) is .Some(c) {
+        if jt_is_shl_ge(f, oa, sty, w, sbits) { return .Some(c & dty.mask64()) }
+    } else if jt_as_const(f, oa) is .Some(c) {
+        if jt_is_shl_ge(f, ob, sty, w, sbits) { return .Some(c & dty.mask64()) }
+    }
+    .None
+}
+
+priv fn jt_eval_inst(f: backend.ir.Func, def_blk: Vec<u32>, mode: JtDefMode, b: backend.ir.BlockId, pe: backend.ir.PredEdge, facts: Vec<JtFact>, iid: backend.ir.InstId, depth: u64) -> Option<u64> {
+    if depth > 12 { return .None }
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    if !ty.is_int64_or_less() && ty != .Ptr { return .None }
+    let mask = ty.mask64()
+    match inst.op {
+        .Iconst => .Some(inst.imm64() & mask),
+        .Copy => jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.a }, depth + 1),
+        .Load => jt_eval_load_from_pred(f, def_blk, mode, b, pe, facts, iid),
+        .IAdd | .ISub | .And | .Or | .Xor | .Shl | .LShr | .AShr => {
+            if !ty.is_int64_or_less() { return .None }
+            let .Some(x) = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.a }, depth + 1) else { return .None }
+            let .Some(y) = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.b }, depth + 1) else { return .None }
+            backend.ir.eval_int_bin(inst.op, ty, 0, x, y)
+        }
+        .INeg | .Not => {
+            if !ty.is_int64_or_less() { return .None }
+            let .Some(x) = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.a }, depth + 1) else { return .None }
+            backend.ir.eval_int_un(inst.op, ty, 0, x)
+        }
+        .ZExt | .SExt | .Trunc => {
+            let src = backend.ir.Val { id: inst.a }
+            let sty = jt_val_ty(f, src)
+            if !sty.is_int64_or_less() || !ty.is_int64_or_less() { return .None }
+            if jt_eval_val_mode(f, def_blk, mode, b, pe, facts, src, depth + 1) is .Some(x) {
+                return backend.ir.eval_conv(inst.op, sty, ty, x)
+            }
+            if inst.op == .Trunc {
+                let ps = f.peel_copy(src, 4)
+                let ss = jt_subst_val(f, def_blk, mode, b, pe.edge, ps)
+                let target = if !ss.is_none() { ss } else { ps }
+                return jt_eval_trunc_tag(f, target, sty, ty)
+            }
+            .None
+        }
+        .ICmp => {
+            if ty != .I1 || inst.flags > 9 || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return .None }
+            let ra = f.resolve(backend.ir.Val { id: inst.a })
+            let rb = f.resolve(backend.ir.Val { id: inst.b })
+            if ra.is_none() || rb.is_none() { return .None }
+            let oty = f.ty_of(ra)
+            if (!oty.is_int64_or_less() && oty != .Ptr) || f.ty_of(rb) != oty { return .None }
+            let .Some(pred) = backend.ir.ICond.decode(inst.flags) else { return .None }
+            let om = oty.mask64()
+            if ra.id == rb.id {
+                let same_r = match pred {
+                    .Eq | .Ule | .Uge | .Sle | .Sge => true,
+                    _ => false,
+                }
+                return .Some(if same_r { 1 } else { 0 })
+            }
+            let sa = jt_subst_val(f, def_blk, mode, b, pe.edge, ra)
+            let sb = jt_subst_val(f, def_blk, mode, b, pe.edge, rb)
+            if !sa.is_none() && sa.id == sb.id {
+                let same_r = match pred {
+                    .Eq | .Ule | .Uge | .Sle | .Sge => true,
+                    _ => false,
+                }
+                return .Some(if same_r { 1 } else { 0 })
+            }
+            let a = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, ra, depth + 1)
+            let bv = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, rb, depth + 1)
+            if a is .Some(x) {
+                if bv is .Some(y) {
+                    return .Some(if backend.ir.eval_icmp(pred, oty, x, y) { 1 } else { 0 })
+                }
+            }
+            let has_c = false
+            let cpred = pred
+            let rv = ra
+            let sv = sa
+            let cval: u64 = 0
+            if a is .Some(x) {
+                has_c = true
+                cpred = pred.swap()
+                rv = rb
+                sv = sb
+                cval = x & om
+            } else if bv is .Some(y) {
+                has_c = true
+                cval = y & om
+            }
+            let is_int = oty.is_int64_or_less()
+            if has_c && is_int {
+                if jt_eval_limit_icmp(prv_full(oty), oty, cpred, cval) is .Some(r) {
+                    return .Some(if r { 1 } else { 0 })
+                }
+            }
+            if facts.is_empty() { return .None }
+            if has_c {
+                let check_and = false
+                if !sv.is_none() {
+                    if is_int {
+                        let vf = jt_gather_val_facts(facts, sv.id, oty)
+                        if jt_eval_val_facts_icmp(facts, sv.id, vf, oty, cpred, cval) is .Some(r) {
+                            return .Some(if r { 1 } else { 0 })
+                        }
+                        if vf.has_lim && jt_limit_empty(vf.lim) { return .None }
+                        let px = prv_peel_zext(f, sv)
+                        if !px.is_none() && px.id != sv.id {
+                            if jt_eval_zext_facts_icmp(f, facts, px, oty, cpred, cval) is .Some(r) {
+                                return .Some(if r { 1 } else { 0 })
+                            }
+                        }
+                        check_and = true
+                    } else if (cpred == .Eq || cpred == .Ne) && jt_fact_ne(facts, sv.id, cval, om) {
+                        return .Some(if cpred == .Ne { 1 } else { 0 })
+                    }
+                } else if is_int {
+                    let pr = prv_peel_zext(f, rv)
+                    if !pr.is_none() && pr.id != rv.id {
+                        let sp = jt_subst_val(f, def_blk, mode, b, pe.edge, pr)
+                        let px = prv_peel_zext(f, sp)
+                        if !px.is_none() {
+                            if jt_eval_zext_facts_icmp(f, facts, px, oty, cpred, cval) is .Some(r) {
+                                return .Some(if r { 1 } else { 0 })
+                            }
+                        }
+                    }
+                    check_and = jt_has_mask_fact(facts)
+                }
+                if check_and {
+                    if jt_match_and_in_pred(f, def_blk, mode, b, pe.edge, rv, sv, oty) is .Some(pair) {
+                        if jt_eval_icmp_and_mask(facts, oty, cpred, pair.0, pair.1, cval) is .Some(r) {
+                            return .Some(if r { 1 } else { 0 })
+                        }
+                    }
+                }
+            } else if !sa.is_none() && !sb.is_none() {
+                if jt_eval_icmp_rel(facts, pred, sa.id, sb.id) is .Some(r) {
+                    return .Some(if r { 1 } else { 0 })
+                }
+            }
+            .None
+        }
+        .Select => {
+            let cv = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.a }, depth + 1)
+            if cv is .Some(c) {
+                if (c & 1) != 0 {
+                    return jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.b }, depth + 1)
+                }
+                return jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: inst.c }, depth + 1)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn jt_extend_all_edges(mut f: backend.ir.Func, target: backend.ir.BlockId, extra: Vec<backend.ir.Val>) {
+    if extra.len() == 0 { return }
+    let ne = f.edges.len()
+    let args: Vec<backend.ir.Val> = []
+    for ei in 0..ne {
+        if f.edges[ei].target.id != target.id { continue }
+        let e = f.edges[ei]
+        let s = e.args_start.to_u64()
+        let n = e.args_len.to_u64()
+        args.clear()
+        args.reserve(n + extra.len())
+        for ai in 0..n { args.push(backend.ir.Val { id: f.pool[s + ai] }) }
+        for xi in 0..extra.len() { args.push(extra[xi]) }
+        f.set_edge_args(backend.ir.EdgeId.from_idx(ei), args.view_of())
+    }
+}
+
+// Locate `eid` in `tid`'s terminator (0 = Jump.a / BrIf.b / Switch.default_edge,
+// 1 = BrIf.c, ci + 1 = Switch.cases[ci]). For switches, scans from `sw_hint`
+// and wraps once, refusing case scans when `cases.len() > max_sw`.
+priv fn jt_find_term_slot(f: backend.ir.Func, tid: backend.ir.InstId, eid: backend.ir.EdgeId, sw_hint: u64, max_sw: u64) -> Option<u64> {
+    let ti = f.insts[tid.idx()]
+    if ti.op == .Jump {
+        return if ti.a == eid.id { .Some(0) } else { .None }
+    }
+    if ti.op == .BrIf {
+        if ti.b == eid.id { return .Some(0) }
+        if ti.c == eid.id { return .Some(1) }
+        return .None
+    }
+    if ti.op == .Switch {
+        let swi = ti.b.to_u64()
+        if f.switches[swi].default_edge.id == eid.id { return .Some(0) }
+        let cases = f.switches[swi].cases.view_of()
+        let nc = cases.len()
+        if nc > max_sw { return .None }
+        let start: u64 = if sw_hint < nc { sw_hint } else { 0 }
+        for ci in start..nc {
+            if cases[ci].edge.id == eid.id { return .Some(ci + 1) }
+        }
+        for ci in 0..start {
+            if cases[ci].edge.id == eid.id { return .Some(ci + 1) }
+        }
+    }
+    .None
+}
+
+priv fn jt_set_term_slot(mut f: backend.ir.Func, tid: backend.ir.InstId, slot: u64, new_e: backend.ir.EdgeId) {
+    let op = f.insts[tid.idx()].op
+    if op == .Jump {
+        f.insts[tid.idx()].a = new_e.id
+    } else if op == .BrIf {
+        if slot == 0 {
+            f.insts[tid.idx()].b = new_e.id
+        } else {
+            f.insts[tid.idx()].c = new_e.id
+        }
+    } else if op == .Switch {
+        let swi = f.insts[tid.idx()].b.to_u64()
+        if slot == 0 {
+            f.switches[swi].default_edge = new_e
+        } else {
+            f.switches[swi].cases[slot - 1].edge = new_e
+        }
+    }
+}
+
+priv fn jt_retarget(mut f: backend.ir.Func, p: backend.ir.BlockId, old_e: backend.ir.EdgeId, new_e: backend.ir.EdgeId) -> bool {
+    let .Some(tid) = f.block_term(p) else { return false }
+    let .Some(slot) = jt_find_term_slot(f, tid, old_e, 0, std.u64.MAX) else { return false }
+    jt_set_term_slot(mut f, tid, slot, new_e)
+    true
+}
+
+priv fn jt_term_has_edge(f: backend.ir.Func, tid: backend.ir.InstId, eid: backend.ir.EdgeId) -> bool {
+    jt_find_term_slot(f, tid, eid, 0, std.u64.MAX) is .Some(_)
+}
+
+@inline(always)
+priv fn jt_inst_must_clone(inst: backend.ir.Inst) -> bool {
+    match inst.op {
+        .TrapIf | .Assume | .LifetimeStart | .LifetimeEnd | .Store => true,
+        .Load => !inst.is_mem_droppable(),
+        _ => false,
+    }
+}
+
+priv fn jt_valid_block(f: backend.ir.Func, cfg: backend.ir.FlowGraph, b: backend.ir.BlockId, mode: JtMode) -> bool {
+    if b.id == f.entry.id { return false }
+    let bi = b.idx()
+    if bi >= cfg.reachable.len() || !cfg.reachable[bi] { return false }
+    let np = cfg.preds(b).len()
+    if np < 2 { return false }
+    let binsts = f.blocks[bi].insts.view_of()
+    let ni = binsts.len()
+    if ni == 0 { return false }
+    let insts = f.insts.view_of()
+    let last = ni - 1
+    let top = insts[binsts[last].idx()].op
+    if top != .BrIf && top != .Switch { return false }
+    let opt_size = (f.attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE)) != 0
+    let cnt: u64 = 0
+    let loads: u64 = 0
+    let stores: u64 = 0
+    for ii in 0..last {
+        let inst = insts[binsts[ii].idx()]
+        if inst.op == .Nop || inst.op == .LifetimeStart || inst.op == .LifetimeEnd { continue }
+        if inst.op == .Load {
+            if opt_size || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+            loads += 1
+            if loads > JT_MAX_LOADS { return false }
+        } else if inst.op == .Store {
+            if mode != .Aggressive || opt_size || np > JT_MAX_STORE_PREDS || (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                return false
+            }
+            stores += 1
+            if stores > JT_MAX_STORES { return false }
+        } else if inst.op == .TrapIf {
+            if opt_size { return false }
+        } else if inst.op != .Assume && !inst.op.is_pure_notrap() {
+            return false
+        }
+        if inst.res2 != backend.ir.NONE { return false }
+        cnt += 1
+        if cnt > 8 { return false }
+    }
+    if stores > 0 && jt_has_backedge_pred(cfg, b) {
+        return false
+    }
+    true
+}
+
+priv fn jt_switch_lookup(f: backend.ir.Func, swi: u64, sm: u64, sr: u64) -> backend.ir.EdgeId {
+    let cases = f.switches[swi].cases.view_of()
+    for ci in 0..cases.len() {
+        if (cases[ci].val & sm) == sr { return cases[ci].edge }
+    }
+    f.switches[swi].default_edge
+}
+
+priv fn jt_eval_switch_facts(f: backend.ir.Func, swi: u64, sty: backend.ir.Ty, vid: u32, facts: Vec<JtFact>) -> backend.ir.EdgeId {
+    let cases = f.switches[swi].cases.view_of()
+    let nc = cases.len()
+    if nc > JT_MAX_SWITCH_SCAN { return backend.ir.EdgeId.none() }
+    let vf = jt_gather_val_facts(facts, vid, sty)
+    if !vf.has_lim && vf.km == 0 { return backend.ir.EdgeId.none() }
+    if vf.has_lim && jt_limit_empty(vf.lim) { return backend.ir.EdgeId.none() }
+    let sm = sty.mask64()
+    if vf.has_lim && vf.lim.umin == vf.lim.umax {
+        return jt_switch_lookup(f, swi, sm, vf.lim.umin)
+    }
+    if vf.km == sm {
+        if vf.has_lim && !jt_limit_contains(vf.lim, sty, vf.kv) { return backend.ir.EdgeId.none() }
+        return jt_switch_lookup(f, swi, sm, vf.kv)
+    }
+    let def_e = f.switches[swi].default_edge
+    for ci in 0..nc {
+        let cs = cases[ci]
+        if cs.edge.id == def_e.id { continue }
+        let cv = cs.val & sm
+        if !jt_limit_contains(vf.lim, sty, cv) { continue }
+        if (cv & vf.km) != vf.kv { continue }
+        if vf.has_ne && jt_fact_ne(facts, vid, cv, sm) { continue }
+        return backend.ir.EdgeId.none()
+    }
+    def_e
+}
+
+priv fn jt_choose_edge(f: backend.ir.Func, cfg: backend.ir.FlowGraph, idom: [backend.ir.BlockId], fmode: JtFactMode, def_blk: Vec<u32>, mode: JtDefMode, b: backend.ir.BlockId, ti: backend.ir.Inst, pe: backend.ir.PredEdge, mut facts: Vec<JtFact>) -> backend.ir.EdgeId {
+    let p = pe.pred
+    if p.id == b.id { return backend.ir.EdgeId.none() }
+    let e = f.edges[pe.edge.idx()]
+    if e.target.id != b.id { return backend.ir.EdgeId.none() }
+    if e.args_len.to_u64() != f.blocks[b.idx()].params.len() { return backend.ir.EdgeId.none() }
+    if !f.switches.is_empty() {
+        if f.block_term(p) is .Some(ptid) {
+            let pti = f.insts[ptid.idx()]
+            if pti.op == .Switch {
+                let pswi = pti.b.to_u64()
+                if pswi < f.switches.len() &&
+                    f.switches[pswi].default_edge.id != pe.edge.id &&
+                    f.switches[pswi].cases.len() > JT_MAX_SWITCH_SCAN {
+                    return backend.ir.EdgeId.none()
+                }
+            }
+        }
+    }
+    jt_collect_edge_facts(f, cfg, idom, fmode, b, pe, mut facts)
+    let chosen_eid = backend.ir.EdgeId.none()
+    if ti.op == .BrIf {
+        if ti.a == backend.ir.NONE { return backend.ir.EdgeId.none() }
+        let cv = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: ti.a }, 0)
+        let .Some(raw) = cv else { return backend.ir.EdgeId.none() }
+        if (raw & 1) != 0 {
+            chosen_eid = backend.ir.EdgeId { id: ti.b }
+        } else {
+            chosen_eid = backend.ir.EdgeId { id: ti.c }
+        }
+    } else if ti.op == .Switch {
+        if ti.a == backend.ir.NONE { return backend.ir.EdgeId.none() }
+        let swi = ti.b.to_u64()
+        if swi >= f.switches.len() || f.switches[swi].cases.len() > JT_MAX_SWITCH_SCAN { return backend.ir.EdgeId.none() }
+        let sty = jt_val_ty(f, backend.ir.Val { id: ti.a })
+        if !sty.is_int64_or_less() { return backend.ir.EdgeId.none() }
+        let sm = sty.mask64()
+        let sv = jt_eval_val_mode(f, def_blk, mode, b, pe, facts, backend.ir.Val { id: ti.a }, 0)
+        if sv is .Some(raw) {
+            chosen_eid = jt_switch_lookup(f, swi, sm, raw & sm)
+        } else if !facts.is_empty() {
+            let ss = jt_subst_val(f, def_blk, mode, b, pe.edge, backend.ir.Val { id: ti.a })
+            if ss.is_none() { return backend.ir.EdgeId.none() }
+            chosen_eid = jt_eval_switch_facts(f, swi, sty, ss.id, facts)
+        } else {
+            return backend.ir.EdgeId.none()
+        }
+    } else {
+        return backend.ir.EdgeId.none()
+    }
+    if chosen_eid.is_none() { return backend.ir.EdgeId.none() }
+    let chosen_target = f.edges[chosen_eid.idx()].target
+    if chosen_target.is_none() || chosen_target.id == b.id { return backend.ir.EdgeId.none() }
+    chosen_eid
+}
+
+// Evaluate incoming edges of `b` into `chosen`, stopping at the first threadable
+// predecessor so blocked candidates avoid evaluating the remaining edges and
+// accepted candidates never re-evaluate `0..=first_pi`.
+priv fn jt_find_first_chosen(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    idom: [backend.ir.BlockId],
+    fmode: JtFactMode,
+    def_blk: Vec<u32>,
+    mode: JtDefMode,
+    b: backend.ir.BlockId,
+    mut facts: Vec<JtFact>,
+    mut chosen: Vec<backend.ir.EdgeId>,
+) -> u64 {
+    chosen.clear()
+    let ps = flow.preds(b)
+    let np = ps.len()
+    let .Some(tid) = f.block_term(b) else { return np }
+    let ti = f.insts[tid.idx()]
+    if ti.op == .Switch {
+        let swi = ti.b.to_u64()
+        if swi >= f.switches.len() || f.switches[swi].cases.len() > JT_MAX_SWITCH_SCAN {
+            return np
+        }
+    }
+    for pi in 0..np {
+        let eid = jt_choose_edge(f, flow, idom, fmode, def_blk, mode, b, ti, ps[pi], mut facts)
+        if !eid.is_none() {
+            chosen.reserve(np)
+            let none_e = backend.ir.EdgeId.none()
+            for _ in 0..pi { chosen.push(none_e) }
+            chosen.push(eid)
+            return pi
+        }
+    }
+    np
+}
+
+priv fn jt_finish_chosen(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    idom: [backend.ir.BlockId],
+    fmode: JtFactMode,
+    def_blk: Vec<u32>,
+    mode: JtDefMode,
+    b: backend.ir.BlockId,
+    start_pi: u64,
+    max_chosen: u64,
+    mut facts: Vec<JtFact>,
+    mut chosen: Vec<backend.ir.EdgeId>,
+) -> u64 {
+    let ps = flow.preds(b)
+    let np = ps.len()
+    let .Some(tid) = f.block_term(b) else { return 0 }
+    let ti = f.insts[tid.idx()]
+    let cnt: u64 = 1
+    let none_e = backend.ir.EdgeId.none()
+    for pi in start_pi..np {
+        if cnt >= max_chosen {
+            chosen.push(none_e)
+            continue
+        }
+        let eid = jt_choose_edge(f, flow, idom, fmode, def_blk, mode, b, ti, ps[pi], mut facts)
+        chosen.push(eid)
+        if !eid.is_none() { cnt += 1 }
+    }
+    cnt
+}
+
+priv fn jt_trim_chosen(mut chosen: Vec<backend.ir.EdgeId>, limit: u64) -> u64 {
+    let kept: u64 = 0
+    let none_e = backend.ir.EdgeId.none()
+    for i in 0..chosen.len() {
+        if chosen[i].is_none() { continue }
+        if kept < limit {
+            kept += 1
+        } else {
+            chosen[i] = none_e
+        }
+    }
+    kept
+}
+
+priv fn jt_push_next(b: backend.ir.BlockId, mut next_cands: Vec<backend.ir.BlockId>, mut stamp: Vec<u32>, gen: u32) {
+    if b.is_none() { return }
+    let bi = b.idx()
+    if bi >= stamp.len() { return }
+    if stamp[bi] != gen {
+        stamp[bi] = gen
+        next_cands.push(b)
+    }
+}
+
+priv fn jt_enqueue_affected(flow: backend.ir.FlowGraph, b: backend.ir.BlockId, mut next_cands: Vec<backend.ir.BlockId>, mut stamp: Vec<u32>, gen: u32) {
+    jt_push_next(b, mut next_cands, mut stamp, gen)
+    let ps = flow.preds(b)
+    for pi in 0..ps.len() {
+        jt_push_next(ps[pi].pred, mut next_cands, mut stamp, gen)
+    }
+    let s1s = flow.succs(b)
+    for i in 0..s1s.len() {
+        let s1 = s1s[i]
+        jt_push_next(s1, mut next_cands, mut stamp, gen)
+        if s1.is_none() || flow.preds(s1).len() > 2 { continue }
+        let s2s = flow.succs(s1)
+        if s2s.len() > 8 { continue }
+        for j in 0..s2s.len() {
+            let s2 = s2s[j]
+            jt_push_next(s2, mut next_cands, mut stamp, gen)
+            if s2.is_none() || flow.preds(s2).len() > 1 { continue }
+            let s3s = flow.succs(s2)
+            if s3s.len() > 8 { continue }
+            for k in 0..s3s.len() {
+                jt_push_next(s3s[k], mut next_cands, mut stamp, gen)
+            }
+        }
+    }
+}
+
+priv fn jt_is_dirty(b: backend.ir.BlockId, stamp: [u32], dgen: u32) -> bool {
+    !b.is_none() && b.idx() < stamp.len() && stamp[b.idx()] == dgen
+}
+
+priv fn jt_is_touched(b: backend.ir.BlockId, stamp: [u32], rgen: u32, dgen: u32) -> bool {
+    if b.is_none() || b.idx() >= stamp.len() { return false }
+    let s = stamp[b.idx()]
+    s == dgen || s == rgen
+}
+
+priv fn jt_mark_dirty(b: backend.ir.BlockId, mut stamp: Vec<u32>, dgen: u32) {
+    if !b.is_none() && b.idx() < stamp.len() {
+        stamp[b.idx()] = dgen
+    }
+}
+
+priv fn jt_mark_read(b: backend.ir.BlockId, mut stamp: Vec<u32>, rgen: u32, dgen: u32) {
+    if !b.is_none() && b.idx() < stamp.len() && stamp[b.idx()] != dgen {
+        stamp[b.idx()] = rgen
+    }
+}
+
+// Returns true if `b` conflicts with an earlier planned thread in this round.
+// Mutated blocks (`b`, direct preds, targets) carry `dgen`; strict fact-walk
+// ancestors carry `rgen` so disjoint candidates sharing a dominating ancestor
+// (such as a switch dispatch block) still batch in the same round.
+priv fn jt_cand_touches_dirty(f: backend.ir.Func, flow: backend.ir.FlowGraph, idom: [backend.ir.BlockId], use_dt: bool, b: backend.ir.BlockId, stamp: [u32], rgen: u32, dgen: u32) -> bool {
+    if jt_is_touched(b, stamp, rgen, dgen) { return true }
+    let ps = flow.preds(b)
+    let nb = f.blocks.len()
+    for pi in 0..ps.len() {
+        let p = ps[pi].pred
+        let hops: u64 = 0
+        while hops < JT_MAX_HOPS {
+            if p.is_none() || p.idx() >= nb { break }
+            if hops == 0 {
+                if jt_is_touched(p, stamp, rgen, dgen) { return true }
+            } else if jt_is_dirty(p, stamp, dgen) {
+                return true
+            }
+            match jt_step_fact_pred(flow, idom, use_dt, p, b, f.entry) {
+                .Stop => break,
+                .Edge(pe) => { p = pe.pred },
+                .Dom(id) => { p = id },
+            }
+            hops += 1
+        }
+    }
+    false
+}
+
+priv fn jt_mark_plan_dirty(f: backend.ir.Func, flow: backend.ir.FlowGraph, idom: [backend.ir.BlockId], use_dt: bool, b: backend.ir.BlockId, chosen: [backend.ir.EdgeId], mut stamp: Vec<u32>, rgen: u32, dgen: u32) {
+    jt_mark_dirty(b, mut stamp, dgen)
+    let ps = flow.preds(b)
+    let nb = f.blocks.len()
+    for pi in 0..ps.len() {
+        let eid = chosen[pi]
+        if eid.is_none() { continue }
+        jt_mark_dirty(f.edges[eid.idx()].target, mut stamp, dgen)
+        let p = ps[pi].pred
+        let hops: u64 = 0
+        while hops < JT_MAX_HOPS {
+            if p.is_none() || p.idx() >= nb { break }
+            if hops == 0 {
+                jt_mark_dirty(p, mut stamp, dgen)
+            } else {
+                jt_mark_read(p, mut stamp, rgen, dgen)
+            }
+            match jt_step_fact_pred(flow, idom, use_dt, p, b, f.entry) {
+                .Stop => break,
+                .Edge(pe) => { p = pe.pred },
+                .Dom(id) => { p = id },
+            }
+            hops += 1
+        }
+    }
+}
+
+priv fn jt_promote_apply_succ(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    b: backend.ir.BlockId,
+    s: backend.ir.BlockId,
+    svals: [backend.ir.Val],
+    use_insts: [backend.ir.InstId],
+    used_outside: bool,
+    mut def_blk: Vec<u32>,
+    mut esc: Vec<bool>,
+) {
+    let s_esc = used_outside
+    let extra_terms: Vec<backend.ir.BlockId> = []
+    let sp = flow.preds(s)
+    for pi in 0..sp.len() {
+        let pr = sp[pi].pred
+        if pr.id == b.id { continue }
+        if pr.id != s.id { s_esc = true }
+        extra_terms.push(pr)
+    }
+    jt_promote_onto_block(mut f, s, svals, use_insts, extra_terms.view_of(), mut def_blk)
+    if s_esc && s.idx() < esc.len() {
+        esc[s.idx()] = true
+    }
+}
+
+@inline(always)
+priv fn jt_raw_in_blk(def_blk: [u32], ndb: u64, bid: u32, raw: u32) -> bool {
+    let vi = raw.to_u64()
+    vi < ndb && def_blk[vi] == bid
+}
+
+@inline(always)
+priv fn jt_inst_may_use_blk(f: backend.ir.Func, has_alias: bool, def_blk: [u32], bid: u32, inst: backend.ir.Inst) -> bool {
+    if inst.op == .Nop { return false }
+    if has_alias { return inst.op.use_shape() != .Nullary }
+    let ndb = def_blk.len()
+    match inst.op.use_shape() {
+        .Nullary => false,
+        .Unary => jt_raw_in_blk(def_blk, ndb, bid, inst.a),
+        .PtrAdd | .Binary => jt_raw_in_blk(def_blk, ndb, bid, inst.a) || jt_raw_in_blk(def_blk, ndb, bid, inst.b),
+        .Ternary => {
+            jt_raw_in_blk(def_blk, ndb, bid, inst.a) ||
+                jt_raw_in_blk(def_blk, ndb, bid, inst.b) ||
+                jt_raw_in_blk(def_blk, ndb, bid, inst.c)
+        }
+        .Jump => {
+            let ei = inst.a.to_u64()
+            ei < f.edges.len() && f.edges[ei].args_len != 0
+        }
+        .BrIf => {
+            if jt_raw_in_blk(def_blk, ndb, bid, inst.a) { return true }
+            let ne = f.edges.len()
+            let e0 = inst.b.to_u64()
+            let e1 = inst.c.to_u64()
+            (e0 < ne && f.edges[e0].args_len != 0) || (e1 < ne && f.edges[e1].args_len != 0)
+        }
+        .Call => inst.c != 0,
+        .Ret => inst.b != 0,
+        .CallIndirect | .Switch => true,
+    }
+}
+
+// Promote every b-defined value used in a reachable block u != b into a new block
+// parameter on the unique b-only-predecessor successor s that dominates u.
+// Walks only b's dominator subtree and rewrites only recorded using instructions
+// plus backedge terminators targeting s.
+priv fn jt_promote_escaping(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    mut def_blk: Vec<u32>,
+    mut esc: Vec<bool>,
+    b: backend.ir.BlockId,
+    mut dom_stack: Vec<backend.ir.BlockId>,
+    mut uses: Vec<backend.ir.Val>,
+) -> JtPromote {
+    let bch = dt.children(b)
+    if bch.len() == 0 { return .Clean }
+
+    let cand_succs: Vec<backend.ir.BlockId> = []
+    let ss = flow.succs(b)
+    let ns = ss.len()
+    for si in 0..ns {
+        let s = ss[si]
+        if s.is_none() || s.id == b.id || s.id == f.entry.id { continue }
+        if s.idx() >= flow.reachable.len() || !flow.reachable[s.idx()] { continue }
+        let sp = flow.preds(s)
+        let sp_len = sp.len()
+        if sp_len == 0 { continue }
+        let only_b = for pi in 0..sp_len {
+            let pr = sp[pi].pred
+            // Backedges from blocks dominated by s are rewritten to the new param below.
+            if pr.id != b.id && !dt.dominates(s, pr) {
+                break false
+            }
+        } else {
+            true
+        }
+        if only_b { cand_succs.push(s) }
+    }
+    let nc = cand_succs.len()
+    if nc == 0 { return .Blocked }
+
+    let succ_vals: Vec<Vec<backend.ir.Val>> = Vec.with_capacity<Vec<backend.ir.Val>>(nc)
+    let succ_use_insts: Vec<Vec<backend.ir.InstId>> = Vec.with_capacity<Vec<backend.ir.InstId>>(nc)
+    let succ_esc: Vec<bool> = Vec.with_capacity<bool>(nc)
+    for _ in 0..nc {
+        let row: Vec<backend.ir.Val> = []
+        let urow: Vec<backend.ir.InstId> = []
+        succ_vals.push(move row)
+        succ_use_insts.push(move urow)
+        succ_esc.push(false)
+    }
+
+    dom_stack.clear()
+    for ci in 0..bch.len() { dom_stack.push(bch[ci]) }
+    while dom_stack.len() > 0 {
+        let .Some(u) = dom_stack.try_pop() else { break }
+        if u.is_none() || u.id == b.id { continue }
+        let uch = dt.children(u)
+        for ci in 0..uch.len() { dom_stack.push(uch[ci]) }
+        let dom_si: u64 = nc
+        let dom_cnt: u64 = 0
+        for si in 0..nc {
+            if dt.dominates(cand_succs[si], u) {
+                dom_si = si
+                dom_cnt += 1
+            }
+        }
+        let has_alias = f.has_pending_alias
+        let ni = f.blocks[u.idx()].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[u.idx()].insts[ii]
+            if !jt_inst_may_use_blk(f, has_alias, def_blk.view_of(), b.id, f.insts[iid.idx()]) { continue }
+            uses.clear()
+            f.inst_uses(iid, mut uses)
+            let hit_inst = false
+            for ui in 0..uses.len() {
+                let raw = uses[ui]
+                if raw.is_none() { continue }
+                let rv = cs_resolve(f, raw)
+                if rv.is_none() || rv.idx() >= def_blk.len() { continue }
+                if def_blk[rv.idx()] != b.id { continue }
+                if dom_cnt != 1 { return .Blocked }
+                hit_inst = true
+                if u.id != cand_succs[dom_si].id { succ_esc[dom_si] = true }
+                let nv = succ_vals[dom_si].len()
+                let exists = for vi in 0..nv {
+                    if succ_vals[dom_si][vi].id == rv.id { break true }
+                } else { false }
+                if !exists { succ_vals[dom_si].push(rv) }
+            }
+            if hit_inst { succ_use_insts[dom_si].push(iid) }
+        }
+    }
+
+    let total: u64 = 0
+    for si in 0..nc {
+        let add_n = succ_vals[si].len()
+        if add_n == 0 { continue }
+        let s = cand_succs[si]
+        if f.blocks[s.idx()].params.len() + add_n > 65535 { return .Blocked }
+        total += add_n
+    }
+    if total == 0 { return .Clean }
+
+    for si in 0..nc {
+        if succ_vals[si].is_empty() { continue }
+        jt_promote_apply_succ(
+            mut f,
+            flow,
+            b,
+            cand_succs[si],
+            succ_vals[si].view_of(),
+            succ_use_insts[si].view_of(),
+            succ_esc[si],
+            mut def_blk,
+            mut esc,
+        )
+    }
+    .Promoted
+}
+
+priv fn jt_record_def_blk(mut def_blk: Vec<u32>, v: backend.ir.Val, blk: backend.ir.BlockId) {
+    if v.is_none() { return }
+    let vi = v.idx()
+    if def_blk.len() <= vi {
+        let add = vi + 1 - def_blk.len()
+        def_blk.reserve(add)
+        for _ in 0..add { def_blk.push(backend.ir.NONE) }
+    }
+    def_blk[vi] = blk.id
+}
+
+priv fn jt_push_unique_val(mut out: Vec<backend.ir.Val>, v: backend.ir.Val) {
+    let exists = for i in 0..out.len() {
+        if out[i].id == v.id { break true }
+    } else { false }
+    if !exists { out.push(v) }
+}
+
+@inline(always)
+priv fn jt_is_sole_b_succ(f: backend.ir.Func, flow: backend.ir.FlowGraph, b: backend.ir.BlockId, s: backend.ir.BlockId) -> bool {
+    if s.is_none() || s.id == b.id || s.id == f.entry.id { return false }
+    if s.idx() >= flow.reachable.len() || !flow.reachable[s.idx()] { return false }
+    let sp = flow.preds(s)
+    sp.len() == 1 && sp[0].pred.id == b.id
+}
+
+// Walk a single-predecessor Jump chain starting at `start` (whose sole pred is
+// `b`) until reaching a block with != 1 predecessors; returns `(tail, join)`.
+priv fn jt_walk_diamond_arm(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    b: backend.ir.BlockId,
+    start: backend.ir.BlockId,
+) -> Option<(backend.ir.BlockId, backend.ir.BlockId)> {
+    if !jt_is_sole_b_succ(f, flow, b, start) { return .None }
+    let cur = start
+    let steps: u64 = 0
+    while steps < JT_MAX_HOPS {
+        let .Some(tid) = f.block_term(cur) else { return .None }
+        let ti = f.insts[tid.idx()]
+        if ti.op != .Jump { return .None }
+        let nxt = f.edges[ti.a.to_u64()].target
+        if nxt.is_none() || nxt.id == b.id || nxt.id == f.entry.id || nxt.id == cur.id {
+            return .None
+        }
+        if nxt.idx() >= flow.reachable.len() || !flow.reachable[nxt.idx()] { return .None }
+        let np = flow.preds(nxt)
+        if np.len() != 1 {
+            return .Some((cur, nxt))
+        }
+        if np[0].pred.id != cur.id { return .None }
+        cur = nxt
+        steps += 1
+    }
+    .None
+}
+
+// Match `b: br_if cond, s_t, s_f` where `cond` is defined strictly outside `b`
+// (same-condition correlated diamond) and both arms are single-pred Jump chains
+// merging at a unique 2-predecessor `join` block (used in `Standard` mode).
+priv fn jt_match_same_cond_diamond(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    def_blk: [u32],
+    b: backend.ir.BlockId,
+) -> Option<JtDiamond> {
+    let .Some(tid) = f.block_term(b) else { return .None }
+    let ti = f.insts[tid.idx()]
+    if ti.op != .BrIf || ti.a == backend.ir.NONE { return .None }
+    let cond = f.resolve(backend.ir.Val { id: ti.a })
+    if cond.is_none() || cond.idx() >= def_blk.len() || def_blk[cond.idx()] == b.id {
+        return .None
+    }
+    let s_t = f.edges[ti.b.to_u64()].target
+    let s_f = f.edges[ti.c.to_u64()].target
+    if s_t.is_none() || s_f.is_none() || s_t.id == s_f.id { return .None }
+    let .Some(arm_t) = jt_walk_diamond_arm(f, flow, b, s_t) else { return .None }
+    let .Some(arm_f) = jt_walk_diamond_arm(f, flow, b, s_f) else { return .None }
+    let (tail_t, j_t) = arm_t
+    let (tail_f, j_f) = arm_f
+    if j_t.id != j_f.id || tail_t.id == tail_f.id { return .None }
+    let join = j_t
+    if join.id == s_t.id || join.id == s_f.id { return .None }
+    let jp = flow.preds(join)
+    if jp.len() != 2 { return .None }
+    let p0 = jp[0].pred.id
+    let p1 = jp[1].pred.id
+    let matches = (p0 == tail_t.id && p1 == tail_f.id) || (p0 == tail_f.id && p1 == tail_t.id)
+    if !matches { return .None }
+    .Some(JtDiamond { s_t, s_f, join, cond_in_b: false })
+}
+
+// Match `b: br_if cond, s_t, s_f` forming a diamond (both arms have sole pred `b`
+// and may contain nested branches/loops/early exits) or triangle (`s_f == join`)
+// in `Aggressive` mode, where neither `b` nor `join` is a loop header and every
+// reachable pred of `join` is `b` or dominated by `s_t` or `s_f`.
+priv fn jt_match_diamond(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    def_blk: [u32],
+    b: backend.ir.BlockId,
+) -> Option<JtDiamond> {
+    if jt_has_backedge_pred(flow, b) { return .None }
+    let .Some(tid) = f.block_term(b) else { return .None }
+    let ti = f.insts[tid.idx()]
+    if ti.op != .BrIf || ti.a == backend.ir.NONE { return .None }
+    let cond = f.resolve(backend.ir.Val { id: ti.a })
+    if cond.is_none() || cond.idx() >= def_blk.len() { return .None }
+    let cond_in_b = def_blk[cond.idx()] == b.id
+    let s_t = f.edges[ti.b.to_u64()].target
+    let s_f = f.edges[ti.c.to_u64()].target
+    if s_t.is_none() || s_f.is_none() || s_t.id == s_f.id { return .None }
+    let t_sole = jt_is_sole_b_succ(f, flow, b, s_t)
+    let f_sole = jt_is_sole_b_succ(f, flow, b, s_f)
+    let join = backend.ir.BlockId.none()
+    if t_sole && f_sole {
+        let bch = dt.children(b)
+        for ci in 0..bch.len() {
+            let c = bch[ci]
+            if c.id == s_t.id || c.id == s_f.id { continue }
+            if !join.is_none() { return .None }
+            join = c
+        }
+    } else if t_sole {
+        join = s_f
+    } else if f_sole {
+        let tmp = s_t
+        s_t = s_f
+        s_f = tmp
+        join = s_f
+    } else {
+        return .None
+    }
+    if join.is_none() || join.id == b.id || join.id == f.entry.id { return .None }
+    if join.idx() >= flow.reachable.len() || !flow.reachable[join.idx()] { return .None }
+    if !dt.dominates(b, join) { return .None }
+    let jp = flow.preds(join)
+    if jp.len() < 2 || jp.len() > JT_MAX_JOIN_PREDS { return .None }
+    let has_f = s_f.id != join.id
+    for pi in 0..jp.len() {
+        let pr = jp[pi].pred
+        if pr.is_none() { return .None }
+        // Reject backedges into `join` so loop-invariant values from `b` are
+        // never promoted into loop-header block params.
+        if pr.id != b.id && !dt.dominates(s_t, pr) && !(has_f && dt.dominates(s_f, pr)) {
+            return .None
+        }
+    }
+    .Some(JtDiamond { s_t, s_f, join, cond_in_b })
+}
+
+priv fn jt_diamond_touches_dirty(flow: backend.ir.FlowGraph, dm: JtDiamond, stamp: [u32], rgen: u32, dgen: u32) -> bool {
+    if jt_is_touched(dm.s_t, stamp, rgen, dgen) ||
+        jt_is_touched(dm.s_f, stamp, rgen, dgen) ||
+        jt_is_touched(dm.join, stamp, rgen, dgen) {
+        return true
+    }
+    let jp = flow.preds(dm.join)
+    for pi in 0..jp.len() {
+        if jt_is_touched(jp[pi].pred, stamp, rgen, dgen) { return true }
+    }
+    false
+}
+
+priv fn jt_promote_onto_block(
+    mut f: backend.ir.Func,
+    target: backend.ir.BlockId,
+    svals: [backend.ir.Val],
+    use_insts: [backend.ir.InstId],
+    extra_terms: [backend.ir.BlockId],
+    mut def_blk: Vec<u32>,
+) {
+    let add_n = svals.len()
+    if add_n == 0 { return }
+    let keys: Vec<u32> = Vec.with_capacity<u32>(add_n)
+    let vals: Vec<u32> = Vec.with_capacity<u32>(add_n)
+    let extra: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(add_n)
+    for vi in 0..add_n {
+        let v = svals[vi]
+        let np = f.add_param(target, f.ty_of(v))
+        jt_record_def_blk(mut def_blk, np, target)
+        keys.push(v.id)
+        vals.push(np.id)
+        extra.push(v)
+    }
+    jt_extend_all_edges(mut f, target, extra)
+    for ui in 0..use_insts.len() {
+        let iid = use_insts[ui]
+        if f.insts[iid.idx()].op == .Nop { continue }
+        f.remap_inst_uses_pairs(iid, keys.view_of(), vals.view_of(), .InPlace)
+    }
+    for ti in 0..extra_terms.len() {
+        if f.block_term(extra_terms[ti]) is .Some(tid) {
+            f.remap_inst_uses_pairs(tid, keys.view_of(), vals.view_of(), .InPlace)
+        }
+    }
+}
+
+// Promote b-defined values escaping past a diamond or triangle `b -> (s_t, s_f) -> join`
+// into block params on `s_t`, `s_f` (when `s_f != join`), and `join` so any subset of
+// incoming edges of `b` can thread straight into `s_t`/`s_f` while unthreaded preds keep `b`.
+priv fn jt_promote_diamond_join(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    dm: JtDiamond,
+    b: backend.ir.BlockId,
+    max_j: u64,
+    mut sc: JtScratch,
+) -> JtPromote {
+    let bch = dt.children(b)
+    if bch.len() == 0 { return .Clean }
+    let has_f = dm.s_f.id != dm.join.id
+    let t_vals: Vec<backend.ir.Val> = []
+    let f_vals: Vec<backend.ir.Val> = []
+    let j_vals: Vec<backend.ir.Val> = []
+    let t_insts: Vec<backend.ir.InstId> = []
+    let f_insts: Vec<backend.ir.InstId> = []
+    let j_insts: Vec<backend.ir.InstId> = []
+    let t_esc = false
+    let f_esc = false
+    let j_esc = false
+
+    sc.dom_stack.clear()
+    for ci in 0..bch.len() { sc.dom_stack.push(bch[ci]) }
+    let visited: u64 = 0
+    while sc.dom_stack.len() > 0 {
+        let .Some(u) = sc.dom_stack.try_pop() else { break }
+        if u.is_none() || u.id == b.id { continue }
+        if visited >= JT_MAX_DIAMOND_DOM_BLOCKS { return .Blocked }
+        visited += 1
+        let uch = dt.children(u)
+        for ci in 0..uch.len() { sc.dom_stack.push(uch[ci]) }
+        let dom_zone: u8 = if dt.dominates(dm.s_t, u) {
+            1
+        } else if has_f && dt.dominates(dm.s_f, u) {
+            2
+        } else if dt.dominates(dm.join, u) {
+            3
+        } else {
+            0
+        }
+        let has_alias = f.has_pending_alias
+        let ni = f.blocks[u.idx()].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[u.idx()].insts[ii]
+            if !jt_inst_may_use_blk(f, has_alias, sc.def_blk.view_of(), b.id, f.insts[iid.idx()]) { continue }
+            sc.vals.clear()
+            f.inst_uses(iid, mut sc.vals)
+            let hit = false
+            for ui in 0..sc.vals.len() {
+                let raw = sc.vals[ui]
+                if raw.is_none() { continue }
+                let rv = cs_resolve(f, raw)
+                if rv.is_none() || rv.idx() >= sc.def_blk.len() { continue }
+                if sc.def_blk[rv.idx()] != b.id { continue }
+                if dom_zone == 0 { return .Blocked }
+                hit = true
+                if dom_zone == 1 {
+                    jt_push_unique_val(mut t_vals, rv)
+                } else if dom_zone == 2 {
+                    jt_push_unique_val(mut f_vals, rv)
+                } else {
+                    jt_push_unique_val(mut j_vals, rv)
+                    if j_vals.len() > max_j { return .Blocked }
+                }
+            }
+            if hit {
+                if dom_zone == 1 {
+                    if u.id != dm.s_t.id { t_esc = true }
+                    t_insts.push(iid)
+                } else if dom_zone == 2 {
+                    if u.id != dm.s_f.id { f_esc = true }
+                    f_insts.push(iid)
+                } else {
+                    if u.id != dm.join.id { j_esc = true }
+                    j_insts.push(iid)
+                }
+            }
+        }
+    }
+
+    if j_vals.len() > max_j { return .Blocked }
+    if dm.cond_in_b {
+        // Avoid duplicating loads escaping past a join when `cond` is local to `b`.
+        for vi in 0..j_vals.len() {
+            let d = f.val_def[j_vals[vi].idx()]
+            if d.kind == .Inst && !f.insts[d.owner.to_u64()].op.is_pure_notrap() { return .Blocked }
+        }
+    }
+    let t_terms: Vec<backend.ir.BlockId> = []
+    let f_terms: Vec<backend.ir.BlockId> = []
+    if !j_vals.is_empty() {
+        let jp = flow.preds(dm.join)
+        for pi in 0..jp.len() {
+            let pr = jp[pi].pred
+            if pr.id == b.id { continue }
+            if dt.dominates(dm.s_t, pr) {
+                if pr.id != dm.s_t.id { t_esc = true }
+                t_terms.push(pr)
+            } else if has_f && dt.dominates(dm.s_f, pr) {
+                if pr.id != dm.s_f.id { f_esc = true }
+                f_terms.push(pr)
+            } else {
+                return .Blocked
+            }
+        }
+        for vi in 0..j_vals.len() {
+            if !t_terms.is_empty() { jt_push_unique_val(mut t_vals, j_vals[vi]) }
+            if !f_terms.is_empty() { jt_push_unique_val(mut f_vals, j_vals[vi]) }
+        }
+    }
+    if t_vals.is_empty() && f_vals.is_empty() && j_vals.is_empty() { return .Clean }
+    if f.blocks[dm.join.idx()].params.len() + j_vals.len() > 65535 { return .Blocked }
+    if f.blocks[dm.s_t.idx()].params.len() + t_vals.len() > 65535 { return .Blocked }
+    if has_f && f.blocks[dm.s_f.idx()].params.len() + f_vals.len() > 65535 { return .Blocked }
+
+    let no_terms: [backend.ir.BlockId] = []
+    jt_promote_onto_block(mut f, dm.join, j_vals.view_of(), j_insts.view_of(), no_terms, mut sc.def_blk)
+    jt_promote_onto_block(mut f, dm.s_t, t_vals.view_of(), t_insts.view_of(), t_terms.view_of(), mut sc.def_blk)
+    if has_f {
+        jt_promote_onto_block(mut f, dm.s_f, f_vals.view_of(), f_insts.view_of(), f_terms.view_of(), mut sc.def_blk)
+    }
+
+    if j_esc && dm.join.idx() < sc.esc.len() { sc.esc[dm.join.idx()] = true }
+    if t_esc && dm.s_t.idx() < sc.esc.len() { sc.esc[dm.s_t.idx()] = true }
+    if has_f && f_esc && dm.s_f.idx() < sc.esc.len() { sc.esc[dm.s_f.idx()] = true }
+    .Promoted
+}
+
+// Sum known incoming edge flows of unthreaded predecessors of `b`. Returns
+// `(sum, all_zero_pred)` where `all_zero_pred` holds only when every remaining
+// predecessor block itself carries `PGO_WEIGHT_ZERO` (not a rounded-down BrIf).
+priv fn jt_remaining_flow(f: backend.ir.Func, b: backend.ir.BlockId, ps: [backend.ir.PredEdge], chosen: [backend.ir.EdgeId], chosen_lo: u64) -> Option<(u64, bool)> {
+    let sum: u64 = 0
+    let all_zero = true
+    for pi in 0..ps.len() {
+        if !chosen[chosen_lo + pi].is_none() { continue }
+        let pe = ps[pi]
+        let p = pe.pred
+        if p.is_none() || p.id == b.id { return .None }
+        let .Some(ptid) = f.block_term(p) else { return .None }
+        let .Some(fv) = pgo_edge_flow(f, p, ptid, pe.edge) else { return .None }
+        if f.blocks[p.idx()].weight.or_zero() != backend.ir.PGO_WEIGHT_ZERO { all_zero = false }
+        if sum < backend.ir.PGO_WEIGHT_CAP { sum += fv }
+    }
+    .Some((sum, all_zero))
+}
+
+priv fn jt_update_profile(
+    mut f: backend.ir.Func,
+    b: backend.ir.BlockId,
+    tid: backend.ir.InstId,
+    sub_t: u64,
+    sub_e: u64,
+    all_known: bool,
+    rem_flow: Option<(u64, bool)>,
+) {
+    let bt = f.insts[tid.idx()]
+    let is_br = bt.op == .BrIf && bt.extra != 0
+    let bw_raw = f.blocks[b.idx()].weight.or_zero()
+    if !all_known || bw_raw <= backend.ir.PGO_WEIGHT_ZERO {
+        if is_br && (!all_known || sub_t > 0 || sub_e > 0) {
+            f.insts[tid.idx()].extra = 0
+        }
+        return
+    }
+    let bw = bw_raw.to_u64()
+    let sub_all = sub_t + sub_e
+    if sub_all == 0 { return }
+    if sub_all >= bw {
+        if rem_flow is .Some(rf) {
+            let (rsum, all_zero) = rf
+            let new_w: u32 = if all_zero {
+                backend.ir.PGO_WEIGHT_ZERO
+            } else {
+                pgo_clamp_pos_weight(rsum, bw).to_u32()
+            }
+            f.blocks[b.idx()].weight = backend.ir.Freq.from_u32(new_w)
+        }
+        if is_br { f.insts[tid.idx()].extra = 0 }
+        return
+    }
+    let new_w = pgo_clamp_pos_weight(bw - sub_all, bw).to_u32()
+    f.blocks[b.idx()].weight = backend.ir.Freq.from_u32(new_w)
+    if is_br {
+        let tf = (bw * bt.extra.to_u64() + 128) / 256
+        let ef = bw - tf
+        let rem_t = if tf > sub_t { tf - sub_t } else { 0 }
+        let rem_e = if ef > sub_e { ef - sub_e } else { 0 }
+        f.insts[tid.idx()].extra = pgo_then_prob(rem_t, rem_e)
+    }
+}
+
+priv fn jt_apply_thread(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    b: backend.ir.BlockId,
+    chosen_lo: u64,
+    chosen_hi: u64,
+    have_esc: bool,
+    ngen: u32,
+    mut sc: JtScratch,
+) -> u64 {
+    let .Some(tid) = f.block_term(b) else { return 0 }
+    let bterm = f.insts[tid.idx()]
+    let ps = flow.preds(b)
+    let np = ps.len()
+    if chosen_lo + np > chosen_hi { return 0 }
+    let bni = f.blocks[b.idx()].insts.len()
+    let has_must_clone = for ii in 0..bni {
+        let id = f.blocks[b.idx()].insts[ii]
+        if id.id != tid.id && jt_inst_must_clone(f.insts[id.idx()]) { break true }
+    } else {
+        false
+    }
+    let did: u64 = 0
+    let sub_t: u64 = 0
+    let sub_e: u64 = 0
+    let flow_known = true
+    let skipped_chosen = false
+    let last_sw_pred: u32 = backend.ir.NONE
+    let last_sw_hint: u64 = 0
+    for pi in 0..np {
+        let pe = ps[pi]
+        let p = pe.pred
+        let chosen_eid = sc.plan_chosen[chosen_lo + pi]
+        if chosen_eid.is_none() { continue }
+        let .Some(ptid) = f.block_term(p) else {
+            skipped_chosen = true
+            continue
+        }
+        let sw_hint: u64 = if p.id == last_sw_pred { last_sw_hint } else { 0 }
+        let .Some(slot) = jt_find_term_slot(f, ptid, pe.edge, sw_hint, JT_MAX_SWITCH_SCAN) else {
+            skipped_chosen = true
+            continue
+        }
+        let p_op = f.insts[ptid.idx()].op
+        let p_is_multi = p_op != .Jump
+
+        // Re-read chosen_eid (includes any newly promoted successor params) and
+        // mark instructions in b transitively needed by its edge args plus any
+        // must-clone ops (TrapIf, Assume, lifetime markers, non-droppable loads).
+        let ce = f.edges[chosen_eid.idx()]
+        let nal = ce.args_len.to_u64()
+        let want_map = nal > 0 || has_must_clone
+        sc.map_src.clear()
+        sc.map_dst.clear()
+        let nparams = f.blocks[b.idx()].params.len()
+        if nparams > 0 {
+            let eargs = f.edges[pe.edge.idx()]
+            if eargs.args_len.to_u64() != nparams {
+                skipped_chosen = true
+                continue
+            }
+            if want_map {
+                for k in 0..nparams {
+                    let pv = f.blocks[b.idx()].params[k]
+                    let av = backend.ir.Val { id: f.pool[eargs.args_start.to_u64() + k] }
+                    let ra = f.resolve(av)
+                    sc.map_src.push(pv.id)
+                    sc.map_dst.push(ra.id)
+                }
+            }
+        }
+
+        let use_tramp = false
+        let dest = p
+        let ni = f.blocks[b.idx()].insts.len()
+        if want_map && ni > 1 {
+            let nv = f.val_ty.len()
+            let gen = jt_next_need_gen(mut sc.need_stamp, mut sc.need_gen, nv)
+            for k in 0..nal {
+                let rv = f.resolve(backend.ir.Val { id: f.pool[ce.args_start.to_u64() + k] })
+                if !rv.is_none() && rv.idx() < nv {
+                    sc.need_stamp[rv.idx()] = gen
+                }
+            }
+            backend.ir.fill_prefix_bool(mut sc.need_inst, ni, false)
+            let has_impure = false
+            let ri: u64 = ni
+            while ri > 0 {
+                ri -= 1
+                let id = f.blocks[b.idx()].insts[ri]
+                if id.id == tid.id { continue }
+                let inst = f.insts[id.idx()]
+                if inst.op == .Nop { continue }
+                let hit = jt_inst_must_clone(inst) ||
+                    (inst.res != backend.ir.NONE && inst.res.to_u64() < nv && sc.need_stamp[inst.res.to_u64()] == gen) ||
+                    (inst.res2 != backend.ir.NONE && inst.res2.to_u64() < nv && sc.need_stamp[inst.res2.to_u64()] == gen)
+                if hit {
+                    sc.need_inst[ri] = true
+                    if !inst.op.is_pure_notrap() { has_impure = true }
+                    sc.vals.clear()
+                    f.inst_uses(id, mut sc.vals)
+                    for ui in 0..sc.vals.len() {
+                        let uv = f.resolve(sc.vals[ui])
+                        if !uv.is_none() && uv.idx() < nv {
+                            sc.need_stamp[uv.idx()] = gen
+                        }
+                    }
+                }
+            }
+            // Never speculate loads, traps, assumes, or lifetime markers before
+            // a multi-way terminator of `p`; place them in a dedicated edge block.
+            use_tramp = p_is_multi && has_impure
+            if use_tramp {
+                dest = f.add_block()
+                if have_esc {
+                    while sc.esc.len() <= dest.idx() { sc.esc.push(false) }
+                    if p.idx() < sc.esc.len() { sc.esc[p.idx()] = true }
+                }
+            }
+            let proof: backend.ir.ProofMode = if p_is_multi && !use_tramp { .Strip } else { .Keep }
+            for ii in 0..ni {
+                if !sc.need_inst[ii] { continue }
+                let id = f.blocks[b.idx()].insts[ii]
+                let old_nv = f.val_ty.len()
+                let _ = f.clone_inst_pairs(id, dest, proof, mut sc.map_src, mut sc.map_dst)
+                if have_esc {
+                    let new_nv = f.val_ty.len()
+                    if sc.def_blk.len() < old_nv {
+                        let pad = old_nv - sc.def_blk.len()
+                        sc.def_blk.reserve(pad)
+                        for _ in 0..pad { sc.def_blk.push(backend.ir.NONE) }
+                    }
+                    for _ in old_nv..new_nv { sc.def_blk.push(dest.id) }
+                }
+            }
+        }
+
+        let tgt = f.edges[chosen_eid.idx()].target
+        let new_e = f.clone_edge_remap_pairs(chosen_eid, tgt, sc.map_src.view_of(), sc.map_dst.view_of())
+        let eflow = pgo_edge_flow(f, p, ptid, pe.edge)
+        let retarget_e = if use_tramp {
+            let _ = backend.ir.emit0(mut f, dest, .Jump, .Void, 0, 0, new_e.id, backend.ir.NONE, backend.ir.NONE)
+            f.add_edge(dest, [])
+        } else {
+            new_e
+        }
+        jt_set_term_slot(mut f, ptid, slot, retarget_e)
+        if p_op == .Switch && slot > 0 {
+            last_sw_pred = p.id
+            last_sw_hint = slot
+        }
+        if eflow is .Some(fv) {
+            if chosen_eid.id == bterm.b { sub_t += fv } else { sub_e += fv }
+        } else {
+            flow_known = false
+        }
+        jt_push_next(tgt, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+        jt_push_next(p, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+        did += 1
+    }
+    if did > 0 && did < np {
+        let bw_raw = f.blocks[b.idx()].weight.or_zero()
+        let rem_flow: Option<(u64, bool)> = if flow_known && !skipped_chosen &&
+            bw_raw > backend.ir.PGO_WEIGHT_ZERO && sub_t + sub_e >= bw_raw.to_u64() {
+            jt_remaining_flow(f, b, ps, sc.plan_chosen.view_of(), chosen_lo)
+        } else {
+            .None
+        }
+        jt_update_profile(mut f, b, tid, sub_t, sub_e, flow_known, rem_flow)
+    }
+    did
+}
+
+priv fn run_jump_thread_cached(mut f: backend.ir.Func, mode: JtMode, mut ac: AnalysisCache, mut sc: JtScratch) -> bool {
+    if f.entry.is_none() || f.blocks.len() <= 1 { return false }
+    if !ac.flow_valid && !jt_has_nonentry_branch(f) { return false }
+    ac.ensure_flow(f)
+    sc.cands.clear()
+    let nb0 = f.blocks.len()
+    for bi in 0..nb0 {
+        let b = backend.ir.BlockId { id: bi.to_u32() }
+        if jt_valid_block(f, ac.flow, b, mode) { sc.cands.push(b) }
+    }
+    if sc.cands.is_empty() { return false }
+
+    let aggressive = mode == .Aggressive
+    let changed = false
+    let have_esc = false
+    let threads: u64 = 0
+    let rounds: u64 = 0
+    while threads < JT_MAX_THREADS && !sc.cands.is_empty() && rounds < JT_MAX_THREADS {
+        rounds += 1
+        ac.ensure_flow(f)
+        let nb = f.blocks.len()
+        let rgen: u32 = 0
+        let dgen: u32 = 0
+        let ngen: u32 = 0
+        sc.next_cands.clear()
+        sc.plan_blks.clear()
+        sc.plan_off.clear()
+        sc.plan_chosen.clear()
+        let have_dt = ac.dt_valid
+        // Keep idom fact stepping cache-independent and bounded on real-PGO O3 functions.
+        let want_dt = aggressive && rounds <= JT_MAX_DT_ROUNDS && nb <= JT_MAX_DT_PGO_BLOCKS
+        let round_promoted = false
+        let planned: u64 = 0
+
+        // Phase 1: plan disjoint threadable blocks and run CFG-preserving escape
+        // promotions against a single fresh FlowGraph/DomTree snapshot.
+        let nc = sc.cands.len()
+        for ci in 0..nc {
+            if threads + planned >= JT_MAX_THREADS { break }
+            let rem = JT_MAX_THREADS - (threads + planned)
+            let plan_cap: u64 = if rem < JT_MAX_PLAN_EDGES { rem } else { JT_MAX_PLAN_EDGES }
+            let b = sc.cands[ci]
+            if rounds > 1 && !jt_valid_block(f, ac.flow, b, mode) { continue }
+            let np = ac.flow.preds(b).len()
+            let cand_use_dt = want_dt && np <= JT_MAX_DOM_PREDS
+            if cand_use_dt && !have_dt && jt_has_merge_pred(ac.flow, b, f.entry, nb) {
+                ac.ensure_dt(f)
+                have_dt = true
+            }
+            let use_dt = cand_use_dt && have_dt
+            let fmode: JtFactMode = if use_dt { .AggressiveDom } else if aggressive { .Aggressive } else { .Standard }
+            if planned > 0 && jt_cand_touches_dirty(f, ac.flow, ac.dt.idom.view_of(), use_dt, b, sc.dirty_stamp.view_of(), rgen, dgen) {
+                jt_push_next(b, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+                continue
+            }
+            let mode0: JtDefMode = if have_esc { .Table } else { .Local }
+            let first_pi = jt_find_first_chosen(f, ac.flow, ac.dt.idom.view_of(), fmode, sc.def_blk, mode0, b, mut sc.facts, mut sc.chosen)
+            if first_pi >= np { continue }
+            let nch: u64 = 0
+            let have_chosen = false
+            let dm_opt: Option<JtDiamond> = .None
+            if have_esc || jt_block_may_escape(f, ac.flow, b) {
+                if !have_esc {
+                    opt_def_blocks_into(f, ac.flow, mut sc.def_blk)
+                    jt_escape_flags_into(f, ac.flow, sc.def_blk, mut sc.esc)
+                    have_esc = true
+                }
+                if sc.esc[b.idx()] {
+                    if !have_dt {
+                        ac.ensure_dt(f)
+                        have_dt = true
+                    }
+                    let pr = jt_promote_escaping(mut f, ac.flow, ac.dt, mut sc.def_blk, mut sc.esc, b, mut sc.dom_stack, mut sc.vals)
+                    if pr == .Blocked {
+                        if !aggressive && (first_pi > 0 || np > plan_cap) { continue }
+                        let dm_match: Option<JtDiamond> = if aggressive {
+                            jt_match_diamond(f, ac.flow, ac.dt, sc.def_blk.view_of(), b)
+                        } else {
+                            jt_match_same_cond_diamond(f, ac.flow, sc.def_blk.view_of(), b)
+                        }
+                        let .Some(dm) = dm_match else { continue }
+                        if planned > 0 && jt_diamond_touches_dirty(ac.flow, dm, sc.dirty_stamp.view_of(), rgen, dgen) {
+                            jt_push_next(b, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+                            continue
+                        }
+                        let part_cap: u64 = if rem < JT_MAX_PARTIAL_EDGES { rem } else { JT_MAX_PARTIAL_EDGES }
+                        let dm_cap: u64 = if np <= plan_cap { plan_cap } else { part_cap }
+                        nch = jt_finish_chosen(f, ac.flow, ac.dt.idom.view_of(), fmode, sc.def_blk, .Table, b, first_pi + 1, dm_cap, mut sc.facts, mut sc.chosen)
+                        have_chosen = true
+                        if nch != np {
+                            if !aggressive { continue }
+                            if nch > part_cap { nch = jt_trim_chosen(mut sc.chosen, part_cap) }
+                        }
+                        let max_j: u64 = if nch == np { 16 } else { 8 }
+                        let dpr = jt_promote_diamond_join(mut f, ac.flow, ac.dt, dm, b, max_j, mut sc)
+                        if dpr == .Blocked { continue }
+                        pr = dpr
+                        dm_opt = .Some(dm)
+                    }
+                    sc.esc[b.idx()] = false
+                    if pr == .Promoted { round_promoted = true }
+                }
+            }
+            if !have_chosen {
+                let mode1: JtDefMode = if have_esc { .Table } else { .Local }
+                nch = jt_finish_chosen(f, ac.flow, ac.dt.idom.view_of(), fmode, sc.def_blk, mode1, b, first_pi + 1, plan_cap, mut sc.facts, mut sc.chosen)
+            }
+            if nch == 0 { continue }
+            if planned == 0 {
+                if sc.dirty_gen >= 0xFFFF_FFFD { sc.dirty_gen = 0xFFFF_FFFF }
+                rgen = jt_next_need_gen(mut sc.dirty_stamp, mut sc.dirty_gen, nb)
+                dgen = jt_next_need_gen(mut sc.dirty_stamp, mut sc.dirty_gen, nb)
+                ngen = jt_next_need_gen(mut sc.in_next_stamp, mut sc.in_next_gen, nb)
+            }
+            sc.plan_blks.push(b)
+            sc.plan_off.push(sc.plan_chosen.len().to_u32())
+            sc.plan_chosen.reserve(sc.chosen.len())
+            for k in 0..sc.chosen.len() { sc.plan_chosen.push(sc.chosen[k]) }
+            jt_mark_plan_dirty(f, ac.flow, ac.dt.idom.view_of(), use_dt, b, sc.chosen.view_of(), mut sc.dirty_stamp, rgen, dgen)
+            if dm_opt is .Some(dm) {
+                jt_mark_dirty(dm.s_t, mut sc.dirty_stamp, dgen)
+                jt_mark_dirty(dm.s_f, mut sc.dirty_stamp, dgen)
+                jt_mark_dirty(dm.join, mut sc.dirty_stamp, dgen)
+                let jp = ac.flow.preds(dm.join)
+                for pi in 0..jp.len() {
+                    jt_mark_dirty(jp[pi].pred, mut sc.dirty_stamp, dgen)
+                }
+                jt_push_next(dm.join, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+            }
+            planned += nch
+        }
+        let nplan = sc.plan_blks.len()
+        if nplan == 0 {
+            if !round_promoted { break }
+        } else {
+            sc.plan_off.push(sc.plan_chosen.len().to_u32())
+        }
+
+        // Phase 2: apply all planned disjoint edge retargets in one batch.
+        let round_did: u64 = 0
+        for pi in 0..nplan {
+            let b = sc.plan_blks[pi]
+            let lo = sc.plan_off[pi].to_u64()
+            let hi = sc.plan_off[pi + 1].to_u64()
+            let cnt = jt_apply_thread(mut f, ac.flow, b, lo, hi, have_esc, ngen, mut sc)
+            if cnt > 0 {
+                round_did += cnt
+                jt_enqueue_affected(ac.flow, b, mut sc.next_cands, mut sc.in_next_stamp, ngen)
+            }
+        }
+        if round_did == 0 && !round_promoted { break }
+        threads += if round_did > 0 { round_did } else { 1 }
+        changed = true
+        f.bump_flow()
+        ac.invalidate_all()
+        sc.cands.clear()
+        for i in 0..sc.next_cands.len() { sc.cands.push(sc.next_cands[i]) }
+    }
+    changed
+}

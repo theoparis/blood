@@ -1,0 +1,727 @@
+namespace backend.opt
+
+// Bounded loop-invariant `BrIf` unswitching (enabled at O2/O3).
+//
+// 1. Trivial invariant exit (zero cloning): hoist a header `BrIf(cond, T, F)`
+//    with one target inside the loop and one outside into the single preheader
+//    when `cond` dominates the preheader, the header contains only pure
+//    non-trapping ops, exit edge args use only outside values or header params,
+//    and no header-dominated block reachable from that exit uses a loop value.
+// 2. Small non-trivial invariant branch (bounded cloning): for an innermost,
+//    single-latch, LCSSA-safe natural loop (<= 8 blocks, <= 40 non-Nop insts,
+//    <= 24 when containing a direct call), clone `L` into `L_false`, fold every
+//    `BrIf` on `cond` to `true` in `L` and `false` in `L_false`, and branch on
+//    `cond` from the preheader.
+// 3. Small shallow outer loop (after innermost loops): when the function is not
+//    marked `opt_size`, `minsize`, or `cold`, also allow a single-latch,
+//    LCSSA-safe natural loop whose direct subloops are all innermost (no
+//    depth-3+ cloned nest; <= 16 blocks, <= 112 non-Nop insts, <= 24 with a
+//    direct call), picking only a `BrIf` owned directly by the outer loop and
+//    cloning each outer loop (and its clone) at most once.
+
+priv const LUS_MAX_TRIVIAL: u64 = 32
+priv const LUS_MAX_CLONE: u64 = 4
+priv const LUS_MAX_FUNC_BLOCKS: u64 = 2000
+priv const LUS_MAX_TRIVIAL_FUNC_BLOCKS: u64 = 6000
+priv const LUS_MAX_LOOP_BLOCKS: u64 = 8
+priv const LUS_MAX_LOOP_INSTS: u64 = 40
+priv const LUS_MAX_CALL_LOOP_INSTS: u64 = 24
+priv const LUS_MAX_OUTER_BLOCKS: u64 = 16
+priv const LUS_MAX_OUTER_INSTS: u64 = 112
+
+@derive(Copy)
+priv struct LusPreheader {
+    priv blk: backend.ir.BlockId,
+    priv term: backend.ir.InstId,
+    priv edge: backend.ir.EdgeId,
+}
+
+@derive(Copy)
+priv struct LusCloneLimit {
+    priv max_blocks: u64,
+    priv max_insts: u64,
+    priv max_call_insts: u64,
+    priv owner: u32,
+}
+
+@derive(Copy, Eq)
+priv enum LusCloneScope {
+    Innermost,
+    ShallowOuter,
+}
+
+@derive(Copy, Eq)
+priv enum LusCloneResult {
+    Cloned(backend.ir.BlockId),
+    Capped,
+    Skipped,
+}
+
+priv fn lus_in_stamp(stamp: Vec<u32>, idx: u64, gen: u32) -> bool {
+    idx < stamp.len() && stamp[idx] == gen
+}
+
+priv fn lus_find_preheader(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    header: backend.ir.BlockId,
+    blk_stamp: Vec<u32>,
+    gen: u32,
+) -> Option<LusPreheader> {
+    if header.is_none() || header.id == f.entry.id { return .None }
+    if header.idx() >= flow.block_count() || !flow.is_reachable(header) { return .None }
+    let .Some(pe) = backend.ir.find_preheader_stamped(f, flow, header, blk_stamp.view_of(), gen) else { return .None }
+    let .Some(tid) = f.block_term(pe.pred) else { return .None }
+    if f.edges[pe.edge.idx()].args_len.to_u64() != f.blocks[header.idx()].params.len() { return .None }
+    .Some(LusPreheader { blk: pe.pred, term: tid, edge: pe.edge })
+}
+
+priv fn lus_val_dom_ph(f: backend.ir.Func, dt: backend.ir.DomTree, inst_blk: Vec<u32>, v: backend.ir.Val, ph: backend.ir.BlockId) -> bool {
+    let db = loop_val_def_block(f, f.resolve(v), inst_blk.view_of())
+    db != backend.ir.NONE && db.to_u64() < f.blocks.len() && dt.dominates(backend.ir.BlockId { id: db }, ph)
+}
+
+priv fn lus_block_uses_loop_val(f: backend.ir.Func, bi: u64, blk_stamp: Vec<u32>, inst_stamp: Vec<u32>, gen: u32, mut uses: Vec<backend.ir.Val>) -> bool {
+    for ii in 0..f.blocks[bi].insts.len() {
+        let iid = f.blocks[bi].insts[ii]
+        if f.insts[iid.idx()].op == .Nop { continue }
+        uses.clear()
+        f.inst_uses(iid, mut uses)
+        for ui in 0..uses.len() {
+            if loop_val_in_loop(f, uses[ui], blk_stamp.view_of(), inst_stamp.view_of(), gen, .Strict) { return true }
+        }
+    }
+    false
+}
+
+// True when no block outside the stamped loop directly reads a value defined
+// inside the loop (outgoing exit-edge args live on loop terminators, so they
+// are allowed and keep the loop LCSSA-safe without creating new exit phis).
+priv fn lus_is_lcssa(f: backend.ir.Func, blk_stamp: Vec<u32>, inst_stamp: Vec<u32>, gen: u32) -> bool {
+    let uses: Vec<backend.ir.Val> = []
+    for bi in 0..f.blocks.len() {
+        if !lus_in_stamp(blk_stamp, bi, gen) && lus_block_uses_loop_val(f, bi, blk_stamp, inst_stamp, gen, mut uses) { return false }
+    }
+    true
+}
+
+// Bypassing `header` into `exit_blk` can only break dominance for
+// `header`-dominated blocks reachable from `exit_blk` without re-entering `header`.
+priv fn lus_exit_lcssa(f: backend.ir.Func, dt: backend.ir.DomTree, header: backend.ir.BlockId, exit_blk: backend.ir.BlockId, blk_stamp: Vec<u32>, inst_stamp: Vec<u32>, gen: u32) -> bool {
+    let nb = f.blocks.len()
+    if exit_blk.is_none() || exit_blk.idx() >= nb { return false }
+    if !dt.dominates(header, exit_blk) { return true }
+    let uses: Vec<backend.ir.Val> = []
+    if lus_block_uses_loop_val(f, exit_blk.idx(), blk_stamp, inst_stamp, gen, mut uses) { return false }
+    if f.block_ends_trap(exit_blk) { return true }
+    let eids: Vec<backend.ir.EdgeId> = []
+    let work: Vec<u32> = Vec.with_capacity<u32>(32)
+    work.push(exit_blk.id)
+    let head: u64 = 0
+    while head < work.len() {
+        let cur = backend.ir.BlockId { id: work[head] }
+        head += 1
+        eids.clear()
+        if f.block_term(cur) is .Some(ctid) { f.term_edges(ctid, mut eids) }
+        for ei in 0..eids.len() {
+            if eids[ei].idx() >= f.edges.len() { return false }
+            let sb = f.edges[eids[ei].idx()].target
+            if sb.is_none() || sb.idx() >= nb { return false }
+            if sb.id == header.id || !dt.dominates(header, sb) || opt_has_u32(work, sb.id) { continue }
+            if lus_in_stamp(blk_stamp, sb.idx(), gen) { return false }
+            if work.len() >= 32 { return nb <= LUS_MAX_FUNC_BLOCKS && lus_is_lcssa(f, blk_stamp, inst_stamp, gen) }
+            if lus_block_uses_loop_val(f, sb.idx(), blk_stamp, inst_stamp, gen, mut uses) { return false }
+            work.push(sb.id)
+        }
+    }
+    true
+}
+
+// True when `lix` has at least one direct subloop and every direct subloop is
+// innermost (so cloning `lix` never duplicates a depth-3+ loop nest).
+priv fn lus_is_shallow_outer(li: backend.ir.LoopInfo, lix: u64) -> bool {
+    let id = lix.to_u32()
+    let has_child = false
+    let nl = li.loops.len()
+    for i in 0..nl {
+        if li.loops[i].parent == id {
+            if !loop_is_innermost(li, i) { return false }
+            has_child = true
+        }
+    }
+    has_child
+}
+
+priv fn lus_loop_has_irreducible(li: backend.ir.LoopInfo, blocks: [backend.ir.BlockId]) -> bool {
+    if !li.has_irreducible { return false }
+    for i in 0..blocks.len() {
+        if li.in_irreducible(blocks[i]) { return true }
+    }
+    false
+}
+
+priv fn lus_header_pure(f: backend.ir.Func, header: backend.ir.BlockId) -> bool {
+    let cnt = f.blocks[header.idx()].insts.len()
+    for ii in 0..cnt {
+        let inst = f.insts[f.blocks[header.idx()].insts[ii].idx()]
+        if inst.op == .Nop || inst.op.is_terminator() { continue }
+        if !inst.op.is_pure_notrap() { return false }
+        if inst.op == .Assume || inst.op.may_read_mem() || inst.op.may_write_mem() || inst.may_trap() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lus_try_trivial(
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    header: backend.ir.BlockId,
+    stamp: LoopStamp,
+    gen: u32,
+    mut ib: IvInstBlock,
+) -> bool {
+    let .Some(htid) = f.block_term(header) else { return false }
+    let hinst = f.insts[htid.idx()]
+    if hinst.op != .BrIf { return false }
+    let cond = f.resolve(backend.ir.Val { id: hinst.a })
+    if cond.is_none() || f.as_iconst(cond).is_some() { return false }
+    if !loop_val_invariant(f, cond, stamp.blk.view_of(), stamp.inst.view_of(), gen, .Strict) { return false }
+    let e_then = backend.ir.EdgeId { id: hinst.b }
+    let e_else = backend.ir.EdgeId { id: hinst.c }
+    if e_then.idx() >= f.edges.len() || e_else.idx() >= f.edges.len() { return false }
+    let t_then = f.edges[e_then.idx()].target
+    let t_else = f.edges[e_else.idx()].target
+    let in_then = lus_in_stamp(stamp.blk, t_then.idx(), gen)
+    let in_else = lus_in_stamp(stamp.blk, t_else.idx(), gen)
+    if in_then == in_else { return false }
+    if !lus_header_pure(f, header) { return false }
+    let .Some(ph) = lus_find_preheader(f, flow, header, stamp.blk, gen) else { return false }
+    if !ib.valid {
+        iv_fill_inst_block_map(f, mut ib.map)
+        ib.valid = true
+    }
+    if !lus_val_dom_ph(f, dt, ib.map, cond, ph.blk) { return false }
+
+    let exit_is_then = !in_then
+    let e_exit = if exit_is_then { e_then } else { e_else }
+    let e_in = if exit_is_then { e_else } else { e_then }
+    let exit_blk = if exit_is_then { t_then } else { t_else }
+    let ex_len = f.edges[e_exit.idx()].args_len.to_u64()
+    let ph_len = f.edges[ph.edge.idx()].args_len.to_u64()
+    let sub_args: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(ex_len)
+    for ai in 0..ex_len {
+        let rv = f.resolve(f.edge_arg(e_exit, ai))
+        if rv.is_none() || rv.idx() >= f.val_def.len() { return false }
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Param && d.owner == header.id {
+            let pi = d.idx.to_u64()
+            if pi >= ph_len { return false }
+            sub_args.push(f.edge_arg(ph.edge, pi))
+        } else if lus_val_dom_ph(f, dt, ib.map, rv, ph.blk) {
+            sub_args.push(rv)
+        } else {
+            return false
+        }
+    }
+    if !lus_exit_lcssa(f, dt, header, exit_blk, stamp.blk, stamp.inst, gen) { return false }
+
+    let new_exit = f.add_edge(exit_blk, sub_args.view_of())
+    let br_t = if exit_is_then { new_exit.id } else { ph.edge.id }
+    let br_f = if exit_is_then { ph.edge.id } else { new_exit.id }
+    f.insts[ph.term.idx()] = backend.ir.Inst {
+        op: .BrIf, ty: .Void, flags: 0, extra: hinst.extra,
+        a: cond.id, b: br_t, c: br_f, res: backend.ir.NONE, res2: backend.ir.NONE,
+    }
+    f.set_term_jump(htid, e_in)
+    f.bump_flow()
+    true
+}
+
+// Return the resolved invariant `i1` condition of `inst` when it is a `BrIf`
+// between two distinct, non-cold blocks inside the stamped loop.
+priv fn lus_clone_brif_cond(
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    blk_stamp: Vec<u32>,
+    inst_stamp: Vec<u32>,
+    gen: u32,
+) -> Option<backend.ir.Val> {
+    if inst.op != .BrIf { return .None }
+    let cond = f.resolve(backend.ir.Val { id: inst.a })
+    if cond.is_none() || f.ty_of(cond) != .I1 || f.as_iconst(cond).is_some() { return .None }
+    if !loop_val_invariant(f, cond, blk_stamp.view_of(), inst_stamp.view_of(), gen, .Strict) { return .None }
+    let ne = f.edges.len()
+    let et = inst.b.to_u64()
+    let ef = inst.c.to_u64()
+    if et >= ne || ef >= ne { return .None }
+    let tt = f.edges[et].target
+    let tf = f.edges[ef].target
+    if tt.id == tf.id ||
+        !lus_in_stamp(blk_stamp, tt.idx(), gen) ||
+        !lus_in_stamp(blk_stamp, tf.idx(), gen) ||
+        f.blocks[tt.idx()].cold ||
+        f.blocks[tf.idx()].cold {
+        return .None
+    }
+    .Some(cond)
+}
+
+priv fn lus_has_clone_brif(
+    f: backend.ir.Func,
+    blocks: [backend.ir.BlockId],
+    block_loop: Vec<u32>,
+    owner: u32,
+    blk_stamp: Vec<u32>,
+    inst_stamp: Vec<u32>,
+    gen: u32,
+) -> bool {
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if !lus_in_stamp(block_loop, b.idx(), owner) { continue }
+        let .Some(tid) = f.block_term(b) else { continue }
+        if lus_clone_brif_cond(f, f.insts[tid.idx()], blk_stamp, inst_stamp, gen).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lus_trivial_header_ok(f: backend.ir.Func, header: backend.ir.BlockId) -> bool {
+    if header.is_none() || header.id == f.entry.id || header.idx() >= f.blocks.len() { return false }
+    let .Some(htid) = f.block_term(header) else { return false }
+    let hinst = f.insts[htid.idx()]
+    if hinst.op != .BrIf { return false }
+    let cond = f.resolve(backend.ir.Val { id: hinst.a })
+    if cond.is_none() || cond.idx() >= f.val_def.len() || f.as_iconst(cond).is_some() { return false }
+    let d = f.val_def[cond.idx()]
+    if d.kind == .Param && d.owner == header.id { return false }
+    if d.kind == .Inst && iv_block_has_inst(f, header, backend.ir.InstId { id: d.owner }) { return false }
+    let ne = f.edges.len()
+    let et = hinst.b.to_u64()
+    let ef = hinst.c.to_u64()
+    if et >= ne || ef >= ne { return false }
+    if f.edges[et].target.id == f.edges[ef].target.id { return false }
+    lus_header_pure(f, header)
+}
+
+priv fn lus_block_clean(f: backend.ir.Func, b: backend.ir.BlockId) -> bool {
+    let safety: LicmHeaderSafety = .Clean
+    let cnt = f.blocks[b.idx()].insts.len()
+    for ii in 0..cnt {
+        let inst = f.insts[f.blocks[b.idx()].insts[ii].idx()]
+        if inst.op == .Nop || inst.op.is_terminator() { continue }
+        safety = licm_step_header_safety(safety, inst)
+        if safety != .Clean { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn lus_edge_must_reach(
+    f: backend.ir.Func,
+    eid: u32,
+    loop_rpo: Vec<backend.ir.BlockId>,
+    from_ri: u64,
+    target_ri: u64,
+    must_reach: u64,
+) -> bool {
+    let eix = eid.to_u64()
+    if eix >= f.edges.len() { return false }
+    let tgt = f.edges[eix].target.id
+    let one: u64 = 1
+    let lo = from_ri + 1
+    let hi = target_ri + 1
+    for j in lo..hi {
+        if loop_rpo[j].id == tgt {
+            return (must_reach & (one << j)) != 0
+        }
+    }
+    false
+}
+
+// True when entering `loop_rpo[0]` (the loop header) is guaranteed to reach
+// `loop_rpo[target_ri]`'s terminator along every path before any loop exit,
+// backedge, trap, memory fault, call, or write. Non-volatile `MEM_NOTRAP` and
+// `MEM_DROPPABLE` loads stay `.Clean` because faulting them is already a
+// `ProofViolation` at their execution point.
+@overflow(wrap)
+priv fn lus_brif_must_exec(f: backend.ir.Func, loop_rpo: Vec<backend.ir.BlockId>, target_ri: u64) -> bool {
+    if target_ri >= loop_rpo.len() || target_ri >= 64 { return false }
+    if !lus_block_clean(f, loop_rpo[target_ri]) { return false }
+    if target_ri == 0 { return true }
+    let one: u64 = 1
+    let must_reach: u64 = one << target_ri
+    let step: u64 = target_ri
+    while step > 0 {
+        step -= 1
+        let b = loop_rpo[step]
+        if !lus_block_clean(f, b) { continue }
+        let .Some(tid) = f.block_term(b) else { continue }
+        let term = f.insts[tid.idx()]
+        let ok = match term.op {
+            .Jump => lus_edge_must_reach(f, term.a, loop_rpo, step, target_ri, must_reach),
+            .BrIf => lus_edge_must_reach(f, term.b, loop_rpo, step, target_ri, must_reach) &&
+                lus_edge_must_reach(f, term.c, loop_rpo, step, target_ri, must_reach),
+            _ => false,
+        }
+        if ok {
+            must_reach = must_reach | (one << step)
+        }
+    }
+    (must_reach & one) != 0
+}
+
+priv fn lus_scan_clone_cand(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ac: AnalysisCache,
+    loop_rpo: Vec<backend.ir.BlockId>,
+    ph: backend.ir.BlockId,
+    stamp: LoopStamp,
+    gen: u32,
+    limit: LusCloneLimit,
+    mut ib: IvInstBlock,
+) -> backend.ir.Val {
+    let nb = f.blocks.len()
+    let non_nop: u64 = 0
+    let has_call = false
+    let cand_cond = backend.ir.Val.none()
+    for ri in 0..loop_rpo.len() {
+        let b = loop_rpo[ri]
+        if b.idx() >= nb || !ac.flow.is_reachable(b) { return backend.ir.Val.none() }
+        let owned = lus_in_stamp(ac.li.block_loop, b.idx(), limit.owner)
+        let cnt = f.blocks[b.idx()].insts.len()
+        for ii in 0..cnt {
+            let inst = f.insts[f.blocks[b.idx()].insts[ii].idx()]
+            if inst.op == .Nop { continue }
+            non_nop += 1
+            if non_nop > limit.max_insts { return backend.ir.Val.none() }
+            if inst.op.is_terminator() {
+                if inst.op != .Jump && inst.op != .BrIf { return backend.ir.Val.none() }
+                if inst.op == .BrIf && owned && cand_cond.is_none() {
+                    if lus_clone_brif_cond(f, inst, stamp.blk, stamp.inst, gen) is .Some(cond) {
+                        if !ib.valid {
+                            iv_fill_inst_block_map(f, mut ib.map)
+                            ib.valid = true
+                        }
+                        // Hoisting `BrIf(cond)` to `ph` observes `cond` under
+                        // `check_proofs`, so require either guaranteed entry
+                        // execution or a strictly initialized `cond`.
+                        if lus_val_dom_ph(f, ac.dt, ib.map, cond, ph) &&
+                            (lus_brif_must_exec(f, loop_rpo, ri) || val_is_init(m, f, cond.id, 6)) {
+                            cand_cond = cond
+                        }
+                    }
+                }
+            } else {
+                match inst.op {
+                    .DynAlloca | .VaStart | .CallIndirect => return backend.ir.Val.none(),
+                    .Call => {
+                        if (inst.flags & backend.ir.CALL_RETURNS_TWICE) != 0 || aa_call_is_convergent(m, inst) { return backend.ir.Val.none() }
+                        has_call = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_call && non_nop > limit.max_call_insts { return backend.ir.Val.none() }
+    cand_cond
+}
+
+priv fn lus_clone_edge(mut f: backend.ir.Func, eid: backend.ir.EdgeId, bmap: Vec<u32>, vmap: Vec<u32>) -> backend.ir.EdgeId {
+    let e = f.edges[eid.idx()]
+    let tgt = if e.target.idx() < bmap.len() && bmap[e.target.idx()] != backend.ir.NONE {
+        backend.ir.BlockId { id: bmap[e.target.idx()] }
+    } else {
+        e.target
+    }
+    f.clone_edge_remap(eid, tgt, vmap.view_of())
+}
+
+priv fn lus_emit_clone(
+    mut f: backend.ir.Func,
+    header: backend.ir.BlockId,
+    loop_rpo: Vec<backend.ir.BlockId>,
+    ph: LusPreheader,
+    cond: backend.ir.Val,
+) -> backend.ir.BlockId {
+    let nb = f.blocks.len()
+    let nv = f.val_ty.len()
+    let bmap: Vec<u32> = Vec.with_capacity<u32>(nb)
+    for _ in 0..nb { bmap.push(backend.ir.NONE) }
+    let vmap: Vec<u32> = Vec.with_capacity<u32>(nv)
+    for _ in 0..nv { vmap.push(backend.ir.NONE) }
+
+    // 1. Allocate cloned blocks and map every block param before cloning insts.
+    for ri in 0..loop_rpo.len() {
+        let b = loop_rpo[ri]
+        let is_cold = f.blocks[b.idx()].cold
+        let nb_id = f.add_block()
+        f.blocks[nb_id.idx()].cold = is_cold
+        bmap[b.idx()] = nb_id.id
+        let np = f.blocks[b.idx()].params.len()
+        for pi in 0..np {
+            let pv = f.blocks[b.idx()].params[pi]
+            let ty = f.val_ty[pv.idx()]
+            let npv = f.add_param(nb_id, ty)
+            if pv.idx() < nv { vmap[pv.idx()] = npv.id }
+        }
+    }
+
+    // 2. Clone non-terminator instructions in RPO so defs precede uses.
+    //    `Func.clone_inst` preserves both `inst_loc` and `inst_tbaa`.
+    for ri in 0..loop_rpo.len() {
+        let b = loop_rpo[ri]
+        let dest = backend.ir.BlockId { id: bmap[b.idx()] }
+        let cnt = f.blocks[b.idx()].insts.len()
+        for ii in 0..cnt {
+            let old_id = f.blocks[b.idx()].insts[ii]
+            let op = f.insts[old_id.idx()].op
+            if op == .Nop || op.is_terminator() { continue }
+            let _ = f.clone_inst(old_id, mut vmap, dest)
+        }
+    }
+
+    // 3. Clone terminators, folding every `BrIf(cond, T, F)` to `T` in `L` and
+    //    `F` in `L_false`.
+    let cond_extra: u8 = 0
+    for ri in 0..loop_rpo.len() {
+        let b = loop_rpo[ri]
+        let dest = backend.ir.BlockId { id: bmap[b.idx()] }
+        let .Some(tid) = f.block_term(b) else { continue }
+        let old = f.insts[tid.idx()]
+        let loc = f.loc_of(tid)
+        if old.op == .Jump {
+            let ne = lus_clone_edge(mut f, backend.ir.EdgeId { id: old.a }, bmap, vmap)
+            let jid = f.alloc_inst(backend.ir.Inst {
+                op: .Jump, ty: .Void, flags: 0, extra: 0,
+                a: ne.id, b: backend.ir.NONE, c: backend.ir.NONE, res: backend.ir.NONE, res2: backend.ir.NONE,
+            })
+            if loc.is_set() { f.set_loc(jid, loc) }
+            f.blocks[dest.idx()].insts.push(jid)
+        } else if old.op == .BrIf {
+            let bc = f.resolve(backend.ir.Val { id: old.a })
+            if bc.id == cond.id {
+                if cond_extra == 0 { cond_extra = old.extra }
+                let nf = lus_clone_edge(mut f, backend.ir.EdgeId { id: old.c }, bmap, vmap)
+                let jid = f.alloc_inst(backend.ir.Inst {
+                    op: .Jump, ty: .Void, flags: 0, extra: 0,
+                    a: nf.id, b: backend.ir.NONE, c: backend.ir.NONE, res: backend.ir.NONE, res2: backend.ir.NONE,
+                })
+                if loc.is_set() { f.set_loc(jid, loc) }
+                f.blocks[dest.idx()].insts.push(jid)
+                f.set_term_jump(tid, backend.ir.EdgeId { id: old.b })
+            } else {
+                let nc = lr_vmap_get(f, vmap, bc)
+                let nt = lus_clone_edge(mut f, backend.ir.EdgeId { id: old.b }, bmap, vmap)
+                let nf = lus_clone_edge(mut f, backend.ir.EdgeId { id: old.c }, bmap, vmap)
+                let bid = f.alloc_inst(backend.ir.Inst {
+                    op: .BrIf, ty: .Void, flags: old.flags, extra: old.extra,
+                    a: nc.id, b: nt.id, c: nf.id, res: backend.ir.NONE, res2: backend.ir.NONE,
+                })
+                if loc.is_set() { f.set_loc(bid, loc) }
+                f.blocks[dest.idx()].insts.push(bid)
+            }
+        }
+    }
+
+    // 4. Redirect preheader `Jump(header, args)` to `BrIf(cond, header, header_false)`.
+    let header_false = backend.ir.BlockId { id: bmap[header.idx()] }
+    let ph_len = f.edges[ph.edge.idx()].args_len.to_u64()
+    let ph_args: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(ph_len)
+    for i in 0..ph_len {
+        ph_args.push(f.edge_arg(ph.edge, i))
+    }
+    let ph_false = f.add_edge(header_false, ph_args.view_of())
+    f.insts[ph.term.idx()] = backend.ir.Inst {
+        op: .BrIf, ty: .Void, flags: 0, extra: cond_extra,
+        a: cond.id, b: ph.edge.id, c: ph_false.id, res: backend.ir.NONE, res2: backend.ir.NONE,
+    }
+    f.bump_flow()
+    header_false
+}
+
+priv fn lus_try_clone(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ac: AnalysisCache,
+    header: backend.ir.BlockId,
+    blocks: [backend.ir.BlockId],
+    stamp: LoopStamp,
+    gen: u32,
+    limit: LusCloneLimit,
+    mut ib: IvInstBlock,
+) -> LusCloneResult {
+    let nbl = blocks.len()
+    if nbl < 2 || nbl > limit.max_blocks { return .Skipped }
+    if f.blocks.len() + nbl > LUS_MAX_FUNC_BLOCKS { return .Capped }
+    if !lus_has_clone_brif(f, blocks, ac.li.block_loop, limit.owner, stamp.blk, stamp.inst, gen) {
+        return .Skipped
+    }
+    let .Some(ph) = lus_find_preheader(f, ac.flow, header, stamp.blk, gen) else { return .Skipped }
+
+    let loop_rpo: Vec<backend.ir.BlockId> = Vec.with_capacity<backend.ir.BlockId>(nbl)
+    for i in 0..nbl {
+        let b = blocks[i]
+        if b.idx() >= ac.flow.rpo_pos.len() || ac.flow.rpo_pos[b.idx()] == backend.ir.NONE {
+            return .Skipped
+        }
+        loop_rpo.push(b)
+    }
+    loop_rpo.sort_by { a, b =>
+        let pa = ac.flow.rpo_pos[a.idx()]
+        let pb = ac.flow.rpo_pos[b.idx()]
+        if pa < pb { .Less }
+        else if pa > pb { .Greater }
+        else { .Equal }
+    }
+
+    if loop_rpo[0].id != header.id { return .Skipped }
+    let cond = lus_scan_clone_cand(m, f, ac, loop_rpo, ph.blk, stamp, gen, limit, mut ib)
+    if cond.is_none() { return .Skipped }
+    if !lus_is_lcssa(f, stamp.blk, stamp.inst, gen) { return .Skipped }
+    .Cloned(lus_emit_clone(mut f, header, loop_rpo, ph, cond))
+}
+
+priv fn lus_clone_one(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ac: AnalysisCache,
+    mut stamp: LoopStamp,
+    scope: LusCloneScope,
+    mut blocks: Vec<backend.ir.BlockId>,
+    mut ib: IvInstBlock,
+    mut outer_done: Vec<u32>,
+) -> LusCloneResult {
+    let is_outer = scope == .ShallowOuter
+    let max_blocks = if is_outer { LUS_MAX_OUTER_BLOCKS } else { LUS_MAX_LOOP_BLOCKS }
+    let max_insts = if is_outer { LUS_MAX_OUTER_INSTS } else { LUS_MAX_LOOP_INSTS }
+    let nl = ac.li.loops.len()
+    let hit_cap = false
+    for lix in 0..nl {
+        if ac.li.loops[lix].latches.len() != 1 { continue }
+        let nbl = ac.li.loops[lix].blocks.len()
+        if nbl < 2 || nbl > max_blocks { continue }
+        let header = ac.li.loops[lix].header
+        if is_outer {
+            if header.is_none() || header.idx() >= f.blocks.len() || f.blocks[header.idx()].cold { continue }
+            if opt_has_u32(outer_done, header.id) { continue }
+            if !lus_is_shallow_outer(ac.li, lix) { continue }
+        } else if !loop_is_innermost(ac.li, lix) {
+            continue
+        }
+        ll_copy_loop_blocks(ac.li, lix, mut blocks)
+        if lus_loop_has_irreducible(ac.li, blocks.view_of()) { continue }
+        let (gen, _) = loop_stamp_fill(mut stamp, f, blocks.view_of(), true)
+        let limit = LusCloneLimit {
+            max_blocks,
+            max_insts,
+            max_call_insts: LUS_MAX_CALL_LOOP_INSTS,
+            owner: lix.to_u32(),
+        }
+        match lus_try_clone(m, mut f, ac, header, blocks.view_of(), stamp, gen, limit, mut ib) {
+            .Cloned(cloned) => {
+                if is_outer {
+                    outer_done.push(header.id)
+                    outer_done.push(cloned.id)
+                }
+                return .Cloned(cloned)
+            }
+            .Capped => { hit_cap = true }
+            .Skipped => {}
+        }
+    }
+    if hit_cap { .Capped } else { .Skipped }
+}
+
+priv fn run_loop_unswitch_cached(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, mut stamp: LoopStamp) -> PassOutcome {
+    if f.has_returns_twice { return pass_outcome(false) }
+    let nb0 = f.blocks.len()
+    if nb0 <= 1 || f.entry.is_none() || f.entry.idx() >= nb0 {
+        return pass_outcome(false)
+    }
+    if nb0 > LUS_MAX_TRIVIAL_FUNC_BLOCKS {
+        let out = pass_outcome(false)
+        out.converged = false
+        return out
+    }
+    ac.ensure_flow(f)
+    if !ac.flow.has_backedge { return pass_outcome(false) }
+
+    let for_size = (f.attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_COLD)) != 0
+    let trivial_cnt: u64 = 0
+    let clone_cnt: u64 = 0
+    let changed = false
+    let capped = false
+    let ib = IvInstBlock { map: [], valid: false }
+    let blocks: Vec<backend.ir.BlockId> = []
+    let outer_done: Vec<u32> = []
+
+    while trivial_cnt < LUS_MAX_TRIVIAL || clone_cnt < LUS_MAX_CLONE {
+        let nb = f.blocks.len()
+        let allow_clone = clone_cnt < LUS_MAX_CLONE && nb <= LUS_MAX_FUNC_BLOCKS
+        if nb > LUS_MAX_TRIVIAL_FUNC_BLOCKS || (trivial_cnt >= LUS_MAX_TRIVIAL && !allow_clone) {
+            capped = true
+            break
+        }
+        ac.ensure_flow(f)
+        if !ac.flow.has_backedge { break }
+        ac.ensure_li(f)
+        let nl = ac.li.loops.len()
+        if nl == 0 { break }
+
+        ib.valid = false
+        let did = false
+        if trivial_cnt < LUS_MAX_TRIVIAL {
+            did = for lix in 0..nl {
+                let header = ac.li.loops[lix].header
+                if ac.li.has_irreducible && ac.li.in_irreducible(header) { continue }
+                if !lus_trivial_header_ok(f, header) { continue }
+                ll_copy_loop_blocks(ac.li, lix, mut blocks)
+                let (gen, _) = loop_stamp_fill(mut stamp, f, blocks.view_of(), true)
+                if lus_try_trivial(mut f, ac.flow, ac.dt, header, stamp, gen, mut ib) {
+                    trivial_cnt += 1
+                    break true
+                }
+            } else { false }
+        }
+        let size_capped = false
+        if !did && allow_clone {
+            match lus_clone_one(m, mut f, ac, mut stamp, .Innermost, mut blocks, mut ib, mut outer_done) {
+                .Cloned(_) => {
+                    clone_cnt += 1
+                    did = true
+                }
+                .Capped => { size_capped = true }
+                .Skipped => {}
+            }
+            if !did && !for_size {
+                match lus_clone_one(m, mut f, ac, mut stamp, .ShallowOuter, mut blocks, mut ib, mut outer_done) {
+                    .Cloned(_) => {
+                        clone_cnt += 1
+                        did = true
+                    }
+                    .Capped => { size_capped = true }
+                    .Skipped => {}
+                }
+            }
+        }
+        if !did {
+            if trivial_cnt >= LUS_MAX_TRIVIAL || clone_cnt >= LUS_MAX_CLONE || nb > LUS_MAX_FUNC_BLOCKS || size_capped {
+                capped = true
+            }
+            break
+        }
+        changed = true
+        ac.invalidate_all()
+    }
+    if trivial_cnt >= LUS_MAX_TRIVIAL && clone_cnt >= LUS_MAX_CLONE {
+        capped = true
+    }
+    let out = pass_outcome(changed)
+    out.converged = !capped
+    out
+}

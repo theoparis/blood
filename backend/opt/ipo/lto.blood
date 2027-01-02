@@ -1,0 +1,2008 @@
+namespace backend.opt
+
+// Link-time optimization: module merging with ELF/LLVM linkage precedence,
+// global DCE, and combined LTO pipeline orchestration.
+// Sibling passes live in icf.blood, ipcp.blood, and thin/import.blood.
+
+@derive(Copy)
+pub struct LtoStats {
+    pub dead_funcs: u64,
+    pub dead_globals: u64,
+    pub icf_merged: u64,
+    pub rodata_deduped: u64,
+    pub ipcp_consts: u64,
+}
+
+priv struct LtoPendingError {
+    caller: u32,
+    body_gen: u32,
+    func: str,
+    msg: str,
+}
+
+@derive(Copy)
+priv struct LtoWeakGlobMeta {
+    size_mixed: bool,
+    align_mixed: bool,
+    sec_mixed: bool,
+    avail_size: Option<u64>,
+    avail_size_mixed: bool,
+}
+
+priv struct LtoComdatGroup {
+    funcs: Vec<u32>,
+    globals: Vec<u32>,
+}
+
+/// Streaming module merger. Keeps persistent name -> id maps across hundreds of
+/// shards so merging never rebuilds lookup tables from scratch.
+pub struct LtoMerger {
+    priv module: backend.ir.Module,
+    priv func_map: Map<str, u32>,
+    priv glob_map: Map<str, u32>,
+    priv glob_weak: Vec<LtoWeakGlobMeta>,
+    priv body_gen: Vec<u32>,
+    priv pending_errors: Vec<LtoPendingError>,
+    priv comdat_map: Map<str, u32>,
+    priv comdat_groups: Vec<LtoComdatGroup>,
+    priv func_comdat_pos: Vec<u32>,
+    priv glob_comdat_pos: Vec<u32>,
+    priv has_empty_debug_dir: bool,
+    priv count: u64,
+    priv local_seq: u64,
+}
+
+pub fn LtoMerger.new(name: str, triple: str) -> LtoMerger {
+    let m = backend.ir.Module.new(name)
+    m.triple = triple.clone()
+    let fm: Map<str, u32> = Map.new()
+    let gm: Map<str, u32> = Map.new()
+    let cm: Map<str, u32> = Map.new()
+    LtoMerger {
+        module: move m,
+        func_map: move fm,
+        glob_map: move gm,
+        glob_weak: [],
+        body_gen: [],
+        pending_errors: [],
+        comdat_map: move cm,
+        comdat_groups: [],
+        func_comdat_pos: [],
+        glob_comdat_pos: [],
+        has_empty_debug_dir: false,
+        count: 0,
+        local_seq: 0,
+    }
+}
+
+pub fn LtoMerger.add(mut mg: LtoMerger, src: backend.ir.Module) fails { Error } {
+    let prefix: str = ".m${mg.count}."
+    mg.count += 1
+    lto_merger_apply(mut mg, src, prefix)?
+}
+
+priv fn lto_ptr_i64_op(have: backend.ir.Ty, want: backend.ir.Ty) -> Option<backend.ir.Op> {
+    if have == .Ptr && want == .I64 { return .Some(.PtrToInt) }
+    if have == .I64 && want == .Ptr { return .Some(.IntToPtr) }
+    .None
+}
+
+priv fn lto_call_needs_coerce(m: backend.ir.Module, f: backend.ir.Func, inst: backend.ir.Inst) -> bool {
+    if inst.op != .Call { return false }
+    let ci = inst.a.to_u64()
+    if ci >= m.funcs.len() { return false }
+    let si = m.funcs[ci].sig.idx()
+    if si >= m.sigs.len() { return false }
+    let np = m.sigs[si].params.len()
+    let s = inst.b.to_u64()
+    let n = inst.c.to_u64()
+    let lim = if n < np { n } else { np }
+    if s <= f.pool.len() && lim <= f.pool.len() - s {
+        for k in 0..lim {
+            let av = f.resolve(backend.ir.Val { id: f.pool[s + k] })
+            if av.is_some() && av.idx() < f.val_ty.len() {
+                if lto_ptr_i64_op(f.val_ty[av.idx()], m.sigs[si].params[k].ty) is .Some(_) {
+                    return true
+                }
+            }
+        }
+    }
+    if (inst.flags & backend.ir.CALL_MULTI_RES) == 0 && m.sigs[si].rets.len() == 1 && inst.res != backend.ir.NONE {
+        if lto_ptr_i64_op(m.sigs[si].rets[0], inst.ty) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+// Reconcile Ptr <-> I64 mismatches on direct calls when separate shards declare
+// the same external symbol (e.g. libc open/read) with ptr vs i64 parameters.
+// Runs in finish() once all prevailing bodies and callee signatures are final,
+// rejecting mandatory tail calls that would need coercion (param/return types
+// must match the caller and no conversion may sit between musttail and ret).
+priv fn lto_coerce_call_sigs(mut m: backend.ir.Module) fails { Error } {
+    let nf = m.funcs.len()
+    for fi in 0..nf {
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        let touched = false
+        let nb = f.blocks.len()
+        for bi in 0..nb {
+            let ni = f.blocks[bi].insts.len()
+            let need = for ii in 0..ni {
+                if lto_call_needs_coerce(m, f, f.insts[f.blocks[bi].insts[ii].idx()]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !need { continue }
+            let old = std.mem.replace(mut f.blocks[bi].insts, Vec.with_capacity<backend.ir.InstId>(ni + 2))
+            for ii in 0..old.len() {
+                let iid = old[ii]
+                let inst = f.insts[iid.idx()]
+                if !lto_call_needs_coerce(m, f, inst) {
+                    f.blocks[bi].insts.push(iid)
+                    continue
+                }
+                if (inst.flags & backend.ir.CALL_MUSTTAIL) != 0 {
+                    let callee = m.funcs[inst.a.to_u64()].name.clone()
+                    fail Error { pass: "lto", func: move callee, msg: "incompatible signature: musttail call cannot coerce callee signature" }
+                }
+                let si = m.funcs[inst.a.to_u64()].sig.idx()
+                let np = m.sigs[si].params.len()
+                let s = inst.b.to_u64()
+                let n = inst.c.to_u64()
+                let lim = if n < np { n } else { np }
+                for k in 0..lim {
+                    let av = f.resolve(backend.ir.Val { id: f.pool[s + k] })
+                    if av.is_some() && av.idx() < f.val_ty.len() {
+                        let want = m.sigs[si].params[k].ty
+                        if lto_ptr_i64_op(f.val_ty[av.idx()], want) is .Some(cop) {
+                            let (cid, cv) = backend.ir.make1(mut f, cop, want, 0, 0, av.id, backend.ir.NONE, backend.ir.NONE)
+                            f.blocks[bi].insts.push(cid)
+                            f.pool[s + k] = cv.id
+                            touched = true
+                        }
+                    }
+                }
+                f.blocks[bi].insts.push(iid)
+                if (inst.flags & backend.ir.CALL_MULTI_RES) == 0 && m.sigs[si].rets.len() == 1 && inst.res != backend.ir.NONE {
+                    let rty = m.sigs[si].rets[0]
+                    if lto_ptr_i64_op(rty, inst.ty) is .Some(rop) {
+                        let orig_res = backend.ir.Val { id: inst.res }
+                        let orig_ty = inst.ty
+                        let raw = f.alloc_val(rty, backend.ir.ValDef { kind: .Inst, owner: iid.id, idx: 0 })
+                        f.insts[iid.idx()].ty = rty
+                        f.insts[iid.idx()].res = raw.id
+                        // Ptr <-> I64 return coercion invalidates NonNull and URange facts.
+                        f.clear_fact(iid)
+                        let (cid, cv) = backend.ir.make1(mut f, rop, orig_ty, 0, 0, raw.id, backend.ir.NONE, backend.ir.NONE)
+                        f.blocks[bi].insts.push(cid)
+                        f.replace_val(orig_res, cv)
+                        touched = true
+                    }
+                }
+            }
+        }
+        if touched {
+            if f.has_pending_alias { f.resolve_all() }
+            f.bump()
+        }
+        m.funcs[fi].body = .Some(move f)
+    }
+}
+
+pub fn LtoMerger.finish(move mg: LtoMerger) -> backend.ir.Module fails { Error } {
+    for i in 0..mg.pending_errors.len() {
+        let ci = mg.pending_errors[i].caller.to_u64()
+        if ci < mg.body_gen.len() && mg.body_gen[ci] == mg.pending_errors[i].body_gen {
+            if mg.module.funcs[ci].body is .Some(_) {
+                fail Error {
+                    pass: "lto",
+                    func: mg.pending_errors[i].func.clone(),
+                    msg: mg.pending_errors[i].msg.clone(),
+                }
+            }
+        }
+    }
+    for gi in 0..mg.glob_weak.len() {
+        let wm = mg.glob_weak[gi]
+        // Check size, then section, then alignment so the reported error is
+        // independent of shard order; once sec_mixed is false, every merged
+        // equal-rank definition agreed on globals[gi].section.
+        let avail_diff: bool = if wm.avail_size is .Some(asz) {
+            lto_has_def(mg.module.globals[gi].init) && mg.module.globals[gi].byte_size() != asz
+        } else {
+            false
+        }
+        if wm.size_mixed || wm.avail_size_mixed || avail_diff {
+            fail Error {
+                pass: "lto",
+                func: mg.module.globals[gi].name.clone(),
+                msg: "incompatible global: definition size mismatch",
+            }
+        }
+        if wm.sec_mixed {
+            fail Error {
+                pass: "lto",
+                func: mg.module.globals[gi].name.clone(),
+                msg: "incompatible global: explicit section mismatch",
+            }
+        }
+        if wm.align_mixed && (mg.module.globals[gi].section is .Some(_)) {
+            fail Error {
+                pass: "lto",
+                func: mg.module.globals[gi].name.clone(),
+                msg: "incompatible global: alignment mismatch in explicit section",
+            }
+        }
+    }
+    let m = mg.module
+    lto_coerce_call_sigs(mut m)?
+    m
+}
+
+priv fn lto_map_u32(map: Vec<u32>, old: u32) -> u32 {
+    let i = old.to_u64()
+    if i < map.len() {
+        return map[i]
+    }
+    old
+}
+
+priv fn lto_has_def(init: backend.ir.GlobalInit) -> bool {
+    match init {
+        .Extern => false,
+        .Zero(_) => true,
+        .Bytes(_) => true,
+    }
+}
+
+priv fn lto_link_rank(l: backend.ir.Linkage, has_def: bool) -> u8 {
+    if !has_def {
+        if l == .ExternWeak {
+            return 1
+        }
+        return 2
+    }
+    match l {
+        .External => 6,
+        .LinkOnceOdr | .WeakOdr => 5,
+        .Weak | .LinkOnce => 4,
+        .AvailableExternally => 3,
+        .Import => 2,
+        .ExternWeak => 1,
+        .Internal | .Private => 0,
+    }
+}
+
+priv fn lto_lookup_func(fmap: Map<str, u32>, m: backend.ir.Module, name: str) -> Option<backend.ir.FuncId> {
+    if fmap.lookup(name) is .Some(id) {
+        return .Some(backend.ir.FuncId { id })
+    }
+    if m.func_by_name.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn lto_fresh_synth_name(fmap: Map<str, u32>, m: backend.ir.Module, base: str) -> str {
+    let k: u64 = 0
+    let cand: str = "${base}.__synth_${k}"
+    while lto_lookup_func(fmap, m, cand) is .Some(_) {
+        k += 1
+        cand = "${base}.__synth_${k}"
+    }
+    cand
+}
+
+priv fn lto_lookup_glob(gmap: Map<str, u32>, m: backend.ir.Module, name: str) -> Option<backend.ir.GlobalId> {
+    if gmap.lookup(name) is .Some(id) {
+        return .Some(backend.ir.GlobalId { id })
+    }
+    if m.global_by_name.lookup(name) is .Some(id) {
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn lto_name_taken(mg: LtoMerger, name: str) -> bool {
+    (lto_lookup_func(mg.func_map, mg.module, name) is .Some(_)) ||
+        (lto_lookup_glob(mg.glob_map, mg.module, name) is .Some(_))
+}
+
+priv fn lto_fresh_local_name(mut mg: LtoMerger, base: str) -> str {
+    if !lto_name_taken(mg, base) {
+        return base.clone()
+    }
+    let k = mg.local_seq
+    mg.local_seq = k + 1
+    let cand: str = "${base}.${k}"
+    while lto_name_taken(mg, cand) {
+        let nk = mg.local_seq
+        mg.local_seq = nk + 1
+        cand = "${base}.${nk}"
+    }
+    cand
+}
+
+priv fn lto_rename_local_func_aside(mut mg: LtoMerger, di: backend.ir.FuncId, name: str) {
+    let renamed = lto_fresh_local_name(mut mg, name)
+    let _ = mg.module.set_func_name(di, renamed.clone())
+    if mg.func_map.lookup(name) == .Some(di.id) {
+        let _ = mg.func_map.remove(name)
+    }
+    mg.func_map.insert(move renamed, di.id)
+}
+
+priv fn lto_rename_local_glob_aside(mut mg: LtoMerger, di: backend.ir.GlobalId, name: str) {
+    let renamed = lto_fresh_local_name(mut mg, name)
+    let old = std.mem.replace(mut mg.module.globals[di.idx()].name, renamed.clone())
+    if mg.module.global_by_name.lookup(old) == .Some(di) {
+        let _ = mg.module.global_by_name.remove(old)
+    }
+    mg.module.global_by_name.insert(renamed.clone(), di)
+    if mg.glob_map.lookup(old) == .Some(di.id) {
+        let _ = mg.glob_map.remove(old)
+    }
+    mg.glob_map.insert(move renamed, di.id)
+}
+
+priv fn lto_has_empty_debug_dir(files: [backend.ir.DebugFile]) -> bool {
+    for i in 0..files.len() {
+        if files[i].dir.is_empty() { break true }
+    } else {
+        false
+    }
+}
+
+// Merge `src`'s debug files into `dst`, returning a 0-based -> 1-based file map.
+// Preserves empty-directory provenance in both merge orders: an empty-dir file
+// from a module with `debug_comp_dir == ""` never inherits a non-empty comp dir.
+// `dst_has_empty_dir` caches whether `dst.debug_files` contains an empty-dir
+// entry and is updated during directory materialization and insertion.
+priv fn lto_merge_debug_files(mut dst: backend.ir.Module, src: backend.ir.Module, mut dst_has_empty_dir: bool) -> Vec<u32> {
+    if dst.debug_comp_dir.is_empty() && !src.debug_comp_dir.is_empty() {
+        if !dst_has_empty_dir {
+            dst.debug_comp_dir = src.debug_comp_dir.clone()
+        }
+    } else if !dst.debug_comp_dir.is_empty() && src.debug_comp_dir.is_empty() {
+        if lto_has_empty_debug_dir(src.debug_files.view_of()) {
+            let empty_dir: str = ""
+            let old_comp = std.mem.replace(mut dst.debug_comp_dir, move empty_dir)
+            if dst_has_empty_dir {
+                for i in 0..dst.debug_files.len() {
+                    if dst.debug_files[i].dir.is_empty() {
+                        dst.debug_files[i].dir = old_comp.clone()
+                    }
+                }
+                dst_has_empty_dir = false
+            }
+        }
+    }
+    let n = src.debug_files.len()
+    if n == 0 { return [] }
+    let file_map: Vec<u32> = Vec.with_capacity<u32>(n)
+    let diff_comp = src.debug_comp_dir != dst.debug_comp_dir
+    for i in 0..n {
+        let src_empty = src.debug_files[i].dir.is_empty()
+        let nid: u32 = if diff_comp && src_empty {
+            if src.debug_comp_dir.is_empty() { dst_has_empty_dir = true }
+            dst.add_debug_file(src.debug_comp_dir, src.debug_files[i].name)
+        } else {
+            if src_empty { dst_has_empty_dir = true }
+            dst.add_debug_file(src.debug_files[i].dir, src.debug_files[i].name)
+        }
+        file_map.push(nid)
+    }
+    file_map
+}
+
+priv fn lto_intern_debug_type(
+    mut dst: backend.ir.Module,
+    src: backend.ir.Module,
+    start: u64,
+    mut type_map: Vec<u32>,
+    mut visiting: Vec<bool>,
+    mut stack: Vec<u64>,
+) {
+    let n = src.debug_types.len()
+    stack.clear()
+    let cur = start
+    let resolved: u32 = backend.ir.NONE
+    while cur < n {
+        if type_map[cur] != backend.ir.NONE {
+            resolved = type_map[cur]
+            break
+        }
+        if visiting[cur] {
+            resolved = backend.ir.NONE
+            break
+        }
+        match src.debug_types[cur] {
+            .Base { name, encoding, byte_size } => {
+                let dt: backend.ir.DebugType = .Base { name: name.clone(), encoding, byte_size }
+                let nid = dst.add_debug_type(move dt)
+                type_map[cur] = nid
+                resolved = nid
+                break
+            }
+            .Pointer { pointee } => {
+                if pointee == backend.ir.NONE {
+                    let nid = dst.add_debug_type(.Pointer { pointee: backend.ir.NONE })
+                    type_map[cur] = nid
+                    resolved = nid
+                    break
+                }
+                visiting[cur] = true
+                stack.push(cur)
+                cur = pointee.to_u64()
+            }
+        }
+    }
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        let si = stack[k]
+        visiting[si] = false
+        let nid = dst.add_debug_type(.Pointer { pointee: resolved })
+        type_map[si] = nid
+        resolved = nid
+    }
+}
+
+// Merge `src`'s debug types into `dst`, returning a 0-based index map.
+// Resolves forward-referencing `Pointer` chains iteratively and breaks
+// cycles by falling back to an untyped (`ir.NONE`) pointee.
+priv fn lto_merge_debug_types(mut dst: backend.ir.Module, src: backend.ir.Module) -> Vec<u32> {
+    let n = src.debug_types.len()
+    if n == 0 { return [] }
+    let type_map: Vec<u32> = Vec.filled<u32>(n, backend.ir.NONE)
+    let visiting: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack: Vec<u64> = []
+    for i in 0..n {
+        lto_intern_debug_type(mut dst, src, i, mut type_map, mut visiting, mut stack)
+    }
+    type_map
+}
+
+priv const LTO_TBAA_UNVISITED: u32 = 0
+priv const LTO_TBAA_VISITING: u32 = 0xFFFF_FFFE
+priv const LTO_TBAA_INVALID: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct LtoTbaaFrame {
+    node: u64,
+    next_field: u64,
+    max_child: u32,
+}
+
+// Computes and memoizes the 1-based structural node height of `src`'s TBAA type
+// `start` (1 for a Root, `1 + max(child)` otherwise), or `LTO_TBAA_INVALID` on
+// out-of-bounds indices, cycles, or heights exceeding `ir.TBAA_MAX_DEPTH`.
+// Iterative 3-color DFS keeps total work O(V + E) and independent of tag order.
+priv fn lto_tbaa_height(
+    src: backend.ir.Module,
+    start: u64,
+    mut heights: Vec<u32>,
+    mut frames: Vec<LtoTbaaFrame>,
+) -> u32 {
+    let src_types = src.tbaa_types_view()
+    let nt = src_types.len()
+    if start >= nt { return LTO_TBAA_INVALID }
+    if heights[start] != LTO_TBAA_UNVISITED { return heights[start] }
+    let src_fields = src.tbaa_fields_view()
+    let nf = src_fields.len()
+    frames.clear()
+    heights[start] = LTO_TBAA_VISITING
+    frames.push(LtoTbaaFrame { node: start, next_field: 0, max_child: 0 })
+    while !frames.is_empty() {
+        let top = frames.len() - 1
+        let fr = frames[top]
+        let flen = src_types[fr.node].fields_len.to_u64()
+        let fstart = src_types[fr.node].fields_start.to_u64()
+        if flen > 0 && (fstart > nf || flen > nf - fstart) {
+            heights[fr.node] = LTO_TBAA_INVALID
+            frames.truncate(top)
+            continue
+        }
+        if fr.next_field >= flen {
+            let h = fr.max_child.to_u64() + 1
+            heights[fr.node] = if h <= backend.ir.TBAA_MAX_DEPTH { h.to_u32() } else { LTO_TBAA_INVALID }
+            frames.truncate(top)
+            continue
+        }
+        let child = src_fields[fstart + fr.next_field].ty.to_u64()
+        if child >= nt {
+            heights[fr.node] = LTO_TBAA_INVALID
+            frames.truncate(top)
+            continue
+        }
+        let ch = heights[child]
+        if ch == LTO_TBAA_UNVISITED {
+            heights[child] = LTO_TBAA_VISITING
+            frames.push(LtoTbaaFrame { node: child, next_field: 0, max_child: 0 })
+            continue
+        }
+        if ch == LTO_TBAA_VISITING || ch == LTO_TBAA_INVALID || ch.to_u64() >= backend.ir.TBAA_MAX_DEPTH {
+            heights[fr.node] = LTO_TBAA_INVALID
+            frames.truncate(top)
+            continue
+        }
+        let next_max = if ch > fr.max_child { ch } else { fr.max_child }
+        frames[top] = LtoTbaaFrame { node: fr.node, next_field: fr.next_field + 1, max_child: next_max }
+    }
+    heights[start]
+}
+
+// Interns a TBAA type already validated by `lto_tbaa_height` (acyclic, height
+// in `1..=ir.TBAA_MAX_DEPTH`), memoizing both mapped IDs and intern failures.
+priv fn lto_intern_tbaa_type(
+    mut it: backend.ir.TbaaInterner,
+    mut dst: backend.ir.Module,
+    src: backend.ir.Module,
+    si: u64,
+    mut type_map: Vec<u32>,
+    mut heights: Vec<u32>,
+) -> u32 {
+    if type_map[si] != backend.ir.NONE { return type_map[si] }
+    let h = heights[si]
+    if h == LTO_TBAA_UNVISITED || h == LTO_TBAA_VISITING || h == LTO_TBAA_INVALID {
+        return backend.ir.NONE
+    }
+    let src_types = src.tbaa_types_view()
+    let flen = src_types[si].fields_len.to_u64()
+    let fstart = src_types[si].fields_start.to_u64()
+    let mapped: Vec<backend.ir.TbaaField> = Vec.with_capacity<backend.ir.TbaaField>(flen)
+    if flen > 0 {
+        let src_fields = src.tbaa_fields_view()
+        for k in 0..flen {
+            let sf = src_fields[fstart + k]
+            let mt = lto_intern_tbaa_type(mut it, mut dst, src, sf.ty.to_u64(), mut type_map, mut heights)
+            if mt == backend.ir.NONE {
+                heights[si] = LTO_TBAA_INVALID
+                return backend.ir.NONE
+            }
+            mapped.push(backend.ir.TbaaField { ty: mt, offset: sf.offset })
+        }
+    }
+    let .Some(nid) = it.intern_type(mut dst, src_types[si].name, mapped.view_of(), src_types[si].is_distinct) else {
+        heights[si] = LTO_TBAA_INVALID
+        return backend.ir.NONE
+    }
+    type_map[si] = nid
+    nid
+}
+
+// Merge `src`'s TBAA metadata into `dst`, returning a 0-based -> 1-based tag map
+// (`0` = unknown / MayAlias). Returns an empty `Vec` when `src` has no TBAA.
+priv fn lto_merge_tbaa(mut dst: backend.ir.Module, src: backend.ir.Module) -> Vec<u32> {
+    let src_tags = src.tbaa_tags_view()
+    if !src.has_tbaa() || src_tags.is_empty() { return [] }
+    let it = backend.ir.TbaaInterner.from_module(dst)
+    let nt = src.tbaa_types_view().len()
+    let type_map: Vec<u32> = Vec.filled<u32>(nt, backend.ir.NONE)
+    let heights: Vec<u32> = Vec.filled<u32>(nt, LTO_TBAA_UNVISITED)
+    let frames: Vec<LtoTbaaFrame> = []
+    let ntags = src_tags.len()
+    let tag_map: Vec<u32> = Vec.with_capacity<u32>(ntags)
+    for i in 0..ntags {
+        let st = src_tags[i]
+        let bi = st.base.to_u64()
+        let ai = st.access.to_u64()
+        if lto_tbaa_height(src, bi, mut heights, mut frames) == LTO_TBAA_INVALID {
+            tag_map.push(0)
+            continue
+        }
+        if lto_tbaa_height(src, ai, mut heights, mut frames) == LTO_TBAA_INVALID {
+            tag_map.push(0)
+            continue
+        }
+        let mb = lto_intern_tbaa_type(mut it, mut dst, src, bi, mut type_map, mut heights)
+        let ma = lto_intern_tbaa_type(mut it, mut dst, src, ai, mut type_map, mut heights)
+        if mb == backend.ir.NONE || ma == backend.ir.NONE {
+            tag_map.push(0)
+            continue
+        }
+        let ntag = backend.ir.TbaaTag { base: mb, access: ma, offset: st.offset, is_const: st.is_const }
+        tag_map.push(it.intern_tag(mut dst, ntag) ?? 0)
+    }
+    tag_map
+}
+
+// Read-only source-to-destination ID remap tables for cloning a function body.
+priv struct LtoRemap {
+    sigs: [u32],
+    funcs: [u32],
+    globals: [u32],
+    files: [u32],
+    types: [u32],
+    tags: [u32],
+}
+
+priv fn lto_remap_func(f: backend.ir.Func, rm: LtoRemap) -> backend.ir.Func {
+    let sig_idx = f.sig.idx()
+    let nsig: backend.ir.SigId = if sig_idx < rm.sigs.len() {
+        backend.ir.SigId.from_idx(rm.sigs[sig_idx].to_u64())
+    } else {
+        f.sig
+    }
+    let nf = f.clone()
+    nf.sig = nsig
+    if nf.has_debug_locs() {
+        for i in 0..nf.inst_loc.len() {
+            let loc = nf.inst_loc[i]
+            if loc.file != 0 {
+                let fi = (loc.file - 1).to_u64()
+                if fi < rm.files.len() {
+                    loc.file = rm.files[fi]
+                    nf.inst_loc[i] = loc
+                }
+            }
+        }
+    }
+    if !nf.debug_vars.is_empty() {
+        for i in 0..nf.debug_vars.len() {
+            let file = nf.debug_vars[i].file
+            if file != 0 {
+                let fi = (file - 1).to_u64()
+                nf.debug_vars[i].file = if fi < rm.files.len() { rm.files[fi] } else { 0 }
+            }
+            let ty = nf.debug_vars[i].ty
+            if ty != backend.ir.NONE {
+                let ti = ty.to_u64()
+                nf.debug_vars[i].ty = if ti < rm.types.len() { rm.types[ti] } else { backend.ir.NONE }
+            }
+        }
+    }
+    if rm.tags.is_empty() {
+        nf.inst_tbaa.clear()
+    } else if nf.has_tbaa() {
+        for i in 0..nf.inst_tbaa.len() {
+            let tag = nf.inst_tbaa[i]
+            if tag != 0 {
+                let ti = (tag - 1).to_u64()
+                nf.inst_tbaa[i] = if ti < rm.tags.len() { rm.tags[ti] } else { 0 }
+            }
+        }
+    }
+    let nb = nf.blocks.len()
+    for bi in 0..nb {
+        let ni = nf.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = nf.blocks[bi].insts[ii]
+            let inst = nf.insts[iid.idx()]
+            match inst.op.id_shape() {
+                .Plain | .ConstA | .ConstC | .SlotA => {}
+                .FuncA => {
+                    let old = inst.a.to_u64()
+                    if old < rm.funcs.len() {
+                        let n2 = inst
+                        n2.a = rm.funcs[old]
+                        nf.insts[iid.idx()] = n2
+                    }
+                }
+                .GlobalA => {
+                    let old = inst.a.to_u64()
+                    if old < rm.globals.len() {
+                        let n2 = inst
+                        n2.a = rm.globals[old]
+                        nf.insts[iid.idx()] = n2
+                    }
+                }
+                .SigPoolB => {
+                    let p = inst.b.to_u64()
+                    if p < nf.pool.len() {
+                        let old = nf.pool[p].to_u64()
+                        if old < rm.sigs.len() {
+                            nf.pool[p] = rm.sigs[old]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    nf
+}
+
+priv fn lto_push_func_decl(mut mg: LtoMerger, src: backend.ir.Module, fi: u64, move name: str, sig: backend.ir.SigId) -> u32 {
+    let nid = backend.ir.FuncId.from_idx(mg.module.funcs.len())
+    mg.module.func_by_name.insert(name.clone(), nid)
+    mg.func_map.insert(name.clone(), nid.id)
+    let intrinsic = backend.ir.Intrinsic.decode(name)
+    mg.module.funcs.push(backend.ir.FuncDecl {
+        name: move name,
+        sig,
+        linkage: src.funcs[fi].linkage,
+        attrs: src.funcs[fi].attrs,
+        align: src.funcs[fi].align,
+        addr_sig: src.funcs[fi].addr_sig,
+        intrinsic,
+        section: src.funcs[fi].section.clone(),
+        comdat: src.funcs[fi].comdat.clone(),
+        inline_asm: src.funcs[fi].inline_asm.clone(),
+        kernel: src.funcs[fi].kernel,
+        body: .None,
+    })
+    mg.body_gen.push(0)
+    mg.func_comdat_pos.push(backend.ir.NONE)
+    nid.id
+}
+
+priv fn lto_push_global(mut mg: LtoMerger, src: backend.ir.Module, gi: u64, move name: str) -> u32 {
+    let nid = backend.ir.GlobalId.from_idx(mg.module.globals.len())
+    mg.module.global_by_name.insert(name.clone(), nid)
+    mg.glob_map.insert(name.clone(), nid.id)
+    mg.module.globals.push(backend.ir.Global {
+        name: move name,
+        linkage: src.globals[gi].linkage,
+        align: src.globals[gi].align,
+        addr_space: src.globals[gi].addr_space,
+        readonly: src.globals[gi].readonly,
+        tls: src.globals[gi].tls,
+        tls_model: src.globals[gi].tls_model,
+        addr_sig: src.globals[gi].addr_sig,
+        dso_local: src.globals[gi].dso_local,
+        hidden: src.globals[gi].hidden,
+        retained: src.globals[gi].retained,
+        compiler_used: src.globals[gi].compiler_used,
+        section: src.globals[gi].section.clone(),
+        comdat: src.globals[gi].comdat.clone(),
+        init: src.globals[gi].init.clone(),
+        relocs: [],
+    })
+    mg.glob_weak.push(lto_weak_glob_meta_for(src.globals[gi]))
+    mg.glob_comdat_pos.push(backend.ir.NONE)
+    nid.id
+}
+
+@derive(Copy, Eq)
+priv enum LtoSigMode {
+    Exact,
+    CoercePtrI64,
+}
+
+@derive(Copy, Eq)
+priv enum LtoSigAction {
+    KeepRank,
+    PreferSrcSig,
+    PreferDstSig,
+}
+
+priv fn lto_rets_mismatch(a: backend.ir.Sig, b: backend.ir.Sig, mode: LtoSigMode) -> Option<str> {
+    let nr = a.rets.len()
+    if nr != b.rets.len() {
+        return .Some("incompatible signature: return count mismatch")
+    }
+    for i in 0..nr {
+        let ra = a.rets[i]
+        let rb = b.rets[i]
+        if ra != rb {
+            let can_coerce = mode == .CoercePtrI64 && nr == 1 && (lto_ptr_i64_op(ra, rb) is .Some(_))
+            if !can_coerce {
+                return .Some("incompatible signature: return type mismatch")
+            }
+        }
+    }
+    .None
+}
+
+// Single owner for LTO signature compatibility, shared by full LTO merging and
+// ThinLTO importing. In CoercePtrI64 mode, Ptr <-> I64 is allowed only where
+// lto_coerce_call_sigs rewrites direct calls (plain parameters and single-value
+// returns). ABI parameter attributes, byval_size, and align_log2 must always
+// match so merging cannot silently alter calling-convention layout.
+priv fn lto_sig_mismatch(a: backend.ir.Sig, b: backend.ir.Sig, mode: LtoSigMode) -> Option<str> {
+    if a.cc != b.cc {
+        return .Some("incompatible signature: calling convention mismatch")
+    }
+    if a.variadic != b.variadic {
+        return .Some("incompatible signature: variadic mismatch")
+    }
+    let np = a.params.len()
+    if np != b.params.len() {
+        return .Some("incompatible signature: parameter count mismatch")
+    }
+    for i in 0..np {
+        if lto_param_mismatch(a.params[i], b.params[i], mode) is .Some(msg) {
+            return .Some(msg.clone())
+        }
+    }
+    lto_rets_mismatch(a, b, mode)
+}
+
+priv fn lto_param_mismatch(pa: backend.ir.Param, pb: backend.ir.Param, mode: LtoSigMode) -> Option<str> {
+    if (pa.attrs & backend.ir.PATTR_ABI_MASK) != (pb.attrs & backend.ir.PATTR_ABI_MASK) {
+        return .Some("incompatible signature: parameter ABI attribute mismatch")
+    }
+    if pa.byval_size != pb.byval_size || pa.align_log2 != pb.align_log2 {
+        return .Some("incompatible signature: parameter ABI layout mismatch")
+    }
+    if pa.ty != pb.ty {
+        let ptr_abi: u16 = backend.ir.PATTR_BYVAL | backend.ir.PATTR_SRET
+        let can_coerce = mode == .CoercePtrI64 &&
+            (lto_ptr_i64_op(pa.ty, pb.ty) is .Some(_)) &&
+            ((pa.attrs | pb.attrs) & ptr_abi) == 0
+        if !can_coerce {
+            return .Some("incompatible signature: parameter type mismatch")
+        }
+    }
+    .None
+}
+
+// Pre-C23 unprototyped declarations lower to `(...)`, or `(ptr sret, ...)` when
+// returning an aggregate indirectly via a hidden sret pointer.
+priv fn lto_is_unprototyped_decl(sig: backend.ir.Sig, has_body: bool) -> bool {
+    if has_body || !sig.variadic { return false }
+    if sig.params.is_empty() { return true }
+    sig.params.len() == 1 && (sig.params[0].attrs & backend.ir.PATTR_SRET) != 0
+}
+
+@derive(Copy)
+priv struct LtoUnprotoCheck {
+    target: u32,
+    proto_sig: backend.ir.SigId,
+    fixed: u32,
+}
+
+// Validate one direct call in `f` against a non-variadic `proto` signature when
+// resolving an unprototyped C declaration. The leading `fixed` parameter (at
+// most one hidden `sret`) is already matched against `proto` by
+// `lto_check_unproto_pair`; remaining arguments carry no per-argument ABI
+// attributes, so any `proto` parameter at `k >= fixed` with ABI attributes or
+// layout requirements is rejected whenever a surviving direct call site exists.
+priv fn lto_unproto_call_mismatch(f: backend.ir.Func, inst: backend.ir.Inst, proto: backend.ir.Sig, fixed: u64) -> Option<str> {
+    if (inst.flags & backend.ir.CALL_MUSTTAIL) != 0 {
+        return .Some("incompatible signature: musttail call cannot change callee prototype")
+    }
+    let np = proto.params.len()
+    let s = inst.b.to_u64()
+    let n = inst.c.to_u64()
+    if n != np || s > f.pool.len() || n > f.pool.len() - s {
+        return .Some("incompatible signature: unprototyped call arity mismatch")
+    }
+    for k in 0..np {
+        let pp = proto.params[k]
+        if k >= fixed && ((pp.attrs & backend.ir.PATTR_ABI_MASK) != 0 || pp.byval_size != 0 || pp.align_log2 != 0) {
+            return .Some("incompatible signature: unprototyped call ABI mismatch")
+        }
+        let av = f.resolve(backend.ir.Val { id: f.pool[s + k] })
+        if !av.is_some() || av.idx() >= f.val_ty.len() {
+            return .Some("incompatible signature: unprototyped call argument invalid")
+        }
+        let aty = f.val_ty[av.idx()]
+        let can_coerce = k >= fixed && (lto_ptr_i64_op(aty, pp.ty) is .Some(_))
+        if aty != pp.ty && !can_coerce {
+            return .Some("incompatible signature: unprototyped call argument type mismatch")
+        }
+    }
+    .None
+}
+
+priv fn lto_unproto_func_mismatch(f: backend.ir.Func, proto_sigs: Vec<backend.ir.Sig>, checks: [LtoUnprotoCheck]) -> Option<(u32, str)> {
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+            if inst.op != .Call { continue }
+            for ci in 0..checks.len() {
+                let chk = checks[ci]
+                if inst.a == chk.target {
+                    if lto_unproto_call_mismatch(f, inst, proto_sigs[chk.proto_sig.idx()], chk.fixed.to_u64()) is .Some(msg) {
+                        return .Some((chk.target, msg.clone()))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Check declaration-level compatibility between an unprototyped declaration and
+// a non-variadic prototype. Direct call-site checks are deferred until all
+// function winners are resolved so discarded weak/linkonce callers are ignored.
+priv fn lto_check_unproto_pair(unproto: backend.ir.Sig, proto: backend.ir.Sig, name: str) fails { Error } {
+    if unproto.cc != proto.cc {
+        fail Error { pass: "lto", func: name.clone(), msg: "incompatible signature: calling convention mismatch" }
+    }
+    let fixed = unproto.params.len()
+    if fixed > proto.params.len() {
+        fail Error { pass: "lto", func: name.clone(), msg: "incompatible signature: parameter count mismatch" }
+    }
+    for i in 0..fixed {
+        if lto_param_mismatch(unproto.params[i], proto.params[i], .Exact) is .Some(msg) {
+            fail Error { pass: "lto", func: name.clone(), msg: msg.clone() }
+        }
+    }
+    if lto_rets_mismatch(unproto, proto, .CoercePtrI64) is .Some(msg) {
+        fail Error { pass: "lto", func: name.clone(), msg: msg.clone() }
+    }
+}
+
+// Return a signature preserving only ABI layout from `sid`, stripping
+// optimization-only parameter attributes, `ptr_align_log2`, and `deref_bytes`.
+// Used when adopting a prototype from an untrusted (weak or interposable)
+// declaration so its optimization hints cannot be promoted onto a trusted
+// `.Import`. Return-level optimization attributes live on `FuncDecl.attrs` and
+// stay owned by the winning declaration.
+priv fn lto_abi_only_sig(mut m: backend.ir.Module, sid: backend.ir.SigId) -> backend.ir.SigId {
+    let si = sid.idx()
+    let np = m.sigs[si].params.len()
+    let needs = for i in 0..np {
+        let p = m.sigs[si].params[i]
+        if (p.attrs & backend.ir.PATTR_ABI_MASK) != p.attrs || p.ptr_align_log2 != 0 || p.deref_bytes != 0 {
+            break true
+        }
+    } else { false }
+    if !needs { return sid }
+    let nparams: Vec<backend.ir.Param> = Vec.with_capacity<backend.ir.Param>(np)
+    for i in 0..np {
+        let p = m.sigs[si].params[i]
+        nparams.push(backend.ir.Param {
+            ty: p.ty,
+            attrs: p.attrs & backend.ir.PATTR_ABI_MASK,
+            byval_size: p.byval_size,
+            align_log2: p.align_log2,
+            ptr_align_log2: 0,
+            deref_bytes: 0,
+        })
+    }
+    let nr = m.sigs[si].rets.len()
+    let nrets: Vec<backend.ir.Ty> = Vec.with_capacity<backend.ir.Ty>(nr)
+    for i in 0..nr { nrets.push(m.sigs[si].rets[i]) }
+    let nsig = backend.ir.Sig { cc: m.sigs[si].cc, variadic: m.sigs[si].variadic, params: move nparams, rets: move nrets }
+    m.add_sig(move nsig)
+}
+
+// Single owner for return-extension ABI compatibility, shared by full LTO
+// merging and ThinLTO importing. Return-extension flags live on function
+// attributes rather than Sig, must match across declarations, and may never
+// combine zeroext and signext on one declaration.
+@inline(always)
+priv fn lto_ret_ext_compat(a_attrs: u64, b_attrs: u64) -> bool {
+    let mask: u64 = backend.ir.FATTR_RET_ZEROEXT | backend.ir.FATTR_RET_SIGNEXT
+    let a = a_attrs & mask
+    let b = b_attrs & mask
+    a == b && a != mask
+}
+
+priv fn lto_check_merge_sig(dst: backend.ir.Module, di: u64, src: backend.ir.Module, fi: u64, mapped_sig: backend.ir.SigId, name: str) -> LtoSigAction fails { Error } {
+    let ai = dst.funcs[di].sig.idx()
+    let si = src.funcs[fi].sig.idx()
+    if ai >= dst.sigs.len() || si >= src.sigs.len() {
+        fail Error { pass: "lto", func: name.clone(), msg: "incompatible signature: invalid signature id" }
+    }
+    // Return extension ABI flags live on function declarations rather than Sig,
+    // so verify them before taking the identical-signature shortcut.
+    if !lto_ret_ext_compat(dst.funcs[di].attrs, src.funcs[fi].attrs) {
+        fail Error { pass: "lto", func: name.clone(), msg: "incompatible signature: return ABI attribute mismatch" }
+    }
+    if ai == mapped_sig.idx() {
+        return .KeepRank
+    }
+    let dst_has_body = dst.funcs[di].body is .Some(_)
+    let src_has_body = src.funcs[fi].body is .Some(_)
+    if lto_is_unprototyped_decl(dst.sigs[ai], dst_has_body) && !src.sigs[si].variadic {
+        lto_check_unproto_pair(dst.sigs[ai], src.sigs[si], name)?
+        return .PreferSrcSig
+    }
+    if lto_is_unprototyped_decl(src.sigs[si], src_has_body) && !dst.sigs[ai].variadic {
+        lto_check_unproto_pair(src.sigs[si], dst.sigs[ai], name)?
+        return .PreferDstSig
+    }
+    if lto_sig_mismatch(dst.sigs[ai], src.sigs[si], .CoercePtrI64) is .Some(msg) {
+        fail Error { pass: "lto", func: name.clone(), msg: msg.clone() }
+    }
+    .KeepRank
+}
+
+// Record unprototyped call-site mismatches on currently surviving callers keyed
+// by (dst caller id, body_gen). Replaced dst bodies are already cleared to
+// .None (with body_gen bumped) and discarded src bodies have
+// func_install[fi] == false. Errors are deferred until finish() so a later
+// shard replacing a weak/linkonce caller discards its pending error, while
+// surviving callers still fail loudly. Once a callee adopts a non-variadic
+// prototype, later shards can only coerce plain Ptr <-> I64 (never arity,
+// variadicity, or ABI attributes), so the mismatch verdict is invariant.
+priv fn lto_record_unproto_errors(
+    mut mg: LtoMerger,
+    nf_dst: u64,
+    src: backend.ir.Module,
+    fmap: [u32],
+    func_install: [bool],
+    unproto_dst: [LtoUnprotoCheck],
+    unproto_src: [LtoUnprotoCheck],
+) {
+    if !unproto_dst.is_empty() {
+        for di in 0..nf_dst {
+            let hit: Option<(u32, str)> = if mg.module.funcs[di].body is .Some(f) {
+                lto_unproto_func_mismatch(f, mg.module.sigs, unproto_dst)
+            } else {
+                .None
+            }
+            if hit is .Some(pair) {
+                let func = mg.module.funcs[pair.0.to_u64()].name.clone()
+                let bgen = mg.body_gen[di]
+                let msg = pair.1.clone()
+                mg.pending_errors.push(LtoPendingError { caller: di.to_u32(), body_gen: bgen, func: move func, msg: move msg })
+            }
+        }
+    }
+    if !unproto_src.is_empty() {
+        for fi in 0..func_install.len() {
+            if !func_install[fi] { continue }
+            let hit: Option<(u32, str)> = if src.funcs[fi].body is .Some(f) {
+                lto_unproto_func_mismatch(f, mg.module.sigs, unproto_src)
+            } else {
+                .None
+            }
+            if hit is .Some(pair) {
+                let slot = fmap[fi]
+                let func = src.funcs[pair.0.to_u64()].name.clone()
+                let bgen = mg.body_gen[slot.to_u64()]
+                let msg = pair.1.clone()
+                mg.pending_errors.push(LtoPendingError { caller: slot, body_gen: bgen, func: move func, msg: move msg })
+            }
+        }
+    }
+}
+
+priv fn lto_eff_align(align: u32) -> u32 {
+    if align == 0 { 1 } else { align }
+}
+
+priv fn lto_is_weak_or_odr_rank(rank: u8) -> bool {
+    rank == 4 || rank == 5
+}
+
+priv fn lto_with_avail_size(wm: LtoWeakGlobMeta, g: backend.ir.Global) -> LtoWeakGlobMeta {
+    if g.linkage != .AvailableExternally || !lto_has_def(g.init) {
+        return wm
+    }
+    let out = wm
+    let sz = g.byte_size()
+    if out.avail_size is .Some(prev) {
+        if prev != sz {
+            out.avail_size_mixed = true
+        }
+    } else {
+        out.avail_size = .Some(sz)
+    }
+    out
+}
+
+priv fn lto_weak_glob_meta_for(g: backend.ir.Global) -> LtoWeakGlobMeta {
+    let base = LtoWeakGlobMeta {
+        size_mixed: false,
+        align_mixed: false,
+        sec_mixed: false,
+        avail_size: .None,
+        avail_size_mixed: false,
+    }
+    lto_with_avail_size(base, g)
+}
+
+// Clear equal-rank weak/ODR conflict flags when a strictly stronger definition
+// wins, while keeping `.AvailableExternally` size expectations because they
+// must still match the final prevailing definition.
+priv fn lto_reset_weak_glob_meta(prev: LtoWeakGlobMeta) -> LtoWeakGlobMeta {
+    LtoWeakGlobMeta {
+        size_mixed: false,
+        align_mixed: false,
+        sec_mixed: false,
+        avail_size: prev.avail_size,
+        avail_size_mixed: prev.avail_size_mixed,
+    }
+}
+
+// Fold equal-rank weak (`.Weak`, including `common`, and `.LinkOnce`) and ODR
+// (`.LinkOnceOdr`, `.WeakOdr`) global metadata commutatively across all inputs.
+// Unsectioned inputs keep the maximum alignment, and `readonly` is kept only
+// when all equal-rank definitions agree. Never adopt a losing definition's
+// section onto the kept initializer and relocations: any `Option<str>` section
+// disagreement (including sectioned vs unsectioned), effective-alignment
+// disagreement within an explicit section (which would pad packed sections such
+// as `.init_array` or drop a stronger alignment), and `.Weak` size disagreement
+// are recorded and rejected in `LtoMerger.finish` so a later strictly stronger
+// definition can still override and discard them in every shard order.
+priv fn lto_merge_weak_global_meta(mut mg: LtoMerger, du: u64, src: backend.ir.Module, gi: u64) {
+    let wm = mg.glob_weak[du]
+    if mg.module.globals[du].byte_size() != src.globals[gi].byte_size() {
+        wm.size_mixed = true
+    }
+    let da = lto_eff_align(mg.module.globals[du].align)
+    let sa = lto_eff_align(src.globals[gi].align)
+    if da != sa {
+        wm.align_mixed = true
+    }
+    if src.globals[gi].align > mg.module.globals[du].align {
+        mg.module.globals[du].align = src.globals[gi].align
+    }
+    let same_sec = mg.module.globals[du].section == src.globals[gi].section
+    if !same_sec {
+        wm.sec_mixed = true
+    }
+    if !src.globals[gi].readonly {
+        mg.module.globals[du].readonly = false
+    }
+    mg.glob_weak[du] = wm
+}
+
+// Reject TLS mismatches and mismatched sizes between two non-extern global
+// definitions unless a strictly stronger definition overrides a `.Weak` one
+// (including `common` globals). Equal-rank `.Weak` size, section, and
+// explicit-section alignment conflicts (plus equal-rank ODR section and
+// explicit-section alignment conflicts) are tracked by
+// `lto_merge_weak_global_meta` and rejected in `LtoMerger.finish` so a later
+// stronger definition can override them regardless of shard order.
+// `.AvailableExternally` definition sizes are likewise recorded in `glob_weak`
+// and checked against each other and the final prevailing definition in
+// `LtoMerger.finish`, so a `.Weak` input later overridden by a stronger
+// definition cannot cause an order-dependent failure. Extern declarations are
+// allowed regardless of placeholder size.
+priv fn lto_func_meta_mismatch(dst: backend.ir.FuncDecl, src: backend.ir.FuncDecl) -> Option<str> {
+    if dst.inline_asm != src.inline_asm {
+        return .Some("incompatible function: inline asm mismatch")
+    }
+    if (dst.inline_asm is .Some(_)) && dst.attrs != src.attrs {
+        return .Some("incompatible function: inline asm attribute mismatch")
+    }
+    if dst.kernel != src.kernel {
+        return .Some("incompatible function: kernel metadata mismatch")
+    }
+    let dst_attrs = dst.attrs | match dst.body { .Some(f) => f.attrs, .None => 0 }
+    let src_attrs = src.attrs | match src.body { .Some(f) => f.attrs, .None => 0 }
+    if (dst_attrs & backend.ir.FATTR_CONVERGENT) != (src_attrs & backend.ir.FATTR_CONVERGENT) {
+        return .Some("incompatible function: convergent attribute mismatch")
+    }
+    .None
+}
+
+priv fn lto_global_space_mismatch(dst: backend.ir.Global, src: backend.ir.Global) -> Option<str> {
+    if dst.tls != src.tls {
+        return .Some("incompatible global: TLS mismatch")
+    }
+    if dst.addr_space != src.addr_space {
+        return .Some("incompatible global: address space mismatch")
+    }
+    .None
+}
+
+priv fn lto_check_global_compat(dst: backend.ir.Module, di: u64, src: backend.ir.Module, gi: u64, name: str) fails { Error } {
+    if lto_global_space_mismatch(dst.globals[di], src.globals[gi]) is .Some(msg) {
+        fail Error { pass: "lto", func: name.clone(), msg }
+    }
+    if lto_has_def(dst.globals[di].init) && lto_has_def(src.globals[gi].init) {
+        let dl = dst.globals[di].linkage
+        let sl = src.globals[gi].linkage
+        let dr = lto_link_rank(dl, true)
+        let sr = lto_link_rank(sl, true)
+        let weak_override = (dr < sr && dl.is_interposable_weak()) || (sr < dr && sl.is_interposable_weak())
+        let weak_pair = dl.is_interposable_weak() && sl.is_interposable_weak()
+        let avail_deferred = (dl == .AvailableExternally && sr >= 3) || (sl == .AvailableExternally && dr >= 3)
+        if !weak_override && !weak_pair && !avail_deferred && dst.globals[di].byte_size() != src.globals[gi].byte_size() {
+            fail Error { pass: "lto", func: name.clone(), msg: "incompatible global: definition size mismatch" }
+        }
+    }
+}
+
+// Track per-COMDAT group resolution across one merge step (1 = kept dst or
+// dropped src, 2 = installed src or replaced dst). Rejects split groups (3)
+// rather than mixing members from different inputs.
+priv fn lto_mark_comdat(
+    mut state: Map<str, u32>,
+    mut took_keys: Vec<str>,
+    comdat: Option<str>,
+    bit: u32,
+    name: str,
+) fails { Error } {
+    let .Some(ck) = comdat else { return }
+    let prev: u32 = if state.lookup(ck) is .Some(v) { v } else { 0 }
+    let next = prev | bit
+    if next == 3 {
+        fail Error { pass: "lto", func: name.clone(), msg: "incompatible comdat: group split across modules" }
+    }
+    if next != prev {
+        state.insert(ck.clone(), next)
+        if next == 2 {
+            took_keys.push(ck.clone())
+        }
+    }
+}
+
+priv fn lto_comdat_swap_remove(mut ids: Vec<u32>, pos: u64) -> Option<u32> {
+    let last = ids.len() - 1
+    let moved: Option<u32> = if pos != last {
+        let tail = ids[last]
+        ids[pos] = tail
+        .Some(tail)
+    } else {
+        .None
+    }
+    ids.truncate(last)
+    moved
+}
+
+priv fn lto_comdat_remove_func(mut mg: LtoMerger, comdat: Option<str>, id: u32) {
+    let .Some(ck) = comdat else { return }
+    let .Some(gidx) = mg.comdat_map.lookup(ck) else { return }
+    let iu = id.to_u64()
+    if iu >= mg.func_comdat_pos.len() { return }
+    let pos = mg.func_comdat_pos[iu]
+    if pos == backend.ir.NONE { return }
+    let gu = gidx.to_u64()
+    let pu = pos.to_u64()
+    if pu >= mg.comdat_groups[gu].funcs.len() || mg.comdat_groups[gu].funcs[pu] != id { return }
+    let moved = lto_comdat_swap_remove(mut mg.comdat_groups[gu].funcs, pu)
+    mg.func_comdat_pos[iu] = backend.ir.NONE
+    if moved is .Some(tail) {
+        mg.func_comdat_pos[tail.to_u64()] = pos
+    }
+}
+
+priv fn lto_comdat_remove_glob(mut mg: LtoMerger, comdat: Option<str>, id: u32) {
+    let .Some(ck) = comdat else { return }
+    let .Some(gidx) = mg.comdat_map.lookup(ck) else { return }
+    let iu = id.to_u64()
+    if iu >= mg.glob_comdat_pos.len() { return }
+    let pos = mg.glob_comdat_pos[iu]
+    if pos == backend.ir.NONE { return }
+    let gu = gidx.to_u64()
+    let pu = pos.to_u64()
+    if pu >= mg.comdat_groups[gu].globals.len() || mg.comdat_groups[gu].globals[pu] != id { return }
+    let moved = lto_comdat_swap_remove(mut mg.comdat_groups[gu].globals, pu)
+    mg.glob_comdat_pos[iu] = backend.ir.NONE
+    if moved is .Some(tail) {
+        mg.glob_comdat_pos[tail.to_u64()] = pos
+    }
+}
+
+priv fn lto_comdat_group_idx(mut mg: LtoMerger, ck: str) -> u64 {
+    if mg.comdat_map.lookup(ck) is .Some(idx) {
+        return idx.to_u64()
+    }
+    let idx = mg.comdat_groups.len()
+    mg.comdat_groups.push(LtoComdatGroup { funcs: [], globals: [] })
+    mg.comdat_map.insert(ck.clone(), idx.to_u32())
+    idx
+}
+
+// Local (.Internal/.Private) members are renamed per module and never collide
+// or participate in cross-module COMDAT resolution, so skip them in both
+// directions to avoid falsely flagging identical groups as split.
+priv fn lto_check_comdat_src(
+    src: backend.ir.Module,
+    func_install: [bool],
+    glob_install: [bool],
+    mut state: Map<str, u32>,
+    mut took_keys: Vec<str>,
+) fails { Error } {
+    for fi in 0..src.funcs.len() {
+        if src.funcs[fi].linkage.is_local() { continue }
+        if src.funcs[fi].body is .Some(_) {
+            let bit: u32 = if func_install[fi] { 2 } else { 1 }
+            lto_mark_comdat(mut state, mut took_keys, src.funcs[fi].comdat, bit, src.funcs[fi].name)?
+        }
+    }
+    for gi in 0..src.globals.len() {
+        if src.globals[gi].linkage.is_local() { continue }
+        if lto_has_def(src.globals[gi].init) {
+            let bit: u32 = if glob_install[gi] { 2 } else { 1 }
+            lto_mark_comdat(mut state, mut took_keys, src.globals[gi].comdat, bit, src.globals[gi].name)?
+        }
+    }
+}
+
+// Replaced dst members have already been removed from `mg.comdat_groups`, and
+// incoming src members are not recorded yet, so any remaining member in a
+// group listed in `took_keys` is an unreplaced dst member that splits the group.
+priv fn lto_check_comdat_kept_dst(mg: LtoMerger, took_keys: [str]) fails { Error } {
+    for i in 0..took_keys.len() {
+        let .Some(gidx) = mg.comdat_map.lookup(took_keys[i]) else { continue }
+        let gi = gidx.to_u64()
+        if !mg.comdat_groups[gi].funcs.is_empty() {
+            let di = mg.comdat_groups[gi].funcs[0].to_u64()
+            fail Error { pass: "lto", func: mg.module.funcs[di].name.clone(), msg: "incompatible comdat: group split across modules" }
+        }
+        if !mg.comdat_groups[gi].globals.is_empty() {
+            let di = mg.comdat_groups[gi].globals[0].to_u64()
+            fail Error { pass: "lto", func: mg.module.globals[di].name.clone(), msg: "incompatible comdat: group split across modules" }
+        }
+    }
+}
+
+priv fn lto_record_comdat_src(
+    mut mg: LtoMerger,
+    src: backend.ir.Module,
+    fmap: [u32],
+    func_install: [bool],
+    gmap: [u32],
+    glob_install: [bool],
+) {
+    for fi in 0..src.funcs.len() {
+        if !func_install[fi] || src.funcs[fi].linkage.is_local() { continue }
+        if src.funcs[fi].body is .None { continue }
+        let .Some(ck) = src.funcs[fi].comdat else { continue }
+        let gidx = lto_comdat_group_idx(mut mg, ck)
+        let did = fmap[fi]
+        let pos = mg.comdat_groups[gidx].funcs.len().to_u32()
+        mg.comdat_groups[gidx].funcs.push(did)
+        mg.func_comdat_pos[did.to_u64()] = pos
+    }
+    for gi in 0..src.globals.len() {
+        if !glob_install[gi] || src.globals[gi].linkage.is_local() { continue }
+        if !lto_has_def(src.globals[gi].init) { continue }
+        let .Some(ck) = src.globals[gi].comdat else { continue }
+        let gidx = lto_comdat_group_idx(mut mg, ck)
+        let did = gmap[gi]
+        let pos = mg.comdat_groups[gidx].globals.len().to_u32()
+        mg.comdat_groups[gidx].globals.push(did)
+        mg.glob_comdat_pos[did.to_u64()] = pos
+    }
+}
+
+@derive(Copy)
+priv struct LtoSymLink {
+    linkage: backend.ir.Linkage,
+    has_def: bool,
+}
+
+@derive(Copy)
+priv struct LtoLinkDecision {
+    src_wins: bool,
+    equal_weak_def: bool,
+    linkage: backend.ir.Linkage,
+}
+
+priv struct LtoResolved {
+    ids: Vec<u32>,
+    install: Vec<bool>,
+}
+
+// Shared rank and linkage decision for non-local functions and globals.
+// Rejects duplicate strong external definitions and preserves the
+// non-discardable obligation when a linkonce definition merges with a weak or
+// weak_odr definition (including cross-rank LinkOnceOdr + Weak).
+// Caller-specific rules stay in each resolve phase: functions take max align,
+// keep the winner's addr_sig, and check signatures/synth intrinsics; globals
+// replace align on src_wins, fold equal-rank weak/ODR metadata and
+// AvailableExternally sizes, keep addr_sig sticky, and merge TLS/readonly.
+priv fn lto_decide_linkage(dst: LtoSymLink, src: LtoSymLink, name: str) -> LtoLinkDecision fails { Error } {
+    let dst_rank = lto_link_rank(dst.linkage, dst.has_def)
+    let src_rank = lto_link_rank(src.linkage, src.has_def)
+    if dst_rank == 6 && src_rank == 6 {
+        fail Error { pass: "lto", func: name.clone(), msg: "duplicate external definition" }
+    }
+    let src_wins = src_rank > dst_rank
+    let both_def = dst.has_def && src.has_def
+    let winner = if src_wins { src.linkage } else { dst.linkage }
+    let loser = if src_wins { dst.linkage } else { src.linkage }
+    let linkage = if both_def {
+        match loser {
+            .Weak | .WeakOdr => winner.promote_linkonce(),
+            _ => winner,
+        }
+    } else {
+        winner
+    }
+    let equal_weak_def = both_def && dst_rank == src_rank && lto_is_weak_or_odr_rank(dst_rank)
+    LtoLinkDecision { src_wins, equal_weak_def, linkage }
+}
+
+priv fn lto_resolve_funcs(
+    mut mg: LtoMerger,
+    src: backend.ir.Module,
+    prefix: str,
+    sig_map: Vec<u32>,
+    mut cd_state: Map<str, u32>,
+    mut cd_took_keys: Vec<str>,
+) -> LtoResolved fails { Error } {
+    let nf_dst = mg.module.funcs.len()
+    let nf_src = src.funcs.len()
+    let fmap_vec: Vec<u32> = Vec.with_capacity<u32>(nf_src)
+    let func_install: Vec<bool> = Vec.with_capacity<bool>(nf_src)
+    let unproto_dst: Vec<LtoUnprotoCheck> = []
+    let unproto_src: Vec<LtoUnprotoCheck> = []
+    for fi in 0..nf_src {
+        let l = src.funcs[fi].linkage
+        let src_has_body = src.funcs[fi].body is .Some(_)
+        let mapped_sig = backend.ir.SigId.from_idx(lto_map_u32(sig_map, src.funcs[fi].sig.id).to_u64())
+        if l.is_local() {
+            let base: str = "${prefix}${src.funcs[fi].name}"
+            let newname = lto_fresh_local_name(mut mg, base)
+            fmap_vec.push(lto_push_func_decl(mut mg, src, fi, move newname, mapped_sig))
+            func_install.push(src_has_body)
+            continue
+        }
+        let name = src.funcs[fi].name.clone()
+        let src_synth = (src.funcs[fi].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0
+        if lto_lookup_glob(mg.glob_map, mg.module, name) is .Some(gi_old) {
+            if mg.module.globals[gi_old.idx()].linkage.is_local() {
+                lto_rename_local_glob_aside(mut mg, gi_old, name)
+            }
+        }
+        let existing = lto_lookup_func(mg.func_map, mg.module, name)
+        let merge_target: Option<backend.ir.FuncId> = .None
+        let insert_name = name.clone()
+        if existing is .Some(di) {
+            if mg.module.funcs[di.idx()].linkage.is_local() {
+                // Move an earlier renamed local aside so it never merges with a non-local symbol.
+                lto_rename_local_func_aside(mut mg, di, name)
+            } else {
+                let dst_synth = (mg.module.funcs[di.idx()].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0
+                if src_synth == dst_synth {
+                    merge_target = .Some(di)
+                } else if src_synth {
+                    // Keep the user symbol under `name`; suffix the incoming synth helper.
+                    insert_name = lto_fresh_synth_name(mg.func_map, mg.module, name)
+                } else {
+                    // Rename the existing synth helper aside so the user symbol owns `name`.
+                    let renamed = lto_fresh_synth_name(mg.func_map, mg.module, name)
+                    let _ = mg.module.set_func_name(di, renamed.clone())
+                    mg.func_map.insert(move renamed, di.id)
+                }
+            }
+        }
+        if merge_target is .Some(di) {
+            fmap_vec.push(di.id)
+            let dst_has_body = mg.module.funcs[di.idx()].body is .Some(_)
+            let dec = lto_decide_linkage(
+                LtoSymLink { linkage: mg.module.funcs[di.idx()].linkage, has_def: dst_has_body },
+                LtoSymLink { linkage: l, has_def: src_has_body },
+                name,
+            )?
+            let sig_action = lto_check_merge_sig(mg.module, di.idx(), src, fi, mapped_sig, name)?
+            if lto_func_meta_mismatch(mg.module.funcs[di.idx()], src.funcs[fi]) is .Some(msg) {
+                fail Error { pass: "lto", func: name.clone(), msg }
+            }
+            match sig_action {
+                .KeepRank => {}
+                .PreferSrcSig => {
+                    let old_dst_sig = mg.module.funcs[di.idx()].sig
+                    let fixed = mg.module.sigs[old_dst_sig.idx()].params.len().to_u32()
+                    unproto_dst.push(LtoUnprotoCheck { target: di.id, proto_sig: mapped_sig, fixed })
+                }
+                .PreferDstSig => {
+                    let old_dst_sig = mg.module.funcs[di.idx()].sig
+                    let src_sig = src.funcs[fi].sig
+                    let fixed = src.sigs[src_sig.idx()].params.len().to_u32()
+                    unproto_src.push(LtoUnprotoCheck { target: fi.to_u32(), proto_sig: old_dst_sig, fixed })
+                }
+            }
+            // Preserve GC retention and the most restrictive visibility
+            // (hidden beats default, and implies dso_local).
+            let sticky_mask: u64 = backend.ir.FATTR_RETAINED | backend.ir.FATTR_HIDDEN
+            let sticky = backend.ir.normalize_func_attrs((mg.module.funcs[di.idx()].attrs | src.funcs[fi].attrs) & sticky_mask)
+            if dec.src_wins {
+                if dst_has_body {
+                    let old_cd = mg.module.funcs[di.idx()].comdat.clone()
+                    lto_mark_comdat(mut cd_state, mut cd_took_keys, old_cd, 2, name)?
+                    lto_comdat_remove_func(mut mg, old_cd, di.id)
+                }
+                if sig_action == .PreferDstSig {
+                    let dst_sig = mg.module.funcs[di.idx()].sig
+                    let dst_trusted = fa_callee_trusted_for_nw_ret(mg.module, di.idx(), .Open)
+                    if !dst_trusted {
+                        let stripped = lto_abi_only_sig(mut mg.module, dst_sig)
+                        mg.module.funcs[di.idx()].sig = stripped
+                    }
+                } else {
+                    mg.module.funcs[di.idx()].sig = mapped_sig
+                }
+                mg.module.funcs[di.idx()].linkage = dec.linkage
+                mg.module.funcs[di.idx()].attrs = src.funcs[fi].attrs
+                mg.module.funcs[di.idx()].addr_sig = src.funcs[fi].addr_sig
+                mg.module.funcs[di.idx()].section = src.funcs[fi].section.clone()
+                mg.module.funcs[di.idx()].comdat = src.funcs[fi].comdat.clone()
+                mg.module.funcs[di.idx()].inline_asm = src.funcs[fi].inline_asm.clone()
+                mg.module.funcs[di.idx()].kernel = src.funcs[fi].kernel
+                mg.module.funcs[di.idx()].body = .None
+                let next_gen = mg.body_gen[di.idx()] + 1
+                mg.body_gen[di.idx()] = next_gen
+                func_install.push(src_has_body)
+            } else {
+                mg.module.funcs[di.idx()].linkage = dec.linkage
+                if sig_action == .PreferSrcSig {
+                    let src_trusted = fa_callee_trusted_for_nw_ret(src, fi, .Open)
+                    let adopted = if src_trusted {
+                        mapped_sig
+                    } else {
+                        lto_abi_only_sig(mut mg.module, mapped_sig)
+                    }
+                    mg.module.funcs[di.idx()].sig = adopted
+                }
+                func_install.push(false)
+            }
+            if src.funcs[fi].align > mg.module.funcs[di.idx()].align {
+                mg.module.funcs[di.idx()].align = src.funcs[fi].align
+            }
+            if sticky != 0 {
+                lto_or_func_attrs(mut mg.module, di.idx(), sticky)
+            }
+            mg.func_map.insert(name.clone(), di.id)
+        } else {
+            fmap_vec.push(lto_push_func_decl(mut mg, src, fi, move insert_name, mapped_sig))
+            func_install.push(src_has_body)
+        }
+    }
+    lto_record_unproto_errors(mut mg, nf_dst, src, fmap_vec.view_of(), func_install.view_of(), unproto_dst.view_of(), unproto_src.view_of())
+    LtoResolved { ids: move fmap_vec, install: move func_install }
+}
+
+priv fn lto_resolve_globals(
+    mut mg: LtoMerger,
+    src: backend.ir.Module,
+    prefix: str,
+    mut cd_state: Map<str, u32>,
+    mut cd_took_keys: Vec<str>,
+) -> LtoResolved fails { Error } {
+    let ng_src = src.globals.len()
+    let gmap_vec: Vec<u32> = Vec.with_capacity<u32>(ng_src)
+    let glob_install: Vec<bool> = Vec.with_capacity<bool>(ng_src)
+    for gi in 0..ng_src {
+        let l = src.globals[gi].linkage
+        let src_has_def = lto_has_def(src.globals[gi].init)
+        if l.is_local() {
+            let base: str = "${prefix}${src.globals[gi].name}"
+            let newname = lto_fresh_local_name(mut mg, base)
+            gmap_vec.push(lto_push_global(mut mg, src, gi, move newname))
+            glob_install.push(true)
+            continue
+        }
+        let name = src.globals[gi].name.clone()
+        if lto_lookup_func(mg.func_map, mg.module, name) is .Some(fi_old) {
+            if mg.module.funcs[fi_old.idx()].linkage.is_local() {
+                lto_rename_local_func_aside(mut mg, fi_old, name)
+            }
+        }
+        let existing = lto_lookup_glob(mg.glob_map, mg.module, name)
+        let merge_glob: Option<backend.ir.GlobalId> = .None
+        if existing is .Some(di) {
+            if mg.module.globals[di.idx()].linkage.is_local() {
+                lto_rename_local_glob_aside(mut mg, di, name)
+            } else {
+                merge_glob = .Some(di)
+            }
+        }
+        if merge_glob is .Some(di) {
+            gmap_vec.push(di.id)
+            let dst_has_def = lto_has_def(mg.module.globals[di.idx()].init)
+            let dec = lto_decide_linkage(
+                LtoSymLink { linkage: mg.module.globals[di.idx()].linkage, has_def: dst_has_def },
+                LtoSymLink { linkage: l, has_def: src_has_def },
+                name,
+            )?
+            lto_check_global_compat(mg.module, di.idx(), src, gi, name)?
+            let keep_hidden = mg.module.globals[di.idx()].hidden || src.globals[gi].hidden
+            let keep_addr_sig = mg.module.globals[di.idx()].addr_sig || src.globals[gi].addr_sig
+            let keep_tls_model = mg.module.globals[di.idx()].tls_model.stronger(src.globals[gi].tls_model)
+            let both_extern = !dst_has_def && !src_has_def
+            let extern_readonly = mg.module.globals[di.idx()].readonly && src.globals[gi].readonly
+            if dec.src_wins {
+                if dst_has_def {
+                    let old_cd = mg.module.globals[di.idx()].comdat.clone()
+                    lto_mark_comdat(mut cd_state, mut cd_took_keys, old_cd, 2, name)?
+                    lto_comdat_remove_glob(mut mg, old_cd, di.id)
+                }
+                mg.module.globals[di.idx()].linkage = dec.linkage
+                mg.module.globals[di.idx()].align = src.globals[gi].align
+                mg.module.globals[di.idx()].addr_space = src.globals[gi].addr_space
+                mg.module.globals[di.idx()].readonly = src.globals[gi].readonly
+                mg.module.globals[di.idx()].tls = src.globals[gi].tls
+                mg.module.globals[di.idx()].dso_local = src.globals[gi].dso_local
+                mg.module.globals[di.idx()].hidden = src.globals[gi].hidden
+                mg.module.globals[di.idx()].section = src.globals[gi].section.clone()
+                mg.module.globals[di.idx()].comdat = src.globals[gi].comdat.clone()
+                mg.module.globals[di.idx()].init = src.globals[gi].init.clone()
+                mg.module.globals[di.idx()].relocs.clear()
+                let prev_wm = mg.glob_weak[di.idx()]
+                mg.glob_weak[di.idx()] = lto_reset_weak_glob_meta(prev_wm)
+                glob_install.push(true)
+            } else {
+                mg.module.globals[di.idx()].linkage = dec.linkage
+                if dec.equal_weak_def {
+                    lto_merge_weak_global_meta(mut mg, di.idx(), src, gi)
+                }
+                glob_install.push(false)
+            }
+            if l == .AvailableExternally && src_has_def {
+                let cur_wm = mg.glob_weak[di.idx()]
+                mg.glob_weak[di.idx()] = lto_with_avail_size(cur_wm, src.globals[gi])
+            }
+            // Address significance is sticky in either merge order; extern decl
+            // pairs stay readonly only when both declarations agree.
+            mg.module.globals[di.idx()].addr_sig = keep_addr_sig
+            mg.module.globals[di.idx()].tls_model = keep_tls_model
+            if both_extern {
+                mg.module.globals[di.idx()].readonly = extern_readonly
+            }
+            if keep_hidden {
+                mg.module.globals[di.idx()].set_hidden(true)
+            }
+            let dst_lr = mg.module.globals[di.idx()].is_linker_retained()
+            let src_lr = src.globals[gi].is_linker_retained()
+            if dst_lr || src_lr {
+                mg.module.globals[di.idx()].retained = true
+                mg.module.globals[di.idx()].compiler_used = false
+            } else if mg.module.globals[di.idx()].retained || src.globals[gi].retained {
+                mg.module.globals[di.idx()].retained = true
+                mg.module.globals[di.idx()].compiler_used = true
+            }
+            mg.glob_map.insert(name.clone(), di.id)
+        } else {
+            gmap_vec.push(lto_push_global(mut mg, src, gi, move name))
+            glob_install.push(true)
+        }
+    }
+    LtoResolved { ids: move gmap_vec, install: move glob_install }
+}
+
+priv fn lto_install_bodies(
+    mut mg: LtoMerger,
+    src: backend.ir.Module,
+    sig_map: Vec<u32>,
+    file_map: Vec<u32>,
+    tag_map: Vec<u32>,
+    funcs: LtoResolved,
+    globals: LtoResolved,
+) {
+    let nf_src = src.funcs.len()
+    let any_debug_vars = for fi in 0..nf_src {
+        if funcs.install[fi] {
+            if src.funcs[fi].body is .Some(body) {
+                if !body.debug_vars.is_empty() { break true }
+            }
+        }
+    } else {
+        false
+    }
+    let type_map: Vec<u32> = if any_debug_vars {
+        lto_merge_debug_types(mut mg.module, src)
+    } else {
+        []
+    }
+    {
+        let remap = LtoRemap {
+            sigs: sig_map.view_of(),
+            funcs: funcs.ids.view_of(),
+            globals: globals.ids.view_of(),
+            files: file_map.view_of(),
+            types: type_map.view_of(),
+            tags: tag_map.view_of(),
+        }
+        for fi in 0..nf_src {
+            if !funcs.install[fi] { continue }
+            let slot = funcs.ids[fi].to_u64()
+            if src.funcs[fi].body is .Some(body) {
+                if slot < mg.module.funcs.len() {
+                    let nbody = lto_remap_func(body, remap)
+                    nbody.name = mg.module.funcs[slot].name.clone()
+                    let sticky_bits = mg.module.funcs[slot].attrs & (backend.ir.FATTR_RETAINED | backend.ir.FATTR_HIDDEN)
+                    nbody.attrs = backend.ir.normalize_func_attrs(nbody.attrs | sticky_bits)
+                    mg.module.funcs[slot].body = .Some(move nbody)
+                }
+            }
+        }
+    }
+    for gi in 0..src.globals.len() {
+        if !globals.install[gi] { continue }
+        let slot = globals.ids[gi].to_u64()
+        if slot >= mg.module.globals.len() { continue }
+        let rels: Vec<backend.ir.GlobalReloc> = Vec.with_capacity<backend.ir.GlobalReloc>(src.globals[gi].relocs.len())
+        for ri in 0..src.globals[gi].relocs.len() {
+            let r = src.globals[gi].relocs[ri]
+            let tgt: backend.ir.SymTarget = match r.target {
+                .Func(fid) => .Func(backend.ir.FuncId.from_idx(lto_map_u32(funcs.ids, fid.id).to_u64())),
+                .Global(gid) => .Global(backend.ir.GlobalId.from_idx(lto_map_u32(globals.ids, gid.id).to_u64())),
+            }
+            rels.push(backend.ir.GlobalReloc { offset: r.offset, kind: r.kind, target: tgt, addend: r.addend })
+        }
+        mg.module.globals[slot].relocs = move rels
+    }
+}
+
+priv fn lto_merger_apply(mut mg: LtoMerger, src: backend.ir.Module, prefix: str) fails { Error } {
+    if !mg.module.merge_abi_binding(src) {
+        let msg = if !src.triple.is_empty() && (backend.ir.parse_triple(src.triple) is .None) {
+            "unsupported source target triple '${src.triple}'"
+        } else if !mg.module.triple.is_empty() && (backend.ir.parse_triple(mg.module.triple) is .None) {
+            "unsupported destination target triple '${mg.module.triple}'"
+        } else {
+            "cannot merge ABI-bound module for '${src.triple}' into '${mg.module.triple}'"
+        }
+        fail Error { pass: "lto", func: src.name.clone(), msg }
+    }
+    let had_dst = !mg.module.funcs.is_empty() || !mg.module.globals.is_empty()
+    let cd_state: Map<str, u32> = Map.new()
+    let cd_took_keys: Vec<str> = []
+
+    // 1. Remap signatures (dedup identical ones in dst) and module metadata.
+    let sig_map: Vec<u32> = Vec.with_capacity<u32>(src.sigs.len())
+    for si in 0..src.sigs.len() {
+        let nsid = mg.module.add_sig(src.sigs[si].clone())
+        sig_map.push(nsid.id)
+    }
+    let file_map = lto_merge_debug_files(mut mg.module, src, mut mg.has_empty_debug_dir)
+    let tag_map = lto_merge_tbaa(mut mg.module, src)
+
+    // 2-3. Resolve/allocate functions and globals, then validate COMDAT groups.
+    let funcs = lto_resolve_funcs(mut mg, src, prefix, sig_map, mut cd_state, mut cd_took_keys)?
+    let globals = lto_resolve_globals(mut mg, src, prefix, mut cd_state, mut cd_took_keys)?
+
+    lto_check_comdat_src(src, funcs.install.view_of(), globals.install.view_of(), mut cd_state, mut cd_took_keys)?
+    if !cd_took_keys.is_empty() {
+        if had_dst {
+            lto_check_comdat_kept_dst(mg, cd_took_keys.view_of())?
+        }
+        lto_record_comdat_src(mut mg, src, funcs.ids.view_of(), funcs.install.view_of(), globals.ids.view_of(), globals.install.view_of())
+    }
+
+    // 4. Install remapped function bodies and global relocations.
+    lto_install_bodies(mut mg, src, sig_map, file_map, tag_map, funcs, globals)
+}
+
+// ---------------------------------------------------------------------------
+// Global DCE
+// ---------------------------------------------------------------------------
+
+priv fn lto_or_func_attrs(mut m: backend.ir.Module, fi: u64, bits: u64) {
+    m.funcs[fi].attrs = m.funcs[fi].attrs | bits
+    let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(bf) = bopt else { return }
+    bf.attrs = bf.attrs | bits
+    m.funcs[fi].body = .Some(move bf)
+}
+
+priv fn ipo_bump_comdat(mut counts: Map<str, u32>, name: str) {
+    let prev: u32 = if counts.lookup(name) is .Some(c) { c } else { 0 }
+    if prev < 2 {
+        counts.insert(name.clone(), prev + 1)
+    }
+}
+
+priv fn ipo_comdat_counts(m: backend.ir.Module) -> Map<str, u32> {
+    let counts: Map<str, u32> = Map.new()
+    let nf = m.funcs.len()
+    for i in 0..nf {
+        if m.funcs[i].comdat is .Some(cn) {
+            ipo_bump_comdat(mut counts, cn)
+        }
+    }
+    let ng = m.globals.len()
+    for gi in 0..ng {
+        if m.globals[gi].comdat is .Some(cn) {
+            ipo_bump_comdat(mut counts, cn)
+        }
+    }
+    counts
+}
+
+priv fn ipo_is_sole_comdat(comdat: Option<str>, comdat_counts: Map<str, u32>) -> bool {
+    if comdat is .Some(cn) {
+        let cnt: u32 = if comdat_counts.lookup(cn) is .Some(c) { c } else { 0 }
+        return cnt <= 1
+    }
+    true
+}
+
+priv fn lto_has_linkonce_comdat(m: backend.ir.Module) -> bool {
+    for i in 0..m.funcs.len() {
+        if m.funcs[i].linkage.is_linkonce() && m.funcs[i].comdat is .Some(_) {
+            return true
+        }
+    }
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].linkage.is_linkonce() && m.globals[gi].comdat is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lto_is_ctor(g: backend.ir.Global) -> bool {
+    if g.retained {
+        return true
+    }
+    if g.section is .Some(s) {
+        if s.starts_with(".init_array") || s.starts_with(".ctors") ||
+           s.starts_with(".preinit_array") || s.starts_with(".fini_array") ||
+           s.starts_with(".dtors") ||
+           std.text.contains(s, "__mod_init_func") ||
+           std.text.contains(s, "__mod_term_func") {
+            return true
+        }
+    }
+    false
+}
+
+/// Discard a function body and its section/COMDAT metadata in place,
+/// leaving an `.AvailableExternally` declaration for later passes.
+priv fn ipo_discard_func(mut m: backend.ir.Module, fi: u64) {
+    m.funcs[fi].body = .None
+    m.funcs[fi].linkage = .AvailableExternally
+    m.funcs[fi].section = .None
+    m.funcs[fi].comdat = .None
+}
+
+/// Discard a global definition into an `.Extern` declaration with no relocs,
+/// section, or COMDAT metadata.
+priv fn ipo_discard_global(mut m: backend.ir.Module, gi: u64) {
+    m.globals[gi].init = .Extern
+    m.globals[gi].relocs.clear()
+    m.globals[gi].linkage = .AvailableExternally
+    m.globals[gi].section = .None
+    m.globals[gi].comdat = .None
+}
+
+pub fn run_global_dce(mut m: backend.ir.Module, whole_program: bool) -> (u64, u64) {
+    let nf = m.funcs.len()
+    let ng = m.globals.len()
+
+    if whole_program {
+        // Internalize every non-entry definition so unreachable code can be dropped.
+        for i in 0..nf {
+            if m.funcs[i].name == "main" || m.funcs[i].name == "_start" ||
+               (m.funcs[i].attrs & backend.ir.FATTR_RETAINED) != 0 {
+                continue
+            }
+            let l = m.funcs[i].linkage
+            let internalizable = l == .External || l == .Weak || l == .LinkOnce ||
+                l == .WeakOdr || l == .LinkOnceOdr || l == .AvailableExternally
+            if internalizable && (m.funcs[i].body is .Some(_)) {
+                m.funcs[i].linkage = .Internal
+            }
+        }
+        for gi in 0..ng {
+            if lto_is_ctor(m.globals[gi]) {
+                continue
+            }
+            let l = m.globals[gi].linkage
+            let internalizable = l == .External || l == .Weak || l == .LinkOnce ||
+                l == .WeakOdr || l == .LinkOnceOdr || l == .AvailableExternally
+            if internalizable && lto_has_def(m.globals[gi].init) {
+                m.globals[gi].linkage = .Internal
+            }
+        }
+    }
+
+    let comdat_counts: Map<str, u32> = if !whole_program && lto_has_linkonce_comdat(m) {
+        ipo_comdat_counts(m)
+    } else {
+        Map.new()
+    }
+
+    let live_f: Vec<bool> = Vec.filled<bool>(nf, false)
+    let live_g: Vec<bool> = Vec.filled<bool>(ng, false)
+    let wf: Vec<u32> = []
+    let wg: Vec<u32> = []
+
+    for i in 0..nf {
+        let l = m.funcs[i].linkage
+        let is_entry = m.funcs[i].name == "main" || m.funcs[i].name == "_start" ||
+            (m.funcs[i].attrs & backend.ir.FATTR_RETAINED) != 0
+        let root: bool = if whole_program {
+            is_entry
+        } else {
+            let discardable = l.is_discardable() &&
+                (!l.is_linkonce() || (!m.funcs[i].addr_sig && ipo_is_sole_comdat(m.funcs[i].comdat, comdat_counts)))
+            !discardable || is_entry
+        }
+        if root && !live_f[i] {
+            live_f[i] = true
+            wf.push(i.to_u32())
+        }
+    }
+    for gi in 0..ng {
+        let l = m.globals[gi].linkage
+        let root: bool = if whole_program {
+            lto_is_ctor(m.globals[gi])
+        } else {
+            let discardable = l.is_discardable() &&
+                (!l.is_linkonce() || ipo_is_sole_comdat(m.globals[gi].comdat, comdat_counts))
+            !discardable || lto_is_ctor(m.globals[gi])
+        }
+        if root && !live_g[gi] {
+            live_g[gi] = true
+            wg.push(gi.to_u32())
+        }
+    }
+
+    while wf.len() > 0 || wg.len() > 0 {
+        if wf.len() > 0 {
+            let popped = wf.try_pop()
+            if popped is .Some(fu) {
+                let fi = fu.to_u64()
+                if fi < nf && (m.funcs[fi].body is .Some(f)) {
+                    let insts = f.insts.view_of()
+                    let nb = f.blocks.len()
+                    for bi in 0..nb {
+                        let binsts = f.blocks[bi].insts.view_of()
+                        let ni = binsts.len()
+                        for ii in 0..ni {
+                            let iidx = binsts[ii].idx()
+                            let op = insts[iidx].op
+                            if op == .Call || op == .FuncAddr {
+                                let raw = insts[iidx].a
+                                let ti = raw.to_u64()
+                                if ti < nf && !live_f[ti] {
+                                    live_f[ti] = true
+                                    wf.push(raw)
+                                }
+                            } else if op == .GlobalAddr || op == .TlsAddr {
+                                let raw = insts[iidx].a
+                                let ti = raw.to_u64()
+                                if ti < ng && !live_g[ti] {
+                                    live_g[ti] = true
+                                    wg.push(raw)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if wg.len() > 0 {
+            let popped = wg.try_pop()
+            if popped is .Some(gu) {
+                let gi = gu.to_u64()
+                if gi < ng {
+                    let relocs = m.globals[gi].relocs.view_of()
+                    let nr = relocs.len()
+                    for ri in 0..nr {
+                        let tgt = relocs[ri].target
+                        if tgt is .Func(fid) {
+                            let ti = fid.idx()
+                            if ti < nf && !live_f[ti] {
+                                live_f[ti] = true
+                                wf.push(fid.id)
+                            }
+                        } else if tgt is .Global(gid) {
+                            let ti = gid.idx()
+                            if ti < ng && !live_g[ti] {
+                                live_g[ti] = true
+                                wg.push(gid.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dead_f: u64 = 0
+    for i in 0..nf {
+        if !live_f[i] && (m.funcs[i].body is .Some(_)) {
+            ipo_discard_func(mut m, i)
+            dead_f += 1
+        }
+    }
+    let dead_g: u64 = 0
+    for gi in 0..ng {
+        if !live_g[gi] && lto_has_def(m.globals[gi].init) {
+            ipo_discard_global(mut m, gi)
+            dead_g += 1
+        }
+    }
+    (dead_f, dead_g)
+}
+
+// ---------------------------------------------------------------------------
+// Combined LTO pipeline
+// ---------------------------------------------------------------------------
+
+pub fn run_lto_passes(mut m: backend.ir.Module, whole_program: bool) -> LtoStats {
+    let (df1, dg1) = run_global_dce(mut m, whole_program)
+    let ipcp = run_ipcp(mut m)
+    let rd = run_dedup_rodata(mut m)
+    let icf = run_merge_funcs(mut m)
+    let (df2, dg2) = run_global_dce(mut m, whole_program)
+    LtoStats {
+        dead_funcs: df1 + df2,
+        dead_globals: dg1 + dg2,
+        icf_merged: icf,
+        rodata_deduped: rd,
+        ipcp_consts: ipcp,
+    }
+}

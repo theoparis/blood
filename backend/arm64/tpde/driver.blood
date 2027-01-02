@@ -1,0 +1,652 @@
+namespace backend.arm64
+
+// AArch64 TPDE pass-0 analysis, instruction dispatcher, and `compile_func_tpde` entry point.
+
+// ---------------------------------------------------------------------------
+// Pass 0: Reachable layout, canonical alias map, refcounts, remat, fusion
+// ---------------------------------------------------------------------------
+
+priv fn a64_tp_pass0_record_call(
+    mut ctx: A64TpdeState,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+) fails { backend.codegen.Error } {
+    let is_ind = inst.op == .CallIndirect
+    let sig_id: backend.ir.SigId = if is_ind {
+        backend.ir.SigId { id: f.pool[inst.b.to_u64()] }
+    } else {
+        m.funcs[inst.a.to_u64()].sig
+    }
+    let si = sig_id.idx()
+    if m.sigs[si].cc.is_custom() {
+        fail .Unsupported { item: "arm64 tpde", what: "call to custom calling convention is not supported in TPDE" }
+    }
+    let nargs = inst.c.to_u64()
+    let out_bytes: u32 = if nargs == m.sigs[si].params.len() {
+        let ai: u64 = if si < ctx.sig_abi_idx.len() && ctx.sig_abi_idx[si] != A64_TP_NONE {
+            ctx.sig_abi_idx[si].to_u64()
+        } else {
+            let os = ctx.spec.os
+            let abis = std.mem.replace(mut ctx.sig_abis, [])
+            let idx = a64_tp_ensure_sig_abi(mut ctx.sig_abi_idx, mut abis, m, sig_id, os)?
+            ctx.sig_abis = move abis
+            idx.to_u64()
+        }
+        ctx.sig_abis[ai].stack_arg_bytes
+    } else {
+        let args_start: u64 = if is_ind { inst.b.to_u64() + 1 } else { inst.b.to_u64() }
+        ctx.arg_tys_scratch.clear()
+        ctx.arg_tys_scratch.reserve(nargs)
+        for ai in 0..nargs {
+            ctx.arg_tys_scratch.push(f.ty_of(backend.ir.Val { id: f.pool[args_start + ai] }))
+        }
+        let cabi = classify_call(m.sigs[si], ctx.arg_tys_scratch.view_of(), ctx.spec.os)?
+        let sb = cabi.stack_arg_bytes
+        ctx.var_call_abis.push(move cabi)
+        sb
+    }
+    if out_bytes > ctx.max_out_arg_bytes {
+        ctx.max_out_arg_bytes = out_bytes
+    }
+}
+
+// Returns true to keep compiling in TPDE, or false to delegate to standard lowering.
+priv fn a64_tp_pass0(
+    mut ctx: A64TpdeState,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    musttail: backend.codegen.TpdeMusttail = .Reject,
+) -> bool fails { backend.codegen.Error } {
+    ctx.plan.build_canon(f, 16)
+    let spec = backend.codegen.TpdeSweepSpec {
+        max_vec_bytes: 16,
+        max_alloca_align_log2: 255,
+        allow_fp_select: true,
+        addr_fuse: .ConstOff,
+        va_policy: .Defer,
+    }
+    let facts = ctx.plan.sweep(f, ctx.slot_offs.view_of(), spec)?
+    if musttail == .Reject && facts.has_musttail {
+        fail .Unsupported { item: "arm64 tpde", what: "musttail call is not supported in TPDE backend" }
+    }
+    if facts.has_dyn_alloca { ctx.has_dyn_alloca = true }
+
+    // Always validate `returns_twice` on every reachable call before delegating
+    // a `CALL_MUSTTAIL` function to standard lowering.
+    let delegate = musttail == .Delegate && !ctx.spec.wants_tpde_facts(facts)
+    let n_calls = ctx.plan.calls.len()
+    for ci in 0..n_calls {
+        let inst = f.insts[ctx.plan.calls[ci].idx()]
+        if backend.codegen.tpde_call_returns_twice(m, inst) {
+            fail .Internal { item: f.name.clone(), what: "arm64 tpde: returns_twice call requires has_returns_twice" }
+        }
+        if delegate { continue }
+        if inst.op == .Call && ((a64_lo_match_crc32(m, inst) is .Some(_)) || (a64_lo_match_crypto(m, inst) is .Some(_)) || a64_lo_match_isb(m, inst)) {
+            continue
+        }
+        a64_tp_pass0_record_call(mut ctx, m, f, inst)?
+    }
+    if delegate { return false }
+
+    let n_ac = ctx.plan.addr_cands.len()
+    for ai in 0..n_ac {
+        let inst = f.insts[ctx.plan.addr_cands[ai].idx()]
+        let pcv = ctx.plan.canon[inst.a.to_u64()].to_u64()
+        let owner = f.val_def[pcv].owner
+        let pa = f.insts[owner.to_u64()]
+        if ctx.plan.ptr_add_const_off(pa) is .Some(o1) {
+            let o2 = if inst.op == .Load { inst.b.to_i32().to_i64() } else { inst.c.to_i32().to_i64() }
+            if a64_tp_fits_ldst_off(inst.ty, o1 + o2) {
+                ctx.plan.fuse_cands.push(backend.ir.InstId { id: owner })
+            }
+        }
+    }
+
+    ctx.plan.finalize(f)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Single-instruction emission
+// ---------------------------------------------------------------------------
+
+priv fn a64_tp_emit_inst(
+    mut ctx: A64TpdeState,
+    mut mctx: backend.codegen.ModuleState,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    sig_abis: Vec<AbiSig>,
+    var_abis: Vec<AbiSig>,
+    fn_abi_idx: u64,
+    iid: backend.ir.InstId,
+    next_blk_id: u32,
+) fails { backend.codegen.Error } {
+    let iidx = iid.idx()
+    if ctx.plan.skip_inst[iidx] { return }
+    let inst = f.insts[iidx]
+    let is_multi = inst.has_multi_res()
+    let rcv: u32 = if !is_multi && inst.res != backend.ir.NONE {
+        ctx.plan.canon[inst.res.to_u64()]
+    } else {
+        A64_TP_NONE
+    }
+
+    if ctx.track_lines && inst.op != .LifetimeStart && inst.op != .LifetimeEnd && inst.op != .Assume {
+        let pos = ctx.enc.pos()
+        a64_record_line(mut ctx.lines, pos, f.loc_of(iid))
+    }
+
+    a64_tp_unpin_all(mut ctx)
+
+    match inst.op {
+        .Nop | .LifetimeStart | .LifetimeEnd => {}
+
+        .Assume => {
+            let acv = a64_tp_canon_of(ctx, backend.ir.Val { id: inst.a })
+            a64_tp_dec_use(mut ctx, f, acv)
+        }
+
+        .Copy | .Trunc | .PtrToInt | .IntToPtr | .CompilerBarrier => {
+            a64_tp_emit_copy_alias(mut ctx, f, inst, rcv)?
+        }
+
+        .Iconst | .Fconst | .I128Const | .Vconst | .StackAddr | .GlobalAddr | .FuncAddr |
+        .TlsAddr | .FrameAddr => {
+            a64_tp_emit_const_addr(mut ctx, mut mctx, m, f, inst, rcv)?
+        }
+
+        .IAdd | .ISub | .IMul | .UMulHi | .SMulHi |
+        .UAddSat | .USubSat | .SAddSat | .SSubSat |
+        .UDiv | .SDiv | .URem | .SRem |
+        .And | .Or | .Xor | .Shl | .LShr | .AShr | .RotL | .RotR |
+        .UMin | .UMax | .SMin | .SMax => {
+            a64_tp_emit_int_bin(mut ctx, f, inst, rcv)?
+        }
+
+        .UAddOvf | .USubOvf | .UMulOvf | .SAddOvf | .SSubOvf | .SMulOvf => {
+            a64_tp_emit_int_ovf(mut ctx, f, inst, rcv)?
+        }
+
+        .INeg | .Not | .Clz | .Ctz | .Popcnt | .Bswap | .Bitrev | .IAbs => {
+            a64_tp_emit_int_un(mut ctx, f, inst, rcv)?
+        }
+
+        .ICmp => { a64_tp_emit_icmp(mut ctx, f, inst, rcv)? }
+        .FCmp => { a64_tp_emit_fcmp(mut ctx, f, inst, rcv)? }
+        .Select | .VBlend => { a64_tp_emit_select(mut ctx, f, inst, rcv)? }
+
+        .FAdd | .FSub | .FMul | .FDiv | .FRem | .FMin | .FMax | .FCopysign => {
+            a64_tp_emit_fp_bin(mut ctx, mut mctx, f, inst, rcv)?
+        }
+
+        .FNeg | .FAbs | .FSqrt | .FFloor | .FCeil | .FTrunc | .FNearest => {
+            a64_tp_emit_fp_un(mut ctx, f, inst, rcv)?
+        }
+
+        .FFma => { a64_tp_emit_ffma(mut ctx, f, inst, rcv)? }
+
+        .ZExt | .SExt | .Bitcast | .PtrAdd => {
+            a64_tp_emit_int_conv(mut ctx, f, inst, rcv)?
+        }
+
+        .FPromote | .FDemote | .SIToFP | .UIToFP => {
+            a64_tp_emit_fp_conv(mut ctx, f, inst, rcv)?
+        }
+
+        .FPToSISat | .FPToUISat => { a64_tp_emit_fp_to_sat(mut ctx, f, inst, rcv)? }
+
+        .Load | .Store | .Memcpy | .Memmove | .Memset => {
+            a64_tp_emit_mem(mut ctx, mut mctx, f, inst, rcv)?
+        }
+
+        .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCas | .Fence | .Pause => {
+            a64_tp_emit_atomic(mut ctx, f, inst, rcv)?
+        }
+
+        .VaStart => { a64_tp_emit_va_start(mut ctx, f, sig_abis[fn_abi_idx], inst)? }
+        .DynAlloca => { a64_tp_emit_dyn_alloca(mut ctx, f, inst, rcv)? }
+        .TrapIf => { a64_tp_emit_trap_if(mut ctx, f, inst)? }
+
+        .VSplat | .VExtractLane | .VInsertLane | .VPshufb | .VBitmask => {
+            a64_tp_emit_vec_lane(mut ctx, f, inst, rcv)?
+        }
+
+        .VShuffle => { a64_tp_emit_vshuffle(mut ctx, mut mctx, f, inst, rcv)? }
+
+        .VReduceAdd | .VReduceMin | .VReduceMax | .VReduceAnd | .VReduceOr | .VReduceXor => {
+            a64_tp_emit_vec_reduce(mut ctx, f, inst, rcv)?
+        }
+
+        .VWidenLo | .VWidenHi | .VNarrow => {
+            a64_tp_emit_vec_width(mut ctx, f, inst, rcv)?
+        }
+
+        .VExtractHalf | .VConcat => {
+            fail .Unsupported { item: "arm64 tpde", what: "256-bit vector op must be legalized before arm64" }
+        }
+
+        .Call | .CallIndirect => {
+            let is_ind = inst.op == .CallIndirect
+            if !is_ind {
+                if a64_lo_match_crc32(m, inst) is .Some(cs) {
+                    let (is_c, sz) = cs
+                    a64_tp_emit_crc32(mut ctx, f, inst, rcv, is_c, sz)?
+                    a64_tp_unpin_all(mut ctx)
+                    return
+                }
+                if a64_lo_match_crypto(m, inst) is .Some(cop) {
+                    a64_tp_emit_crypto(mut ctx, f, inst, rcv, cop)?
+                    a64_tp_unpin_all(mut ctx)
+                    return
+                }
+                if a64_lo_match_isb(m, inst) {
+                    ctx.enc.isb()
+                    a64_tp_unpin_all(mut ctx)
+                    return
+                }
+            }
+            let sig_id: backend.ir.SigId = if is_ind {
+                backend.ir.SigId { id: f.pool[inst.b.to_u64()] }
+            } else {
+                m.funcs[inst.a.to_u64()].sig
+            }
+            let si = sig_id.idx()
+            if inst.c.to_u64() == m.sigs[si].params.len() {
+                let ai = ctx.sig_abi_idx[si].to_u64()
+                a64_tp_emit_call(mut ctx, mut mctx, m, f, iid, inst, is_ind, si, sig_abis[ai])?
+            } else {
+                let vi = ctx.var_call_cursor
+                if vi >= var_abis.len() {
+                    fail .Internal { item: "arm64 tpde", what: "variadic call ABI cursor out of range" }
+                }
+                ctx.var_call_cursor = vi + 1
+                a64_tp_emit_call(mut ctx, mut mctx, m, f, iid, inst, is_ind, si, var_abis[vi])?
+            }
+        }
+
+        .Jump => { a64_tp_emit_jump(mut ctx, f, inst, next_blk_id)? }
+        .BrIf => { a64_tp_emit_br_if(mut ctx, f, inst, next_blk_id)? }
+        .Switch => { a64_tp_emit_switch(mut ctx, f, inst)? }
+        .Ret => { a64_tp_emit_ret(mut ctx, f, sig_abis[fn_abi_idx], inst)? }
+
+        .Trap | .Unreachable => {
+            ctx.enc.brk(1)
+            a64_tp_clear_regs(mut ctx)
+        }
+    }
+
+    a64_tp_unpin_all(mut ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+priv enum A64TpdeOnce {
+    Done(TpdeResult),
+    RetryLongBr,
+    DelegateMusttail,
+}
+
+priv fn a64_tp_compile_func_with_scratch(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut sc: A64TpdeScratch,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+) -> TpdeResult fails { backend.codegen.Error } {
+    let .Some(res) = a64_tp_compile_func_or_delegate(m, mut mctx, mut sc, f, spec, .Reject)? else {
+        fail .Internal { item: "arm64 tpde", what: "unexpected musttail delegation under Reject" }
+    }
+    res
+}
+
+priv fn a64_tp_compile_func_or_delegate(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut sc: A64TpdeScratch,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    musttail: backend.codegen.TpdeMusttail,
+) -> Option<TpdeResult> fails { backend.codegen.Error } {
+    // Keep the existing O(1) fast path so normal functions stay bit-identical
+    // with zero extra scan; retry once with `long_br = true` only when a short
+    // fixup actually overflows (e.g. scalarized vector ops or huge switches).
+    let init_long_br = f.insts.len() >= 16000
+    let first = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, init_long_br, musttail)?
+    match move first {
+        .Done(res) => .Some(move res),
+        .DelegateMusttail => .None,
+        .RetryLongBr => {
+            let .Done(res) = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, true, musttail)? else {
+                fail .Internal { item: "arm64 tpde", what: "long_br retry did not produce a result" }
+            }
+            .Some(move res)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TpProloguePatch {
+    priv probed_bytes: u64,
+    priv sub_sp_off: u64,
+    priv after_sub_lbl: Label,
+}
+
+priv fn a64_tp_has_va_start(plan: backend.codegen.TpdePlan, f: backend.ir.Func) -> bool {
+    for oi in 0..plan.order.len() {
+        let b = plan.order[oi]
+        for iid in f.blocks[b.idx()].insts {
+            if f.insts[iid.idx()].op == .VaStart {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn a64_tp_layout_frame(
+    mut ctx: A64TpdeState,
+    f: backend.ir.Func,
+    os: backend.codegen.OsAbi,
+    fn_abi_idx: u64,
+) -> TpFrameLayout fails { backend.codegen.Error } {
+    let fn_variadic = ctx.sig_abis[fn_abi_idx].variadic
+    let fn_ng = ctx.sig_abis[fn_abi_idx].num_gpr_args
+    let fn_nv = ctx.sig_abis[fn_abi_idx].num_fpr_args
+    // Reserve the Linux AAPCS64 variadic register save area directly below
+    // `frame_base` (16B-aligned, offsets in [-192, -8]) when `VaStart` is used.
+    let va_linux = fn_variadic && os != .Darwin && a64_tp_has_va_start(ctx.plan, f)
+    let va_ng: u8 = if fn_ng > 8 { 8 } else { fn_ng }
+    let va_nv: u8 = if fn_nv > 8 { 8 } else { fn_nv }
+    let va_gr_top_neg: u64 = 0
+    let (va_vr_top_neg, frame_used): (u64, u64) = if va_linux {
+        a64_em_va_rsa_sizes(va_ng, va_nv)
+    } else {
+        (0, 0)
+    }
+    // Compute fixed stack-slot offsets and max alignment in one pass.
+    let max_align: u64 = 16
+    ctx.slot_offs.clear()
+    ctx.slot_offs.reserve(f.slots.len())
+    for s in f.slots {
+        if s.dead {
+            ctx.slot_offs.push(0)
+        } else {
+            let a = a64_slot_align(s, "arm64 tpde")?
+            if a > max_align { max_align = a }
+            let sz = if s.size == 0 { 1 } else { s.size.to_u64() }
+            frame_used = backend.codegen.align_up_u64(frame_used + sz, a)
+            if frame_used > A64_MAX_FRAME_BYTES {
+                fail .Unsupported { item: "arm64 tpde", what: "stack frame exceeds 2 GiB" }
+            }
+            ctx.slot_offs.push(frame_used)
+        }
+    }
+    a64_check_stack_align(max_align, "arm64 tpde")?
+    let fixed_bytes = backend.codegen.align_up_u64(frame_used, 8)
+    let realign = max_align > 16
+    let frame_base: u8 = if realign { X19 } else { FP }
+    TpFrameLayout {
+        max_align,
+        fixed_bytes,
+        va_gr_top_neg,
+        va_vr_top_neg,
+        frame_base,
+        va_ng,
+        va_nv,
+        realign,
+        va_linux,
+    }
+}
+
+@overflow(wrap)
+priv fn a64_tp_emit_prologue(mut ctx: A64TpdeState, frame: TpFrameLayout) -> TpProloguePatch {
+    // Emit prologue with a 1-word O(1) backpatched `sub sp, sp, #rem` slot
+    // (redirects to an out-of-line probe thunk when `total >= 1024` or `has_dyn_alloca`).
+    a64_em_push_fp_lr(mut ctx.enc, mut ctx.cfi)
+    if frame.realign {
+        ctx.enc.stp(.W64, X19, XZR, SP, -16, .Pre)
+        let cfi_p2 = ctx.enc.pos()
+        a64_cfi_push(mut ctx.cfi, cfi_p2, .Offset(X19, 4))
+        a64_em_realign_sp(mut ctx.enc, frame.max_align)
+        ctx.enc.mov_sp(.W64, X19, SP)
+    }
+
+    let probed_bytes: u64 = 0
+    if frame.fixed_bytes > backend.codegen.STACK_PROBE_PAGE {
+        let pages = frame.fixed_bytes / backend.codegen.STACK_PROBE_PAGE
+        probed_bytes = pages * backend.codegen.STACK_PROBE_PAGE
+        a64_tp_emit_stack_probe(mut ctx.enc, pages)
+    }
+
+    let sub_sp_off = ctx.enc.pos()
+    ctx.enc.nop()
+    let after_sub_lbl = ctx.enc.new_label()
+    ctx.enc.bind(after_sub_lbl)
+
+    if frame.va_linux {
+        a64_em_save_va_rsa(mut ctx.enc, frame.frame_base, frame.va_gr_top_neg, frame.va_vr_top_neg, frame.va_ng, frame.va_nv)
+    }
+    TpProloguePatch { probed_bytes, sub_sp_off, after_sub_lbl }
+}
+
+@overflow(wrap)
+priv fn a64_tp_bind_entry_args(mut ctx: A64TpdeState, f: backend.ir.Func, fn_abi: AbiSig) fails { backend.codegen.Error } {
+    if f.entry.is_none() || ctx.plan.order.is_empty() { return }
+    let ebi = f.entry.idx()
+    let nparams = f.blocks[ebi].params.len()
+    if nparams != fn_abi.args.len() {
+        fail .Internal { item: "arm64 tpde", what: "entry param count does not match ABI signature" }
+    }
+    for pi in 0..nparams {
+        let pv = f.blocks[ebi].params[pi]
+        let pcv = ctx.plan.canon[pv.idx()]
+        match fn_abi.args[pi] {
+            .Reg(p) => {
+                if is_fpr(p) {
+                    a64_tp_bind_fpr(mut ctx, pcv, preg_hw(p))
+                } else {
+                    a64_tp_bind_gpr(mut ctx, pcv, preg_hw(p))
+                }
+            }
+            .Stack { off, size: _ } => {
+                let _ = a64_in_arg_disp(off, "arm64 tpde")?
+                ctx.val_in_arg[pcv.to_u64()] = off
+            }
+            .ByVal { off, size: _ } => {
+                let disp = a64_in_arg_disp(off, "arm64 tpde")?
+                ctx.plan.remat_kind[pcv.to_u64()] = .ByVal
+                ctx.plan.remat_imm[pcv.to_u64()] = disp.to_u64()
+            }
+        }
+    }
+    if ctx.plan.pred_cnt[ebi] > 0 {
+        a64_tp_flush_nonlocal(mut ctx, f)?
+        for pi in 0..nparams {
+            let pcv = ctx.plan.canon[f.blocks[ebi].params[pi].idx()]
+            let ci = pcv.to_u64()
+            if ctx.val_in_arg[ci] != A64_TP_NONE {
+                let off = a64_tp_ensure_slot(mut ctx, f, pcv)?
+                let pty = f.val_ty[ci]
+                let disp = a64_in_arg_disp(ctx.val_in_arg[ci], "arm64 tpde")?
+                let tmp: u8 = if a64_tp_is_float_ty(pty) { V31 } else { IP0 }
+                a64_em_load_ty_off(mut ctx.enc, pty, tmp, FP, disp)
+                a64_tp_store_slot(mut ctx, pty, off, tmp)
+            } else if ctx.plan.remat_kind[ci] == .ByVal {
+                let off = a64_tp_ensure_slot(mut ctx, f, pcv)?
+                let disp = ctx.plan.remat_imm[ci].to_i64()
+                a64_em_add_i64(mut ctx.enc, IP0, FP, disp)
+                a64_tp_store_slot(mut ctx, .Ptr, off, IP0)
+                ctx.plan.remat_kind[ci] = .Plain
+            }
+        }
+        a64_tp_clear_regs(mut ctx)
+    }
+}
+
+@overflow(wrap)
+priv fn a64_tp_emit_tail(
+    mut ctx: A64TpdeState,
+    f: backend.ir.Func,
+    frame: TpFrameLayout,
+    patch: TpProloguePatch,
+) fails { backend.codegen.Error } {
+    // Emit deferred edge-arg trampolines (all non-local values are in home slots).
+    let ti: u64 = 0
+    while ti < ctx.tramps.len() {
+        let tr = ctx.tramps[ti]
+        ti += 1
+        ctx.enc.bind(tr.label)
+        a64_tp_emit_edge_moves(mut ctx, f, tr.edge, false)?
+        let tgt = f.edges[tr.edge.idx()].target
+        let tlbl = ctx.blk_labels[tgt.idx()]
+        ctx.enc.b(tlbl)
+    }
+
+    // Backpatch the prologue stack allocation word (or emit out-of-line probe thunk).
+    // Match `a64_em_prologue`: probe every 4 KiB page and touch SP with `str xzr, [sp]`
+    // on any nonzero residual when `total >= 1024` or `has_dyn_alloca` is set.
+    let out_bytes = backend.codegen.align_up_u64(ctx.max_out_arg_bytes.to_u64(), 16)
+    let align_to: u64 = if frame.realign { frame.max_align } else { 16 }
+    if out_bytes > A64_ABI_MAX_STACK_ARG_BYTES || ctx.slots.frame_used > 0x7FFF_FFFF - out_bytes {
+        fail .Unsupported { item: "arm64 tpde", what: "stack frame exceeds 2 GiB" }
+    }
+    let total = backend.codegen.align_up_u64(ctx.slots.frame_used + out_bytes, align_to)
+    if total > 0x7FFF_FFFF || total < patch.probed_bytes {
+        fail .Unsupported { item: "arm64 tpde", what: "stack frame exceeds 2 GiB" }
+    }
+    let rem_sub = total - patch.probed_bytes
+    if rem_sub == 0 {
+        // Leave the reserved `nop` in place.
+    } else if total < 1024 && !ctx.has_dyn_alloca {
+        ctx.enc.patch_sub_sp(patch.sub_sp_off, rem_sub.to_u32())
+    } else {
+        let probe_lbl = ctx.enc.new_label()
+        ctx.enc.patch_b(patch.sub_sp_off, probe_lbl)
+        ctx.enc.bind(probe_lbl)
+        let pages = rem_sub / backend.codegen.STACK_PROBE_PAGE
+        let tail = rem_sub - pages * backend.codegen.STACK_PROBE_PAGE
+        if pages > 0 {
+            a64_tp_emit_stack_probe(mut ctx.enc, pages)
+        }
+        if tail > 0 {
+            ctx.enc.sub_imm(.W64, SP, SP, tail.to_u32(), .Plain)
+            ctx.enc.str_uoff(3, XZR, SP, 0)
+        }
+        ctx.enc.b(patch.after_sub_lbl)
+    }
+
+    // Emit function-local PIC inline i32 jump tables (all target labels are bound; zero relocs).
+    let jts = std.mem.replace(mut ctx.jts, [])
+    for ji in 0..jts.len() {
+        a64_em_emit_i32_jt(mut ctx.enc, jts[ji].label, jts[ji].entries.view_of(), "arm64 tpde")?
+    }
+    ctx.jts = move jts
+}
+
+@overflow(wrap)
+priv fn a64_tp_compile_func_once(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut ctx: A64TpdeState,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    long_br: bool,
+    musttail: backend.codegen.TpdeMusttail,
+) -> A64TpdeOnce fails { backend.codegen.Error } {
+    if f.has_returns_twice {
+        fail .Unsupported { item: "arm64 tpde", what: "returns_twice functions must use normal lowering" }
+    }
+    if m.sigs[f.sig.idx()].cc.is_custom() {
+        fail .Unsupported { item: "arm64 tpde", what: "custom calling convention is not supported in TPDE" }
+    }
+    if ctx.sig_abis.is_empty() && !ctx.sig_abi_idx.is_empty() {
+        ctx.sig_abi_idx.clear()
+    }
+    let sc_abis = std.mem.replace(mut ctx.sig_abis, [])
+    let fn_abi_idx = a64_tp_ensure_sig_abi(mut ctx.sig_abi_idx, mut sc_abis, m, f.sig, spec.os)?.to_u64()
+    ctx.sig_abis = move sc_abis
+
+    ctx.plan.build_layout(f)
+    let frame = a64_tp_layout_frame(mut ctx, f, spec.os, fn_abi_idx)?
+    let nb = f.blocks.len()
+    let enc = Enc.with_capacity(f.insts.len() * 8 + 64, nb + 4, nb + 4)
+    a64_tp_reset_state(mut ctx, move enc, spec, f, frame, long_br)
+
+    // Single pass-0 sweep collects defs, remats, uses, backedges, fusion candidates, and call ABIs.
+    // `mctx` is untouched through pass 0, so delegating here leaves module state clean;
+    // `sig_abis`/`sig_abi_idx` stay in sync and `a64_tp_reset_state` resets per-function state on the next call.
+    let keep = a64_tp_pass0(mut ctx, m, f, musttail)?
+    if !keep {
+        ctx.enc = Enc.new()
+        return .DelegateMusttail
+    }
+    if ctx.has_dyn_alloca && frame.realign {
+        fail .Unsupported { item: "arm64 tpde", what: "dyn_alloca with static stack slot alignment > 16 is not supported" }
+    }
+
+    let n_ord = ctx.plan.order.len()
+    ctx.slots.prealloc_block_params(ctx.plan, f)?
+    let patch = a64_tp_emit_prologue(mut ctx, frame)
+
+    let sig_abis: Vec<AbiSig> = std.mem.replace(mut ctx.sig_abis, [])
+    let var_abis: Vec<AbiSig> = std.mem.replace(mut ctx.var_call_abis, [])
+    a64_tp_bind_entry_args(mut ctx, f, sig_abis[fn_abi_idx])?
+
+    // Emit reachable blocks in layout order.
+    for oi in 0..n_ord {
+        ctx.cur_ord = oi.to_u32()
+        let b = ctx.plan.order[oi]
+        let bi = b.idx()
+        let lbl = ctx.blk_labels[bi]
+        ctx.enc.bind(lbl)
+        let next_blk_id: u32 = if oi + 1 < n_ord { ctx.plan.order[oi + 1].id } else { A64_TP_NONE }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            a64_tp_emit_inst(mut ctx, mut mctx, m, f, sig_abis, var_abis, fn_abi_idx, iid, next_blk_id)?
+        }
+        a64_tp_end_block(mut ctx, f, oi)
+    }
+    ctx.cur_ord = A64_TP_NONE
+    ctx.sig_abis = move sig_abis
+    let var_count = var_abis.len()
+    var_abis.clear()
+    ctx.var_call_abis = move var_abis
+    if ctx.var_call_cursor != var_count {
+        fail .Internal { item: "arm64 tpde", what: "variadic call ABI cursor did not match pass 0 count" }
+    }
+
+    a64_tp_emit_tail(mut ctx, f, frame, patch)?
+
+    let fin = try ctx.enc.finish()
+    match fin {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !long_br && ae_has_short_fixup_overflow(ctx.enc) {
+                return .RetryLongBr
+            }
+            fail e
+        }
+    }
+
+    let has_frame_base = spec.emit_debug_line && ctx.cfi.enabled && !frame.realign && !ctx.has_dyn_alloca
+    let slot_cfa_offs = backend.codegen.tpde_slot_cfa_offs(f, ctx.slot_offs.view_of(), has_frame_base)
+    let spills = ctx.spills
+    let reloads = ctx.reloads
+    let moves = ctx.moves
+    let remats = ctx.remats
+    let enc_out = std.mem.replace(mut ctx.enc, Enc.new())
+    let cfi_st = std.mem.replace(mut ctx.cfi, a64_cfi_new(false))
+    let cfi_ops = move cfi_st.ops
+    let lines_out = std.mem.replace(mut ctx.lines, [])
+    .Done(TpdeResult {
+        emitted: EmittedFunc { enc: move enc_out, cfi: move cfi_ops, lines: move lines_out, has_frame_base, slot_cfa_offs: move slot_cfa_offs },
+        spills,
+        reloads,
+        moves,
+        remats,
+    })
+}

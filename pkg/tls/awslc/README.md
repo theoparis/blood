@@ -39,7 +39,7 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
 
 - **`allow_ffi: true`:** `tls_shim.c`, `libssl`, and `libcrypto` run as trusted native code with
   full host process privileges. Blood does not sandbox foreign libraries. Blood code in this
-  package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 18
+  package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 19
   `blood_tls_*` symbols with no wildcards, and holds opaque `@repr(transparent)` native handles
   solely inside `Live`'s mutex-guarded `std.SlotMap` (which owns slot generations, lease exclusion,
   deferred close, and context teardown).
@@ -90,6 +90,17 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   unsent bytes discarded and no fatal alert, or `CertError.ExtendedKeyUsage` when its `keyUsage`
   lacks `digitalSignature`), and validates against `open_client`'s `now` timestamp (floored to whole
   Unix seconds).
+- **SHA-256 leaf fingerprint pinning (`VerifyPolicy.PinLeafSha256`):** installs a custom AWS-LC
+  verify callback (`SSL_CTX_set_custom_verify`) that hashes the exact wire DER bytes of the peer's
+  leaf certificate (`SSL_get0_peer_certificates`) with `SHA256` and compares against the 32-byte pin
+  with `CRYPTO_memcmp`. Works with self-signed certificates and an empty `TrustStore` (anchors are
+  not loaded and intermediates are not walked), and skips `server_name` SAN matching while still
+  sending DNS SNI. Rejects empty chains and mismatches (`CertError.UnknownIssuer` at depth 0, with
+  `unknown_ca` alert) before client `Finished`, and still enforces `TrustStore.is_denied` on the
+  leaf (checked before draining `wbio`, discarding client `Finished` with no alert), `tls.Cert.parse`,
+  leaf usage policy (`CA:TRUE`, `nameConstraints`, `keyUsage`, `extKeyUsage`), validity window at
+  `now` (`NotYetValid`, `Expired`), TLS 1.3 `CertificateVerify`, and `Finished`. Reports
+  `PeerInfo.chain_len == 1`, `peer_certs() == [leaf]`, and `PeerInfo.unverified_fault == None`.
 - **`TrustStore` deny-set check:** when `roots.has_denied()` is true, `step` checks every
   certificate in `SSL_get0_verified_chain` (leaf through anchor) with `TrustStore.is_denied` before
   draining the outbound BIO. On a match, unsent bytes (including the client `Finished` flight) are

@@ -1,0 +1,983 @@
+namespace backend.opt
+
+// Vectorizer for single-block in-place elementwise loops driven by a
+// forward/backward pointer IV and a countdown IV (`--cnt != 0`).
+
+@overflow(wrap)
+priv fn lv_pc_neg_masked(x: u64, mask: u64) -> u64 {
+    (0 - x) & mask
+}
+
+priv fn lv_pc_is_iconst_eq(f: backend.ir.Func, v: backend.ir.Val, want: u64) -> bool {
+    let pv = f.peel_copy(v)
+    if pv.is_none() { return false }
+    if f.as_iconst(pv) is .Some(k) { k == want } else { false }
+}
+
+priv fn lv_pc_ptr_off(
+    f: backend.ir.Func,
+    ptr_v: backend.ir.Val,
+    disp: i32,
+    p_param: backend.ir.Val,
+    p_next_p: backend.ir.Val,
+    step: i64,
+) -> Option<i64> {
+    let pv = f.peel_copy(ptr_v)
+    if pv.is_none() { return .None }
+    if pv == p_param { return .Some(disp.to_i64()) }
+    if pv == p_next_p { return .Some(step + disp.to_i64()) }
+    if opt_def_inst_with(f, pv, .PeelCopy) is .Some(dp) {
+        let pi = dp.1
+        if pi.op == .PtrAdd && pi.a != backend.ir.NONE {
+            let idx_zero = pi.b == backend.ir.NONE || lv_pc_is_iconst_eq(f, backend.ir.Val { id: pi.b }, 0)
+            if idx_zero && f.peel_copy(backend.ir.Val { id: pi.a }) == p_param {
+                return .Some(pi.c.to_i32().to_i64() + disp.to_i64())
+            }
+        }
+    }
+    .None
+}
+
+// Returns 0 if unsupported, 1 if unary, 2 if binary.
+// Op shape is owned by `lv_op_kind`; lane-type and constant-shift legality by `lv_is_supported_vec_op`.
+priv fn lv_pc_elem_op_arity(f: backend.ir.Func, inst: backend.ir.Inst, ety: backend.ir.Ty, vf: u32, wbits: u32, is_a64: bool) -> u8 {
+    if inst.ty != ety || inst.a == backend.ir.NONE { return 0 }
+    let ar: u8 = match lv_op_kind(inst.op) {
+        .Copy | .IntUnary => 1,
+        .IntBinary => if inst.b != backend.ir.NONE { 2 } else { 0 },
+        _ => 0,
+    }
+    if ar == 0 || !lv_is_supported_vec_op(f, inst, vf, wbits, is_a64) { return 0 }
+    ar
+}
+
+priv fn lv_pc_get_vop(
+    mut f: backend.ir.Func,
+    plan: LvPcPlan,
+    inst_in_body: [u32],
+    init_args: [backend.ir.Val],
+    vm: backend.ir.Val,
+    vmap: [backend.ir.Val],
+    mut splat_cache: LvSplatCache,
+    v: backend.ir.Val,
+) -> backend.ir.Val {
+    let rv = f.resolve(v)
+    if rv == plan.ld_res { return vm }
+    if lv_def_in_body(f, plan.body, inst_in_body, rv) {
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Inst {
+            let pos = inst_in_body[d.owner.to_u64()].to_u64()
+            if pos < vmap.len() && !vmap[pos].is_none() {
+                return vmap[pos]
+            }
+        }
+    }
+    let key = LvSplatKey { scalar: rv, vty: plan.vty, mode: .Value }
+    lv_get_splat(mut f, inst_in_body, init_args, mut splat_cache, key)
+}
+
+priv struct LvPcPlan {
+    priv body: backend.ir.BlockId,
+    priv ni: u64,
+    priv e_exit: backend.ir.EdgeId,
+    priv exit_blk: backend.ir.BlockId,
+    priv pi: u64,
+    priv ci: u64,
+    priv p_param: backend.ir.Val,
+    priv p_next_p: backend.ir.Val,
+    priv c_next_p: backend.ir.Val,
+    priv c_ty: backend.ir.Ty,
+    priv c_mask: u64,
+    priv step: i64,
+    priv elem_bytes: u32,
+    priv ety: backend.ir.Ty,
+    priv vty: backend.ir.Ty,
+    priv vf: u32,
+    priv uf: u32,
+    priv ld_flags: u8,
+    priv ld_extra: u8,
+    priv st_flags: u8,
+    priv st_extra: u8,
+    priv ld_res: backend.ir.Val,
+    priv st_val: backend.ir.Val,
+    priv vec_off: i64,
+    priv vec_step: i64,
+    priv out_invs: Vec<backend.ir.Val>,
+    priv in_dag: Vec<bool>,
+}
+
+priv fn lv_pc_match_header(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    body: backend.ir.BlockId,
+    wbits: u32,
+) -> Option<LvPcPlan> {
+    if body == f.entry || !flow.is_reachable(body) { return .None }
+    let bi = body.idx()
+    if f.blocks[bi].params.len() != 2 { return .None }
+    let ni = f.blocks[bi].insts.len()
+    if ni < 2 { return .None }
+    let .Some(ls) = classify_self_loop(f, flow, body) else { return .None }
+    let term = f.insts[ls.term_id.idx()]
+    if term.a == backend.ir.NONE { return .None }
+    let (e_back, e_exit, exit_blk, back_on_true) = (ls.e_back, ls.e_exit, ls.exit_blk, ls.cont_on_true)
+    if lv_is_scalar_epilogue(f, flow, body, exit_blk) { return .None }
+
+    // Match (ptr, cnt) or (cnt, ptr) block params.
+    let (t0p, t1p) = (f.ty_of(f.blocks[bi].params[0]), f.ty_of(f.blocks[bi].params[1]))
+    let (pi, ci): (u64, u64) = if t0p == .Ptr && (t1p == .I32 || t1p == .I64) {
+        (0, 1)
+    } else if t1p == .Ptr && (t0p == .I32 || t0p == .I64) { (1, 0) } else { return .None }
+    let p_param = f.blocks[bi].params[pi]
+    let c_param = f.blocks[bi].params[ci]
+    if f.val_def[p_param.idx()].kind != .Param || f.val_def[c_param.idx()].kind != .Param { return .None }
+    let c_ty = f.ty_of(c_param)
+    let c_mask = c_ty.mask64()
+
+    let p_next_p = f.peel_copy(f.edge_arg(e_back, pi))
+    let c_next_p = f.peel_copy(f.edge_arg(e_back, ci))
+    if p_next_p.is_none() || c_next_p.is_none() { return .None }
+
+    // Match countdown IV: c_next = c_param + (-1) or c_param - 1.
+    let .Some(cs) = match_int_iv_step(f, c_param, c_next_p) else { return .None }
+    if cs.ty != c_ty || cs.step != c_mask { return .None }
+
+    // Match loop condition: c_next != 0 (back on true) or c_next == 0 (back on false).
+    let .Some(cmp) = lid_match_cmp(f, backend.ir.Val { id: term.a }, c_next_p, back_on_true) else { return .None }
+    if cmp.0 != .Ne || !lv_pc_is_iconst_eq(f, cmp.1, 0) { return .None }
+
+    // Match pointer IV: p_next = PtrAdd(p_param, const_idx, imm) with step +/-E.
+    let .Some(ps) = match_ptr_iv_step(f, p_param, p_next_p) else { return .None }
+    let step: i64 = ps.step.to_i64()
+    if step != -1 && step != -2 && step != -4 && step != -8 &&
+       step != 1 && step != 2 && step != 4 && step != 8 {
+        return .None
+    }
+    let elem_bytes: u32 = if step < 0 { (-step).to_u32() } else { step.to_u32() }
+    let ety: backend.ir.Ty = match elem_bytes {
+        1 => .I8,
+        2 => .I16,
+        4 => .I32,
+        8 => .I64,
+        _ => return .None,
+    }
+    let .Some(vty) = lv_vec_ty(ety, wbits) else { return .None }
+    let vf: u32 = (wbits / 8) / elem_bytes
+    if vf < 2 { return .None }
+
+    let plan = LvPcPlan {
+        body,
+        ni,
+        e_exit,
+        exit_blk,
+        pi,
+        ci,
+        p_param,
+        p_next_p,
+        c_next_p,
+        c_ty,
+        c_mask,
+        step,
+        elem_bytes,
+        ety,
+        vty,
+        vf,
+        uf: 1,
+        ld_flags: 0,
+        ld_extra: 0,
+        st_flags: 0,
+        st_extra: 0,
+        ld_res: backend.ir.Val.none(),
+        st_val: backend.ir.Val.none(),
+        vec_off: 0,
+        vec_step: 0,
+        out_invs: [],
+        in_dag: [],
+    }
+    .Some(move plan)
+}
+
+// Scan body: require exactly 1 non-volatile Load and 1 non-volatile Store of `ety`
+// (Load before Store) at the same offset, and only pure, non-trapping, non-FP,
+// non-vector ops otherwise.
+priv fn lv_pc_scan_body(f: backend.ir.Func, mut plan: LvPcPlan) -> bool {
+    let bi = plan.body.idx()
+    let ni = plan.ni
+    let ety = plan.ety
+    let ld_pos: u32 = backend.ir.NONE
+    let st_pos: u32 = backend.ir.NONE
+    let non_nop: u64 = 0
+    for ii in 0..ni {
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume { continue }
+        non_nop += 1
+        if non_nop > 128 { return false }
+        if ii + 1 == ni { continue }
+        if inst.op == .Load {
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+            if ld_pos != backend.ir.NONE || inst.ty != ety || inst.res == backend.ir.NONE || inst.a == backend.ir.NONE {
+                return false
+            }
+            if !f.owns_val(iid, backend.ir.Val { id: inst.res }) { return false }
+            ld_pos = ii.to_u32()
+        } else if inst.op == .Store {
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+            if st_pos != backend.ir.NONE || inst.ty != ety || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE {
+                return false
+            }
+            st_pos = ii.to_u32()
+        } else {
+            if !inst.op.is_pure_notrap() { return false }
+            if inst.ty.is_vec() || inst.ty == .F32 || inst.ty == .F64 { return false }
+            if inst.op == .FCmp { return false }
+        }
+    }
+    if ld_pos == backend.ir.NONE || st_pos == backend.ir.NONE || ld_pos >= st_pos { return false }
+
+    let ld_inst = f.insts[f.blocks[bi].insts[ld_pos.to_u64()].idx()]
+    let st_inst = f.insts[f.blocks[bi].insts[st_pos.to_u64()].idx()]
+    let .Some(ld_off) = lv_pc_ptr_off(f, backend.ir.Val { id: ld_inst.a }, ld_inst.b.to_i32(), plan.p_param, plan.p_next_p, plan.step) else {
+        return false
+    }
+    let .Some(st_off) = lv_pc_ptr_off(f, backend.ir.Val { id: st_inst.a }, st_inst.c.to_i32(), plan.p_param, plan.p_next_p, plan.step) else {
+        return false
+    }
+    if ld_off != st_off { return false }
+
+    let vf_i = plan.vf.to_i64()
+    let e_i = plan.elem_bytes.to_i64()
+    let vec_bytes = vf_i * e_i
+    let vec_off: i64 = if plan.step < 0 { ld_off - (vf_i - 1) * e_i } else { ld_off }
+    let vec_step: i64 = if plan.step < 0 { -vec_bytes } else { vec_bytes }
+    let i32_min: i64 = -2147483648
+    let i32_max: i64 = 2147483647
+    if vec_off < i32_min || vec_off > i32_max { return false }
+
+    let raw_ld_fl = opt_vec_mem_flags(ld_inst.flags)
+    let raw_st_fl = opt_vec_mem_flags(st_inst.flags)
+    let (ld_fl, st_fl): (u8, u8) = if raw_ld_fl == 0 && raw_st_fl == 0 {
+        // Plain load + plain store: caller must verify the initial countdown is
+        // initialized on every reachable external entry edge so the pre-loop
+        // `c_init >= VF` branch cannot turn a plain MemFault into ProofViolation.
+        (0, 0)
+    } else {
+        // Reject mixed proof/plain pairs (e.g. a widened MEM_DROPPABLE load
+        // reading past a 1-byte readonly global before a plain store faults).
+        // When both carry proof bits, any uninit count or faulting access is
+        // already a ProofViolation in the scalar loop under check_proofs.
+        let .Some(pair) = lv_pc_combine_proof_flags(raw_ld_fl, raw_st_fl) else { return false }
+        pair
+    }
+
+    plan.ld_flags = ld_fl
+    plan.ld_extra = ld_inst.extra
+    plan.st_flags = st_fl
+    plan.st_extra = st_inst.extra
+    plan.ld_res = backend.ir.Val { id: ld_inst.res }
+    plan.st_val = f.resolve(backend.ir.Val { id: st_inst.b })
+    plan.vec_off = vec_off
+    plan.vec_step = vec_step
+    true
+}
+
+// AArch64: 4x-interleave tiny 128-bit in-place loops (64 B/iter) for ldp/stp pairing.
+// `plan.vec_off` is already in i32 range and `plan.vec_step` is +/-16 here, so
+// `last_off` cannot overflow i64; also ensure `4 * vf` fits in `c_mask`.
+priv fn lv_pc_choose_uf(f: backend.ir.Func, plan: LvPcPlan, wbits: u32, is_a64: bool, dag_ops: u32) -> u32 {
+    let for_size = (f.attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE)) != 0
+    if is_a64 && wbits == 128 && !for_size && dag_ops <= 2 && plan.vf.to_u64() <= plan.c_mask / 4 {
+        let last_off = plan.vec_off + 3 * plan.vec_step
+        if last_off >= -2147483648 && last_off <= 2147483647 {
+            return 4
+        }
+    }
+    1
+}
+
+priv fn lv_pc_check_uses_and_dag(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    wbits: u32,
+    mut plan: LvPcPlan,
+    mut pc: LvPcState,
+) -> bool {
+    let body = plan.body
+    // Match elementwise computation from st_val back to ld_res and invariants
+    // before checking escapes so unsupported DAGs skip the outside-use index.
+    let in_dag: Vec<bool> = []
+    let is_a64 = m.arch() == .Some(.Arm64)
+    backend.ir.fill_bool(mut in_dag, plan.ni, false)
+    let dag_ops: u32 = 0
+    let wl: Vec<backend.ir.Val> = [plan.st_val]
+    while !wl.is_empty() {
+        let .Some(raw_v) = wl.try_pop() else { break }
+        if raw_v.is_none() { return false }
+        let cur = f.resolve(raw_v)
+        if cur.is_none() { return false }
+        if cur == plan.ld_res { continue }
+        if lv_is_inv(f, body, pc.iib.view_of(), [], cur) { continue }
+        if !lv_def_in_body(f, body, pc.iib.view_of(), cur) { return false }
+        let d = f.val_def[cur.idx()]
+        if d.kind != .Inst { return false }
+        let pos = pc.iib[d.owner.to_u64()].to_u64()
+        if in_dag[pos] { continue }
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.single_res() != cur { return false }
+        let ar = lv_pc_elem_op_arity(f, inst, plan.ety, plan.vf, wbits, is_a64)
+        if ar == 0 { return false }
+        in_dag[pos] = true
+        if lv_op_kind(inst.op) != .Copy { dag_ops += 1 }
+        wl.push(backend.ir.Val { id: inst.a })
+        if ar == 2 { wl.push(backend.ir.Val { id: inst.b }) }
+    }
+
+    // Reject outside uses of varying values defined in `body`; collect pure
+    // loop-invariant constants/addresses defined in `body` so we can hoist them to `ph`.
+    let out_invs: Vec<backend.ir.Val> = []
+    let site = LvLoopSite { body, ph: backend.ir.BlockId.none(), e_exit: plan.e_exit, exit_blk: plan.exit_blk }
+    if !lv_pc_check_escapes(f, flow, site, [], [plan.p_next_p, plan.c_next_p], mut pc, mut out_invs) { return false }
+    let uf = lv_pc_choose_uf(f, plan, wbits, is_a64, dag_ops)
+    plan.uf = uf
+    plan.out_invs = move out_invs
+    plan.in_dag = move in_dag
+    true
+}
+
+// Emit `uf` disjoint in-place vector iterations into `blk` in scalar-execution
+// order (all loads, then DAG ops, then all stores). Backward loops therefore
+// emit descending offsets ([vp-16], [vp-32], ...) so a plain OOB entry pointer
+// faults with MemFault before touching a lower lifetime_end (BYTE_DEAD) slot,
+// while AArch64 ldp/stp pairing merges both ascending and descending adjacent
+// pairs (and can fold pre-index writeback into the trailing stp).
+priv fn lv_pc_emit_group(
+    mut f: backend.ir.Func,
+    plan: LvPcPlan,
+    blk: backend.ir.BlockId,
+    vp: backend.ir.Val,
+    uf: u32,
+    inst_in_body: [u32],
+    init_args: [backend.ir.Val],
+    orig_insts: [backend.ir.InstId],
+    mut splat_cache: LvSplatCache,
+) {
+    let vty = plan.vty
+    let elem_al = lv_elem_log2(plan.elem_bytes).to_u8()
+    let ld_al: u8 = if plan.ld_extra < elem_al { plan.ld_extra } else { elem_al }
+    let st_al: u8 = if plan.st_extra < elem_al { plan.st_extra } else { elem_al }
+    // `plan.ld_flags` / `plan.st_flags` are already filtered by `opt_vec_mem_flags`
+    // and combined by `lv_pc_combine_proof_flags` (either both 0 or both proved).
+    let ld_flags: u8 = plan.ld_flags
+    let st_flags: u8 = plan.st_flags
+    let uf_u = uf.to_u64()
+    let vms: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(uf_u)
+    for u in 0..uf_u {
+        let off = (plan.vec_off + u.to_i64() * plan.vec_step).to_i32()
+        vms.push(f.load(blk, vty, vp, off, ld_flags, ld_al))
+    }
+    let vrs: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(uf_u)
+    let vmap: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(plan.ni)
+    for _ in 0..plan.ni { vmap.push(backend.ir.Val.none()) }
+    for u in 0..uf_u {
+        let vm = vms[u]
+        for ii in 0..orig_insts.len() {
+            if !plan.in_dag[ii] { continue }
+            let inst = f.insts[orig_insts[ii].idx()]
+            let va = lv_pc_get_vop(mut f, plan, inst_in_body, init_args, vm, vmap.view_of(), mut splat_cache, backend.ir.Val { id: inst.a })
+            match lv_op_kind(inst.op) {
+                .Copy => { vmap[ii] = va }
+                .IntUnary => { vmap[ii] = f.unary(blk, inst.op, vty, va) }
+                _ => {
+                    let vb = lv_pc_get_vop(mut f, plan, inst_in_body, init_args, vm, vmap.view_of(), mut splat_cache, backend.ir.Val { id: inst.b })
+                    vmap[ii] = f.bin(blk, inst.op, vty, va, vb)
+                }
+            }
+        }
+        vrs.push(lv_pc_get_vop(mut f, plan, inst_in_body, init_args, vm, vmap.view_of(), mut splat_cache, plan.st_val))
+    }
+    for u in 0..uf_u {
+        let off = (plan.vec_off + u.to_i64() * plan.vec_step).to_i32()
+        let _ = f.store(blk, vp, vrs[u], off, st_flags, st_al)
+    }
+}
+
+priv fn lv_pc_emit(mut f: backend.ir.Func, plan: LvPcPlan, inst_in_body: [u32]) -> Option<backend.ir.BlockId> {
+    let body = plan.body
+    let ni = plan.ni
+    let c_ty = plan.c_ty
+    let c_mask = plan.c_mask
+    let .Some(ph_info) = lv_prepare_preheader(mut f, body) else { return .None }
+    let (ph, ph_term_id, ph_edge) = ph_info
+    if f.edges[ph_edge.idx()].args_len != 2 { return .None }
+    let init_args = lv_edge_args(f, ph_edge)
+    let p_init = init_args[plan.pi]
+    let c_init = init_args[plan.ci]
+
+    // Hoist any body-defined invariant constants/addresses referenced outside `body` into `ph`.
+    let site = LvLoopSite { body, ph, e_exit: plan.e_exit, exit_blk: plan.exit_blk }
+    let orig_exit_args = lv_thread_out_vals(mut f, site, inst_in_body, [], plan.out_invs.view_of(), init_args.view_of())
+    let orig_insts = lv_body_insts(f, body, ni)
+    let blks = lv_install_vec_blocks(mut f, body, ph_term_id, .Guarded)
+    let gblk = blks.vec_guard
+    let vpre = blks.vec_ph
+    let vblk = blks.vec_loop
+    let vexit = blks.vec_exit
+    let empty_args: Vec<backend.ir.Val> = []
+
+    // gblk: guard c_init >= VF (also routes c_init == 0 to scalar body).
+    let vf_u: u64 = plan.vf.to_u64()
+    let c_vf = f.iconst(gblk, c_ty, vf_u)
+    let c_ge = f.icmp(gblk, .Uge, c_init, c_vf)
+    let _ = f.br_if(gblk, c_ge, vpre, empty_args.view_of(), body, init_args.view_of())
+
+    // vpre: split c_init into main_cnt (multiple of VF, >= VF) and tail_cnt (0..VF).
+    let rem_mask_u: u64 = vf_u - 1
+    let main_mask_u: u64 = c_mask ^ rem_mask_u
+    let c_main_mask = f.iconst(vpre, c_ty, main_mask_u)
+    let c_rem_mask = f.iconst(vpre, c_ty, rem_mask_u)
+    let main_cnt = f.bin(vpre, .And, c_ty, c_init, c_main_mask)
+    let tail_cnt = f.bin(vpre, .And, c_ty, c_init, c_rem_mask)
+    let c_neg_vf = f.iconst(vpre, c_ty, lv_pc_neg_masked(vf_u, c_mask))
+    let c_zero = f.iconst(vpre, c_ty, 0)
+
+    let uf: u32 = plan.uf
+    let c_init_p = f.peel_copy(c_init)
+    if uf > 1 && !c_init_p.is_none() && f.as_iconst(c_init_p) is .Some(ck) {
+        if (ck & c_mask) < vf_u * uf.to_u64() { uf = 1 }
+    }
+
+    // vblk: 1x vector load, elementwise transform, vector store, step ptr & countdown.
+    let splat_cache = LvSplatCache { vec_ph: vpre, body: plan.body, entries: [] }
+    let vp = f.add_param(vblk, .Ptr)
+    let vc = f.add_param(vblk, c_ty)
+    lv_pc_emit_group(mut f, plan, vblk, vp, 1, inst_in_body, init_args.view_of(), orig_insts.view_of(), mut splat_cache)
+    let vp_next = f.ptr_add(vblk, vp, backend.ir.Val.none(), plan.vec_step.to_i32())
+    let vc_next = f.bin(vblk, .IAdd, c_ty, vc, c_neg_vf)
+    let vmore = f.icmp(vblk, .Ne, vc_next, c_zero)
+
+    // Optional `uf`x main loop feeding 1x `vblk`; terminate vpre after all splats.
+    let p_done = vp_next
+    if uf > 1 {
+        p_done = f.add_param(vexit, .Ptr)
+        let _ = f.br_if(vblk, vmore, vblk, [vp_next, vc_next], vexit, [vp_next])
+        let ublk = f.add_block()
+        let umid = f.add_block()
+        lv_place_blocks_before(mut f, vblk, [ublk, umid])
+        let uvf_u: u64 = vf_u * uf.to_u64()
+        let c_u_mask = f.iconst(vpre, c_ty, c_mask ^ (uvf_u - 1))
+        let c_ur_mask = f.iconst(vpre, c_ty, uvf_u - 1)
+        let u_cnt = f.bin(vpre, .And, c_ty, main_cnt, c_u_mask)
+        let r_cnt = f.bin(vpre, .And, c_ty, main_cnt, c_ur_mask)
+        let c_neg_uvf = f.iconst(vpre, c_ty, lv_pc_neg_masked(uvf_u, c_mask))
+        let up = f.add_param(ublk, .Ptr)
+        let uc = f.add_param(ublk, c_ty)
+        lv_pc_emit_group(mut f, plan, ublk, up, uf, inst_in_body, init_args.view_of(), orig_insts.view_of(), mut splat_cache)
+        let up_next = f.ptr_add(ublk, up, backend.ir.Val.none(), (plan.vec_step * uf.to_i64()).to_i32())
+        let uc_next = f.bin(ublk, .IAdd, c_ty, uc, c_neg_uvf)
+        let umore = f.icmp(ublk, .Ne, uc_next, c_zero)
+        let _ = f.br_if(ublk, umore, ublk, [up_next, uc_next], umid, empty_args.view_of())
+        let has_r = f.icmp(umid, .Ne, r_cnt, c_zero)
+        let _ = f.br_if(umid, has_r, vblk, [up_next, r_cnt], vexit, [up_next])
+        let has_u = f.icmp(vpre, .Ne, u_cnt, c_zero)
+        let _ = f.br_if(vpre, has_u, ublk, [p_init, u_cnt], vblk, [p_init, main_cnt])
+    } else {
+        let _ = f.br_if(vblk, vmore, vblk, [vp_next, vc_next], vexit, empty_args.view_of())
+        let _ = f.jump(vpre, vblk, [p_init, main_cnt])
+    }
+
+    // vexit: dispatch remaining 0..VF-1 elements to scalar `body`, or exit directly.
+    let tail_args: Vec<backend.ir.Val> = [backend.ir.Val.none(), backend.ir.Val.none()]
+    tail_args[plan.pi] = p_done
+    tail_args[plan.ci] = tail_cnt
+    let vexit_args = lv_pc_map_exit_args(mut f, vexit, body, inst_in_body, init_args.view_of(), orig_exit_args.view_of(), [
+        LvValMap { from: plan.p_next_p, to: p_done },
+        LvValMap { from: plan.c_next_p, to: c_zero },
+    ])
+    let has_tail = f.icmp(vexit, .Ne, tail_cnt, c_zero)
+    let _ = f.br_if(vexit, has_tail, body, tail_args.view_of(), plan.exit_blk, vexit_args.view_of())
+
+    f.bump_flow()
+    .Some(vblk)
+}
+
+priv fn lv_pc_in_vals(vals: [backend.ir.Val], v: backend.ir.Val) -> bool {
+    for i in 0..vals.len() { if vals[i] == v { return true } }
+    false
+}
+
+// Per-run lazy scratch and caches for pointer-countdown loop vectorization.
+// Reused across candidates so N rejected loops stay O(B + E + I + U) per round.
+priv struct LvPcState {
+    // 0 = unknown, 1 = not a vector self-loop, 2 = vector self-loop.
+    priv vec_loop: Vec<u8>,
+    // Sparse instruction-to-position map for the active candidate body;
+    // all entries are ir.NONE outside an active mark/unmark span.
+    priv iib: Vec<u32>,
+    // True iff a resolved SSA value is used in a reachable block other than its def block.
+    priv used_outside: Vec<bool>,
+    priv inst_blk: Vec<u32>,
+    priv uses_buf: Vec<backend.ir.Val>,
+    priv used_valid: bool,
+    priv used_epoch: u64,
+    priv used_cfg_epoch: u64,
+}
+
+priv fn lv_pc_state_new() -> LvPcState {
+    LvPcState {
+        vec_loop: [],
+        iib: [],
+        used_outside: [],
+        inst_blk: [],
+        uses_buf: [],
+        used_valid: false,
+        used_epoch: 0,
+        used_cfg_epoch: 0,
+    }
+}
+
+priv fn lv_pc_state_invalidate(mut pc: LvPcState) {
+    pc.vec_loop.clear()
+    pc.iib.clear()
+    pc.used_valid = false
+}
+
+priv fn lv_pc_mark_body(f: backend.ir.Func, body: backend.ir.BlockId, mut pc: LvPcState) {
+    backend.ir.grow_u32(mut pc.iib, f.insts.len(), backend.ir.NONE)
+    let bi = body.idx()
+    for ii in 0..f.blocks[bi].insts.len() {
+        pc.iib[f.blocks[bi].insts[ii].idx()] = ii.to_u32()
+    }
+}
+
+priv fn lv_pc_unmark_body(f: backend.ir.Func, body: backend.ir.BlockId, mut pc: LvPcState) {
+    let bi = body.idx()
+    let n = pc.iib.len()
+    for ii in 0..f.blocks[bi].insts.len() {
+        let idx = f.blocks[bi].insts[ii].idx()
+        if idx < n { pc.iib[idx] = backend.ir.NONE }
+    }
+}
+
+priv fn lv_pc_ensure_used_outside(f: backend.ir.Func, flow: backend.ir.FlowGraph, mut pc: LvPcState) {
+    let nvd = f.val_def.len()
+    if pc.used_valid && pc.used_epoch == f.epoch && pc.used_cfg_epoch == f.cfg_epoch && pc.used_outside.len() == nvd {
+        return
+    }
+    backend.ir.fill_u32(mut pc.inst_blk, f.insts.len(), backend.ir.NONE)
+    for ri in 0..flow.rpo.len() {
+        let bid = flow.rpo[ri]
+        let bi = bid.idx()
+        for ii in 0..f.blocks[bi].insts.len() {
+            pc.inst_blk[f.blocks[bi].insts[ii].idx()] = bid.id
+        }
+    }
+    backend.ir.fill_bool(mut pc.used_outside, nvd, false)
+    let nib = pc.inst_blk.len()
+    for ri in 0..flow.rpo.len() {
+        let obid = flow.rpo[ri]
+        let ob = obid.idx()
+        for ii in 0..f.blocks[ob].insts.len() {
+            pc.uses_buf.clear()
+            f.inst_uses(f.blocks[ob].insts[ii], mut pc.uses_buf)
+            for ui in 0..pc.uses_buf.len() {
+                let raw = pc.uses_buf[ui]
+                if raw.is_none() { continue }
+                let uv = f.resolve(raw)
+                let uvi = uv.idx()
+                if uv.is_none() || uvi >= nvd { continue }
+                let d = f.val_def[uvi]
+                let db: u32 = if d.kind == .Param {
+                    d.owner
+                } else if d.kind == .Inst && d.owner.to_u64() < nib {
+                    pc.inst_blk[d.owner.to_u64()]
+                } else {
+                    backend.ir.NONE
+                }
+                if db != backend.ir.NONE && db != obid.id {
+                    pc.used_outside[uvi] = true
+                }
+            }
+        }
+    }
+    pc.used_valid = true
+    pc.used_epoch = f.epoch
+    pc.used_cfg_epoch = f.cfg_epoch
+}
+
+// Returns .None if `v` is a disallowed escaping value, else .Some(1) for a
+// varying escape or .Some(0) for an unused/invariant value.
+priv fn lv_pc_record_escape(
+    f: backend.ir.Func,
+    body: backend.ir.BlockId,
+    pc: LvPcState,
+    allow_out: [backend.ir.Val],
+    v: backend.ir.Val,
+    mut out_vals: Vec<backend.ir.Val>,
+) -> Option<u64> {
+    if v.idx() >= pc.used_outside.len() || !pc.used_outside[v.idx()] { return .Some(0) }
+    let is_var = !lv_is_inv(f, body, pc.iib.view_of(), [], v)
+    if is_var && !lv_pc_in_vals(allow_out, f.peel_copy(v)) { return .None }
+    out_vals.push(v)
+    .Some(if is_var { 1 } else { 0 })
+}
+
+// Verify `e_exit` arguments first, then collect body-defined outside uses
+// (invariants plus `allow_out`, threaded via `exit_blk` when `body` is its sole
+// pred) using the lazily cached function-wide `used_outside` index.
+priv fn lv_pc_check_escapes(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    site: LvLoopSite,
+    allow_out: [backend.ir.Val],
+    allow_exit: [backend.ir.Val],
+    mut pc: LvPcState,
+    mut out_vals: Vec<backend.ir.Val>,
+) -> bool {
+    for i in 0..f.edges[site.e_exit.idx()].args_len.to_u64() {
+        let av = f.resolve(f.edge_arg(site.e_exit, i))
+        if !lv_pc_in_vals(allow_exit, f.peel_copy(av)) && !lv_is_inv(f, site.body, pc.iib.view_of(), [], av) {
+            return false
+        }
+    }
+    lv_pc_ensure_used_outside(f, flow, mut pc)
+    let var_count: u64 = 0
+    let bi = site.body.idx()
+    for pi in 0..f.blocks[bi].params.len() {
+        let pv = f.blocks[bi].params[pi]
+        if f.val_def[pv.idx()].kind != .Param { continue }
+        let .Some(dv) = lv_pc_record_escape(f, site.body, pc, allow_out, pv, mut out_vals) else { return false }
+        var_count += dv
+    }
+    for ii in 0..f.blocks[bi].insts.len() {
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Call || inst.op == .CallIndirect { return false }
+        if inst.res != backend.ir.NONE {
+            let r1 = backend.ir.Val { id: inst.res }
+            if f.owns_val(iid, r1) {
+                let .Some(dv) = lv_pc_record_escape(f, site.body, pc, allow_out, r1, mut out_vals) else { return false }
+                var_count += dv
+            }
+        }
+        if inst.res2 != backend.ir.NONE {
+            let r2 = backend.ir.Val { id: inst.res2 }
+            if f.owns_val(iid, r2) {
+                let .Some(dv) = lv_pc_record_escape(f, site.body, pc, allow_out, r2, mut out_vals) else { return false }
+                var_count += dv
+            }
+        }
+    }
+    if var_count > 0 {
+        let eps = flow.preds(site.exit_blk)
+        if eps.len() != 1 || eps[0].pred != site.body { return false }
+        let cur_params = f.blocks[site.exit_blk.idx()].params.len()
+        if cur_params > 65535 || var_count > 65535 - cur_params { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct LvValMap {
+    priv from: backend.ir.Val,
+    priv to: backend.ir.Val,
+}
+
+priv fn lv_pc_map_exit_args(mut f: backend.ir.Func, vexit: backend.ir.BlockId, body: backend.ir.BlockId, iib: [u32], init_args: [backend.ir.Val], orig: [backend.ir.Val], maps: [LvValMap]) -> Vec<backend.ir.Val> {
+    let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(orig.len())
+    for i in 0..orig.len() {
+        let ap = f.peel_copy(orig[i])
+        let mv = for j in 0..maps.len() {
+            if ap == maps[j].from { break maps[j].to }
+        } else { lv_materialize_inv(mut f, vexit, body, iib, init_args, orig[i]) }
+        out.push(mv)
+    }
+    out
+}
+
+priv fn lv_pc_is_vec_self_loop(f: backend.ir.Func, b: backend.ir.BlockId, mut pc: LvPcState) -> bool {
+    if pc.vec_loop.len() != f.blocks.len() {
+        backend.ir.fill_u8(mut pc.vec_loop, f.blocks.len(), 0)
+    }
+    let bi = b.idx()
+    let cached = pc.vec_loop[bi]
+    if cached != 0 { return cached == 2 }
+    let is_vl = lv_block_is_vec_self_loop(f, b)
+    pc.vec_loop[bi] = if is_vl { 2 } else { 1 }
+    is_vl
+}
+
+// True when `body` is already the scalar fallback arm of a vector-loop guard.
+// Conservatively returns true when `body` has more than 64 predecessor edges.
+priv fn lv_pc_is_vec_fallback(f: backend.ir.Func, flow: backend.ir.FlowGraph, body: backend.ir.BlockId, mut pc: LvPcState) -> bool {
+    let bps = flow.preds(body)
+    if bps.len() > 64 { return true }
+    for i in 0..bps.len() {
+        let p = bps[i].pred
+        if p == body || !flow.is_reachable(p) { continue }
+        let .Some(bs) = split_brif_target(f, p, body) else { continue }
+        if lv_pc_is_vec_self_loop(f, bs.other_blk, mut pc) { return true }
+        if f.block_term(bs.other_blk) is .Some(qt) {
+            let qi = f.insts[qt.idx()]
+            if qi.op == .Jump && lv_pc_is_vec_self_loop(f, f.edges[qi.a.to_u64()].target, mut pc) { return true }
+            if qi.op == .BrIf {
+                let t_ok = lv_pc_is_vec_self_loop(f, f.edges[qi.b.to_u64()].target, mut pc)
+                if t_ok && lv_pc_is_vec_self_loop(f, f.edges[qi.c.to_u64()].target, mut pc) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Combine load/store proof flags (`MEM_NOTRAP | MEM_DROPPABLE`) when both sides
+// carry at least one proof bit. Keep `MEM_NOTRAP` only when both sides carry it;
+// otherwise symmetrically downgrade both to `MEM_DROPPABLE`.
+priv fn lv_pc_combine_proof_flags(ld_fl: u8, st_fl: u8) -> Option<(u8, u8)> {
+    let .Some(grp) = opt_combine_mem_proof_group(opt_mem_proof_group(ld_fl), opt_mem_proof_group(st_fl)) else {
+        return .None
+    }
+    match grp {
+        .Plain => .None,
+        .Droppable => .Some((backend.ir.MEM_DROPPABLE, backend.ir.MEM_DROPPABLE)),
+        .Notrap => .Some((ld_fl, st_fl)),
+    }
+}
+
+// True when `v` is proven initialized along an edge leaving `pred` under
+// `interp` `check_proofs`: either via `val_is_init`, or because `pred`'s
+// terminator already branches on `v` (via `Switch` or a scalar `ICmp` `BrIf`,
+// both of which require every byte of `v` to be initialized).
+priv fn lv_pc_val_init_on_pred(m: backend.ir.Module, f: backend.ir.Func, pred: backend.ir.BlockId, v: backend.ir.Val) -> bool {
+    if v.is_none() { return false }
+    if val_is_init(m, f, v.id, 6) { return true }
+    let vp = f.peel_copy(v)
+    if vp.is_none() { return false }
+    let .Some(tid) = f.block_term(pred) else { return false }
+    let term = f.insts[tid.idx()]
+    if term.a == backend.ir.NONE { return false }
+    let ta = f.peel_copy(backend.ir.Val { id: term.a })
+    if ta.is_none() { return false }
+    if term.op == .Switch { return ta == vp }
+    if term.op == .BrIf {
+        if opt_def_inst_with(f, ta, .PeelCopy) is .Some(dp) {
+            let ci = dp.1
+            if ci.op == .ICmp && !ci.ty.is_vec() && ci.a != backend.ir.NONE && ci.b != backend.ir.NONE {
+                return f.peel_copy(backend.ir.Val { id: ci.a }) == vp || f.peel_copy(backend.ir.Val { id: ci.b }) == vp
+            }
+        }
+    }
+    false
+}
+
+priv fn lv_pc_count_init_on_entry(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    body: backend.ir.BlockId,
+    ci: u64,
+) -> bool {
+    let bps = flow.preds(body)
+    if bps.len() > 64 { return false }
+    let has_ext = false
+    for i in 0..bps.len() {
+        let pe = bps[i]
+        if pe.pred == body || !flow.is_reachable(pe.pred) { continue }
+        if f.edges[pe.edge.idx()].args_len != 2 { return false }
+        let c_arg = f.edge_arg(pe.edge, ci)
+        if !lv_pc_val_init_on_pred(m, f, pe.pred, c_arg) { return false }
+        has_ext = true
+    }
+    has_ext
+}
+
+// Match `k` ascending contiguous non-volatile `i8` copies `d[doff+j] = s[soff+j]`.
+priv fn lv_pc_match_copy_mem(f: backend.ir.Func, body: backend.ir.BlockId, p0: LidCdPtr, p1: LidCdPtr, k: u64) -> Option<(LidCdPtr, LidCdPtr, i32, i32, u8, u8)> {
+    let (bi, ni) = (body.idx(), f.blocks[body.idx()].insts.len())
+    let lds: Vec<backend.ir.Inst> = []
+    let sts: Vec<backend.ir.Inst> = []
+    for ii in 0..ni {
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume || ii + 1 == ni { continue }
+        if inst.op == .Load && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && inst.ty == .I8 && inst.res != backend.ir.NONE && inst.a != backend.ir.NONE && lds.len() < k && f.owns_val(iid, backend.ir.Val { id: inst.res }) {
+            lds.push(inst)
+        } else if inst.op == .Store && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && inst.ty == .I8 && inst.a != backend.ir.NONE && inst.b != backend.ir.NONE && sts.len() < k {
+            sts.push(inst)
+        } else if !inst.op.is_pure_notrap() { return .None }
+    }
+    if lds.len() != k || sts.len() != k { return .None }
+    let ki = k.to_i64()
+    let (d, s) = if lv_pc_ptr_off(f, backend.ir.Val { id: sts[0].a }, sts[0].c.to_i32(), p0.param, p0.next, ki) is .Some(_) { (p0, p1) } else { (p1, p0) }
+    let d0: i64 = 0
+    let s0: i64 = 0
+    let ld_fl: u8 = MEM_PROOF_MASK
+    let st_fl: u8 = MEM_PROOF_MASK
+    for j in 0..k {
+        let .Some(do_j) = lv_pc_ptr_off(f, backend.ir.Val { id: sts[j].a }, sts[j].c.to_i32(), d.param, d.next, ki) else { return .None }
+        let .Some(so_j) = lv_pc_ptr_off(f, backend.ir.Val { id: lds[j].a }, lds[j].b.to_i32(), s.param, s.next, ki) else { return .None }
+        if j == 0 {
+            d0 = do_j
+            s0 = so_j
+        } else if do_j != d0 + j.to_i64() || so_j != s0 + j.to_i64() { return .None }
+        let ld_res = backend.ir.Val { id: lds[j].res }
+        if f.peel_copy(backend.ir.Val { id: sts[j].b }) != ld_res { return .None }
+        ld_fl = ld_fl & opt_vec_mem_flags(lds[j].flags)
+        st_fl = st_fl & opt_vec_mem_flags(sts[j].flags)
+    }
+    // Require every scalar load and store to carry MEM_DROPPABLE or MEM_NOTRAP:
+    // the pre-loop length/alias guards observe c_init, d_init, and s_init
+    // before iteration 0, and widened 16B loads/stores reorder across each
+    // other (including batched k-byte loops and the overlapping tail). With all
+    // accesses carrying proof bits and no other trapping ops in body, any
+    // uninit control/address operand (c_init, d_init, s_init), faulting access,
+    // or dead-slot access is already a ProofViolation in the scalar loop under
+    // check_proofs (while uninit payload bytes are copied per-byte without
+    // faulting), so a plain MemFault is never turned into a ProofViolation.
+    // Keep MEM_NOTRAP only
+    // when both sides carry it; otherwise downgrade both to MEM_DROPPABLE.
+    let .Some((out_ld_fl, out_st_fl)) = lv_pc_combine_proof_flags(ld_fl, st_fl) else { return .None }
+    if d0 < -2147483632 || d0 > 2147483647 || s0 < -2147483632 || s0 > 2147483647 { return .None }
+    .Some((d, s, d0.to_i32(), s0.to_i32(), out_ld_fl, out_st_fl))
+}
+
+// Vectorize `k`-byte-unrolled contiguous countdown pointer-copy loops (`k` in 1..=8).
+// Guards `n >= ceil(16/k)*k` and two-sided `|(d+doff) - (s+soff)| >= 16`, then copies
+// exact `total = n - (n % k)` bytes via 16B chunks plus an overlapping `[total-16, total)`
+// 16B copy (align 1, exact for `d >= s+16` and `s >= d+16`, zero OOB accesses).
+priv fn lv_vectorize_ptr_copy(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, body: backend.ir.BlockId, mut pc: LvPcState) -> Option<backend.ir.BlockId> {
+    let (bi, ni) = (body.idx(), f.blocks[body.idx()].insts.len())
+    if body == f.entry || !flow.is_reachable(body) || ni < 3 || ni > 128 { return .None }
+    let .Some(ls) = classify_self_loop(f, flow, body) else { return .None }
+    let term = f.insts[ls.term_id.idx()]
+    if term.a == backend.ir.NONE { return .None }
+    let ptrs: Vec<LidCdPtr> = []
+    let ci: u64 = 3
+    let k: u64 = 0
+    let c_ty: backend.ir.Ty = .I32
+    let c_next = backend.ir.Val.none()
+    for pi in 0..f.blocks[bi].params.len() {
+        let param = f.blocks[bi].params[pi]
+        if f.val_def[param.idx()].kind != .Param { return .None }
+        let latch = f.peel_copy(f.edge_arg(ls.e_back, pi))
+        let pty = f.ty_of(param)
+        if latch.is_none() { return .None }
+        if (pty == .I32 || pty == .I64) && ci == 3 {
+            let .Some(cs) = match_int_iv_step(f, param, latch) else { return .None }
+            let dec = lv_pc_neg_masked(cs.step, pty.mask64())
+            if cs.ty != pty || dec < 1 || dec > 8 { return .None }
+            ci = pi
+            k = dec
+            c_ty = pty
+            c_next = latch
+        } else if pty == .Ptr && ptrs.len() < 2 {
+            let .Some(ps) = match_ptr_iv_step(f, param, latch) else { return .None }
+            let st = ps.step.to_i64()
+            if st < 1 || st > 8 { return .None }
+            ptrs.push(LidCdPtr { slot: pi, param, next: latch, step: st.to_u64() })
+        } else { return .None }
+    }
+    if ci == 3 || ptrs.len() != 2 || ptrs[0].step != k || ptrs[1].step != k { return .None }
+    let .Some(cmp) = lid_match_cmp(f, backend.ir.Val { id: term.a }, c_next, ls.cont_on_true) else { return .None }
+    let .Some(raw_b) = f.as_iconst(cmp.1) else { return .None }
+    let b = raw_b & c_ty.mask64()
+    let guard_cc: backend.ir.ICond = if (cmp.0 == .Ugt && b == k - 1) || (cmp.0 == .Uge && b == k) || (k == 1 && cmp.0 == .Ne && b == 0) {
+        .Uge
+    } else if (cmp.0 == .Sgt && b == k - 1) || (cmp.0 == .Sge && b == k) { .Sge } else { return .None }
+    let .Some(mm) = lv_pc_match_copy_mem(f, body, ptrs[0], ptrs[1], k) else { return .None }
+    if lv_pc_is_vec_fallback(f, flow, body, mut pc) || lv_is_scalar_epilogue(f, flow, body, ls.exit_blk) { return .None }
+    let (d, s, doff, soff, ld_fl, st_fl) = mm
+    let out_vals: Vec<backend.ir.Val> = []
+    let site = LvLoopSite { body, ph: backend.ir.BlockId.none(), e_exit: ls.e_exit, exit_blk: ls.exit_blk }
+    let allow: Vec<backend.ir.Val> = [d.next, s.next, c_next]
+    lv_pc_mark_body(f, body, mut pc)
+    if !lv_pc_check_escapes(f, flow, site, allow.view_of(), allow.view_of(), mut pc, mut out_vals) {
+        lv_pc_unmark_body(f, body, mut pc)
+        return .None
+    }
+    let .Some(ph_info) = lv_prepare_preheader(mut f, body) else {
+        lv_pc_unmark_body(f, body, mut pc)
+        return .None
+    }
+    let (ph, ph_term_id, ph_edge) = ph_info
+    assert f.edges[ph_edge.idx()].args_len == 3
+    let init_args = lv_edge_args(f, ph_edge)
+    let (d_init, s_init, c_init) = (init_args[d.slot], init_args[s.slot], init_args[ci])
+    site.ph = ph
+    let orig_exit_args = lv_thread_out_vals(mut f, site, pc.iib.view_of(), [], out_vals.view_of(), init_args.view_of())
+    let blks = lv_install_vec_blocks(mut f, body, ph_term_id, .GuardedAlias)
+    let (gblk, ablk, vpre, vblk, vexit) = (blks.vec_guard, blks.alias_blk, blks.vec_ph, blks.vec_loop, blks.vec_exit)
+    let c_th = f.iconst(gblk, c_ty, ((16 + k - 1) / k) * k)
+    let len_ok = f.icmp(gblk, guard_cc, c_init, c_th)
+    let _ = f.br_if(gblk, len_ok, ablk, [], body, init_args.view_of())
+    let d_base = if doff == 0 { d_init } else { f.ptr_add(ablk, d_init, backend.ir.Val.none(), doff) }
+    let s_base = if soff == 0 { s_init } else { f.ptr_add(ablk, s_init, backend.ir.Val.none(), soff) }
+    let di_u = f.unary(ablk, .PtrToInt, .I64, d_base)
+    let si_u = f.unary(ablk, .PtrToInt, .I64, s_base)
+    let diff = f.bin(ablk, .ISub, .I64, di_u, si_u)
+    let c15 = f.iconst(ablk, .I64, 15)
+    let shifted = f.bin(ablk, .IAdd, .I64, diff, c15)
+    let c31 = f.iconst(ablk, .I64, 31)
+    let disj = f.icmp(ablk, .Uge, shifted, c31)
+    let _ = f.br_if(ablk, disj, vpre, [], body, init_args.view_of())
+    let is_pow2 = (k & (k - 1)) == 0
+    let ck = f.iconst(vpre, c_ty, if is_pow2 { k - 1 } else { k })
+    let rem_k = if is_pow2 { f.bin(vpre, .And, c_ty, c_init, ck) } else { f.bin_flags(vpre, .URem, c_ty, backend.ir.FLAG_DIV_SAFE, c_init, ck) }
+    let total = f.bin(vpre, .ISub, c_ty, c_init, rem_k)
+    let c16 = f.iconst(vpre, c_ty, 16)
+    let _ = f.jump(vpre, vblk, [d_init, s_init, total])
+    let vd = f.add_param(vblk, .Ptr)
+    let vs = f.add_param(vblk, .Ptr)
+    let vr = f.add_param(vblk, c_ty)
+    let vv = f.load(vblk, .I8x16, vs, soff, ld_fl, 0)
+    let _ = f.store(vblk, vd, vv, doff, st_fl, 0)
+    let vd_next = f.ptr_add(vblk, vd, backend.ir.Val.none(), 16)
+    let vs_next = f.ptr_add(vblk, vs, backend.ir.Val.none(), 16)
+    let vr_next = f.bin(vblk, .ISub, c_ty, vr, c16)
+    let vmore = f.icmp(vblk, .Uge, vr_next, c16)
+    let _ = f.br_if(vblk, vmore, vblk, [vd_next, vs_next, vr_next], vexit, [])
+    let rem64 = if c_ty == .I64 { vr_next } else { f.unary(vexit, .ZExt, .I64, vr_next) }
+    let d_end = f.ptr_add(vexit, vd_next, rem64, 0)
+    let s_end = f.ptr_add(vexit, vs_next, rem64, 0)
+    let tv = f.load(vexit, .I8x16, s_end, soff - 16, ld_fl, 0)
+    let _ = f.store(vexit, d_end, tv, doff - 16, st_fl, 0)
+    let vexit_args = lv_pc_map_exit_args(mut f, vexit, body, pc.iib.view_of(), init_args.view_of(), orig_exit_args.view_of(), [
+        LvValMap { from: d.next, to: d_end },
+        LvValMap { from: s.next, to: s_end },
+        LvValMap { from: c_next, to: rem_k },
+    ])
+    let _ = f.jump(vexit, ls.exit_blk, vexit_args.view_of())
+    f.bump_flow()
+    lv_pc_state_invalidate(mut pc)
+    .Some(vblk)
+}
+
+// Vectorize a single-block in-place elementwise loop driven by a forward or
+// backward pointer IV (step = +/- elem_bytes) and a countdown IV (`--cnt != 0`),
+// or a `k`-byte-unrolled contiguous forward pointer-copy loop (`k` in 1..=8).
+// Note `cnt_init == 0` wraps to 2^W iterations in a do-while loop; the guard
+// `icmp uge cnt_init, VF` sends 0 (and 1..VF-1) straight to the scalar loop.
+priv fn lv_try_vectorize_ptr_countdown(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    body: backend.ir.BlockId,
+    wbits: u32,
+    mut pc: LvPcState,
+) -> Option<backend.ir.BlockId> {
+    if f.blocks[body.idx()].params.len() == 3 { return lv_vectorize_ptr_copy(mut f, flow, body, mut pc) }
+    let .Some(plan) = lv_pc_match_header(f, flow, body, wbits) else { return .None }
+    if lv_pc_is_vec_fallback(f, flow, body, mut pc) { return .None }
+    if !lv_pc_scan_body(f, mut plan) { return .None }
+    if plan.ld_flags == 0 && !lv_pc_count_init_on_entry(m, f, flow, body, plan.ci) { return .None }
+    lv_pc_mark_body(f, body, mut pc)
+    let ok = lv_pc_check_uses_and_dag(m, f, flow, wbits, mut plan, mut pc)
+    let res = if ok { lv_pc_emit(mut f, plan, pc.iib.view_of()) } else { .None }
+    if res is .Some(_) {
+        lv_pc_state_invalidate(mut pc)
+    } else {
+        lv_pc_unmark_body(f, body, mut pc)
+    }
+    res
+}

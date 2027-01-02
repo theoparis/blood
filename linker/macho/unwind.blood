@@ -1,0 +1,820 @@
+namespace linker.macho
+
+// Clean-room Mach-O arm64 `__TEXT,__unwind_info` (version 1) builder and
+// GC/ICF integration helpers per `mach-o/compact_unwind_encoding.h`.
+// Emits `UNWIND_SECOND_LEVEL_REGULAR` pages (up to 511 entries per 4096-byte page).
+
+priv const UW_HDR_SIZE: u64 = 28
+priv const UW_MAX_PERSONALITIES: u64 = 3
+priv const UW_MAX_REGULAR_ENTRIES: u64 = 511 // 8 + 511 * 8 = 4096
+priv const UW_ARM64_NOP: u32 = 0xD503_201F
+
+/// One deferred LSDA `lsdaOffset` slot inside `UnwindInfo.bytes`, patched once
+/// all segment and atom virtual addresses are finalized.
+@derive(Copy, Eq, Show)
+priv struct UnwindLsdaPatch {
+    priv byte_off: u64,
+    priv lsda_addend: i64,
+    priv lsda_sym: linker.core.SymId,
+    priv file: linker.core.FileId,
+}
+
+/// Built `__TEXT,__unwind_info` payload plus deferred LSDA offset patches.
+priv struct UnwindInfo {
+    priv bytes: Vec<u8>,
+    priv lsda_patches: Vec<UnwindLsdaPatch>,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct UwEntry {
+    func_off: u32,
+    end_off: u32,
+    enc: u32,
+    has_lsda: bool,
+    rec_idx: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct UwSpan {
+    atom_idx: u64,
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct UwSymOff {
+    atom_idx: u64,
+    off: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct UwRelSpan {
+    start: u64,
+    end: u64,
+}
+
+@inline
+priv fn uw_atom_live(g: linker.core.Graph, aid: linker.core.AtomId) -> bool {
+    if aid.is_nil() || aid.idx() >= g.atoms.len() {
+        return false
+    }
+    let fl = g.atoms[aid.idx()].flags
+    (fl & linker.core.ATOM_LIVE) != 0 && (fl & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) == 0
+}
+
+priv fn uw_file_label(g: linker.core.Graph, fid: linker.core.FileId) -> str {
+    if !fid.is_nil() && fid.idx() < g.files.len() {
+        g.files[fid.idx()].label.clone()
+    } else {
+        "__TEXT,__unwind_info"
+    }
+}
+
+priv fn uw_eh_file_mask(g: linker.core.Graph, ctx: MachContext) -> Vec<bool> {
+    let mask: Vec<bool> = Vec.filled(g.files.len(), false)
+    for fid in ctx.eh_frame_files.view_of() {
+        if !fid.is_nil() && fid.idx() < mask.len() {
+            mask[fid.idx()] = true
+        }
+    }
+    mask
+}
+
+/// Deduplication key for a personality symbol: `(true, GlobalId)` for non-locals,
+/// `(false, SymId)` for locals.
+priv fn uw_pers_key(g: linker.core.Graph, sid: linker.core.SymId, fid: linker.core.FileId) -> (bool, u32) fails { linker.core.Error } {
+    if sid.is_nil() || sid.idx() >= g.symbols.len() {
+        fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind personality symbol out of range")
+    }
+    let sy = g.symbols[sid.idx()]
+    if sy.bind != .Local && !sy.global.is_nil() {
+        (true, sy.global.raw)
+    } else {
+        (false, sid.raw)
+    }
+}
+
+/// Resolve a compact-unwind LSDA symbol plus addend to a `u32` offset from `text_vmaddr`.
+priv fn uw_resolve_lsda_off(
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    atom_vaddr: [u64],
+    text_vmaddr: u64,
+    sid: linker.core.SymId,
+    addend: i64,
+    fid: linker.core.FileId,
+) -> u32 fails { linker.core.Error } {
+    if sid.is_nil() || sid.idx() >= g.symbols.len() {
+        fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind LSDA symbol out of range")
+    }
+    let sy = g.symbols[sid.idx()]
+    let dsid = sid
+    if sy.bind != .Local {
+        if sy.global.is_nil() || sy.global.idx() >= g.globals.len() {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind LSDA global symbol out of range")
+        }
+        let gl = g.globals[sy.global.idx()]
+        match gl.state {
+            .DefGlobal | .DefWeak | .Common => {
+                if gl.is_abs || gl.def.is_nil() || gl.def.idx() >= g.symbols.len() {
+                    fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind LSDA must resolve to a defined atom")
+                }
+                dsid = gl.def
+            }
+            _ => {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind LSDA must resolve to a locally defined atom")
+            }
+        }
+    }
+    let ds = g.symbols[dsid.idx()]
+    if ds.place != .Atom || ds.atom.is_nil() || ds.atom.idx() >= g.atoms.len() {
+        fail linker.core.Error.of(.MalformedObject, uw_file_label(g, fid), "compact unwind LSDA symbol is not in an atom")
+    }
+    let ta = ds.atom
+    let toff = ds.value
+    let ea = addend
+    if (g.atoms[ta.idx()].flags & linker.core.ATOM_MERGED_OUT) != 0 {
+        if ds.kind == .Section && ea >= 0 {
+            let .Some(in_off) = linker.core.checked_add(toff, ea.to_u64()) else {
+                fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, fid), "compact unwind LSDA merged offset overflow")
+            }
+            let .Some((ca, co)) = mt.translate(ta, in_off) else {
+                fail linker.core.Error.of(.DiscardedSectionRef, uw_file_label(g, fid), "compact unwind LSDA references discarded merged piece")
+            }
+            ta = ca
+            toff = co
+            ea = 0
+        } else {
+            let .Some((ca, co)) = mt.translate(ta, toff) else {
+                fail linker.core.Error.of(.DiscardedSectionRef, uw_file_label(g, fid), "compact unwind LSDA references discarded merged atom")
+            }
+            ta = ca
+            toff = co
+        }
+    }
+    if !uw_atom_live(g, ta) || ta.idx() >= atom_vaddr.len() {
+        fail linker.core.Error.of(.DiscardedSectionRef, uw_file_label(g, fid), "compact unwind LSDA references non-live atom")
+    }
+    let .Some(sym_va) = linker.core.checked_add(atom_vaddr[ta.idx()], toff) else {
+        fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, fid), "compact unwind LSDA address overflow")
+    }
+    let delta = linker.core.WideDelta.eval(sym_va, ea, text_vmaddr)
+    let .Some(off32) = delta.to_u32() else {
+        fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, fid), "compact unwind LSDA offset outside u32 range from __TEXT")
+    }
+    if off32 == 0 {
+        fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, fid), "compact unwind LSDA points at Mach-O header")
+    }
+    off32
+}
+
+/// Conditional GC edges from each compact-unwind owning atom to its personality
+/// and LSDA symbols (never roots dead code).
+pub fn unwind_gc_deps(g: linker.core.Graph, ctx: MachContext) -> Vec<linker.core.EhDep> fails { linker.core.Error } {
+    let out: Vec<linker.core.EhDep> = []
+    for rec in ctx.unwind_recs.view_of() {
+        if rec.owner.is_nil() || rec.owner.idx() >= g.atoms.len() {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind owner atom out of range")
+        }
+        if !rec.personality.is_nil() {
+            if rec.personality.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind personality symbol out of range")
+            }
+            out.push(linker.core.EhDep { owner: rec.owner, sym: rec.personality })
+        }
+        if !rec.lsda_sym.is_nil() {
+            if rec.lsda_sym.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind LSDA symbol out of range")
+            }
+            out.push(linker.core.EhDep { owner: rec.owner, sym: rec.lsda_sym })
+        }
+    }
+    out
+}
+
+/// Return `(file, sym)` references held by compact-unwind records whose owning
+/// atom is live.
+pub fn unwind_live_refs(g: linker.core.Graph, ctx: MachContext) -> Vec<(linker.core.FileId, linker.core.SymId)> fails { linker.core.Error } {
+    let out: Vec<(linker.core.FileId, linker.core.SymId)> = []
+    for rec in ctx.unwind_recs.view_of() {
+        if rec.owner.is_nil() || rec.owner.idx() >= g.atoms.len() {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind owner atom out of range")
+        }
+        if !uw_atom_live(g, rec.owner) {
+            continue
+        }
+        if !rec.personality.is_nil() || !rec.lsda_sym.is_nil() {
+            if rec.file.is_nil() || rec.file.idx() >= g.files.len() {
+                fail linker.core.Error.of(.MalformedObject, "__TEXT,__unwind_info", "compact unwind file ID out of range")
+            }
+        }
+        if !rec.personality.is_nil() {
+            if rec.personality.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind personality symbol out of range")
+            }
+            out.push((rec.file, rec.personality))
+        }
+        if !rec.lsda_sym.is_nil() {
+            if rec.lsda_sym.idx() >= g.symbols.len() {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind LSDA symbol out of range")
+            }
+            out.push((rec.file, rec.lsda_sym))
+        }
+    }
+    out
+}
+
+/// Per-atom compact-unwind equivalence signatures for `ldcore.fold_identical_code`.
+/// `(std.u64.MAX, std.u64.MAX)` disqualifies an atom from ICF.
+pub fn unwind_icf_sigs(g: linker.core.Graph, ctx: MachContext) -> Vec<(u64, u64)> {
+    let na = g.atoms.len()
+    let sigs: Vec<(u64, u64)> = Vec.filled(na, (0, 0))
+    let bad = (std.u64.MAX, std.u64.MAX)
+    let bad_mask = UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK | UNWIND_IS_NOT_FUNCTION_START
+    for rec in ctx.unwind_recs.view_of() {
+        if !uw_atom_live(g, rec.owner) {
+            continue
+        }
+        let oi = rec.owner.idx()
+        let mode = rec.encoding & UNWIND_ARM64_MODE_MASK
+        let bad_mode = mode == UNWIND_ARM64_MODE_DWARF || mode == UNWIND_ARM64_MODE_FRAME_PAUTH_LR
+        if sigs[oi] != (0, 0)
+            || rec.owner_off != 0
+            || rec.length.to_u64() != g.atoms[oi].size
+            || !rec.personality.is_nil()
+            || !rec.lsda_sym.is_nil()
+            || (rec.encoding & bad_mask) != 0
+            || bad_mode {
+            sigs[oi] = bad
+        } else {
+            sigs[oi] = (1, rec.encoding.to_u64())
+        }
+    }
+    if !ctx.eh_frame_files.is_empty() {
+        let eh_mask = uw_eh_file_mask(g, ctx)
+        for ai in 0..na {
+            let fid = g.atoms[ai].file
+            if !fid.is_nil() && fid.idx() < eh_mask.len() && eh_mask[fid.idx()] {
+                sigs[ai] = bad
+            }
+        }
+    }
+    for fde in ctx.eh_fdes.view_of() {
+        if !fde.owner.is_nil() && fde.owner.idx() < sigs.len() {
+            sigs[fde.owner.idx()] = bad
+        }
+    }
+    for d in ctx.dice.view_of() {
+        if !d.atom.is_nil() && d.atom.idx() < sigs.len() {
+            sigs[d.atom.idx()] = bad
+        }
+    }
+    sigs
+}
+
+/// True iff at least one `CompactUnwindRec` belongs to a live atom.
+priv fn has_live_unwind(g: linker.core.Graph, ctx: MachContext) -> bool {
+    for rec in ctx.unwind_recs.view_of() {
+        if uw_atom_live(g, rec.owner) {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn uw_is_eh_exec_atom(a: linker.core.Atom, eh_mask: [bool]) -> bool {
+    a.size > 0
+        && (a.flags & linker.core.ATOM_EXEC) != 0
+        && (a.flags & linker.core.ATOM_LIVE) != 0
+        && (a.flags & (linker.core.ATOM_DISCARDED | linker.core.ATOM_MERGED_OUT)) == 0
+        && !a.file.is_nil()
+        && a.file.idx() < eh_mask.len()
+        && eh_mask[a.file.idx()]
+}
+
+priv fn uw_gap_is_padding(raw: [u8], cur: u64, gap_end: u64, syms: [UwSymOff], mut sp: u64, ai: u64) -> bool {
+    if cur == 0 {
+        return false
+    }
+    let glen = gap_end - cur
+    if glen >= 16 || (glen % 4) != 0 || gap_end > raw.len() {
+        return false
+    }
+    while sp < syms.len() && syms[sp].atom_idx == ai && syms[sp].off < cur {
+        sp += 1
+    }
+    if sp < syms.len() && syms[sp].atom_idx == ai && syms[sp].off < gap_end {
+        return false
+    }
+    let p = cur
+    while p < gap_end {
+        let w = std.bytes.load_u32_le(raw, p)
+        if w != UW_ARM64_NOP && w != 0 {
+            return false
+        }
+        p += 4
+    }
+    true
+}
+
+priv fn uw_collect_rel_spans(g: linker.core.Graph, a: linker.core.Atom) -> Vec<UwRelSpan> {
+    let out: Vec<UwRelSpan> = []
+    let rs = a.rel_start.to_u64()
+    let rl = a.rel_len.to_u64()
+    if rl == 0 || !linker.core.range_ok(g.relocs.len(), rs, rl) {
+        return out
+    }
+    for ri in rs..rs + rl {
+        let r = g.relocs[ri]
+        if r.code == 0 {
+            continue
+        }
+        let w = mr_width(r.code)
+        let eff_w: u64 = if w == 0 { 1 } else { w }
+        let end = match linker.core.checked_add(r.offset, eff_w) {
+            .Some(v) => v,
+            .None => std.u64.MAX,
+        }
+        out.push(UwRelSpan { start: r.offset, end })
+    }
+    if out.len() > 1 {
+        out.sort()
+    }
+    out
+}
+
+priv fn uw_gap_has_reloc(
+    g: linker.core.Graph,
+    a: linker.core.Atom,
+    cur: u64,
+    gap_end: u64,
+    mut rel_loaded: bool,
+    mut rel_spans: Vec<UwRelSpan>,
+    mut rp: u64,
+) -> bool {
+    if a.rel_len == 0 {
+        return false
+    }
+    if !rel_loaded {
+        rel_spans = uw_collect_rel_spans(g, a)
+        rel_loaded = true
+    }
+    while rp < rel_spans.len() && rel_spans[rp].end <= cur {
+        rp += 1
+    }
+    rp < rel_spans.len() && rel_spans[rp].start < gap_end
+}
+
+/// Verify exact compact-unwind interval coverage for every live non-empty
+/// executable atom belonging to a file in `ctx.eh_frame_files`.
+priv fn uw_check_eh_coverage(g: linker.core.Graph, ctx: MachContext) -> () fails { linker.core.Error } {
+    let eh_mask = uw_eh_file_mask(g, ctx)
+    let spans: Vec<UwSpan> = []
+    for rec in ctx.unwind_recs.view_of() {
+        if !uw_atom_live(g, rec.owner) {
+            continue
+        }
+        let oi = rec.owner.idx()
+        let a = g.atoms[oi]
+        if !uw_is_eh_exec_atom(a, eh_mask.view_of()) {
+            continue
+        }
+        let rlen = rec.length.to_u64()
+        let .Some(end_off) = linker.core.checked_add(rec.owner_off, rlen) else {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind range overflow")
+        }
+        if end_off > a.size {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind range exceeds owning atom")
+        }
+        if rlen == 0 {
+            continue
+        }
+        spans.push(UwSpan { atom_idx: oi, start: rec.owner_off, end: end_off })
+    }
+    if spans.len() > 1 {
+        spans.sort()
+    }
+
+    let syms: Vec<UwSymOff> = []
+    for sy in g.symbols.view_of() {
+        if sy.place == .Atom && sy.kind != .Section && !sy.atom.is_nil() && sy.atom.idx() < g.atoms.len() {
+            let ai = sy.atom.idx()
+            if uw_is_eh_exec_atom(g.atoms[ai], eh_mask.view_of()) {
+                syms.push(UwSymOff { atom_idx: ai, off: sy.value })
+            }
+        }
+    }
+    if syms.len() > 1 {
+        syms.sort()
+    }
+
+    let ip: u64 = 0
+    let sp: u64 = 0
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if !uw_is_eh_exec_atom(a, eh_mask.view_of()) {
+            continue
+        }
+        while ip < spans.len() && spans[ip].atom_idx < ai {
+            ip += 1
+        }
+        while sp < syms.len() && syms[sp].atom_idx < ai {
+            sp += 1
+        }
+        let raw: [u8] = if (a.flags & linker.core.ATOM_NOBITS) == 0 {
+            g.atom_bytes(linker.core.AtomId { raw: ai.to_u32() })
+        } else {
+            b""
+        }
+        let cur: u64 = 0
+        let ok = true
+        let rel_loaded = false
+        let rel_spans: Vec<UwRelSpan> = []
+        let rp: u64 = 0
+        while ip < spans.len() && spans[ip].atom_idx == ai {
+            let s = spans[ip]
+            ip += 1
+            if s.start > cur && (!uw_gap_is_padding(raw, cur, s.start, syms.view_of(), mut sp, ai)
+                || uw_gap_has_reloc(g, a, cur, s.start, mut rel_loaded, mut rel_spans, mut rp)) {
+                ok = false
+                break
+            }
+            if s.end > cur {
+                cur = s.end
+            }
+        }
+        if ok && cur < a.size && (!uw_gap_is_padding(raw, cur, a.size, syms.view_of(), mut sp, ai)
+            || uw_gap_has_reloc(g, a, cur, a.size, mut rel_loaded, mut rel_spans, mut rp)) {
+            ok = false
+        }
+        if !ok {
+            fail linker.core.Error.of(.Unsupported, uw_file_label(g, a.file), "Mach-O __TEXT,__eh_frame without compact unwind is not yet supported")
+        }
+    }
+}
+
+/// Validate all live compact-unwind records (and ensure every live non-empty
+/// executable atom in `ctx.eh_frame_files` has full compact-unwind interval
+/// coverage), then return up to 3 distinct personality `SymId`s in
+/// deterministic first-seen order.
+priv fn unwind_personalities(g: linker.core.Graph, ctx: MachContext) -> Vec<linker.core.SymId> fails { linker.core.Error } {
+    let pers: Vec<linker.core.SymId> = []
+    let keys: Vec<(bool, u32)> = []
+    let has_fde = eh_validate_live_pairing(g, ctx)?
+
+    for ri in 0..ctx.unwind_recs.len() {
+        let rec = ctx.unwind_recs[ri]
+        if !uw_atom_live(g, rec.owner) {
+            continue
+        }
+        let mode = rec.encoding & UNWIND_ARM64_MODE_MASK
+        if mode == UNWIND_ARM64_MODE_DWARF {
+            if ri >= has_fde.len() || !has_fde[ri] {
+                fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "Mach-O UNWIND_ARM64_MODE_DWARF record has no matching __TEXT,__eh_frame FDE")
+            }
+        } else if mode == UNWIND_ARM64_MODE_FRAME_PAUTH_LR {
+            fail linker.core.Error.of(.Unsupported, uw_file_label(g, rec.file), "Mach-O compact unwind pointer-auth frame mode is not supported")
+        } else if mode != 0 && mode != UNWIND_ARM64_MODE_FRAMELESS && mode != UNWIND_ARM64_MODE_FRAME {
+            fail linker.core.Error.of(.Unsupported, uw_file_label(g, rec.file), "unsupported Mach-O arm64 compact unwind mode")
+        }
+        let has_lsda_flag = (rec.encoding & UNWIND_HAS_LSDA) != 0
+        if has_lsda_flag != !rec.lsda_sym.is_nil() {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "compact unwind UNWIND_HAS_LSDA flag disagrees with LSDA symbol")
+        }
+        if (rec.encoding & UNWIND_PERSONALITY_MASK) != 0 {
+            fail linker.core.Error.of(.MalformedObject, uw_file_label(g, rec.file), "input compact unwind record has non-zero personality index")
+        }
+        if !rec.personality.is_nil() {
+            let k = uw_pers_key(g, rec.personality, rec.file)?
+            let seen = for ek in keys.view_of() {
+                if ek == k { break true }
+            } else { false }
+            if !seen {
+                if pers.len() >= UW_MAX_PERSONALITIES {
+                    fail linker.core.Error.of(.Unsupported, uw_file_label(g, rec.file), "more than 3 distinct unwind personality routines")
+                }
+                keys.push(k)
+                pers.push(rec.personality)
+            }
+        }
+    }
+
+    if !ctx.eh_frame_files.is_empty() {
+        uw_check_eh_coverage(g, ctx)?
+    }
+
+    pers
+}
+
+/// Build the `__TEXT,__unwind_info` section payload (version 1, regular
+/// second-level pages). `personality_got_offs` must be parallel to
+/// `unwind_personalities(g, ctx)` and is written at byte offset 28.
+/// LSDA offsets are emitted as `0` placeholders and recorded in `lsda_patches`
+/// for `patch_unwind_lsdas` after all segment and atom addresses are final.
+/// Returns empty `bytes` when there are no live compact-unwind records.
+priv fn uw_collect_pers_keys(g: linker.core.Graph, pers: [linker.core.SymId]) -> Vec<(bool, u32)> fails { linker.core.Error } {
+    let pers_keys: Vec<(bool, u32)> = Vec.with_capacity(pers.len())
+    for ps in pers {
+        pers_keys.push(uw_pers_key(g, ps, linker.core.FileId.nil())?)
+    }
+    pers_keys
+}
+
+priv fn build_unwind_info_with_eh(
+    g: linker.core.Graph,
+    ctx: MachContext,
+    atom_vaddr: [u64],
+    text_vmaddr: u64,
+    personality_got_offs: [u32],
+    pers_keys: [(bool, u32)],
+    cu_fde_off: [u32],
+    slot_cap_by_atom: [u64],
+    max_bytes: u64,
+) -> UnwindInfo fails { linker.core.Error } {
+    if personality_got_offs.len() != pers_keys.len() {
+        fail linker.core.Error.of(.BadOptions, "__TEXT,__unwind_info", "personality GOT offset count does not match unwind_personalities")
+    }
+    if !has_live_unwind(g, ctx) {
+        return UnwindInfo { bytes: [], lsda_patches: [] }
+    }
+    if atom_vaddr.len() < g.atoms.len() {
+        fail linker.core.Error.of(.Internal, "__TEXT,__unwind_info", "atom_vaddr table shorter than graph atoms")
+    }
+
+    let uw_count: Vec<u32> = if !slot_cap_by_atom.is_empty() {
+        let counts: Vec<u32> = Vec.filled(g.atoms.len(), 0)
+        for ri in 0..ctx.unwind_recs.len() {
+            let rec = ctx.unwind_recs[ri]
+            if uw_atom_live(g, rec.owner) {
+                let oi = rec.owner.idx()
+                if counts[oi] < std.u32.MAX {
+                    counts[oi] += 1
+                }
+            }
+        }
+        counts
+    } else {
+        []
+    }
+
+    let u32_max = std.u32.MAX.to_u64()
+    let entries: Vec<UwEntry> = []
+    for ri in 0..ctx.unwind_recs.len() {
+        let rec = ctx.unwind_recs[ri]
+        if !uw_atom_live(g, rec.owner) {
+            continue
+        }
+        let oi = rec.owner.idx()
+        let .Some(func_va) = linker.core.checked_add(atom_vaddr[oi], rec.owner_off) else {
+            fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, rec.file), "compact unwind function address overflow")
+        }
+        if func_va < text_vmaddr {
+            fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, rec.file), "compact unwind function precedes __TEXT")
+        }
+        let func_off_u64 = func_va - text_vmaddr
+        let eff_len = if !uw_count.is_empty()
+            && oi < slot_cap_by_atom.len()
+            && uw_count[oi] == 1
+            && slot_cap_by_atom[oi] > g.atoms[oi].size
+            && is_simple_full_slot_unwind(rec, g.atoms[oi].size) {
+            slot_cap_by_atom[oi]
+        } else {
+            rec.length.to_u64()
+        }
+        let .Some(end_off_u64) = linker.core.checked_add(func_off_u64, eff_len) else {
+            fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, rec.file), "compact unwind function end overflow")
+        }
+        if end_off_u64 > u32_max {
+            fail linker.core.Error.of(.RelocOverflow, uw_file_label(g, rec.file), "compact unwind function end exceeds u32 offset from __TEXT")
+        }
+
+        let pers_idx: u32 = 0
+        if !rec.personality.is_nil() {
+            let k = uw_pers_key(g, rec.personality, rec.file)?
+            for pi in 0..pers_keys.len() {
+                if pers_keys[pi] == k {
+                    pers_idx = (pi + 1).to_u32()
+                    break
+                }
+            }
+            if pers_idx == 0 {
+                fail linker.core.Error.of(.Internal, "__TEXT,__unwind_info", "missing personality index")
+            }
+        }
+        let base_enc = if (rec.encoding & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF {
+            if ri >= cu_fde_off.len() || cu_fde_off[ri] == linker.core.NIL || cu_fde_off[ri] > UNWIND_ARM64_DWARF_SECTION_OFFSET {
+                fail linker.core.Error.of(.Internal, "__TEXT,__unwind_info", "missing or out-of-range FDE offset for UNWIND_ARM64_MODE_DWARF")
+            }
+            (rec.encoding & (0xFFFF_FFFF ^ (UNWIND_PERSONALITY_MASK | UNWIND_ARM64_DWARF_SECTION_OFFSET))) | cu_fde_off[ri]
+        } else {
+            rec.encoding & (0xFFFF_FFFF ^ UNWIND_PERSONALITY_MASK)
+        }
+        let enc = base_enc | (pers_idx << 28)
+        let has_lsda = !rec.lsda_sym.is_nil()
+        entries.push(UwEntry {
+            func_off: func_off_u64.to_u32(),
+            end_off: end_off_u64.to_u32(),
+            enc,
+            has_lsda,
+            rec_idx: ri,
+        })
+    }
+    if entries.len() > 1 {
+        entries.sort()
+    }
+
+    // Flatten into strictly ascending `(func_off, enc)` entries with zero-encoding
+    // gap fillers and adjacent coalescing (only when neither entry has an LSDA).
+    let flat: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
+    let lsdas: Vec<(u32, u64)> = []
+    let have_prev = false
+    let prev_func: u32 = 0
+    let prev_end: u32 = 0
+    let prev_enc: u32 = 0
+    let prev_has_lsda = false
+    let last_end: u32 = 0
+
+    for e in entries.view_of() {
+        if have_prev {
+            if e.func_off < prev_end {
+                fail linker.core.Error.of(.MalformedObject, "__TEXT,__unwind_info", "overlapping compact unwind records")
+            }
+            if e.func_off == prev_func {
+                // Previous record was zero-length at the same offset.
+                if e.end_off == e.func_off && !e.has_lsda {
+                    continue
+                }
+                if prev_has_lsda {
+                    fail linker.core.Error.of(.MalformedObject, "__TEXT,__unwind_info", "duplicate compact unwind records at same function offset")
+                }
+                let li = flat.len() - 1
+                if flat[li].0 == e.func_off {
+                    flat[li] = (e.func_off, e.enc)
+                    prev_enc = e.enc
+                    prev_has_lsda = e.has_lsda
+                    prev_end = e.end_off
+                    if e.has_lsda {
+                        lsdas.push((e.func_off, e.rec_idx))
+                    }
+                    if e.end_off > last_end {
+                        last_end = e.end_off
+                    }
+                    continue
+                }
+            } else if prev_end < e.func_off {
+                if (prev_enc != 0 || prev_has_lsda) && prev_end > flat[flat.len() - 1].0 {
+                    flat.push((prev_end, 0))
+                    prev_enc = 0
+                    prev_has_lsda = false
+                }
+            }
+        }
+
+        let is_dw = (e.enc & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF
+        if !(have_prev && !is_dw && !e.has_lsda && !prev_has_lsda && prev_enc == e.enc) {
+            flat.push((e.func_off, e.enc))
+            prev_enc = e.enc
+            prev_has_lsda = e.has_lsda
+        }
+        if e.has_lsda {
+            lsdas.push((e.func_off, e.rec_idx))
+        }
+        prev_func = e.func_off
+        prev_end = e.end_off
+        if e.end_off > last_end {
+            last_end = e.end_off
+        }
+        have_prev = true
+    }
+
+    let last_func_off = flat[flat.len() - 1].0
+    let sentinel_end: u32 = if last_end == last_func_off && last_end < std.u32.MAX {
+        last_end + 1
+    } else {
+        last_end
+    }
+
+    // Compute exact section layout with checked arithmetic.
+    let cap = if max_bytes < u32_max { max_bytes } else { u32_max }
+    let n_pages = (flat.len() - 1) / UW_MAX_REGULAR_ENTRIES + 1
+    let index_off = UW_HDR_SIZE + pers_keys.len() * 4
+    let index_count = n_pages + 1
+    let .Some(index_bytes) = linker.core.checked_mul(index_count, 12) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind index size overflow")
+    }
+    let .Some(lsda_base) = linker.core.checked_add(index_off, index_bytes) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind LSDA offset overflow")
+    }
+    let .Some(lsda_bytes) = linker.core.checked_mul(lsdas.len(), 8) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind LSDA array size overflow")
+    }
+    let .Some(pages_base) = linker.core.checked_add(lsda_base, lsda_bytes) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind second-level pages offset overflow")
+    }
+    let .Some(page_hdrs) = linker.core.checked_mul(n_pages, 8) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind page headers overflow")
+    }
+    let .Some(entry_bytes) = linker.core.checked_mul(flat.len(), 8) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind entries size overflow")
+    }
+    let .Some(pages_bytes) = linker.core.checked_add(page_hdrs, entry_bytes) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind second-level pages size overflow")
+    }
+    let .Some(total_raw) = linker.core.checked_add(pages_base, pages_bytes) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind info total size overflow")
+    }
+    let .Some(total) = linker.core.align_up(total_raw, 4) else {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind info alignment overflow")
+    }
+    if total > cap {
+        fail linker.core.Error.limit("__TEXT,__unwind_info", "unwind info exceeds size limit")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(total)
+
+    // unwind_info_section_header (28 B).
+    out.push_u32_le(UNWIND_SECTION_VERSION)
+    out.push_u32_le(UW_HDR_SIZE.to_u32()) // commonEncodingsArraySectionOffset
+    out.push_u32_le(0)                     // commonEncodingsArrayCount
+    out.push_u32_le(UW_HDR_SIZE.to_u32()) // personalityArraySectionOffset
+    out.push_u32_le(pers_keys.len().to_u32()) // personalityArrayCount
+    out.push_u32_le(index_off.to_u32())   // indexSectionOffset
+    out.push_u32_le(index_count.to_u32()) // indexCount
+
+    // Personality GOT-slot offsets (relative to __TEXT).
+    for goff in personality_got_offs {
+        out.push_u32_le(goff)
+    }
+
+    // First-level index entries (12 B each) + sentinel.
+    let page_off = pages_base
+    let lsda_cursor: u64 = 0
+    for pi in 0..n_pages {
+        let start = pi * UW_MAX_REGULAR_ENTRIES
+        let rem = flat.len() - start
+        let cnt = if rem < UW_MAX_REGULAR_ENTRIES { rem } else { UW_MAX_REGULAR_ENTRIES }
+        let first_fn = flat[start].0
+        while lsda_cursor < lsdas.len() && lsdas[lsda_cursor].0 < first_fn {
+            lsda_cursor += 1
+        }
+        out.push_u32_le(first_fn)
+        out.push_u32_le(page_off.to_u32())
+        out.push_u32_le((lsda_base + lsda_cursor * 8).to_u32())
+        page_off += 8 + cnt * 8
+    }
+    out.push_u32_le(sentinel_end)
+    out.push_u32_le(0)
+    out.push_u32_le((lsda_base + lsdas.len() * 8).to_u32())
+
+    // LSDA index array (8 B each); `lsdaOffset` is patched after all segments are placed.
+    let lsda_patches: Vec<UnwindLsdaPatch> = Vec.with_capacity(lsdas.len())
+    for ls in lsdas.view_of() {
+        let rec = ctx.unwind_recs[ls.1]
+        out.push_u32_le(ls.0)
+        let patch_off = out.len()
+        out.push_u32_le(0)
+        lsda_patches.push(UnwindLsdaPatch {
+            byte_off: patch_off,
+            lsda_addend: rec.lsda_addend,
+            lsda_sym: rec.lsda_sym,
+            file: rec.file,
+        })
+    }
+
+    // Regular second-level pages (8 + cnt * 8 B each, <= 4096 B).
+    for pi in 0..n_pages {
+        let start = pi * UW_MAX_REGULAR_ENTRIES
+        let rem = flat.len() - start
+        let cnt = if rem < UW_MAX_REGULAR_ENTRIES { rem } else { UW_MAX_REGULAR_ENTRIES }
+        out.push_u32_le(UNWIND_SECOND_LEVEL_REGULAR)
+        out.push_u16_le(8)
+        out.push_u16_le(cnt.to_u16())
+        for k in start..start + cnt {
+            let fe = flat[k]
+            out.push_u32_le(fe.0)
+            out.push_u32_le(fe.1)
+        }
+    }
+
+    pad_zero(mut out, 4)?
+    UnwindInfo { bytes: out, lsda_patches }
+}
+
+/// Patch deferred LSDA offsets in `uw.bytes` once all segment and atom virtual
+/// addresses (`__TEXT`, `__DATA_CONST`, `__DATA`) are finalized.
+priv fn patch_unwind_lsdas(
+    mut uw: UnwindInfo,
+    g: linker.core.Graph,
+    mt: linker.core.MergeTable,
+    atom_vaddr: [u64],
+    text_vmaddr: u64,
+) -> () fails { linker.core.Error } {
+    for p in uw.lsda_patches.view_of() {
+        if !linker.core.range_ok(uw.bytes.len(), p.byte_off, 4) {
+            fail linker.core.Error.of(.Internal, "__TEXT,__unwind_info", "LSDA patch offset out of bounds")
+        }
+        let off32 = uw_resolve_lsda_off(g, mt, atom_vaddr, text_vmaddr, p.lsda_sym, p.lsda_addend, p.file)?
+        put_u32_le(mut uw.bytes, p.byte_off, off32)
+    }
+}

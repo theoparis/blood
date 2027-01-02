@@ -242,6 +242,12 @@ void     ui_gpu_enable_transparency(UiGpu *g);
 // Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
 void     ui_gpu_set_theme(UiGpu *g, bool light);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// Like ui_gpu_resize, but pins the target pixel extent when px_w/px_h are non-zero (0 derives
+// roundf(pt * scale)) and sizes the shader viewport to actual_px / scale so rendering and pointer
+// coordinates share `scale` even when the surface extent is not an integer multiple of `scale`.
+void     ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+);
 // The next frame builds a new swapchain, even at the same size.
 void     ui_gpu_retire_swapchain(UiGpu *g);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.

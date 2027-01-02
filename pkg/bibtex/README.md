@@ -32,9 +32,9 @@ from `entry` (`from { entry }`) instead of cloning.
   `-`, `+`, `:`, `.`, and `/` (so biblatex-style names such as `author+an`
   work); delimiters such as `{`, `}`, `(`, `)`, `,`, `=`, `"`, `#`, `%`, and
   whitespace terminate or reject them, and `%` starts a comment.
-- Citation keys keep all source bytes and stop only at ASCII whitespace or
-  `{}(),="#%`, so keys such as `O'Brien`, `müller`, `k&b`, and `a+b:c.d/e`
-  parse.
+- Citation keys keep all source bytes and stop at ASCII control bytes
+  (`0x00..=0x1F`, `0x7F`), ASCII space, or `{}(),="#%`, so keys such as
+  `O'Brien`, `müller`, `k&b`, and `a+b:c.d/e` parse.
 - Value rules:
   - A single-part braced or quoted value is returned between its outer
     delimiters, untouched (inner braces, escapes, whitespace, and `%` included);

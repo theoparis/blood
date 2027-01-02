@@ -18,8 +18,9 @@ pass each inbound JSON-RPC message to `feed()` in arrival order to receive typed
   and `2025-11-25` in `initialize` replies, stores the negotiated wire version string, and emits
   `notifications/initialized`.
 - **Auto (default):** probes with `server/discover` first, falling back to legacy `initialize` on
-  JSON-RPC `-32601`, `-32602`, or `-32600`, or when the caller calls `Client.probe_timed_out()`.
-  Use `classify_http_probe(status, body)` for HTTP-level probe responses.
+  JSON-RPC `-32601`, `-32602`, or `-32600`, on a `DiscoverResult` without `2026-07-28` that lists
+  an accepted handshake-era version, or when the caller calls `Client.probe_timed_out()`. Use
+  `classify_http_probe(status, body)` for HTTP-level probe responses.
 
 ## Design decisions and trade-offs
 

@@ -1,15 +1,18 @@
 # sql.pg
 
 > [!WARNING]
-> **Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use them in
-> production.** APIs will change.
+> **Blood's pure-Blood cryptography and TLS (`crypto.Unaudited`, `tls.Unaudited`, `std.crypto`)
+> are early pre-alpha and unaudited. Do not use them in production.** APIs will change. For real
+> apps, provide the AWS-LC backends [`crypto.awslc`](../../crypto/awslc/README.md) and
+> [`tls.awslc`](../../tls/awslc/README.md); upstream AWS-LC is maintained separately, while Blood's
+> thin wrappers are new and have not been audited separately.
 >
-> SCRAM-SHA-256 authentication requires `crypto.Crypto` even without TLS. `sql.pg` inherits that
-> behavior via `pkg/pg`, and optional TLS 1.3 via `pkg/tls/io` and [Blood's TLS 1.3
-> implementation](../../tls/README.md). See the
-> [security policy](../../../.github/SECURITY.md).
+> SCRAM-SHA-256 authentication requires `crypto.Crypto` even without TLS.
+> `sql.pg` inherits that behavior via `pkg/pg`, and optional
+> TLS 1.3 `SSLRequest` upgrades run via `pkg/tls/io` over a caller-provided `tls.Tls` backend (see
+> below). See the [security policy](../../../.github/SECURITY.md).
 
-PostgreSQL adapter implementing `sql.Db` and a bounded connection pool over `pkg/pg` and `pkg/pool` (`namespace sql.pg`); keeps `pkg/sql` free of network and driver dependencies.
+PostgreSQL adapter implementing `sql.Db` and a bounded connection pool over `pkg/pg` and `pkg/pool` (`namespace sql.pg`); keeps `pkg/sql` free of network and driver dependencies. Every `sql.pg` layer requires `crypto.Crypto` and `tls.Tls`, and the eight `Pool` methods that touch connections (`acquire`, `acquire_with_roots`, `release`, `discard`, `warmup`, `warmup_with_roots`, `evict_expired`, and `close`) require `tls.Tls` (`acquire*` and `warmup*` also require `crypto.Crypto`). Neither service has a default layer: provide `crypto.awslc.Sys, crypto.awslc.Live` (`allow_ffi: true`, `caps: [.Random]`) and `tls.awslc.Sys, tls.awslc.Live` (`allow_ffi: true`, `caps: [.Fs, .Random]`) for real apps, `crypto.Unaudited` / `tls.Unaudited` ([pure-Blood TLS 1.3](../../tls/README.md), unaudited) for tests, or `tls.Disabled` to reject TLS upgrades (set `sslmode=disable`; the default `SslMode.Prefer` fails if the server replies `'S'`).
 
 ## Layers
 
@@ -17,10 +20,19 @@ Every layer provides both `sql.Db` (reporting `sql.Dialect.Postgres`) and the Po
 
 - `Open(config: PoolConfig)` — bounded pooled layer owning its `Pool` (using system trust roots via `std.sys.TlsRoots` when TLS is negotiated) and closing it on `provide` exit. For a URL, wrap `Pool.open_url(url)?` with `Pooled` or construct `PoolConfig.from_pg(...)` from `pg.Config.from_url(url)` (which fails `pg.Error`).
 - `OpenWithRoots(config: PoolConfig, move roots: tls.TrustStore)` — bounded pooled layer with an explicit `tls.TrustStore` (does not require `std.sys.TlsRoots`).
-- `Pooled(pool: Pool)` — borrows an externally owned `Pool` without closing it on `provide` exit.
-- `PooledWithRoots(pool: Pool)` — borrows an externally owned `Pool` opened via `Pool.open_with_roots` without requiring `std.sys.TlsRoots` and without closing it on `provide` exit; fails with `sql.Error.Usage` if `pool` was not opened with explicit roots.
+- `Pooled(pool: Pool)` — borrows an externally owned `Pool` without closing it on `provide` exit. A single `tls.Tls` provider scope must enclose every `Pooled` scope sharing `pool` and outlive `Pool.close`, because both `tls.awslc.Live` and `tls.Unaudited` bind a fresh `tls.Conn.Issuer` per `provide` scope and free or abort remaining sessions on scope exit.
+- `PooledWithRoots(pool: Pool)` — borrows an externally owned `Pool` opened via `Pool.open_with_roots` without requiring `std.sys.TlsRoots` and without closing it on `provide` exit; fails with `sql.Error.Usage` if `pool` was not opened with explicit roots. As with `Pooled`, one `tls.Tls` provider scope must span all uses of `pool` through `Pool.close`.
 
 ## Usage
+
+Opt into the AWS-LC backends in your app's `package.blood` (see [`crypto.awslc`](../../crypto/awslc/README.md) and [`tls.awslc`](../../tls/awslc/README.md) for the pinned archive version):
+
+```blood
+Dep { name: "crypto.awslc", allow_ffi: true, caps: [.Random] },
+Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] },
+```
+
+Keep `let pool`, `defer pool.close()`, and every `sql.pg.Pooled(pool)` scope inside one enclosing `tls.Tls` `provide` block (in tests, substitute `crypto.Unaudited, tls.Unaudited`, or use `tls.Disabled` with `sslmode=disable`):
 
 ```blood
 @derive(sql.Row)
@@ -29,18 +41,22 @@ pub struct Item {
     pub name: str,
 }
 
-let pool = sql.pg.Pool.open_url("postgres://alice:secret@127.0.0.1:5432/app")?
-defer pool.close()
-provide { crypto.Unaudited, sql.pg.Pooled(pool) } {
-    let created = sql.returning_one<Item>(
-        "INSERT INTO items(name) VALUES($1) RETURNING id, name",
-        [sql.text("alpha")],
-    )?
-    let found = sql.query_one<Item>(
-        "SELECT id, name FROM items WHERE id = ?",
-        [sql.int(created.id)],
-    )?
-    assert found.name == "alpha"
+pub fn main() fails { sql.Error } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let pool = sql.pg.Pool.open_url("postgres://alice:secret@127.0.0.1:5432/app")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let created = sql.returning_one<Item>(
+                "INSERT INTO items(name) VALUES($1) RETURNING id, name",
+                [sql.text("alpha")],
+            )?
+            let found = sql.query_one<Item>(
+                "SELECT id, name FROM items WHERE id = ?",
+                [sql.int(created.id)],
+            )?
+            assert found.name == "alpha"
+        }
+    }
 }
 ```
 

@@ -1,0 +1,1425 @@
+namespace bld
+
+// Shared v14 incremental sidecar I/O for `bld --incr` (ELF and Mach-O arm64):
+// - Reserved `<incr_path>` + `<incr_path>.base` alias checking (`IncrAliasPair`)
+//   with a cached regular-file fast path and symlink/absent/uncertain fallback.
+// - Pinned `OpenSidecar` (`ReadMap` or owned bytes + `Stat` + open `O_RDONLY` fd).
+// - Manifest-only `.base` verification for `FLAG_DELTA` no-ops and strict
+//   ownership-checked `.base` reclamation on full relink.
+// - Non-clobbering `link_os` + `remove_os` `Base -> Delta` promotion,
+//   pinned-stat stale-head/stale-base guards, and durable `sync`/`sync_dir_os`
+//   publication shared across ELF in-place and Mach-O fresh-inode commits.
+//
+// Mapped sidecars are never modified or truncated in place; every update uses
+// temp + atomic rename under `PublishLock` (advisory parent-dir `flock`).
+// Non-cooperating external processes truncating a mapped file remain outside
+// advisory `flock` protection (standard POSIX `mmap` `SIGBUS` assumption).
+
+@inline(always)
+priv fn incr_base_path(incr_path: str) -> str {
+    "$incr_path.base"
+}
+
+@inline(always)
+priv fn incr_input_alias_err(which: str, input_path: str) -> CliError {
+    CliError { msg: "--incr path '$which' must not match input '$input_path'", code: 2 }
+}
+
+@inline(always)
+priv fn incr_output_alias_err(which: str, out_path: str) -> CliError {
+    CliError { msg: "--incr sidecar '$which' aliases output '$out_path'", code: 2 }
+}
+
+@inline(always)
+priv fn stamp_update_from_stat(idx: u64, st: std.sys.Stat, sha: [u8; 32]) -> linker.incr.StampUpdate {
+    linker.incr.StampUpdate {
+        idx: idx.to_u32(),
+        file_len: st.len,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        inode: st.inode,
+        dev: st.dev,
+        content_sha256: sha,
+    }
+}
+
+/// Outcome of probing a verified v14 sidecar manifest and stamp table.
+/// `AliasErr` is returned as a value so callers always close pinned sidecar
+/// mappings and descriptors before propagating exit 2.
+priv enum ProbeDecision {
+    Fallback { reason: str },
+    AliasErr { err: CliError },
+    Noop { gen: u64, t_probe: u64, t_stat: u64 },
+    Patch { changes: Vec<linker.driver.ShardInput>, sp_updates: Vec<linker.incr.StampUpdate>, read_bytes: u64, t_probe: u64, t_stat: u64 },
+}
+
+priv const MAX_SYMLINK_HOPS: u32 = 40
+
+priv fn split_dir_base(path: str) -> (str, str) {
+    let pb = std.bytes.of_str(path)
+    let end = pb.len()
+    while end > 1 && pb[end - 1] == '/' {
+        end -= 1
+    }
+    let slash: Option<u64> = .None
+    for i in 0..end {
+        if pb[i] == '/' { slash = .Some(i) }
+    }
+    match slash {
+        .None => (".", path[0..end].clone()),
+        .Some(0) => ("/", path[1..end].clone()),
+        .Some(pos) => {
+            // Collapse repeated separators before the leaf so `dir` never ends
+            // with '/' (except root '/'); otherwise `stat_os(dir)` would follow
+            // a symlinked ancestor directory instead of inspecting it.
+            let dend = pos
+            while dend > 1 && pb[dend - 1] == '/' {
+                dend -= 1
+            }
+            (path[0..dend].clone(), path[pos + 1..end].clone())
+        }
+    }
+}
+
+/// Canonicalize `path` by resolving its deepest existing ancestor directory
+/// (via `Fs.resolve`, without following a symlink at the final leaf itself) and
+/// lexically normalizing any remaining missing suffix.
+priv fn canon_entry_key(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let tail: Vec<str> = []
+    let cur = path.clone()
+    loop {
+        let (dir, base) = split_dir_base(cur)
+        if base.is_empty() && dir == "/" {
+            // Reached filesystem root.
+            let acc = "/"
+            let k = tail.len()
+            while k > 0 {
+                k -= 1
+                acc = if acc == "/" { "/${tail[k]}" } else { "$acc/${tail[k]}" }
+            }
+            return std.path.normalize(acc)
+        }
+        tail.push(base)
+        if (try std.sys.Fs.resolve(dir)) is .Ok(rd) {
+            let acc = rd
+            let k = tail.len()
+            while k > 0 {
+                k -= 1
+                acc = if acc == "/" { "/${tail[k]}" } else { "$acc/${tail[k]}" }
+            }
+            return std.path.normalize(acc)
+        }
+        if dir == "." || dir == "/" || dir == cur {
+            break
+        }
+        cur = dir
+    }
+    std.path.normalize(path)
+}
+
+/// Follow up to `MAX_SYMLINK_HOPS` symlinks (including dangling leaf or
+/// intermediate-directory symlinks) and return the canonicalized destination
+/// key when at least one symlink was expanded. Returns `.None` when `path` has
+/// no symlink to expand, `read_link` fails, or a symlink loop exceeds the cap.
+priv fn canon_dest_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let cur = path.clone()
+    let followed = false
+    let hops: u32 = 0
+    // Allow one final probe after the MAX_SYMLINK_HOPS-th expansion so a chain
+    // of exactly MAX_SYMLINK_HOPS symlinks resolves, rejecting only a (cap+1)-th.
+    while hops <= MAX_SYMLINK_HOPS {
+        // Check `cur` (or, if missing, its deepest existing ancestor) for a symlink.
+        // Trim trailing slashes so `link/` inspects the symlink entry itself.
+        let probe = std.path.trim_dir_in(.Posix, cur)
+        let rem: Vec<str> = []
+        let sym_at: Option<str> = .None
+        loop {
+            match try std.sys.Fs.stat_os(std.path.OsPath.from_str(probe)) {
+                .Ok(st) => {
+                    if st.kind == .Symlink {
+                        sym_at = .Some(probe)
+                    }
+                    break
+                }
+                .Err(e) => {
+                    if !(e.kind is .NotFound) { break }
+                    let (dir, base) = split_dir_base(probe)
+                    if (base.is_empty() && dir == "/") || dir == "." || dir == probe {
+                        break
+                    }
+                    rem.push(base)
+                    probe = dir
+                }
+            }
+        }
+        let .Some(sp) = sym_at else {
+            if !followed { return .None }
+            if (try std.sys.Fs.resolve(cur)) is .Ok(rp) {
+                return .Some(rp)
+            }
+            return .Some(canon_entry_key(cur))
+        }
+        if hops >= MAX_SYMLINK_HOPS { return .None }
+        let .Ok(target) = try std.sys.Fs.read_link(sp) else { return .None }
+        if target.is_empty() { return .None }
+        let next = if target.starts_with("/") {
+            target
+        } else {
+            let (dir, _) = split_dir_base(sp)
+            let rdir = match try std.sys.Fs.resolve(dir) {
+                .Ok(rd) => rd,
+                .Err(_) => dir,
+            }
+            if rdir == "/" { "/$target" } else if rdir == "." { target } else { "$rdir/$target" }
+        }
+        if !rem.is_empty() {
+            next = std.path.trim_dir_in(.Posix, next)
+            let k = rem.len()
+            while k > 0 {
+                k -= 1
+                next = if next == "/" { "/${rem[k]}" } else { "$next/${rem[k]}" }
+            }
+        }
+        cur = next
+        followed = true
+        hops += 1
+    }
+    .None
+}
+
+@inline(always)
+priv fn stat_has_reliable_id(st: std.sys.Stat) -> bool {
+    (st.file_id() is .Some(_)) || st.inode != 0
+}
+
+priv fn stats_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    if a.file_id() is .Some(fa) {
+        if b.file_id() is .Some(fb) {
+            return fa == fb
+        }
+    }
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn path_aliases_stat(path: str, target: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path)
+    if (try std.sys.Fs.stat_os(op)) is .Ok(st) {
+        if stats_same_file(st, target) { return true }
+        if st.kind == .File { return false }
+    }
+    if (try std.sys.Fs.stat_follow_os(op)) is .Ok(st2) {
+        if stats_same_file(st2, target) { return true }
+    }
+    false
+}
+
+/// Live check of both `incr_path` and reserved `base_path` against a pinned `Stat`
+/// (catches hardlinks, symlinks, and case-insensitive FS aliases post-rename).
+priv fn incr_alias_stat_hit(incr_path: str, base_path: str, target: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    if path_aliases_stat(incr_path, target) {
+        return .Some(incr_path.clone())
+    }
+    if path_aliases_stat(base_path, target) {
+        return .Some(base_path.clone())
+    }
+    .None
+}
+
+priv fn output_still_matches(out_path: str, target: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_path))) is .Ok(cur) {
+        return stats_same_file(cur, target)
+    }
+    false
+}
+
+priv struct AliasTarget {
+    path: str,
+    /// Canonical directory-entry key (does not follow a leaf symlink).
+    key: str,
+    /// Canonical destination key when `path` traverses a symlink (including
+    /// dangling leaf or intermediate-directory symlinks).
+    dest_key: Option<str>,
+    lstat: Option<std.sys.Stat>,
+    fstat: Option<std.sys.Stat>,
+    /// True when `stat_os` (or `stat_follow_os` for non-regular entries) failed
+    /// with an error other than `NotFound`, or returned a stat without a
+    /// reliable file ID, or is a dangling symlink; disables skipping `incr_pair_matches_key`.
+    uncertain: bool,
+}
+
+/// Cached alias snapshot for `<incr_path>` and reserved `<incr_path>.base`.
+/// Refresh under `PublishLock` before publishing.
+priv struct IncrAliasPair {
+    head: AliasTarget,
+    base: AliasTarget,
+}
+
+priv fn alias_target_new(path: str) -> AliasTarget needs { std.sys.Fs } {
+    let key = canon_entry_key(path)
+    let dest_key = canon_dest_key(path)
+    let op = std.path.OsPath.from_str(path)
+    let lstat: Option<std.sys.Stat> = .None
+    let fstat: Option<std.sys.Stat> = .None
+    let uncertain = false
+    match try std.sys.Fs.stat_os(op) {
+        .Ok(s) => {
+            if !stat_has_reliable_id(s) {
+                uncertain = true
+            }
+            let is_file = s.kind == .File
+            lstat = .Some(s)
+            if !is_file {
+                match try std.sys.Fs.stat_follow_os(op) {
+                    .Ok(sf) => {
+                        if !stat_has_reliable_id(sf) {
+                            uncertain = true
+                        }
+                        fstat = .Some(sf)
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .NotFound) || s.kind == .Symlink {
+                            uncertain = true
+                        }
+                    }
+                }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                uncertain = true
+            }
+        }
+    }
+    AliasTarget { path: path.clone(), key, dest_key, lstat, fstat, uncertain }
+}
+
+priv fn incr_alias_pair_new(incr_path: str) -> IncrAliasPair needs { std.sys.Fs } {
+    let base_path = incr_base_path(incr_path)
+    IncrAliasPair {
+        head: alias_target_new(incr_path),
+        base: alias_target_new(base_path),
+    }
+}
+
+priv fn alias_target_matches_stat(t: AliasTarget, st: std.sys.Stat) -> bool {
+    if t.lstat is .Some(s) {
+        if stats_same_file(s, st) { return true }
+    }
+    if t.fstat is .Some(sf) {
+        if stats_same_file(sf, st) { return true }
+    }
+    false
+}
+
+priv fn incr_pair_matches_stat(pair: IncrAliasPair, st: std.sys.Stat) -> Option<str> {
+    if alias_target_matches_stat(pair.head, st) {
+        return .Some(pair.head.path.clone())
+    }
+    if alias_target_matches_stat(pair.base, st) {
+        return .Some(pair.base.path.clone())
+    }
+    .None
+}
+
+priv fn alias_target_matches_keys(t: AliasTarget, bk: str, bd: Option<str>) -> bool {
+    if bk == t.key { return true }
+    if t.dest_key is .Some(td) {
+        if bk == td { return true }
+        if bd is .Some(bdk) {
+            if bdk == td { return true }
+        }
+    }
+    if bd is .Some(bdk) {
+        if bdk == t.key { return true }
+    }
+    false
+}
+
+priv fn incr_pair_matches_key(pair: IncrAliasPair, b: str) -> Option<str> needs { std.sys.Fs } {
+    let bk = canon_entry_key(b)
+    let bd = canon_dest_key(b)
+    if alias_target_matches_keys(pair.head, bk, bd) {
+        return .Some(pair.head.path.clone())
+    }
+    if alias_target_matches_keys(pair.base, bk, bd) {
+        return .Some(pair.base.path.clone())
+    }
+    .None
+}
+
+/// Check `b` against `pair` and simultaneously return `b`'s followed `Stat`
+/// when `b` does not alias `pair`. Skips `incr_pair_matches_key(b)` only when
+/// `stat_os(b)` succeeds with a regular file carrying a reliable file ID and
+/// neither target had an uncertain (`!= NotFound`) stat error.
+priv fn incr_pair_check_and_stat(pair: IncrAliasPair, b: str) -> (Option<str>, Option<std.sys.Stat>) needs { std.sys.Fs } {
+    if b == pair.head.path { return (.Some(pair.head.path.clone()), .None) }
+    if b == pair.base.path { return (.Some(pair.base.path.clone()), .None) }
+    let ob = std.path.OsPath.from_str(b)
+    match try std.sys.Fs.stat_os(ob) {
+        .Ok(sb) => {
+            if incr_pair_matches_stat(pair, sb) is .Some(w) {
+                return (.Some(w), .None)
+            }
+            if sb.kind == .File {
+                if stat_has_reliable_id(sb) && !pair.head.uncertain && !pair.base.uncertain {
+                    return (.None, .Some(sb))
+                }
+                return (incr_pair_matches_key(pair, b), .Some(sb))
+            }
+            let fst: Option<std.sys.Stat> = match try std.sys.Fs.stat_follow_os(ob) {
+                .Ok(sf) => {
+                    if incr_pair_matches_stat(pair, sf) is .Some(w) {
+                        return (.Some(w), .None)
+                    }
+                    .Some(sf)
+                }
+                .Err(_) => .None,
+            }
+            (incr_pair_matches_key(pair, b), fst)
+        }
+        .Err(_) => (incr_pair_matches_key(pair, b), .None),
+    }
+}
+
+priv fn incr_pair_aliases_path(pair: IncrAliasPair, b: str) -> Option<str> needs { std.sys.Fs } {
+    incr_pair_check_and_stat(pair, b).0
+}
+
+priv fn incr_pair_aliases_absent(pair: IncrAliasPair, b: str) -> Option<str> needs { std.sys.Fs } {
+    if b == pair.head.path { return .Some(pair.head.path.clone()) }
+    if b == pair.base.path { return .Some(pair.base.path.clone()) }
+    incr_pair_matches_key(pair, b)
+}
+
+priv fn incr_pair_matches_lstat_or_follow(pair: IncrAliasPair, b: str, sb: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    if incr_pair_matches_stat(pair, sb) is .Some(w) {
+        return .Some(w)
+    }
+    if sb.kind != .File {
+        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) {
+            .Ok(sf) => return incr_pair_matches_stat(pair, sf),
+            .Err(_) => return incr_pair_matches_key(pair, b),
+        }
+    }
+    .None
+}
+
+priv fn alias_target_matches_raw_stamp(t: AliasTarget, rs: RawStamp) -> bool {
+    if t.lstat is .Some(s) {
+        if s.dev == rs.dev && s.inode == rs.inode { return true }
+    }
+    if t.fstat is .Some(sf) {
+        if sf.dev == rs.dev && sf.inode == rs.inode { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum StampAliasMode {
+    Fast,
+    Full,
+}
+
+priv fn check_incr_pair_distinct_stamps(pair: IncrAliasPair, stamps: [RawStamp], mode: StampAliasMode) -> () needs { std.sys.Fs } fails { CliError } {
+    for rs in stamps {
+        if rs.kind == .Cwd {
+            continue
+        }
+        if rs.kind == .Absent {
+            let hit = if mode == .Full {
+                incr_pair_aliases_path(pair, rs.path)
+            } else {
+                incr_pair_aliases_absent(pair, rs.path)
+            }
+            if hit is .Some(w) {
+                fail incr_input_alias_err(w, rs.path)
+            }
+            continue
+        }
+        if alias_target_matches_raw_stamp(pair.head, rs) {
+            fail incr_input_alias_err(pair.head.path, rs.path)
+        }
+        if alias_target_matches_raw_stamp(pair.base, rs) {
+            fail incr_input_alias_err(pair.base.path, rs.path)
+        }
+        if mode == .Full {
+            if incr_pair_aliases_path(pair, rs.path) is .Some(w) {
+                fail incr_input_alias_err(w, rs.path)
+            }
+        } else {
+            if rs.path == pair.head.path {
+                fail incr_input_alias_err(pair.head.path, rs.path)
+            }
+            if rs.path == pair.base.path {
+                fail incr_input_alias_err(pair.base.path, rs.path)
+            }
+            if rs.inode == 0 || pair.head.uncertain || pair.base.uncertain {
+                if incr_pair_matches_key(pair, rs.path) is .Some(w) {
+                    fail incr_input_alias_err(w, rs.path)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_incr_distinct_stamps(incr_path: str, stamps: [RawStamp], mode: StampAliasMode) -> () needs { std.sys.Fs } fails { CliError } {
+    if stamps.is_empty() { return }
+    let pair = incr_alias_pair_new(incr_path)
+    check_incr_pair_distinct_stamps(pair, stamps, mode)?
+}
+
+// --- Pinned sidecar opening and closing ---
+
+priv enum SidecarBuf {
+    Mapped { map: std.ReadMap },
+    Owned { data: Vec<u8> },
+}
+
+priv struct OpenSidecar {
+    buf: SidecarBuf,
+    st: std.sys.Stat,
+    fd: std.os.Fd,
+}
+
+priv fn probe_sidecar_buf(sb: SidecarBuf) -> Result<linker.incr.SidecarProbe, linker.incr.FallbackReason> {
+    match sb {
+        .Mapped { map } => try linker.incr.State.probe_manifest(map.view_of()),
+        .Owned { data } => try linker.incr.State.probe_manifest(data.view_of()),
+    }
+}
+
+priv fn close_sidecar_buf(move sb: SidecarBuf) needs { std.sys.Stdio } {
+    match move sb {
+        .Mapped { map } => close_one_map_warn(move map),
+        .Owned => {},
+    }
+}
+
+priv fn close_open_sidecar(move os: OpenSidecar, label: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let OpenSidecar { buf, st: _, fd } = move os
+    close_sidecar_buf(move buf)
+    close_fd_warn(move fd, label)
+}
+
+@inline(always)
+priv fn sidecar_mode_ok(st: std.sys.Stat) -> bool {
+    st.kind == .File && st.mode != 0 && (st.mode & 0o022) == 0 && st.len <= linker.incr.MAX_SIDECAR_BYTES
+}
+
+priv fn open_sidecar_buf(fd: std.os.Fd, len: u64) -> Option<SidecarBuf> needs { std.sys.Fs, std.sys.Stdio } {
+    if len >= 4096 {
+        if (try std.sys.Fs.mmap_ro_fd(fd)) is .Ok(rmap) {
+            if rmap.len() == len {
+                return .Some(.Mapped { map: rmap })
+            }
+            close_one_map_warn(move rmap)
+        }
+    }
+    match try std.sys.Fs.read_exact_at(fd, 0, len) {
+        .Ok(v) => .Some(.Owned { data: v }),
+        .Err(_) => .None,
+    }
+}
+
+/// Open a regular, non-symlink, non-group/world-writable sidecar and keep its
+/// `O_RDONLY` descriptor pinned alongside its `ReadMap` (or owned fallback).
+priv fn open_sidecar(path: str) -> Option<OpenSidecar> needs { std.sys.Fs, std.sys.Stdio } {
+    let op = std.path.OsPath.from_str(path)
+    let .Ok(pst) = try std.sys.Fs.stat_os(op) else { return .None }
+    if !sidecar_mode_ok(pst) {
+        return .None
+    }
+    let .Ok(fd) = try std.sys.Fs.open_os(op, .ReadNonBlockNoFollow) else {
+        return .None
+    }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+        close_fd_warn(move fd, path)
+        return .None
+    }
+    if !sidecar_mode_ok(st) {
+        close_fd_warn(move fd, path)
+        return .None
+    }
+    let .Some(buf) = open_sidecar_buf(fd, st.len) else {
+        close_fd_warn(move fd, path)
+        return .None
+    }
+    .Some(OpenSidecar { buf, st, fd })
+}
+
+// --- Pinned-stat guards, directory sync, and `.base` ownership ---
+
+priv fn sidecar_stat_matches(cur: std.sys.Stat, pinned: std.sys.Stat) -> bool {
+    sidecar_mode_ok(cur)
+        && stats_same_file(cur, pinned)
+        && cur.len == pinned.len
+        && cur.modified.ns == pinned.modified.ns
+        && cur.changed.ns == pinned.changed.ns
+}
+
+priv fn path_matches_pinned(path: str, pinned: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) {
+        .Ok(cur) => sidecar_stat_matches(cur, pinned),
+        .Err(_) => false,
+    }
+}
+
+priv fn path_is_not_found(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) {
+        .Err(e) => e.kind is .NotFound,
+        .Ok(_) => false,
+    }
+}
+
+priv fn validate_pinned_sidecars(
+    incr_path: str,
+    base_path: str,
+    head_st: std.sys.Stat,
+    base_st_opt: Option<std.sys.Stat>,
+) -> bool needs { std.sys.Fs } {
+    if !path_matches_pinned(incr_path, head_st) {
+        return false
+    }
+    if base_st_opt is .Some(bst) {
+        if !path_matches_pinned(base_path, bst) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn base_fd_intact(base_fd: std.os.Fd, orig: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(cur) = try std.sys.Fs.stat_fd(base_fd) else { return false }
+    sidecar_mode_ok(cur)
+        && stats_same_file(cur, orig)
+        && cur.len == orig.len
+        && cur.modified.ns == orig.modified.ns
+}
+
+/// Unlink `path` only if its current `lstat` still matches `pinned` (and
+/// `nlink == 1` when `require_nlink1` is set). Never unlinks a replacement,
+/// symlink, directory, or group/world-writable file.
+priv fn remove_if_pinned(path: str, pinned: std.sys.Stat, require_nlink1: bool) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path)
+    let .Ok(cur) = try std.sys.Fs.stat_os(op) else { return false }
+    if !sidecar_stat_matches(cur, pinned) { return false }
+    if require_nlink1 && cur.nlink != 1 { return false }
+    if (try std.sys.Fs.remove_os(op)) is .Err(_) { return false }
+    path_is_not_found(path)
+}
+
+priv fn sync_dir_of(path: str) -> bool needs { std.sys.Fs } {
+    let d = linker.host.path_dirname(path)
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))) is .Ok(_)
+}
+
+/// Consume bit 0 of `fail_bits` (shifting right); when set, deterministically
+/// returns `false` so unit tests can exercise `sync_dir_of` failure branches.
+/// Production wrappers always pass `0`.
+priv fn sync_dir_step(path: str, mut fail_bits: u8) -> bool needs { std.sys.Fs } {
+    let fail_now = (fail_bits & 1) != 0
+    fail_bits >>= 1
+    if fail_now { return false }
+    sync_dir_of(path)
+}
+
+priv fn sync_dir_warn_step(path: str, mut fail_bits: u8) needs { std.sys.Fs, std.sys.Stdio } {
+    if !sync_dir_step(path, mut fail_bits) {
+        std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$path'")
+    }
+}
+
+priv fn verify_base_manifest_matches(
+    base_raw: [u8],
+    base_st: std.sys.Stat,
+    head_st: std.sys.Stat,
+    bind: linker.incr.BaseBind,
+    head_probe: linker.incr.SidecarProbe,
+) -> bool {
+    if stats_same_file(base_st, head_st) || base_st.len != bind.base_len || base_raw.len() != bind.base_len {
+        return false
+    }
+    let .Ok(bp) = try linker.incr.State.probe_manifest(base_raw) else { return false }
+    if bp.base_bind is .Some(_) { return false }
+    std.bytes.eq(bp.manifest_digest[0..32], bind.base_manifest_digest[0..32])
+        && std.bytes.eq(bp.payload_digest[0..32], bind.base_body_digest[0..32])
+        && bp.target == head_probe.target
+        && std.bytes.eq(bp.options_hash[0..32], head_probe.options_hash[0..32])
+        && bp.image_len == head_probe.image_len
+        && bp.header_len == head_probe.header_len
+        && bp.is_pie == head_probe.is_pie
+        && bp.is_dyn_pie == head_probe.is_dyn_pie
+        && bp.generation < head_probe.generation
+        && bp.stamps.len() == head_probe.stamps.len()
+}
+
+/// On a `FLAG_DELTA` no-op, verify the sibling `.base` exists, passes sidecar
+/// mode checks, and its manifest matches `bind` without hashing its body.
+/// Returns `.None` on success, or `.Some(fallback_reason)` on failure.
+priv fn verify_delta_base_noop(
+    base_path: str,
+    head_st: std.sys.Stat,
+    bind: linker.incr.BaseBind,
+    head_probe: linker.incr.SidecarProbe,
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(base_sc) = open_sidecar(base_path) else {
+        return .Some("MissingSidecar")
+    }
+    let ok = match base_sc.buf {
+        .Mapped { map } => verify_base_manifest_matches(map.view_of(), base_sc.st, head_st, bind, head_probe),
+        .Owned { data } => verify_base_manifest_matches(data.view_of(), base_sc.st, head_st, bind, head_probe),
+    }
+    close_open_sidecar(move base_sc, base_path)
+    if ok { .None } else { .Some("CorruptSidecar") }
+}
+
+/// Result of `inspect_reclaimable_base`: `(reclaimable_stat, unowned_shape_a)`.
+/// `reclaimable_stat` is `.Some(pinned_st)` only for a regular, non-symlink,
+/// `nlink == 1`, `(mode & 0o022) == 0` file distinct from `out_st`,
+/// `prev_out_st`, and `incr_path` (lstat and fstat) that is either bound by a
+/// verified `FLAG_DELTA` head at `incr_path` or (when `incr_path` is confirmed
+/// `NotFound` or verified as a v14 Shape A head; never on indeterminate head
+/// stat/open/probe failure) a verified v14 Shape A orphan matching both
+/// `opts_hash` and `prev_out_st` `(dev, inode)`.
+priv fn inspect_reclaimable_base(
+    incr_path: str,
+    base_path: str,
+    out_st: std.sys.Stat,
+    prev_out_st: Option<std.sys.Stat>,
+    opts_hash: [u8; 32],
+) -> (Option<std.sys.Stat>, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if incr_path.ends_with("/") { return (.None, false) }
+    let .Ok(bst) = try std.sys.Fs.stat_os(std.path.OsPath.from_str(base_path)) else {
+        return (.None, false)
+    }
+    if !sidecar_mode_ok(bst) || bst.nlink != 1 || stats_same_file(bst, out_st) {
+        return (.None, false)
+    }
+    if prev_out_st is .Some(po) {
+        if stats_same_file(bst, po) { return (.None, false) }
+    }
+    let hop = std.path.OsPath.from_str(incr_path)
+    let head_absent = false
+    let head_lstat: Option<std.sys.Stat> = .None
+    match try std.sys.Fs.stat_os(hop) {
+        .Err(e) => {
+            if e.kind is .NotFound { head_absent = true } else { return (.None, false) }
+        }
+        .Ok(hs) => {
+            if stats_same_file(bst, hs) { return (.None, false) }
+            // Keep head_lstat as .None for non-regular heads (e.g. a stale
+            // symlink) so we still probe .base to report unowned_shape_a
+            // while refusing reclamation in Case 1 below.
+            if hs.kind == .File {
+                head_lstat = .Some(hs)
+            }
+        }
+    }
+    let .Some(base_sc) = open_sidecar(base_path) else { return (.None, false) }
+    let pinned_ok = sidecar_stat_matches(base_sc.st, bst) && base_sc.st.nlink == 1
+    let bp_res: Result<linker.incr.SidecarProbe, linker.incr.FallbackReason> = if pinned_ok {
+        probe_sidecar_buf(base_sc.buf)
+    } else {
+        .Err(.CorruptSidecar)
+    }
+    let pinned_bst = base_sc.st
+    close_open_sidecar(move base_sc, base_path)
+    let .Ok(bp) = bp_res else { return (.None, false) }
+    if bp.base_bind is .Some(_) { return (.None, false) }
+
+    // Case 1: inspect an existing head at `incr_path`. Any indeterminate open,
+    // drift, or probe error refuses orphan reclamation so a mismatched delta
+    // head whose read failed transiently cannot cause `.base` removal.
+    if !head_absent {
+        let .Some(hs0) = head_lstat else { return (.None, true) }
+        let .Some(head_sc) = open_sidecar(incr_path) else { return (.None, true) }
+        let ok_head = sidecar_stat_matches(head_sc.st, hs0) && !stats_same_file(pinned_bst, head_sc.st)
+        let hp_res: Result<linker.incr.SidecarProbe, linker.incr.FallbackReason> = if ok_head {
+            probe_sidecar_buf(head_sc.buf)
+        } else {
+            .Err(.CorruptSidecar)
+        }
+        close_open_sidecar(move head_sc, incr_path)
+        if !ok_head { return (.None, true) }
+        let .Ok(hp) = hp_res else { return (.None, true) }
+        if hp.base_bind is .Some(bind) {
+            if pinned_bst.len == bind.base_len
+                && std.bytes.eq(bp.manifest_digest[0..32], bind.base_manifest_digest[0..32])
+                && std.bytes.eq(bp.payload_digest[0..32], bind.base_body_digest[0..32]) {
+                return (.Some(pinned_bst), false)
+            }
+            return (.None, true)
+        }
+        // Confirmed valid v14 Shape A head: fall through to Case 2 orphan check.
+    }
+
+    // Case 2: verified v14 Shape A orphan matching options_hash and prev_out_st (dev, inode).
+    if prev_out_st is .Some(po) {
+        if bp.has_out_id
+            && bp.out_dev == po.dev
+            && bp.out_ino == po.inode
+            && std.bytes.eq(bp.options_hash[0..32], opts_hash[0..32]) {
+            return (.Some(pinned_bst), false)
+        }
+    }
+    (.None, true)
+}
+
+// --- Base -> Delta promotion and guarded publication ---
+
+/// Outcome tag for `try_promote_head_to_base` (kept separate from the refreshed
+/// `Option<std.sys.Stat>` so this `@derive(Copy)` enum stays 1 byte).
+@derive(Copy, Eq)
+priv enum PromoteKind {
+    /// `incr_path` was linked to `base_path` and unlinked from `incr_path`.
+    Promoted,
+    /// Declined cleanly without modifying `incr_path` or `base_path`; caller
+    /// may fall back to publishing a self-contained Shape A sidecar.
+    Declined,
+    /// `incr_path` drifted or could not be safely unlinked after linking.
+    Aborted,
+}
+
+/// Best-effort rollback of a newly created `base_path` hardlink to `head_fd`
+/// after an aborted promotion. Refreshes `head_fd`'s stat (since `link_os` and
+/// `remove_os` bump `ctime`), derives the expected link count from `incr_path`,
+/// removes `base_path` only when it still names the exact pinned inode with
+/// that link count, preserves replacements, and warns on unresolved failures.
+priv fn rollback_promoted_base(
+    incr_path: str,
+    base_path: str,
+    head_st: std.sys.Stat,
+    head_fd: std.os.Fd,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let hop = std.path.OsPath.from_str(incr_path)
+    let bop = std.path.OsPath.from_str(base_path)
+    let .Ok(rf) = try std.sys.Fs.stat_fd(head_fd) else {
+        std.sys.Stdio.eprintln("bld: warning: could not verify rollback of '$base_path' after aborted promotion")
+        return
+    }
+    if !sidecar_mode_ok(rf) || !stats_same_file(rf, head_st)
+        || rf.len != head_st.len || rf.modified.ns != head_st.modified.ns {
+        std.sys.Stdio.eprintln("bld: warning: leaving '$base_path' after aborted promotion: pinned head changed")
+        return
+    }
+    let (min_nlink, max_nlink): (u64, u64) = match try std.sys.Fs.stat_os(hop) {
+        .Ok(hc) => if hc.kind == .File && stats_same_file(hc, head_st) { (2, 2) } else { (1, 1) },
+        .Err(e) => if e.kind is .NotFound { (1, 1) } else { (1, 2) },
+    }
+    let bc = match try std.sys.Fs.stat_os(bop) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                std.sys.Stdio.eprintln("bld: warning: could not stat '$base_path' during promotion rollback")
+            }
+            return
+        }
+    }
+    if !sidecar_stat_matches(bc, rf) {
+        if bc.kind == .File && stats_same_file(bc, rf) {
+            std.sys.Stdio.eprintln("bld: warning: leaving '$base_path' after aborted promotion: metadata changed concurrently (nlink=${bc.nlink})")
+        }
+        return
+    }
+    if bc.nlink < min_nlink || bc.nlink > max_nlink {
+        std.sys.Stdio.eprintln("bld: warning: leaving '$base_path' after aborted promotion (unexpected nlink=${bc.nlink})")
+        return
+    }
+    if (try std.sys.Fs.remove_os(bop)) is .Err(_) || !path_is_not_found(base_path) {
+        std.sys.Stdio.eprintln("bld: warning: failed removing '$base_path' after aborted promotion")
+    }
+}
+
+/// Atomically promote a pinned Shape A `incr_path` (`nlink == 1`) to `base_path`
+/// via `Fs.link_os` (never overwrites an existing entry, including dangling
+/// symlinks), verify identity, unlink `incr_path`, verify `NotFound`, and
+/// refresh `base_st` from `head_fd` (since `link_os`/`remove_os` update `ctime`).
+priv fn try_promote_head_to_base(
+    incr_path: str,
+    base_path: str,
+    head_st: std.sys.Stat,
+    head_fd: std.os.Fd,
+    out_st: std.sys.Stat,
+    sc_sync: SidecarSync,
+) -> (PromoteKind, Option<std.sys.Stat>) needs { std.sys.Fs, std.sys.Stdio } {
+    if incr_path.ends_with("/") { return (.Declined, .None) }
+    if !path_matches_pinned(incr_path, head_st) { return (.Aborted, .None) }
+    let .Ok(fst0) = try std.sys.Fs.stat_fd(head_fd) else { return (.Aborted, .None) }
+    if !sidecar_stat_matches(fst0, head_st) { return (.Aborted, .None) }
+    if fst0.nlink != 1 { return (.Declined, .None) }
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(_) { return (.Aborted, .None) }
+    if !path_is_not_found(base_path) { return (.Declined, .None) }
+    if sc_sync == .Fsync {
+        if (try std.sys.Fs.sync(head_fd, .Ordered)) is .Err(_) {
+            return (.Declined, .None)
+        }
+    }
+    let hop = std.path.OsPath.from_str(incr_path)
+    let bop = std.path.OsPath.from_str(base_path)
+    if (try std.sys.Fs.link_os(hop, bop)) is .Err(_) {
+        return (.Declined, .None)
+    }
+    let .Ok(bst1) = try std.sys.Fs.stat_os(bop) else {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    if !sidecar_mode_ok(bst1) || !stats_same_file(bst1, head_st)
+        || bst1.len != head_st.len || bst1.modified.ns != head_st.modified.ns {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    let .Ok(hst1) = try std.sys.Fs.stat_os(hop) else {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    if hst1.kind != .File || !stats_same_file(hst1, head_st) {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    if (try std.sys.Fs.remove_os(hop)) is .Err(_) {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    if !path_is_not_found(incr_path) {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    let .Ok(bst2) = try std.sys.Fs.stat_fd(head_fd) else {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    if !sidecar_mode_ok(bst2) || !stats_same_file(bst2, head_st)
+        || bst2.len != head_st.len || bst2.modified.ns != head_st.modified.ns
+        || bst2.nlink != 1 || !path_matches_pinned(base_path, bst2) {
+        rollback_promoted_base(incr_path, base_path, head_st, head_fd)
+        return (.Aborted, .None)
+    }
+    (.Promoted, .Some(bst2))
+}
+priv struct SidecarStage {
+    head_removed: bool,
+    /// True once removal of a prior `incr_path` has been durably synced via
+    /// `sync_dir_of` (always `false` until `sync_dir_of` succeeds).
+    head_dir_synced: bool,
+    /// True when `Fs.sync(base_fd, Ordered)` already succeeded before output
+    /// publication for an existing `.base` whose prior head stays in place.
+    base_synced: bool,
+    use_delta: bool,
+    active_base_st: Option<std.sys.Stat>,
+}
+
+priv fn cleanup_staged_base_after_abort(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    stage: SidecarStage,
+    sc_sync: SidecarSync,
+) needs { std.sys.Fs } {
+    if !stage.head_removed { return }
+    if sc_sync == .Fsync && !stage.head_dir_synced { return }
+    let .Some(bst) = stage.active_base_st else { return }
+    if path_is_not_found(incr_path) && output_still_matches(out_path, out_st) && !path_aliases_stat(base_path, out_st) {
+        if remove_if_pinned(base_path, bst, true) && sc_sync == .Fsync {
+            let _ = sync_dir_of(incr_path)
+        }
+    }
+}
+
+/// Invalidate (or promote to `.base`) the pinned `incr_path` BEFORE the first
+/// in-place ELF `pwrite` or delta-eligible `MachArm64` `Base -> Delta`
+/// `rename_os`, syncing the sidecar parent directory under `.Fsync`.
+/// Head/`.base` file-sync or `link_os` failure declines delta cleanly
+/// (`use_delta = false`); returns `.None` without mutating `out_path` if any
+/// identity/alias guard, head removal, or sidecar directory sync fails.
+priv fn stage_sidecar_before_write(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    head_st: std.sys.Stat,
+    base_st_opt: Option<std.sys.Stat>,
+    base_fd: std.os.Fd,
+    want_delta: bool,
+    sc_sync: SidecarSync,
+) -> Option<SidecarStage> needs { std.sys.Fs, std.sys.Stdio } {
+    let fb: u8 = 0
+    stage_sidecar_before_write_with_sync(incr_path, base_path, out_path, out_st, head_st, base_st_opt, base_fd, want_delta, sc_sync, mut fb)
+}
+
+priv fn stage_sidecar_before_write_with_sync(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    head_st: std.sys.Stat,
+    base_st_opt: Option<std.sys.Stat>,
+    base_fd: std.os.Fd,
+    want_delta: bool,
+    sc_sync: SidecarSync,
+    mut fail_bits: u8,
+) -> Option<SidecarStage> needs { std.sys.Fs, std.sys.Stdio } {
+    if !validate_pinned_sidecars(incr_path, base_path, head_st, base_st_opt) {
+        return .None
+    }
+    let had_prior_delta = base_st_opt is .Some(_)
+    let stage = match base_st_opt {
+        .None => {
+            if want_delta {
+                match try_promote_head_to_base(incr_path, base_path, head_st, base_fd, out_st, sc_sync) {
+                    (.Promoted, .Some(pbs)) => SidecarStage { head_removed: true, head_dir_synced: false, base_synced: false, use_delta: true, active_base_st: .Some(pbs) },
+                    (.Declined, _) => {
+                        if !remove_if_pinned(incr_path, head_st, false) { return .None }
+                        SidecarStage { head_removed: true, head_dir_synced: false, base_synced: false, use_delta: false, active_base_st: .None }
+                    }
+                    _ => return .None,
+                }
+            } else {
+                if !remove_if_pinned(incr_path, head_st, false) { return .None }
+                SidecarStage { head_removed: true, head_dir_synced: false, base_synced: false, use_delta: false, active_base_st: .None }
+            }
+        }
+        .Some(bst) => {
+            let can_d = want_delta && (sc_sync != .Fsync || ((try std.sys.Fs.sync(base_fd, .Ordered)) is .Ok(_)))
+            if !remove_if_pinned(incr_path, head_st, false) { return .None }
+            SidecarStage { head_removed: true, head_dir_synced: false, base_synced: false, use_delta: can_d, active_base_st: .Some(bst) }
+        }
+    }
+    if sc_sync == .Fsync {
+        if !sync_dir_step(incr_path, mut fail_bits) {
+            // Preserve `.base` if the prior head was a FLAG_DELTA head, since
+            // its removal is not yet durable; only drop a newly promoted Shape A.
+            if had_prior_delta {
+                std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$incr_path'; preserving '$base_path'")
+            } else {
+                cleanup_staged_base_after_abort(incr_path, base_path, out_path, out_st, stage, .NoFsync)
+            }
+            return .None
+        }
+        stage.head_dir_synced = true
+    }
+    .Some(stage)
+}
+
+priv enum GuardedPub {
+    Published,
+    AliasErr { which: str },
+    OutReplaced,
+    HeadDrifted,
+    BaseDrifted,
+    IoFailed { msg: str },
+}
+
+/// Write (and optionally fsync) a fresh `0600` sibling temp sidecar, re-check
+/// output alias/identity and pinned head/base immediately before `rename_os`,
+/// and atomically rename into `incr_path`.
+priv fn publish_sidecar_guarded(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    bytes: [u8],
+    // `.None` expects `incr_path` to be absent; `.Some(st)` expects it pinned to `st`.
+    head_expect: Option<std.sys.Stat>,
+    need_base: Option<std.sys.Stat>,
+    seed: [u8; 16],
+    sc_sync: SidecarSync,
+) -> GuardedPub needs { std.sys.Fs, std.sys.Stdio } {
+    let tmp_str = match try create_and_write_tmp(incr_path, bytes, seed, 0o600, sidecar_sync_data(sc_sync)) {
+        .Err(e) => return .IoFailed { msg: e.msg },
+        .Ok((fd, ts)) => {
+            if (try std.sys.Fs.close(move fd)) is .Err(_) {
+                cleanup_tmp(std.path.OsPath.from_str(ts), ts)
+                return .IoFailed { msg: "failed closing sidecar temp '$ts'" }
+            }
+            ts
+        }
+    }
+    let tmp = std.path.OsPath.from_str(tmp_str)
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+        cleanup_tmp(tmp, tmp_str)
+        return .AliasErr { which: w }
+    }
+    if !output_still_matches(out_path, out_st) {
+        cleanup_tmp(tmp, tmp_str)
+        return .OutReplaced
+    }
+    let head_ok = match head_expect {
+        .None => path_is_not_found(incr_path),
+        .Some(st) => path_matches_pinned(incr_path, st),
+    }
+    if !head_ok {
+        cleanup_tmp(tmp, tmp_str)
+        return .HeadDrifted
+    }
+    if need_base is .Some(bst) {
+        if !path_matches_pinned(base_path, bst) {
+            cleanup_tmp(tmp, tmp_str)
+            return .BaseDrifted
+        }
+    }
+    if (try std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(incr_path))) is .Err(_) {
+        cleanup_tmp(tmp, tmp_str)
+        return .IoFailed { msg: "failed renaming '$tmp_str' to '$incr_path'" }
+    }
+    .Published
+}
+
+/// Reclaim a pinned `owned_base` after `incr_path` has been removed or replaced
+/// by a Shape A head, enforcing `.Fsync` dependency ordering: when
+/// `need_pre_sync` is true (a prior live head's removal/replacement is not yet
+/// durably synced), `sync_dir_of(incr_path)` MUST succeed before unlinking
+/// `base_path`, else `base_path` is preserved with a warning. Syncs again after
+/// `.base` removal (or once if no pre-sync ran and `sc_sync == .Fsync`).
+priv fn finish_base_reclaim(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    owned_base: Option<std.sys.Stat>,
+    need_pre_sync: bool,
+    sc_sync: SidecarSync,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let fb: u8 = 0
+    finish_base_reclaim_with_sync(incr_path, base_path, out_path, out_st, owned_base, need_pre_sync, sc_sync, mut fb)
+}
+
+priv fn finish_base_reclaim_with_sync(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    owned_base: Option<std.sys.Stat>,
+    need_pre_sync: bool,
+    sc_sync: SidecarSync,
+    mut fail_bits: u8,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let synced_head = false
+    let sync_failed = false
+    let removed_base = false
+    if owned_base is .Some(bst) {
+        let can_rm = if sc_sync == .Fsync && need_pre_sync {
+            if sync_dir_step(incr_path, mut fail_bits) {
+                synced_head = true
+                true
+            } else {
+                std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$incr_path'; preserving '$base_path'")
+                sync_failed = true
+                false
+            }
+        } else {
+            true
+        }
+        if can_rm && output_still_matches(out_path, out_st) && !path_aliases_stat(base_path, out_st) {
+            removed_base = remove_if_pinned(base_path, bst, true)
+        }
+    }
+    if sc_sync == .Fsync && !sync_failed && (!synced_head || removed_base) {
+        sync_dir_warn_step(incr_path, mut fail_bits)
+    }
+}
+
+priv fn cleanup_pinned_after_fail(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    head_st: std.sys.Stat,
+    mut stage: SidecarStage,
+    sc_sync: SidecarSync,
+    mut fail_bits: u8,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(_) || !output_still_matches(out_path, out_st) {
+        return true
+    }
+    let rm_ok = true
+    if !stage.head_removed {
+        if remove_if_pinned(incr_path, head_st, false) {
+            stage.head_removed = true
+            stage.head_dir_synced = false
+        } else if !path_is_not_found(incr_path) && path_matches_pinned(incr_path, head_st) {
+            rm_ok = false
+        }
+    }
+    if stage.head_removed && sc_sync == .Fsync && !stage.head_dir_synced {
+        // Under .Fsync, require durable head removal BEFORE unlinking `.base`
+        // so a crash cannot leave a prior delta head pointing at a missing base.
+        if sync_dir_step(incr_path, mut fail_bits) {
+            stage.head_dir_synced = true
+        } else {
+            if stage.active_base_st is .Some(_) {
+                std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$incr_path'; preserving '$base_path'")
+            } else {
+                std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$incr_path'")
+            }
+            return rm_ok
+        }
+    }
+    if stage.head_removed && path_is_not_found(incr_path) {
+        if stage.active_base_st is .Some(bst) {
+            if !path_aliases_stat(base_path, out_st) && remove_if_pinned(base_path, bst, true) {
+                if sc_sync == .Fsync {
+                    sync_dir_warn_step(incr_path, mut fail_bits)
+                }
+            }
+        }
+    }
+    rm_ok
+}
+
+/// Open a Shape A sidecar for incremental patching: eager parallel verification
+/// when below `DELTA_MIN_BASE_BYTES` (must rewrite Shape A anyway), otherwise
+/// lazy per-chunk verification (which itself delegates to eager when `n_chunks == 0`).
+priv fn open_base_view_for_patch(
+    raw: [u8],
+    threads: u32,
+) -> linker.incr.StateView from { raw } needs { std.tasks.Tasks } fails { linker.incr.FallbackReason } {
+    if raw.len() < linker.incr.DELTA_MIN_BASE_BYTES {
+        linker.incr.StateView.open_par(raw, threads)?
+    } else {
+        linker.incr.StateView.open_lazy(raw)?
+    }
+}
+
+/// Open a Shape B (`FLAG_DELTA`) sidecar pair for incremental patching: eager
+/// parallel verification when the next edit is guaranteed to compact (small base
+/// or `delta_gens >= MAX_DELTA_GENS`), otherwise lazy per-chunk base verification.
+priv fn open_delta_view_for_patch(
+    base_raw: [u8],
+    head_raw: [u8],
+    bind: linker.incr.BaseBind,
+    threads: u32,
+) -> linker.incr.StateView from { base_raw } needs { std.tasks.Tasks } fails { linker.incr.FallbackReason } {
+    if base_raw.len() < linker.incr.DELTA_MIN_BASE_BYTES || bind.delta_gens >= linker.incr.MAX_DELTA_GENS {
+        linker.incr.StateView.open_delta_par(base_raw, head_raw, threads)?
+    } else {
+        linker.incr.StateView.open_delta_lazy(base_raw, head_raw)?
+    }
+}
+
+priv enum SidecarPubOutcome {
+    Done { t_enc: u64, enc_len: u64, is_delta: bool },
+    AliasErr { err: CliError },
+    StaleHead,
+    EncodeFailed,
+    CorruptBase,
+}
+
+/// Paths, pinned stats, and policy for publishing a committed incremental sidecar.
+priv struct SidecarPublish {
+    pub incr_path: str,
+    pub base_path: str,
+    pub out_path: str,
+    pub out_st: std.sys.Stat,
+    pub head_st: std.sys.Stat,
+    pub orig_base_st: std.sys.Stat,
+    pub header_tag: u64,
+    pub seed: [u8; 16],
+    pub sc_sync: SidecarSync,
+    pub threads: u32,
+    pub abort_on_stale: bool,
+    pub fail_on_encode_err: bool,
+}
+
+/// Encode (cumulative delta when eligible, otherwise compacted Shape A via
+/// `encode_compact_par`) and publish the sidecar for an already-verified output
+/// `req.out_st` under `PublishLock`.
+priv fn publish_committed_sidecar(
+    move req: SidecarPublish,
+    base_fd: std.os.Fd,
+    move stage_in: SidecarStage,
+    state: linker.incr.StateView,
+    plan: linker.incr.PatchPlan,
+    commit: linker.incr.StateCommit,
+    retags: [(u32, u64, u64)],
+    sp_updates: [linker.incr.StampUpdate],
+) -> SidecarPubOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let fb: u8 = 0
+    publish_committed_sidecar_with_sync(
+        move req, base_fd, move stage_in, state, plan, commit, retags, sp_updates, mut fb,
+    )
+}
+
+priv fn publish_committed_sidecar_with_sync(
+    move req: SidecarPublish,
+    base_fd: std.os.Fd,
+    move stage_in: SidecarStage,
+    state: linker.incr.StateView,
+    plan: linker.incr.PatchPlan,
+    commit: linker.incr.StateCommit,
+    retags: [(u32, u64, u64)],
+    sp_updates: [linker.incr.StampUpdate],
+    mut fail_bits: u8,
+) -> SidecarPubOutcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let SidecarPublish {
+        incr_path, base_path, out_path, out_st, head_st, orig_base_st,
+        header_tag, seed, sc_sync, threads, abort_on_stale, fail_on_encode_err,
+    } = move req
+    let stage = move stage_in
+    let t_now = std.perf.now_ns()
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+        return .AliasErr { err: incr_output_alias_err(w, out_path) }
+    }
+    if !output_still_matches(out_path, out_st) {
+        return .Done { t_enc: t_now, enc_len: 0, is_delta: false }
+    }
+    if stage.head_removed {
+        if !path_is_not_found(incr_path) {
+            return .StaleHead
+        }
+    } else if !path_matches_pinned(incr_path, head_st) {
+        return .StaleHead
+    }
+    if stage.active_base_st is .Some(bst) {
+        if !path_matches_pinned(base_path, bst) {
+            if abort_on_stale {
+                return .StaleHead
+            }
+            stage.use_delta = false
+            stage.active_base_st = .None
+        }
+    }
+
+    let cm = linker.incr.CommitMeta {
+        header_tag,
+        out_dev: out_st.dev,
+        out_ino: out_st.inode,
+        out_mtime_ns: out_st.modified.ns,
+        out_ctime_ns: out_st.changed.ns,
+        has_out_id: true,
+    }
+
+    if stage.use_delta && !stage.head_removed && !stage.base_synced && (stage.active_base_st is .Some(_)) && sc_sync == .Fsync {
+        if (try std.sys.Fs.sync(base_fd, .Ordered)) is .Err(_) {
+            stage.use_delta = false
+        }
+    }
+
+    if stage.use_delta {
+        let d_res = try state.encode_delta(plan, commit, retags, sp_updates, cm)
+        if state.has_lazy_error() {
+            if !cleanup_pinned_after_fail(incr_path, base_path, out_path, out_st, head_st, mut stage, sc_sync, mut fail_bits) {
+                std.sys.Stdio.eprintln("bld: warning: failed removing stale sidecar '$incr_path'")
+            }
+            return .CorruptBase
+        }
+        if d_res is .Ok(enc) {
+            let t_enc = std.perf.now_ns()
+            let enc_len = enc.len()
+            let ready = true
+            if !stage.head_removed && (stage.active_base_st is .None) {
+                if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+                    return .AliasErr { err: incr_output_alias_err(w, out_path) }
+                }
+                if !output_still_matches(out_path, out_st) {
+                    return .Done { t_enc, enc_len: 0, is_delta: false }
+                }
+                match try_promote_head_to_base(incr_path, base_path, head_st, base_fd, out_st, sc_sync) {
+                    (.Promoted, .Some(pbs)) => {
+                        stage.head_removed = true
+                        stage.head_dir_synced = false
+                        stage.active_base_st = .Some(pbs)
+                        if sc_sync == .Fsync {
+                            if sync_dir_step(incr_path, mut fail_bits) {
+                                stage.head_dir_synced = true
+                            } else {
+                                std.sys.Stdio.eprintln("bld: warning: failed syncing sidecar directory for '$incr_path' after promoting '$base_path'")
+                                ready = false
+                            }
+                        }
+                    }
+                    (.Declined, _) => {
+                        ready = false
+                    }
+                    _ => {
+                        return .StaleHead
+                    }
+                }
+            }
+            if ready && (stage.active_base_st is .Some(_)) {
+                let hexp: Option<std.sys.Stat> = if stage.head_removed { .None } else { .Some(head_st) }
+                let nb = stage.active_base_st
+                match publish_sidecar_guarded(incr_path, base_path, out_path, out_st, enc.view_of(), hexp, nb, seed, sc_sync) {
+                    .Published => {
+                        if sc_sync == .Fsync { sync_dir_warn_step(incr_path, mut fail_bits) }
+                        return .Done { t_enc, enc_len, is_delta: true }
+                    }
+                    .AliasErr { which } => return .AliasErr { err: incr_output_alias_err(which, out_path) },
+                    .OutReplaced => return .Done { t_enc, enc_len: 0, is_delta: false },
+                    .HeadDrifted => return .StaleHead,
+                    .BaseDrifted => {
+                        if abort_on_stale && !stage.head_removed {
+                            return .StaleHead
+                        }
+                        stage.active_base_st = .None
+                    }
+                    .IoFailed { msg } => {
+                        let rm_ok = cleanup_pinned_after_fail(incr_path, base_path, out_path, out_st, head_st, mut stage, sc_sync, mut fail_bits)
+                        if !rm_ok {
+                            std.sys.Stdio.eprintln("bld: warning: failed updating or removing stale sidecar '$incr_path': $msg")
+                        } else {
+                            std.sys.Stdio.eprintln("bld: warning: failed updating incremental sidecar '$incr_path': $msg")
+                        }
+                        return .Done { t_enc, enc_len: 0, is_delta: false }
+                    }
+                }
+            }
+        }
+        stage.use_delta = false
+    }
+
+    // Shape A path: small base, declined promotion, compaction, read-only fsync
+    // failure, or drifted `.base` after output was already committed.
+    let enc_res: Result<Vec<u8>, str> = if state.has_lazy_error() {
+        .Err("base sidecar verification failed (CorruptSidecar)")
+    } else if !base_fd_intact(base_fd, orig_base_st) {
+        .Err("pinned sidecar changed on disk")
+    } else {
+        match try state.encode_compact_par(plan, commit, retags, sp_updates, cm, threads) {
+            .Ok(v) => if state.has_lazy_error() { .Err("base sidecar verification failed (CorruptSidecar)") } else { .Ok(v) },
+            .Err(e) => .Err(e.message()),
+        }
+    }
+    let enc = match enc_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            if !cleanup_pinned_after_fail(incr_path, base_path, out_path, out_st, head_st, mut stage, sc_sync, mut fail_bits) {
+                std.sys.Stdio.eprintln("bld: warning: failed removing stale sidecar '$incr_path'")
+            }
+            if state.has_lazy_error() {
+                return .CorruptBase
+            }
+            if fail_on_encode_err {
+                return .EncodeFailed
+            }
+            std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': $msg")
+            return .Done { t_enc: std.perf.now_ns(), enc_len: 0, is_delta: false }
+        }
+    }
+    let t_enc = std.perf.now_ns()
+    let enc_len = enc.len()
+    let hexp: Option<std.sys.Stat> = if stage.head_removed { .None } else { .Some(head_st) }
+    match publish_sidecar_guarded(incr_path, base_path, out_path, out_st, enc.view_of(), hexp, .None, seed, sc_sync) {
+        .Published => {
+            // Only remove our old/promoted `.base` once replacement Shape A is
+            // published (and durably synced under .Fsync if prior head removal
+            // was not already synced).
+            finish_base_reclaim_with_sync(incr_path, base_path, out_path, out_st, stage.active_base_st, !stage.head_dir_synced, sc_sync, mut fail_bits)
+            .Done { t_enc, enc_len, is_delta: false }
+        }
+        .AliasErr { which } => .AliasErr { err: incr_output_alias_err(which, out_path) },
+        .OutReplaced => .Done { t_enc, enc_len: 0, is_delta: false },
+        .HeadDrifted | .BaseDrifted => .StaleHead,
+        .IoFailed { msg } => {
+            let rm_ok = cleanup_pinned_after_fail(incr_path, base_path, out_path, out_st, head_st, mut stage, sc_sync, mut fail_bits)
+            if !rm_ok {
+                std.sys.Stdio.eprintln("bld: warning: failed updating or removing stale sidecar '$incr_path': $msg")
+            } else {
+                std.sys.Stdio.eprintln("bld: warning: failed updating incremental sidecar '$incr_path': $msg")
+            }
+            .Done { t_enc, enc_len: 0, is_delta: false }
+        }
+    }
+}

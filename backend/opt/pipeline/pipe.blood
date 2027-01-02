@@ -1,0 +1,495 @@
+namespace backend.opt
+
+@inline(always)
+priv fn olib_max_vec_bits(arch: Option<backend.ir.Arch>) -> u32 {
+    match arch {
+        .Some(.X64) | .None => 256,
+        .Some(.Arm64) => 128,
+        .Some(.Nvptx64) => 0,
+    }
+}
+
+/// Reusable per-pass scratch buffers kept separate from `AnalysisCache`.
+/// Persistent `cfg_simplify` state lives in `AnalysisCache`; `cs` holds only
+/// ephemeral working buffers between runs.
+pub struct PassScratch {
+    priv compact: backend.ir.CompactScratch,
+    priv cs: SimplifyFlow,
+    priv sccp: SccpScratch,
+    priv ic: IcScratch,
+    priv licm: LicmScratch,
+    priv lus_stamp: LoopStamp,
+    priv prv: PrvScratch,
+    priv sroa: SroaScratch,
+    priv cse: CseScratch,
+    priv dce: DceScratch,
+    priv jt: JtScratch,
+}
+
+pub fn PassScratch.new() -> PassScratch {
+    PassScratch {
+        compact: backend.ir.CompactScratch.new(),
+        cs: simplify_flow_new(),
+        sccp: sccp_scratch_new(),
+        ic: ic_scratch_new(),
+        licm: licm_scratch_new(),
+        lus_stamp: loop_stamp_new(),
+        prv: prv_scratch_new(),
+        sroa: sroa_scratch_new(),
+        cse: cse_scratch_new(),
+        dce: dce_scratch_new(),
+        jt: jt_scratch_new(),
+    }
+}
+
+/// Invalidates stale `cfg_simplify` state on `ac`, binds it to `ac.gen`,
+/// and clears ephemeral `cfg_simplify` scratch in `ps`.
+pub fn PassScratch.sync_cs(mut ps: PassScratch, mut ac: AnalysisCache) { cs_sync(mut ps.cs, mut ac) }
+
+@derive(Copy, Eq)
+priv enum FlowKeepKind {
+    Drop,
+    KeepLiOnly,
+    KeepFresh,
+    Restamp,
+    RestampParams,
+    PatchEdges,
+}
+
+@derive(Copy, Eq)
+priv struct FlowKeep {
+    kind: FlowKeepKind,
+    dt: bool,
+    li: bool,
+}
+
+@derive(Copy, Eq)
+priv struct FlowSnap {
+    stamp: FlowStamp,
+    flow: bool,
+    dt: bool,
+    li: bool,
+}
+
+priv fn olib_plan_flow_keep(info: PassInfo, outcome: PassOutcome, f: backend.ir.Func, ac: AnalysisCache, ps: PassScratch, before: FlowSnap) -> FlowKeep {
+    let drop = FlowKeep { kind: .Drop, dt: false, li: false }
+    if !outcome.changed { return drop }
+    if info.flow_keep == .KeepLi {
+        // CfgSimplify clears dt_valid/li_valid on every topology edit and only
+        // leaves li_valid set when LoopInfo matches the final cached FlowGraph.
+        if olib_cache_flow_matches(ac, f) && ac.dt_valid && ac.li_valid {
+            return FlowKeep { kind: .KeepLiOnly, dt: true, li: true }
+        }
+        return drop
+    }
+    if (info.props & PASS_KEEP_FRESH_FLOW) != 0 && olib_cache_flow_matches(ac, f) {
+        let dt = ac.dt_valid
+        return FlowKeep { kind: .KeepFresh, dt, li: dt && ac.li_valid }
+    }
+    let nb = before.stamp.nb
+    if outcome.same_cfg || nb == 0 || f.blocks.len() != nb || f.entry.id != before.stamp.entry { return drop }
+    let stamp_ok = ac.flow_stamp == before.stamp && ac.flow.block_count() == nb
+    if !stamp_ok { return drop }
+    if f.edges.len() != before.stamp.ne {
+        if info.flow_keep == .PatchEdges && f.edges.len() > before.stamp.ne {
+            // run_cse_cached ensures flow and dt (plus li when allow_mem &&
+            // has_loop_hdr) before run_cse_walk; its only CFG edits are
+            // append_edge_arg_on_term cloning incoming edges to join blocks and
+            // scrubbing unreachable blocks to Unreachable, which changes no
+            // reachable topology and adds no edges, so cached FlowGraph,
+            // DomTree, and LoopInfo stay valid.
+            let dt = ac.dt.block_count() == nb
+            let li = dt && (before.li || (ps.cse.plan.allow_mem && ps.cse.plan.has_loop_hdr))
+            return FlowKeep { kind: .PatchEdges, dt, li }
+        }
+        return drop
+    }
+    // Same-topology `f.bump_flow()` restamps when block and edge counts stay fixed:
+    // Dce/Sroa call ensure_flow before in-place edits; IvSimplify/Lsr update header
+    // params and edge args in place while keeping `ac.flow_valid`.
+    match info.flow_keep {
+        .RestampBefore => if before.flow { FlowKeep { kind: .Restamp, dt: before.dt, li: before.li } } else { drop },
+        .Restamp => FlowKeep { kind: .Restamp, dt: before.dt, li: before.li },
+        .RestampParams => FlowKeep { kind: .RestampParams, dt: before.dt, li: before.li },
+        .RestampLive => {
+            if ac.flow_valid {
+                let dt = ac.dt_valid
+                FlowKeep { kind: .RestampParams, dt, li: dt && ac.li_valid }
+            } else {
+                drop
+            }
+        }
+        .Drop | .KeepLi | .PatchEdges => drop,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn olib_write_pred_edge(mut flow: backend.ir.FlowGraph, edges: [backend.ir.Edge], raw: u32, tid: u32, pred: backend.ir.BlockId, run_end: u64, mut w: u64) -> bool {
+    let ei = raw.to_u64()
+    if ei < edges.len() && edges[ei].target.id == tid {
+        if w >= run_end { return false }
+        flow.preds_data[w] = backend.ir.PredEdge { pred, edge: backend.ir.EdgeId { id: raw } }
+        w += 1
+    }
+    true
+}
+
+// Re-syncs `flow.preds_data` edge IDs for `target` after
+// `Func.append_edge_arg_on_term` cloned its incoming edges in place without
+// changing reachable topology, terminator opcodes, or edge order.
+@overflow(wrap)
+priv fn olib_refresh_target_pred_edges(mut flow: backend.ir.FlowGraph, f: backend.ir.Func, target: backend.ir.BlockId) -> bool {
+    let ti = target.idx()
+    if target.is_none() || ti >= flow.reachable.len() || !flow.reachable[ti] || ti + 1 >= flow.preds_off.len() { return false }
+    let lo = flow.preds_off[ti].to_u64()
+    let hi = flow.preds_off[ti + 1].to_u64()
+    let edges = f.edges.view_of()
+    let tid = target.id
+    let pos = lo
+    while pos < hi {
+        let pred = flow.preds_data[pos].pred
+        let run_end = pos + 1
+        while run_end < hi && flow.preds_data[run_end].pred.id == pred.id {
+            run_end += 1
+        }
+        let .Some(term_id) = f.block_term(pred) else { return false }
+        let term = f.insts[term_id.idx()]
+        let w = pos
+        match term.op {
+            .Jump => { if !olib_write_pred_edge(mut flow, edges, term.a, tid, pred, run_end, mut w) { return false } }
+            .BrIf => {
+                if !olib_write_pred_edge(mut flow, edges, term.b, tid, pred, run_end, mut w) { return false }
+                if !olib_write_pred_edge(mut flow, edges, term.c, tid, pred, run_end, mut w) { return false }
+            }
+            .Switch => {
+                let swi = term.b.to_u64()
+                if swi >= f.switches.len() { return false }
+                let cases = f.switches[swi].cases.view_of()
+                for ci in 0..cases.len() {
+                    if !olib_write_pred_edge(mut flow, edges, cases[ci].edge.id, tid, pred, run_end, mut w) { return false }
+                }
+                if !olib_write_pred_edge(mut flow, edges, f.switches[swi].default_edge.id, tid, pred, run_end, mut w) { return false }
+            }
+            _ => { return false }
+        }
+        if w != run_end { return false }
+        pos = run_end
+    }
+    true
+}
+
+priv fn olib_patch_cloned_pred_edges(mut flow: backend.ir.FlowGraph, f: backend.ir.Func, ne_before: u64) -> bool {
+    let ne = f.edges.len()
+    if ne <= ne_before || ne - ne_before > 256 { return false }
+    let last_tid: u32 = backend.ir.NONE
+    for ei in ne_before..ne {
+        let target = f.edges[ei].target
+        if target.is_none() { return false }
+        if target.id == last_tid { continue }
+        last_tid = target.id
+        if !olib_refresh_target_pred_edges(mut flow, f, target) { return false }
+    }
+    true
+}
+
+priv fn olib_apply_flow_keep(mut ac: AnalysisCache, mut ps: PassScratch, f: backend.ir.Func, keep: FlowKeep, cs_before: bool) {
+    let depth: FlowDepth = if keep.dt { if keep.li { .Loops } else { .Dom } } else { .Flow }
+    match keep.kind {
+        .Drop | .PatchEdges => {}
+        .KeepLiOnly => {
+            ac.restore_li()
+        }
+        .KeepFresh => {
+            if !ac.flow_valid {
+                ac.restore_flow(depth)
+            }
+        }
+        .Restamp | .RestampParams => {
+            let nb = f.blocks.len()
+            if !ac.flow_valid {
+                ac.restamp_flow(f)
+                ac.restore_flow(depth)
+                if cs_before && cs_restamp_if_same_topo(mut ac.cs_cache, f, keep.kind == .RestampParams) {
+                    cs_bind(mut ac)
+                    cs_invalidate(mut ps.cs)
+                }
+            }
+            if keep.kind == .RestampParams && nb > 1 {
+                ac.add_flow_terms(backend.ir.FLOW_HAS_NONENTRY_PARAMS)
+            }
+        }
+    }
+}
+
+priv fn olib_unroll_max_trip(level: Level) -> u64 {
+    match level {
+        .O2 | .O3 => 16,
+        .O0 | .O1 | .Os | .Oz => 8,
+    }
+}
+
+priv fn olib_unroll_max_insts(level: Level) -> u64 {
+    match level {
+        .O3 => 800,
+        .O2 => 400,
+        .O0 | .O1 | .Os | .Oz => 64,
+    }
+}
+
+priv fn olib_run_func_pass_mode(
+    m: backend.ir.Module,
+    self_id: backend.ir.FuncId,
+    mut f: backend.ir.Func,
+    p: Pass,
+    smode: SimplifyMode,
+    libc_str: LibcStrIds,
+    has_deep_frame_addr: Option<bool>,
+    options: Options,
+    mut ac: AnalysisCache,
+    mut ps: PassScratch,
+) -> PassOutcome fails { Error } {
+    if olib_pass_disabled_for_arch(m.arch(), p) { return pass_outcome(false) }
+    let ep_before = f.epoch
+    let nv_before = f.val_ty.len()
+    let ni_before = f.insts.len()
+    let flow_before = olib_cache_flow_matches(ac, f)
+    let dt_before = flow_before && ac.dt_valid
+    let cs_before = flow_before && cs_cache_is_live(ac) && cs_cache_meta_matches(ac.cs_cache, f)
+    let fsnap = FlowSnap {
+        stamp: flow_stamp_of(f),
+        flow: flow_before,
+        dt: dt_before,
+        li: dt_before && ac.li_valid,
+    }
+    ac.libc_str = libc_str
+    let opt_size = options.level == .Os || options.level == .Oz
+    let outcome = match p {
+        .CfgSimplify => {
+            if options.verify_gates {
+                ps.cs.sc.verify_cache = true
+                ps.cs.sc.verify_err = .None
+            }
+            let synced = cs_sync_convergent_calls(m, mut f)
+            let o = run_cfg_simplify_cached(mut f, smode, mut ac, mut ps.cs)
+            if synced { o.changed = true }
+            if options.verify_gates {
+                ps.cs.sc.verify_cache = false
+            }
+            o
+        }
+        .Sroa => {
+            if f.slots.len() > 0 && !olib_sroa_noop(f) {
+                let ch = run_sroa_cached(m, mut f, mut ac, mut ps.sroa)
+                let o = pass_outcome(ch)
+                // SROA caps promotion at 3 rounds, stops and rolls back when SSA
+                // construction hits the 65536-param block limit, and may expose
+                // further slot work when a newly constant tiny memop is lowered
+                // after promotion.
+                o.converged = (!ch || ps.sroa.converged) && !ps.sroa.param_capped
+                o
+            } else {
+                pass_outcome(false)
+            }
+        }
+        .MemcpyOpt => run_memcpyopt_cached(m, mut f, opt_size, mut ac),
+        .InstCombine => {
+            if f.blocks.len() > 1 && options.pass_list.is_none() {
+                ac.ensure_flow(f)
+                ps.sync_cs(mut ac)
+            }
+            let o = run_instcombine_cached(m, mut f, options.math_no_errno, mut ac, mut ps.ic)
+            if ps.ic.memcmp.inlined {
+                o.feat_absent_clear = o.feat_absent_clear | OLIB_FEAT_LOAD
+            }
+            if ps.ic.memcmp.absent && (o.feat_absent_clear & OLIB_FEAT_MEMCMP) == 0 && ps.ic.mod_cache.libc_ids == libc_str {
+                o.feat_absent_set = o.feat_absent_set | OLIB_FEAT_MEMCMP
+            }
+            o
+        }
+        .Sccp => pass_outcome(run_sccp_cached(mut f, mut ps.sccp)),
+        .Prove => {
+            let ch = run_prove_cached(m, mut f, mut ac, mut ps.prv)
+            let o = pass_outcome(ch)
+            // Single-pass domtree-preorder Prove can expose further rewrites
+            // when it mutates `f` (folded BrIf/Switch changes CFG/domtree, and
+            // rewrites in latches or join predecessors unlock header/join IV
+            // and relational facts on a later pass).
+            o.converged = !ch
+            o
+        }
+        .Tre => pass_outcome(run_tre_cached(m, mut f, self_id, has_deep_frame_addr, options.whole_program, mut ac)),
+        .LoopRotate => run_loop_rotate_cached(mut f, options.level == .O3, mut ac),
+        .LoopUnswitch => run_loop_unswitch_cached(m, mut f, mut ac, mut ps.lus_stamp),
+        .LoopIdiom => run_loop_idiom_outcome(m, mut f, mut ac),
+        .InlineMemcmp => {
+            if ic_mi_ids_empty(libc_str) {
+                let o = pass_outcome(false)
+                o.feat_absent_set = OLIB_FEAT_MEMCMP
+                o
+            } else {
+                let (ch, saw_any) = run_inline_memcmp_cached(m, mut f, libc_str)
+                let o = pass_outcome(ch)
+                if !saw_any {
+                    o.feat_absent_set = OLIB_FEAT_MEMCMP
+                }
+                o
+            }
+        }
+        .VecCombine => {
+            let vw = olib_max_vec_bits(m.arch())
+            run_vec_combine_outcome(mut f, vw)
+        }
+        .IvSimplify => run_iv_simplify_outcome(mut f, options.enabled(.Unroll), mut ac),
+        .Lsr => match m.arch() {
+            .Some(arch) => run_lsr_outcome(mut f, arch, mut ac),
+            .None => pass_outcome(false),
+        },
+        .Licm => {
+            let ch = run_licm_cached(m, mut f, mut ac, mut ps.licm)
+            let o = pass_outcome(ch)
+            // Single-pass LICM can expose further hoists when it mutates `f`
+            // (new preheaders set cfg_dirty, hoisted loads unlock
+            // licm_dom_access_notrap, and hoisting shifts trivial-op pressure).
+            o.converged = !ch
+            o
+        }
+        .LoopUnroll => run_loop_unroll_outcome(m, mut f, olib_unroll_max_trip(options.level), olib_unroll_max_insts(options.level), false, mut ac),
+        .LoopVectorize => {
+            let vw = olib_max_vec_bits(m.arch())
+            let rep = run_loop_vectorize_report(m, mut f, vw, mut ac)
+            let o = pass_outcome(rep.changed)
+            // Mutating `f` can hit LV_MAX_LOOPS_PER_FUNC or make a replaced scalar
+            // body (and its Assume/uses) unreachable, unlocking an earlier
+            // candidate already marked done.
+            o.converged = !rep.changed && !rep.capped && f.blocks.len() == fsnap.stamp.nb && f.edges.len() == fsnap.stamp.ne
+            o
+        }
+        .Slp => run_slp_outcome(m, mut f, mut ac),
+        .LoopRunroll => run_loop_unroll_outcome(m, mut f, 0, 0, true, mut ac),
+        .MulDiv => run_muldiv_outcome(m, mut f, opt_size),
+        .Cse => run_cse_cached(m, mut f, mut ac, mut ps.cse, opt_size),
+        .Dse => pass_outcome(run_dse_cached(m, mut f, mut ac)),
+        .IfConv => run_ifconv_outcome(m.arch(), mut f, mut ac),
+        .JumpThread => {
+            let mode: JtMode = if options.level == .O3 && backend.ir.pgo_is_real_live(f.attrs) { .Aggressive } else { .Standard }
+            pass_outcome(run_jump_thread_cached(mut f, mode, mut ac, mut ps.jt))
+        }
+        .Dce => pass_outcome(run_dce_cached(m, mut f, mut ac, mut ps.dce)),
+        .StripAssume => {
+            let o = pass_outcome(run_strip_assume(mut f))
+            o.feat_absent_set = OLIB_FEAT_ASSUME
+            o
+        }
+        .FmaContract => pass_outcome(run_fma_contract(mut f)),
+        .Sink => pass_outcome(run_sink_policy(mut f, opt_size, if m.arch() == .Some(.Arm64) { .PreserveLoadPairs } else { .Plain }, mut ac)),
+        .Layout => {
+            let goal: LaySpliceMode = if options.level == .Oz { .MinSize } else if opt_size { .Size } else { .Speed }
+            run_layout_outcome(m, mut f, goal, mut ac)
+        }
+        .Compact => pass_outcome(olib_compact_cached(mut f, ac, mut ps.compact)),
+        .LegalizeVec128 => pass_outcome(backend.ir.legalize_vec128(mut f)),
+        .FnAttr | .Inline | .PruneDeadFuncs | .GlobalDce | .DedupRodata |
+        .MergeFuncs | .Ipcp | .ArgPromote | .SwitchTable => {
+            fail Error { pass: p.name(), func: f.name.clone(), msg: "expected function optimization pass" }
+        }
+    }
+    outcome.same_cfg = f.cfg_epoch == fsnap.stamp.cfg_epoch &&
+        f.blocks.len() == fsnap.stamp.nb &&
+        f.edges.len() == fsnap.stamp.ne
+    let info = olib_pass_info(p)
+    outcome.flow_changed = outcome.changed && !(outcome.same_cfg && (info.props & PASS_PRESERVES_FLOW) != 0)
+    if outcome.changed && outcome.same_cfg && (info.props & PASS_AA_RESTORE) != 0 &&
+        f.val_ty.len() == nv_before && f.insts.len() == ni_before {
+        ac.restore_ai_base(ep_before, nv_before, ni_before)
+    }
+    let flow_keep = olib_plan_flow_keep(info, outcome, f, ac, ps, fsnap)
+    olib_cache_after_pass(mut ac, p, outcome, f)
+    if flow_keep.kind == .PatchEdges {
+        if olib_patch_cloned_pred_edges(mut ac.flow, f, fsnap.stamp.ne) {
+            olib_apply_flow_keep(mut ac, mut ps, f, FlowKeep { kind: .RestampParams, dt: flow_keep.dt, li: flow_keep.li }, false)
+        }
+    } else {
+        olib_apply_flow_keep(mut ac, mut ps, f, flow_keep, cs_before)
+    }
+    if outcome.changed && options.verify_each {
+        let res = try backend.ir.verify_func(m, f)
+        if res is .Err(e) {
+            fail Error { pass: p.name(), func: f.name.clone(), msg: e.msg.clone() }
+        }
+    }
+    if options.verify_gates {
+        if p == .CfgSimplify {
+            if ps.cs.sc.verify_err is .Some(msg) {
+                fail olib_cache_stale(p.name(), f, "cfg_simplify", msg)
+            }
+        }
+        ac.verify_fresh(m, f, p.name())?
+        if p == .CfgSimplify && outcome.converged {
+            let h0 = backend.ir.hash_func_body(f)
+            let fc = f.clone()
+            let fresh_ac = AnalysisCache.new()
+            let fresh_ps = PassScratch.new()
+            let _ = run_cfg_simplify_cached(mut fc, smode, mut fresh_ac, mut fresh_ps.cs)
+            let h1 = backend.ir.hash_func_body(fc)
+            if !pgo_digest_eq(h0, h1) {
+                let kind = if outcome.changed { "changed" } else { "unchanged" }
+                fail olib_cache_stale(p.name(), f, "cfg_simplify", "$kind and converged ($smode) but fresh rerun modified function body")
+            }
+        }
+    }
+    outcome
+}
+
+priv fn run_pass(m: backend.ir.Module, self_id: backend.ir.FuncId, mut f: backend.ir.Func, pass: Pass, options: Options) -> bool fails { Error } {
+    let ac = AnalysisCache.new()
+    let ps = PassScratch.new()
+    let ids = ic_mi_lookup_ids(m)
+    let out = olib_run_func_pass_mode(m, self_id, mut f, pass, .Full, ids, .None, options, mut ac, mut ps)?
+    out.changed
+}
+
+@derive(Copy, Eq)
+priv enum StatKind {
+    Skipped,
+    Unchanged,
+    Changed,
+}
+
+priv fn olib_new_stat_idx(collect: bool) -> Vec<u32> {
+    if !collect { return [] }
+    let idx: Vec<u32> = Vec.with_capacity<u32>(PASS_COUNT)
+    for _ in 0..PASS_COUNT { idx.push(backend.ir.NONE) }
+    idx
+}
+
+@inline
+priv fn olib_stat_kind(changed: bool) -> StatKind {
+    if changed { .Changed } else { .Unchanged }
+}
+
+priv fn olib_driver_stat(mut d: ModuleDriver, p: Pass, kind: StatKind) {
+    if !d.options.collect_stats { return }
+    let ti = p.tag().to_u64()
+    let slot = d.stat_idx[ti]
+    if slot != backend.ir.NONE {
+        let si = slot.to_u64()
+        match kind {
+            .Skipped => { d.stats.passes[si].skipped += 1 }
+            .Unchanged => { d.stats.passes[si].runs += 1 }
+            .Changed => {
+                d.stats.passes[si].runs += 1
+                d.stats.passes[si].changed += 1
+            }
+        }
+        return
+    }
+    let si = d.stats.passes.len().to_u32()
+    d.stat_idx[ti] = si
+    let st = match kind {
+        .Skipped => PassStat { pass: p, runs: 0, changed: 0, skipped: 1 },
+        .Unchanged => PassStat { pass: p, runs: 1, changed: 0, skipped: 0 },
+        .Changed => PassStat { pass: p, runs: 1, changed: 1, skipped: 0 },
+    }
+    d.stats.passes.push(st)
+}

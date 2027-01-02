@@ -1,0 +1,1461 @@
+namespace linker.macho
+
+// Clean-room, fail-closed, zero-copy Mach-O 64-bit arm64 `MH_OBJECT` reader.
+// Reads directly from `g.blobs[blob][off .. off + len]` so standalone `.o`
+// files and extracted `.a` archive members avoid payload copies.
+
+priv const OBJ_I64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFF
+priv const OBJ_I64_MIN_BITS: u64 = 0x8000_0000_0000_0000
+priv const OBJ_SCATTERED_BIT: u32 = 0x8000_0000
+priv const MAX_DICE_RECS: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum ObjSecRole { Alloc, CompactUnwind, AddrSig, EhFrame, ObjcImageInfo, Skip }
+
+/// Parsed `section_64` descriptor (`<= 64` bytes).
+@derive(Copy, Eq)
+priv struct ObjSec {
+    addr: u64, size: u64,
+    offset: u32, align: u32, reloff: u32, nreloc: u32,
+    name: linker.core.NameId, ent_size: u32, sub_start: u32, sub_len: u32,
+    atom_flags: u16, stype: u8, kind: linker.core.AtomKind, role: ObjSecRole, splittable: bool,
+}
+
+/// Parsed `nlist_64` descriptor (`<= 64` bytes).
+@derive(Copy, Eq)
+priv struct ObjRawSym {
+    value: u64, name: linker.core.NameId, n_desc: u16, n_type: u8, n_sect: u8, is_stab: bool,
+}
+
+/// Sort key for bucketing relocations by `(sub_k, rel_off, orig_idx)` (`<= 64` bytes).
+@derive(Copy, Eq, Ord)
+priv struct ObjRelKey { sub_k: u32, rel_off: u64, orig_idx: u32 }
+
+/// Unpacked 8-byte Mach-O `relocation_info` (`<= 64` bytes).
+@derive(Copy, Eq)
+priv struct ObjRawRel { addr: u32, sym: u32, pcrel: u32, len: u32, ext: u32, rtype: u32 }
+
+/// Immutable slice and ID-base coordinates for one ingested object (`<= 64` bytes).
+@derive(Copy, Eq)
+priv struct ObjSpan {
+    base_off: u64, obj_len: u64,
+    blob: linker.core.BlobId, fid: linker.core.FileId, atom_start: u32, sym_start: u32,
+    has_addrsig: bool,
+}
+
+/// Decoded 32-byte compact unwind record plus its 3 optional relocation words (`<= 64` bytes).
+@derive(Copy, Eq)
+priv struct ObjCuRaw {
+    in_start: u64, in_pers: u64, in_lsda: u64,
+    rec_len: u32, encoding: u32, w0: u32, w1: u32, w2: u32,
+}
+
+priv struct ObjHdr {
+    mh_flags: u32, sects_off: u64, nsects: u64,
+    symoff: u64, nsyms: u64, stroff: u64, strsize: u64,
+    has_dice: bool, dice_off: u64, dice_size: u64,
+    max_minos: u32, max_sdk: u32, has_platform: bool,
+}
+
+priv struct ObjAllocClass {
+    kind: linker.core.AtomKind, flags: u16, ent_size: u32,
+    canon: Vec<u8>, splittable: bool, min_align: u64,
+}
+
+@cold
+priv fn obj_mal(label: str, msg: str) -> linker.core.Error { linker.core.Error.of(.MalformedObject, label, msg) }
+
+@cold
+priv fn obj_unsup(label: str, msg: str) -> linker.core.Error { linker.core.Error.of(.Unsupported, label, msg) }
+
+@overflow(wrap)
+@inline
+priv fn obj_lowest_set_bit(x: u64) -> u64 { x & (0 - x) }
+
+@inline
+priv fn obj_sext_u32(v: u32) -> i64 {
+    if (v & 0x8000_0000) != 0 { linker.core.bits_to_i64(v.to_u64() | 0xFFFF_FFFF_0000_0000) } else { v.to_i64() }
+}
+
+@inline
+priv fn obj_sext_24(v: u32) -> i64 {
+    let m = v & 0x00FF_FFFF
+    if (m & 0x0080_0000) != 0 { linker.core.bits_to_i64(m.to_u64() | 0xFFFF_FFFF_FF00_0000) } else { m.to_i64() }
+}
+
+@inline
+priv fn obj_read_reloc(raw: [u8], pos: u64, label: str) -> ObjRawRel fails { linker.core.Error } {
+    let r_addr = std.bytes.load_u32_le(raw, pos)
+    if (r_addr & OBJ_SCATTERED_BIT) != 0 {
+        fail obj_unsup(label, "scattered Mach-O relocation is not supported on arm64")
+    }
+    let w = std.bytes.load_u32_le(raw, pos + 4)
+    ObjRawRel {
+        addr: r_addr, sym: w & 0x00FF_FFFF, pcrel: (w >> 24) & 1,
+        len: (w >> 25) & 3, ext: (w >> 27) & 1, rtype: (w >> 28) & 0xF,
+    }
+}
+
+priv fn obj_join_seg_sect(seg: [u8], sect: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(seg.len() + 1 + sect.len())
+    out.push_bytes(seg)
+    out.push(',')
+    out.push_bytes(sect)
+    out
+}
+
+@inline
+priv fn obj_mk_cls(kind: linker.core.AtomKind, flags: u16, ent_size: u32, move canon: Vec<u8>, splittable: bool, min_align: u64) -> ObjAllocClass {
+    ObjAllocClass { kind, flags, ent_size, canon: move canon, splittable, min_align }
+}
+
+@inline
+priv fn obj_mk_sym(
+    value: u64, size: u64, name: linker.core.NameId, file: linker.core.FileId, atom: linker.core.AtomId,
+    bind: linker.core.Bind, vis: linker.core.Vis, kind: linker.core.SymKind, place: linker.core.SymPlace, addr_sig: bool,
+) -> linker.core.Symbol {
+    linker.core.Symbol { value, size, name, file, atom, global: linker.core.GlobalId.nil(), bind, vis, kind, place, addr_sig }
+}
+
+priv fn obj_parse_header_and_cmds(
+    raw: [u8], max_secs: u64, max_syms: u64, mut linker_opts: Vec<LinkerOpt>, label: str,
+) -> ObjHdr fails { linker.core.Error } {
+    if is_bitcode(raw) { fail linker.core.Error.of(.BitcodeRefused, label, "LLVM bitcode object is not supported") }
+    if is_fat(raw) { fail obj_mal(label, "unexpected fat/universal binary in object slice") }
+    if raw.len() < 4 || std.bytes.load_u32_le(raw, 0) != MH_MAGIC_64 {
+        fail obj_mal(label, "not a 64-bit little-endian Mach-O object")
+    }
+    if raw.len() < MHDR64_SIZE { fail obj_mal(label, "truncated Mach-O 64-bit header") }
+    let cputype = std.bytes.load_u32_le(raw, 4)
+    if cputype != CPU_TYPE_ARM64 { fail obj_unsup(label, "unsupported Mach-O cputype $cputype") }
+    let cpusub = std.bytes.load_u32_le(raw, 8)
+    let sub_base = cpusub & (0xFFFF_FFFF ^ CPU_SUBTYPE_MASK)
+    if (cpusub & CPU_SUBTYPE_PTRAUTH_ABI) != 0 || (sub_base != CPU_SUBTYPE_ARM64_ALL && sub_base != CPU_SUBTYPE_ARM64_V8) {
+        fail obj_unsup(label, "unsupported Mach-O arm64 cpusubtype $cpusub")
+    }
+    let filetype = std.bytes.load_u32_le(raw, 12)
+    if filetype != MH_OBJECT { fail obj_mal(label, "expected MH_OBJECT, got filetype $filetype") }
+    let ncmds = std.bytes.load_u32_le(raw, 16).to_u64()
+    if ncmds > MAX_LOAD_CMDS { fail obj_mal(label, "load command count $ncmds exceeds limit") }
+    let sizeofcmds = std.bytes.load_u32_le(raw, 20).to_u64()
+    if sizeofcmds > raw.len() - MHDR64_SIZE { fail obj_mal(label, "sizeofcmds $sizeofcmds exceeds object size") }
+    let mh_flags = std.bytes.load_u32_le(raw, 24)
+
+    let has_seg = false
+    let sects_off: u64 = 0
+    let nsects: u64 = 0
+    let has_symtab = false
+    let symoff: u64 = 0
+    let nsyms: u64 = 0
+    let stroff: u64 = 0
+    let strsize: u64 = 0
+    let has_dysymtab = false
+    let ilocal: u64 = 0
+    let nlocal: u64 = 0
+    let iextdef: u64 = 0
+    let nextdef: u64 = 0
+    let iundef: u64 = 0
+    let nundef: u64 = 0
+    let has_dice = false
+    let dice_off: u64 = 0
+    let dice_size: u64 = 0
+    let max_minos: u32 = 0
+    let max_sdk: u32 = 0
+    let has_platform = false
+    let saw_macos = false
+    let saw_catalyst = false
+
+    let pos = MHDR64_SIZE
+    let cmds_end = MHDR64_SIZE + sizeofcmds
+    for _ in 0..ncmds {
+        if cmds_end - pos < 8 { fail obj_mal(label, "truncated load command header") }
+        let cmd = std.bytes.load_u32_le(raw, pos)
+        let cmdsize = std.bytes.load_u32_le(raw, pos + 4).to_u64()
+        if cmdsize < 8 || (cmdsize % 8) != 0 || cmdsize > cmds_end - pos {
+            fail obj_mal(label, "invalid load command size $cmdsize")
+        }
+        if cmd == LC_SEGMENT_64 {
+            if has_seg { fail obj_mal(label, "multiple LC_SEGMENT_64 commands in MH_OBJECT") }
+            if cmdsize < SEG64_CMD_SIZE { fail obj_mal(label, "truncated LC_SEGMENT_64 command") }
+            let ns = std.bytes.load_u32_le(raw, pos + 64).to_u64()
+            if ns > MAX_SECT { fail obj_mal(label, "section count $ns exceeds Mach-O limit 255") }
+            if ns > max_secs { fail linker.core.Error.limit(label, "section count $ns exceeds limit") }
+            if cmdsize != SEG64_CMD_SIZE + ns * SECT64_SIZE {
+                fail obj_mal(label, "LC_SEGMENT_64 cmdsize does not match nsects")
+            }
+            has_seg = true; sects_off = pos + SEG64_CMD_SIZE; nsects = ns
+        } else if cmd == LC_SYMTAB {
+            if has_symtab { fail obj_mal(label, "multiple LC_SYMTAB commands") }
+            if cmdsize != 24 { fail obj_mal(label, "invalid LC_SYMTAB cmdsize $cmdsize") }
+            let so = std.bytes.load_u32_le(raw, pos + 8).to_u64()
+            let ns = std.bytes.load_u32_le(raw, pos + 12).to_u64()
+            let sto = std.bytes.load_u32_le(raw, pos + 16).to_u64()
+            let sts = std.bytes.load_u32_le(raw, pos + 20).to_u64()
+            if ns > max_syms { fail linker.core.Error.limit(label, "symbol count $ns exceeds limit") }
+            let .Some(sym_bytes) = linker.core.checked_mul(ns, NLIST64_SIZE) else { fail obj_mal(label, "LC_SYMTAB size overflow") }
+            if !linker.core.range_ok(raw.len(), so, sym_bytes) { fail obj_mal(label, "LC_SYMTAB symbol table out of bounds") }
+            if !linker.core.range_ok(raw.len(), sto, sts) { fail obj_mal(label, "LC_SYMTAB string table out of bounds") }
+            has_symtab = true; symoff = so; nsyms = ns; stroff = sto; strsize = sts
+        } else if cmd == LC_DYSYMTAB {
+            if has_dysymtab { fail obj_mal(label, "multiple LC_DYSYMTAB commands") }
+            if cmdsize != 80 { fail obj_mal(label, "invalid LC_DYSYMTAB cmdsize $cmdsize") }
+            has_dysymtab = true
+            ilocal = std.bytes.load_u32_le(raw, pos + 8).to_u64()
+            nlocal = std.bytes.load_u32_le(raw, pos + 12).to_u64()
+            iextdef = std.bytes.load_u32_le(raw, pos + 16).to_u64()
+            nextdef = std.bytes.load_u32_le(raw, pos + 20).to_u64()
+            iundef = std.bytes.load_u32_le(raw, pos + 24).to_u64()
+            nundef = std.bytes.load_u32_le(raw, pos + 28).to_u64()
+        } else if cmd == LC_BUILD_VERSION {
+            if cmdsize < 24 { fail obj_mal(label, "truncated LC_BUILD_VERSION command") }
+            let plat = std.bytes.load_u32_le(raw, pos + 8)
+            let minos = std.bytes.load_u32_le(raw, pos + 12)
+            let sdk = std.bytes.load_u32_le(raw, pos + 16)
+            let ntools = std.bytes.load_u32_le(raw, pos + 20).to_u64()
+            let .Some(tb) = linker.core.checked_mul(ntools, 8) else { fail obj_mal(label, "LC_BUILD_VERSION ntools overflow") }
+            let .Some(want) = linker.core.checked_add(24, tb) else { fail obj_mal(label, "LC_BUILD_VERSION size overflow") }
+            if cmdsize != want { fail obj_mal(label, "LC_BUILD_VERSION cmdsize does not match ntools") }
+            if plat == PLATFORM_MACOS || plat == PLATFORM_ANY {
+                if minos > max_minos { max_minos = minos }
+                if sdk > max_sdk { max_sdk = sdk }
+                has_platform = true
+                if plat == PLATFORM_MACOS { saw_macos = true }
+            } else if plat == PLATFORM_MACCATALYST {
+                // Zippered macOS + Mac Catalyst object (e.g. libclang_rt.osx.a);
+                // accepted only when paired with a macOS platform command.
+                saw_catalyst = true
+            } else {
+                fail obj_unsup(label, "unsupported LC_BUILD_VERSION platform $plat")
+            }
+        } else if cmd == LC_VERSION_MIN_MACOSX {
+            if cmdsize != 16 { fail obj_mal(label, "invalid LC_VERSION_MIN_MACOSX cmdsize $cmdsize") }
+            let ver = std.bytes.load_u32_le(raw, pos + 8)
+            let sdk = std.bytes.load_u32_le(raw, pos + 12)
+            if ver > max_minos { max_minos = ver }
+            if sdk > max_sdk { max_sdk = sdk }
+            has_platform = true
+            saw_macos = true
+        } else if cmd == LC_LINKER_OPTION {
+            if linker_opts.len() >= OBJ_MAX_LINKER_OPTS {
+                fail linker.core.Error.limit(label, "LC_LINKER_OPTION count exceeds limit")
+            }
+            linker_opts.push(obj_parse_linker_option(raw, pos, cmdsize, label)?)
+        } else if cmd == LC_DATA_IN_CODE {
+            if has_dice { fail obj_mal(label, "multiple LC_DATA_IN_CODE commands") }
+            if cmdsize != 16 { fail obj_mal(label, "invalid LC_DATA_IN_CODE cmdsize $cmdsize") }
+            let doff = std.bytes.load_u32_le(raw, pos + 8).to_u64()
+            let dsz = std.bytes.load_u32_le(raw, pos + 12).to_u64()
+            if (dsz % DICE_SIZE) != 0 || !linker.core.range_ok(raw.len(), doff, dsz) {
+                fail obj_mal(label, "invalid LC_DATA_IN_CODE bounds or size")
+            }
+            has_dice = true; dice_off = doff; dice_size = dsz
+        } else if cmd == LC_LINKER_OPTIMIZATION_HINT || cmd == LC_ATOM_INFO {
+            if cmdsize != 16 { fail obj_mal(label, "invalid linkedit_data_command cmdsize $cmdsize") }
+            let doff = std.bytes.load_u32_le(raw, pos + 8).to_u64()
+            let dsz = std.bytes.load_u32_le(raw, pos + 12).to_u64()
+            if !linker.core.range_ok(raw.len(), doff, dsz) { fail obj_mal(label, "linkedit_data_command payload out of bounds") }
+        } else if cmd == LC_UUID {
+            if cmdsize != 24 { fail obj_mal(label, "invalid LC_UUID cmdsize $cmdsize") }
+        } else if cmd == LC_SOURCE_VERSION {
+            if cmdsize != 16 { fail obj_mal(label, "invalid LC_SOURCE_VERSION cmdsize $cmdsize") }
+        } else if cmd == LC_TARGET_TRIPLE {
+            if cmdsize < 12 { fail obj_mal(label, "invalid LC_TARGET_TRIPLE cmdsize $cmdsize") }
+        } else if cmd == LC_FUNCTION_VARIANTS || cmd == LC_FUNCTION_VARIANT_FIXUPS || (cmd & LC_REQ_DYLD) != 0 {
+            fail obj_unsup(label, "unsupported Mach-O load command $cmd")
+        } else {
+            fail obj_unsup(label, "unknown Mach-O load command $cmd")
+        }
+        pos += cmdsize
+    }
+    if pos != cmds_end { fail obj_mal(label, "load commands do not match sizeofcmds") }
+    if saw_catalyst && !saw_macos {
+        fail obj_unsup(label, "unsupported LC_BUILD_VERSION platform $PLATFORM_MACCATALYST")
+    }
+    if has_dysymtab && (!linker.core.range_ok(nsyms, ilocal, nlocal)
+        || !linker.core.range_ok(nsyms, iextdef, nextdef)
+        || !linker.core.range_ok(nsyms, iundef, nundef)) {
+        fail obj_mal(label, "LC_DYSYMTAB symbol range exceeds LC_SYMTAB nsyms")
+    }
+    ObjHdr {
+        mh_flags, sects_off, nsects, symoff, nsyms, stroff, strsize,
+        has_dice, dice_off, dice_size, max_minos, max_sdk, has_platform,
+    }
+}
+
+priv fn obj_check_text_sect_type(sect: [u8], stype: u32, label: str) -> () fails { linker.core.Error } {
+    if std.bytes.eq(sect, b"__text") || std.bytes.eq(sect, b"__stubs") || std.bytes.eq(sect, b"__objc_stubs")
+        || std.bytes.eq(sect, b"__init_offsets") || std.bytes.eq(sect, b"__unwind_info") {
+        fail obj_mal(label, "non-exec section collides with reserved __TEXT section")
+    }
+    if std.bytes.eq(sect, b"__cstring") && stype != S_CSTRING_LITERALS {
+        fail obj_mal(label, "__TEXT,__cstring must have type S_CSTRING_LITERALS")
+    }
+    if std.bytes.eq(sect, b"__literal4") && stype != S_4BYTE_LITERALS {
+        fail obj_mal(label, "__TEXT,__literal4 must have type S_4BYTE_LITERALS")
+    }
+    if std.bytes.eq(sect, b"__literal8") && stype != S_8BYTE_LITERALS {
+        fail obj_mal(label, "__TEXT,__literal8 must have type S_8BYTE_LITERALS")
+    }
+    if std.bytes.eq(sect, b"__literal16") && stype != S_16BYTE_LITERALS {
+        fail obj_mal(label, "__TEXT,__literal16 must have type S_16BYTE_LITERALS")
+    }
+}
+
+priv fn obj_classify_alloc_sec(
+    raw: [u8], seg: [u8], sect: [u8], stype: u32, is_exec: bool,
+    soff: u64, size: u64, nreloc: u32, label: str,
+) -> ObjAllocClass fails { linker.core.Error } {
+    let rw = linker.core.ATOM_ALLOC | linker.core.ATOM_WRITE
+    if stype == S_CSTRING_LITERALS {
+        if !std.bytes.eq(seg, b"__TEXT") || is_exec { fail obj_mal(label, "S_CSTRING_LITERALS must be non-exec in __TEXT") }
+        obj_check_text_sect_type(sect, stype, label)?
+        if size > 0 && raw[soff + size - 1] != 0 {
+            fail linker.core.Error.of(.MalformedMergeSection, label, "S_CSTRING_LITERALS section is not NUL-terminated")
+        }
+        let fl: u16 = if nreloc == 0 { linker.core.ATOM_ALLOC | linker.core.ATOM_MERGE | linker.core.ATOM_STRINGS } else { linker.core.ATOM_ALLOC }
+        return obj_mk_cls(.CustomRo, fl, 1, obj_join_seg_sect(seg, sect), false, 1)
+    }
+    if stype == S_4BYTE_LITERALS || stype == S_8BYTE_LITERALS || stype == S_16BYTE_LITERALS {
+        if !std.bytes.eq(seg, b"__TEXT") || is_exec { fail obj_mal(label, "literal section must be non-exec in __TEXT") }
+        obj_check_text_sect_type(sect, stype, label)?
+        let ent: u32 = if stype == S_4BYTE_LITERALS { 4 } else if stype == S_8BYTE_LITERALS { 8 } else { 16 }
+        if (size % ent.to_u64()) != 0 {
+            fail linker.core.Error.of(.MalformedMergeSection, label, "literal section size $size is not a multiple of $ent")
+        }
+        let fl: u16 = if nreloc == 0 { linker.core.ATOM_ALLOC | linker.core.ATOM_MERGE } else { linker.core.ATOM_ALLOC }
+        return obj_mk_cls(.CustomRo, fl, ent, obj_join_seg_sect(seg, sect), false, 1)
+    }
+    if stype == S_LITERAL_POINTERS {
+        return classify_literal_ptr_sec(seg, sect, is_exec, size, nreloc, label)?
+    }
+    if stype == S_MOD_INIT_FUNC_POINTERS {
+        if is_exec || (size % 8) != 0 { fail obj_mal(label, "invalid S_MOD_INIT_FUNC_POINTERS section") }
+        if !is_data_like_seg(seg) || !std.bytes.eq(sect, b"__mod_init_func") {
+            fail obj_unsup(label, "S_MOD_INIT_FUNC_POINTERS must be named __mod_init_func in a data segment")
+        }
+        return obj_mk_cls(.InitArray, rw | linker.core.ATOM_RETAIN, 0, copy_bytes(b"__DATA_CONST,__mod_init_func"), false, 1)
+    }
+    if stype == S_MOD_TERM_FUNC_POINTERS {
+        if is_exec || (size % 8) != 0 { fail obj_mal(label, "invalid S_MOD_TERM_FUNC_POINTERS section") }
+        if !is_data_like_seg(seg) || !std.bytes.eq(sect, b"__mod_term_func") {
+            fail obj_unsup(label, "S_MOD_TERM_FUNC_POINTERS must be named __mod_term_func in a data segment")
+        }
+        return obj_mk_cls(.FiniArray, rw | linker.core.ATOM_RETAIN, 0, copy_bytes(b"__DATA_CONST,__mod_term_func"), false, 1)
+    }
+    if stype == S_THREAD_LOCAL_VARIABLES {
+        if !std.bytes.eq(seg, b"__DATA") || is_exec || (size % TLV_DESC_SIZE) != 0 {
+            fail obj_mal(label, "invalid S_THREAD_LOCAL_VARIABLES section")
+        }
+        if !std.bytes.eq(sect, b"__thread_vars") {
+            fail obj_unsup(label, "S_THREAD_LOCAL_VARIABLES must be named __thread_vars")
+        }
+        return obj_mk_cls(.TlsData, rw | linker.core.ATOM_TLS, 0, copy_bytes(b"__DATA,__thread_vars"), true, 8)
+    }
+    if stype == S_THREAD_LOCAL_REGULAR {
+        if !std.bytes.eq(seg, b"__DATA") || is_exec { fail obj_mal(label, "invalid S_THREAD_LOCAL_REGULAR section") }
+        if !std.bytes.eq(sect, b"__thread_data") {
+            fail obj_unsup(label, "S_THREAD_LOCAL_REGULAR must be named __thread_data")
+        }
+        return obj_mk_cls(.TlsData, rw | linker.core.ATOM_TLS, 0, copy_bytes(b"__DATA,__thread_data"), true, 1)
+    }
+    if stype == S_THREAD_LOCAL_ZEROFILL {
+        if !std.bytes.eq(seg, b"__DATA") || is_exec { fail obj_mal(label, "invalid S_THREAD_LOCAL_ZEROFILL section") }
+        if !std.bytes.eq(sect, b"__thread_bss") {
+            fail obj_unsup(label, "S_THREAD_LOCAL_ZEROFILL must be named __thread_bss")
+        }
+        return obj_mk_cls(.TlsBss, rw | linker.core.ATOM_TLS | linker.core.ATOM_NOBITS, 0, copy_bytes(b"__DATA,__thread_bss"), true, 1)
+    }
+    if stype == S_ZEROFILL || stype == S_GB_ZEROFILL {
+        let canon: Vec<u8> = if std.bytes.eq(sect, b"__common") {
+            copy_bytes(b"__DATA,__common")
+        } else if std.bytes.eq(sect, b"__bss") {
+            copy_bytes(b"__DATA,__bss")
+        } else if is_reserved_data_sect(sect) {
+            fail obj_mal(label, "zerofill section collides with reserved __DATA section")
+        } else {
+            obj_join_seg_sect(b"__DATA", sect)
+        }
+        return obj_mk_cls(.Bss, rw | linker.core.ATOM_NOBITS, 0, move canon, true, 1)
+    }
+    if stype == S_REGULAR || stype == S_COALESCED {
+        if is_exec {
+            if std.bytes.eq(sect, b"__objc_stubs") {
+                fail obj_mal(label, "section collides with reserved __TEXT,__objc_stubs section")
+            }
+            let tier: u16 = if std.bytes.eq(sect, b"__StaticInit") { linker.core.ATOM_TEXT_STARTUP } else { 0 }
+            return obj_mk_cls(.Text, linker.core.ATOM_ALLOC | linker.core.ATOM_EXEC | tier, 0, copy_bytes(b"__TEXT,__text"), true, 1)
+        }
+        if std.bytes.eq(seg, b"__TEXT") {
+            obj_check_text_sect_type(sect, stype, label)?
+            let k: linker.core.AtomKind = if std.bytes.eq(sect, b"__const") { .ReadOnly } else { .CustomRo }
+            return obj_mk_cls(k, linker.core.ATOM_ALLOC, 0, obj_join_seg_sect(b"__TEXT", sect), true, 1)
+        }
+        if std.bytes.eq(seg, b"__DATA_CONST") || (std.bytes.eq(seg, b"__DATA") && std.bytes.eq(sect, b"__const")) {
+            if std.bytes.eq(sect, b"__got") || std.bytes.eq(sect, b"__mod_init_func") || std.bytes.eq(sect, b"__mod_term_func") {
+                fail obj_mal(label, "regular section collides with reserved __DATA_CONST section")
+            }
+            let k: linker.core.AtomKind = if std.bytes.eq(sect, b"__const") { .DataRelRo } else { .CustomRw }
+            return obj_mk_cls(k, rw, 0, obj_join_seg_sect(b"__DATA_CONST", sect), true, 1)
+        }
+        if std.bytes.eq(seg, b"__DATA") || std.bytes.eq(seg, b"__DATA_DIRTY") {
+            if std.bytes.eq(seg, b"__DATA_DIRTY") && std.bytes.eq(sect, b"__const") {
+                fail obj_unsup(label, "unsupported __DATA_DIRTY,__const section")
+            }
+            if !std.bytes.eq(sect, b"__data") && is_reserved_data_sect(sect) {
+                fail obj_mal(label, "regular section collides with reserved __DATA section")
+            }
+            let k: linker.core.AtomKind = if std.bytes.eq(seg, b"__DATA") && std.bytes.eq(sect, b"__data") { .Data } else { .CustomRw }
+            return obj_mk_cls(k, rw, 0, obj_join_seg_sect(b"__DATA", sect), true, 1)
+        }
+        fail obj_unsup(label, "unsupported Mach-O segment '${linker.core.escape_bytes(seg)}'")
+    }
+    fail obj_unsup(label, "unsupported Mach-O section type $stype")
+}
+
+/// Binary search for largest `k` in `0..sub_len` with `all_starts[sub_start + k] <= sec_off`.
+@inline
+priv fn obj_find_sub(all_starts: [u64], sub_start: u32, sub_len: u32, sec_off: u64) -> u64 {
+    let base = sub_start.to_u64()
+    let lo: u64 = 0
+    let hi = sub_len.to_u64()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if all_starts[base + mid] <= sec_off { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn obj_check_alloc_sec_ord(secs: [ObjSec], ord: u32, label: str) -> ObjSec fails { linker.core.Error } {
+    if ord == 0 || ord.to_u64() > secs.len() { fail obj_mal(label, "relocation section ordinal $ord out of bounds") }
+    let s = secs[ord.to_u64() - 1]
+    if s.role != .Alloc { fail obj_mal(label, "relocation targets non-alloc section ordinal $ord") }
+    s
+}
+
+/// Map an object-space address `in_addr` inside alloc section `tsec` to `(sub_idx, rel_off)`.
+priv fn obj_resolve_sec_addr(
+    tsec: ObjSec, all_starts: [u64], in_addr: u64, err_kind: linker.core.Error.Kind, label: str, msg: str,
+) -> (u64, u64) fails { linker.core.Error } {
+    if in_addr < tsec.addr || in_addr - tsec.addr > tsec.size {
+        fail linker.core.Error.of(err_kind, label, msg)
+    }
+    let toff = in_addr - tsec.addr
+    let tk = obj_find_sub(all_starts, tsec.sub_start, tsec.sub_len, toff)
+    let tidx = tsec.sub_start.to_u64() + tk
+    (tidx, toff - all_starts[tidx])
+}
+
+priv fn obj_check_ext_sym(
+    g: linker.core.Graph, raw_syms: [ObjRawSym], sym_start: u32, r_sym: u32, label: str,
+) -> linker.core.SymId fails { linker.core.Error } {
+    let idx = r_sym.to_u64()
+    if idx >= raw_syms.len() { fail obj_mal(label, "relocation symbol index $r_sym out of bounds") }
+    if raw_syms[idx].is_stab { fail obj_mal(label, "relocation references STAB symbol $r_sym") }
+    let sid = linker.core.SymId { raw: sym_start + r_sym }
+    if g.symbols[sid.idx()].place == .SigOnly { fail obj_mal(label, "relocation references skipped or non-alloc symbol $r_sym") }
+    sid
+}
+
+priv fn obj_get_sub_sec_sym(
+    mut g: linker.core.Graph, mut sub_sec_sym: Vec<linker.core.SymId>, sp: ObjSpan, sub_idx: u64, label: str,
+) -> linker.core.SymId fails { linker.core.Error } {
+    let cur = sub_sec_sym[sub_idx]
+    if !cur.is_nil() { return cur }
+    if g.symbols.len() >= g.limits.max_total_symbols || g.symbols.len() >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit(label, "total symbol count exceeds limit")
+    }
+    let sid = linker.core.SymId { raw: g.symbols.len().to_u32() }
+    let aid = linker.core.AtomId { raw: sp.atom_start + sub_idx.to_u32() }
+    g.symbols.push(obj_mk_sym(0, 0, linker.core.NameId.empty(), sp.fid, aid, .Local, .Default, .Section, .Atom, !sp.has_addrsig))
+    sub_sec_sym[sub_idx] = sid
+    sid
+}
+
+/// Clear `ATOM_MERGE` on `sid`'s owning atom when a relocation cannot be
+/// soundly rewritten piece-by-piece.
+priv fn obj_guard_merge_target(
+    mut g: linker.core.Graph, blob: linker.core.BlobId, sid: linker.core.SymId,
+    addend: i64, force_clear: bool, mut merge_scan_rem: u64,
+) {
+    let sy = g.symbols[sid.idx()]
+    if sy.place != .Atom || sy.atom.is_nil() { return }
+    let a = g.atoms[sy.atom.idx()]
+    if (a.flags & linker.core.ATOM_MERGE) == 0 { return }
+    let keep = false
+    if !force_clear {
+        if addend == 0 {
+            keep = true
+        } else if addend > 0 {
+            let span = addend.to_u64()
+            if linker.core.checked_add(sy.value, span) is .Some(end_off) {
+                if end_off < a.size {
+                    if (a.flags & linker.core.ATOM_STRINGS) != 0 {
+                        if span > merge_scan_rem {
+                            merge_scan_rem = 0
+                        } else {
+                            merge_scan_rem -= span
+                            let b = g.blob_bytes(blob)
+                            let hi = a.data_off + end_off
+                            keep = std.bytes.find_byte(b, a.data_off + sy.value, hi, 0) == hi
+                        }
+                    } else {
+                        let ent = a.ent_size.to_u64()
+                        keep = ent != 0 && (sy.value / ent) == (end_off / ent)
+                    }
+                }
+            }
+        }
+    }
+    if !keep { g.atoms[sy.atom.idx()].flags = a.flags & (0xFFFF ^ linker.core.ATOM_MERGE) }
+}
+
+priv fn obj_check_reloc_slot(
+    sec: ObjSec, all_starts: [u64], all_ends: [u64], ra: u64, width: u64, label: str,
+) -> (u32, u64) fails { linker.core.Error } {
+    if !linker.core.range_ok(sec.size, ra, width) {
+        fail linker.core.Error.of(.RelocOutOfBounds, label, "relocation at offset $ra (width $width) exceeds section size ${sec.size}")
+    }
+    let sub_k = obj_find_sub(all_starts, sec.sub_start, sec.sub_len, ra)
+    let own_idx = sec.sub_start.to_u64() + sub_k
+    let rel_off = ra - all_starts[own_idx]
+    if !linker.core.range_ok(all_ends[own_idx] - all_starts[own_idx], rel_off, width) {
+        fail linker.core.Error.of(.RelocOutOfBounds, label, "relocation at offset $ra (width $width) straddles subsection boundary")
+    }
+    (sub_k.to_u32(), rel_off)
+}
+
+priv fn obj_decode_simple_reloc(r: ObjRawRel, label: str) -> (u32, u64, bool) fails { linker.core.Error } {
+    if r.rtype == ARM64_RELOC_BRANCH26 {
+        if r.pcrel != 1 || r.len != 2 { fail obj_mal(label, "invalid ARM64_RELOC_BRANCH26 flags") }
+        if r.ext != 1 { fail obj_unsup(label, "non-external ARM64_RELOC_BRANCH26 is not supported") }
+        return (MR_BRANCH26, 4, false)
+    }
+    if r.rtype == ARM64_RELOC_PAGE21 {
+        if r.pcrel != 1 || r.len != 2 { fail obj_mal(label, "invalid ARM64_RELOC_PAGE21 flags") }
+        if r.ext != 1 { fail obj_unsup(label, "non-external ARM64_RELOC_PAGE21 is not supported") }
+        return (MR_PAGE21, 4, false)
+    }
+    if r.rtype == ARM64_RELOC_PAGEOFF12 {
+        if r.pcrel != 0 || r.len != 2 { fail obj_mal(label, "invalid ARM64_RELOC_PAGEOFF12 flags") }
+        if r.ext != 1 { fail obj_unsup(label, "non-external ARM64_RELOC_PAGEOFF12 is not supported") }
+        return (MR_PAGEOFF12, 4, false)
+    }
+    if r.rtype == ARM64_RELOC_GOT_LOAD_PAGE21 {
+        if r.pcrel != 1 || r.len != 2 || r.ext != 1 { fail obj_mal(label, "invalid ARM64_RELOC_GOT_LOAD_PAGE21 flags") }
+        return (MR_GOT_LOAD_PAGE21, 4, false)
+    }
+    if r.rtype == ARM64_RELOC_GOT_LOAD_PAGEOFF12 {
+        if r.pcrel != 0 || r.len != 2 || r.ext != 1 { fail obj_mal(label, "invalid ARM64_RELOC_GOT_LOAD_PAGEOFF12 flags") }
+        return (MR_GOT_LOAD_PAGEOFF12, 4, false)
+    }
+    if r.rtype == ARM64_RELOC_POINTER_TO_GOT {
+        if r.ext != 1 { fail obj_mal(label, "ARM64_RELOC_POINTER_TO_GOT must be external") }
+        if r.pcrel == 1 && r.len == 2 { return (MR_POINTER_TO_GOT_PC32, 4, false) }
+        if r.pcrel == 0 && r.len == 3 { return (MR_POINTER_TO_GOT_64, 8, false) }
+        fail obj_mal(label, "invalid ARM64_RELOC_POINTER_TO_GOT flags")
+    }
+    if r.rtype == ARM64_RELOC_TLVP_LOAD_PAGE21 {
+        if r.pcrel != 1 || r.len != 2 || r.ext != 1 { fail obj_mal(label, "invalid ARM64_RELOC_TLVP_LOAD_PAGE21 flags") }
+        return (MR_TLVP_LOAD_PAGE21, 4, true)
+    }
+    if r.rtype == ARM64_RELOC_TLVP_LOAD_PAGEOFF12 {
+        if r.pcrel != 0 || r.len != 2 || r.ext != 1 { fail obj_mal(label, "invalid ARM64_RELOC_TLVP_LOAD_PAGEOFF12 flags") }
+        return (MR_TLVP_LOAD_PAGEOFF12, 4, true)
+    }
+    if r.rtype == ARM64_RELOC_AUTHENTICATED_POINTER {
+        fail obj_unsup(label, "ARM64_RELOC_AUTHENTICATED_POINTER is not supported")
+    }
+    fail obj_unsup(label, "unsupported Mach-O arm64 relocation type ${r.rtype}")
+}
+
+/// Read-only section, symbol, and subsection-bound views for relocation parsing (64 B).
+@derive(Copy)
+priv struct ObjSecViews {
+    priv secs: [ObjSec],
+    priv raw_syms: [ObjRawSym],
+    priv all_starts: [u64],
+    priv all_ends: [u64],
+}
+
+priv fn obj_parse_section_relocs(
+    mut g: linker.core.Graph, sp: ObjSpan, sec: ObjSec, views: ObjSecViews,
+    mut sub_sec_sym: Vec<linker.core.SymId>, mut sym_ref_tlv: Vec<bool>,
+    mut sym_ref_nontlv: Vec<bool>, mut merge_scan_rem: u64, label: str,
+) -> () fails { linker.core.Error } {
+    let nrel = sec.nreloc.to_u64()
+    if nrel == 0 { return }
+    let secs = views.secs
+    let raw_syms = views.raw_syms
+    let all_starts = views.all_starts
+    let all_ends = views.all_ends
+    let is_tlv_vars = sec.stype.to_u32() == S_THREAD_LOCAL_VARIABLES
+    let is_lit_ptrs = sec.stype.to_u32() == S_LITERAL_POINTERS
+    let rel_base = sec.reloff.to_u64()
+    let sec_data = sec.offset.to_u64()
+    let bo = sp.base_off
+    let be = sp.base_off + sp.obj_len
+    let pending: Vec<linker.core.Reloc> = Vec.with_capacity(nrel)
+    let keys: Vec<ObjRelKey> = Vec.with_capacity(nrel)
+    let ri: u64 = 0
+    while ri < nrel {
+        let r0 = obj_read_reloc(g.blob_bytes(sp.blob)[bo..be], rel_base + ri * RELOC_SIZE, label)?
+        let code: u32 = 0
+        let sym_id = linker.core.SymId.nil()
+        let sub_id = linker.core.SymId.nil()
+        let addend: i64 = 0
+        let sub_k: u32 = 0
+        let rel_off: u64 = 0
+
+        if r0.rtype == ARM64_RELOC_SUBTRACTOR {
+            if r0.pcrel != 0 || (r0.len != 2 && r0.len != 3) { fail obj_mal(label, "invalid ARM64_RELOC_SUBTRACTOR flags") }
+            if ri + 1 >= nrel { fail obj_mal(label, "unpaired ARM64_RELOC_SUBTRACTOR") }
+            let r1 = obj_read_reloc(g.blob_bytes(sp.blob)[bo..be], rel_base + (ri + 1) * RELOC_SIZE, label)?
+            if r1.rtype != ARM64_RELOC_UNSIGNED || r1.addr != r0.addr || r1.len != r0.len || r1.pcrel != 0 {
+                fail obj_mal(label, "ARM64_RELOC_SUBTRACTOR must precede matching ARM64_RELOC_UNSIGNED")
+            }
+            let width: u64 = if r0.len == 2 { 4 } else { 8 }
+            let ra = r0.addr.to_u64()
+            let (sk, ro) = obj_check_reloc_slot(sec, all_starts, all_ends, ra, width, label)?
+            sub_k = sk; rel_off = ro
+            let inline_i64: i64 = if r0.len == 2 {
+                obj_sext_u32(std.bytes.load_u32_le(g.blob_bytes(sp.blob)[bo..be], sec_data + ra))
+            } else {
+                linker.core.bits_to_i64(std.bytes.load_u64_le(g.blob_bytes(sp.blob)[bo..be], sec_data + ra))
+            }
+            code = if r0.len == 2 { MR_SUB_32 } else { MR_SUB_64 }
+            if r1.ext == 1 && r0.ext == 1 {
+                sym_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r1.sym, label)?
+                sub_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r0.sym, label)?
+                sym_ref_nontlv[r1.sym.to_u64()] = true
+                sym_ref_nontlv[r0.sym.to_u64()] = true
+                addend = inline_i64
+            } else if r1.ext == 0 && r0.ext == 1 {
+                let tsec = obj_check_alloc_sec_ord(secs, r1.sym, label)?
+                sub_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r0.sym, label)?
+                sym_ref_nontlv[r0.sym.to_u64()] = true
+                let .Some(adj) = linker.core.WideDelta.eval(0, inline_i64, tsec.addr).to_i64() else {
+                    fail linker.core.Error.of(.RelocOverflow, label, "subtractor relocation addend overflow")
+                }
+                if adj >= 0 && adj.to_u64() <= tsec.size {
+                    let toff = adj.to_u64()
+                    let tidx = tsec.sub_start.to_u64() + obj_find_sub(all_starts, tsec.sub_start, tsec.sub_len, toff)
+                    sym_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tidx, label)?
+                    addend = (toff - all_starts[tidx]).to_i64()
+                } else if tsec.sub_len == 1 {
+                    sym_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tsec.sub_start.to_u64(), label)?
+                    addend = adj
+                } else {
+                    fail obj_mal(label, "non-external subtractor target outside split section")
+                }
+            } else if r1.ext == 1 && r0.ext == 0 {
+                sym_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r1.sym, label)?
+                sym_ref_nontlv[r1.sym.to_u64()] = true
+                let ssec = obj_check_alloc_sec_ord(secs, r0.sym, label)?
+                let .Some(adj) = linker.core.WideDelta.eval(ssec.addr, inline_i64, 0).to_i64() else {
+                    fail linker.core.Error.of(.RelocOverflow, label, "subtractor relocation addend overflow")
+                }
+                if ssec.sub_len == 1 {
+                    sub_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, ssec.sub_start.to_u64(), label)?
+                    addend = adj
+                } else if adj <= 0 && linker.core.i64_to_bits(adj) != OBJ_I64_MIN_BITS && (0 - adj).to_u64() <= ssec.size {
+                    let soff = (0 - adj).to_u64()
+                    let sidx = ssec.sub_start.to_u64() + obj_find_sub(all_starts, ssec.sub_start, ssec.sub_len, soff)
+                    sub_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, sidx, label)?
+                    let .Some(a2) = linker.core.WideDelta.eval(all_starts[sidx], adj, 0).to_i64() else {
+                        fail linker.core.Error.of(.RelocOverflow, label, "subtractor relocation addend overflow")
+                    }
+                    addend = a2
+                } else {
+                    fail obj_mal(label, "non-external subtractor base outside split section")
+                }
+            } else {
+                let tsec = obj_check_alloc_sec_ord(secs, r1.sym, label)?
+                let ssec = obj_check_alloc_sec_ord(secs, r0.sym, label)?
+                if tsec.sub_len != 1 || ssec.sub_len != 1 {
+                    fail obj_unsup(label, "section-to-section subtractor across split subsections is ambiguous")
+                }
+                let .Some(adj) = linker.core.WideDelta.eval(ssec.addr, inline_i64, tsec.addr).to_i64() else {
+                    fail linker.core.Error.of(.RelocOverflow, label, "subtractor relocation addend overflow")
+                }
+                sym_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tsec.sub_start.to_u64(), label)?
+                sub_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, ssec.sub_start.to_u64(), label)?
+                addend = adj
+            }
+            let same_atom = g.symbols[sym_id.idx()].place == .Atom && g.symbols[sub_id.idx()].place == .Atom && g.symbols[sym_id.idx()].atom == g.symbols[sub_id.idx()].atom
+            let sub_force = same_atom || addend != 0
+            obj_guard_merge_target(mut g, sp.blob, sym_id, addend, sub_force || r1.ext == 0, mut merge_scan_rem)
+            obj_guard_merge_target(mut g, sp.blob, sub_id, 0, sub_force || r0.ext == 0, mut merge_scan_rem)
+            ri += 2
+        } else if r0.rtype == ARM64_RELOC_UNSIGNED {
+            if r0.len != 3 { fail obj_unsup(label, "standalone ARM64_RELOC_UNSIGNED with r_length ${r0.len} is unsupported") }
+            if r0.pcrel != 0 { fail obj_mal(label, "ARM64_RELOC_UNSIGNED cannot be PC-relative") }
+            let ra = r0.addr.to_u64()
+            let (sk, ro) = obj_check_reloc_slot(sec, all_starts, all_ends, ra, 8, label)?
+            sub_k = sk; rel_off = ro
+            let inline_u64 = std.bytes.load_u64_le(g.blob_bytes(sp.blob)[bo..be], sec_data + ra)
+            code = MR_UNSIGNED_64
+            if r0.ext == 1 {
+                sym_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r0.sym, label)?
+                sym_ref_nontlv[r0.sym.to_u64()] = true
+                addend = linker.core.bits_to_i64(inline_u64)
+                obj_guard_merge_target(mut g, sp.blob, sym_id, addend, false, mut merge_scan_rem)
+            } else {
+                let tsec = obj_check_alloc_sec_ord(secs, r0.sym, label)?
+                let (tidx, rel_a) = obj_resolve_sec_addr(tsec, all_starts, inline_u64, .RelocOutOfBounds, label, "non-external ARM64_RELOC_UNSIGNED target outside section")?
+                if rel_a > OBJ_I64_MAX_U64 { fail linker.core.Error.of(.RelocOverflow, label, "non-external ARM64_RELOC_UNSIGNED addend overflow") }
+                sym_id = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tidx, label)?
+                addend = rel_a.to_i64()
+            }
+            ri += 1
+        } else {
+            let r = r0
+            let base_add: i64 = 0
+            let step: u64 = 1
+            if r0.rtype == ARM64_RELOC_ADDEND {
+                if r0.ext != 0 || r0.pcrel != 0 || r0.len != 2 { fail obj_mal(label, "invalid ARM64_RELOC_ADDEND flags") }
+                if ri + 1 >= nrel { fail obj_mal(label, "unpaired ARM64_RELOC_ADDEND") }
+                let r1 = obj_read_reloc(g.blob_bytes(sp.blob)[bo..be], rel_base + (ri + 1) * RELOC_SIZE, label)?
+                if r1.addr != r0.addr || (r1.rtype != ARM64_RELOC_BRANCH26 && r1.rtype != ARM64_RELOC_PAGE21 && r1.rtype != ARM64_RELOC_PAGEOFF12) {
+                    fail obj_mal(label, "ARM64_RELOC_ADDEND must precede matching BRANCH26/PAGE21/PAGEOFF12")
+                }
+                base_add = obj_sext_24(r0.sym); r = r1; step = 2
+            }
+            let (dc, width, is_tlv) = obj_decode_simple_reloc(r, label)?
+            code = dc
+            let (sk, ro) = obj_check_reloc_slot(sec, all_starts, all_ends, r.addr.to_u64(), width, label)?
+            sub_k = sk; rel_off = ro
+            sym_id = obj_check_ext_sym(g, raw_syms, sp.sym_start, r.sym, label)?
+            if is_tlv { sym_ref_tlv[r.sym.to_u64()] = true } else { sym_ref_nontlv[r.sym.to_u64()] = true }
+            addend = base_add
+            obj_guard_merge_target(mut g, sp.blob, sym_id, addend, false, mut merge_scan_rem)
+            ri += step
+        }
+
+        if is_tlv_vars {
+            let rem = rel_off % TLV_DESC_SIZE
+            if code != MR_UNSIGNED_64 || (rem != 0 && rem != 16) {
+                fail obj_mal(label, "invalid relocation in __DATA,__thread_vars at offset $rel_off")
+            }
+        }
+        if is_lit_ptrs && (code != MR_UNSIGNED_64 || !sub_id.is_nil() || (rel_off % 8) != 0) {
+            fail obj_mal(label, "invalid relocation in S_LITERAL_POINTERS section at offset $rel_off")
+        }
+        let orig_idx = pending.len().to_u32()
+        pending.push(linker.core.Reloc { offset: rel_off, addend, sym: sym_id, sub: sub_id, code })
+        keys.push(ObjRelKey { sub_k, rel_off, orig_idx })
+    }
+
+    if keys.len() > 1 { keys.sort() }
+    g.relocs.reserve(keys.len())
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let sk = keys[ki].sub_k
+        let rstart = g.relocs.len().to_u32()
+        let kj = ki
+        while kj < keys.len() && keys[kj].sub_k == sk {
+            g.relocs.push(pending[keys[kj].orig_idx.to_u64()])
+            kj += 1
+        }
+        let aid = sp.atom_start.to_u64() + sec.sub_start.to_u64() + sk.to_u64()
+        g.atoms[aid].rel_start = rstart
+        g.atoms[aid].rel_len = (kj - ki).to_u32()
+        ki = kj
+    }
+}
+
+@inline
+priv fn obj_read_cu_raw(raw: [u8], ro: u64, rel_base: u64, ri0: u32, ri1: u32, ri2: u32) -> ObjCuRaw {
+    ObjCuRaw {
+        in_start: std.bytes.load_u64_le(raw, ro),
+        rec_len: std.bytes.load_u32_le(raw, ro + 8),
+        encoding: std.bytes.load_u32_le(raw, ro + 12),
+        in_pers: std.bytes.load_u64_le(raw, ro + 16),
+        in_lsda: std.bytes.load_u64_le(raw, ro + 24),
+        w0: std.bytes.load_u32_le(raw, rel_base + ri0.to_u64() * RELOC_SIZE + 4),
+        w1: if ri1 == linker.core.NIL { 0 } else { std.bytes.load_u32_le(raw, rel_base + ri1.to_u64() * RELOC_SIZE + 4) },
+        w2: if ri2 == linker.core.NIL { 0 } else { std.bytes.load_u32_le(raw, rel_base + ri2.to_u64() * RELOC_SIZE + 4) },
+    }
+}
+
+priv fn obj_parse_compact_unwind(
+    mut g: linker.core.Graph, mut ctx: MachContext, sp: ObjSpan, sec: ObjSec, secs: [ObjSec],
+    raw_syms: [ObjRawSym], all_starts: [u64], mut sub_sec_sym: Vec<linker.core.SymId>,
+    mut sym_ref_nontlv: Vec<bool>, label: str,
+) -> () fails { linker.core.Error } {
+    let nrecs = sec.size / COMPACT_UNWIND_REC_SIZE
+    let nrel = sec.nreloc.to_u64()
+    if nrecs == 0 {
+        if nrel > 0 { fail obj_mal(label, "empty __LD,__compact_unwind has relocations") }
+        return
+    }
+    if nrecs > nrel { fail obj_mal(label, "__LD,__compact_unwind record missing function-start relocation") }
+    let .Some(nslots) = linker.core.checked_mul(nrecs, 3) else { fail obj_mal(label, "__LD,__compact_unwind slot count overflow") }
+    let slot_rel: Vec<u32> = Vec.filled(nslots, linker.core.NIL)
+    let rel_base = sec.reloff.to_u64()
+    let bo = sp.base_off
+    let be = sp.base_off + sp.obj_len
+    for ri in 0..nrel {
+        let r = obj_read_reloc(g.blob_bytes(sp.blob)[bo..be], rel_base + ri * RELOC_SIZE, label)?
+        if r.rtype != ARM64_RELOC_UNSIGNED || r.len != 3 || r.pcrel != 0 {
+            fail obj_mal(label, "invalid relocation kind in __LD,__compact_unwind")
+        }
+        let ra = r.addr.to_u64()
+        if !linker.core.range_ok(sec.size, ra, 8) {
+            fail linker.core.Error.of(.RelocOutOfBounds, label, "__LD,__compact_unwind relocation out of bounds")
+        }
+        let rem = ra % COMPACT_UNWIND_REC_SIZE
+        let slot: u64 = if rem == 0 { 0 } else if rem == 16 { 1 } else if rem == 24 { 2 } else {
+            fail obj_mal(label, "misaligned relocation offset $ra in __LD,__compact_unwind")
+        }
+        let sidx = (ra / COMPACT_UNWIND_REC_SIZE) * 3 + slot
+        if slot_rel[sidx] != linker.core.NIL { fail obj_mal(label, "duplicate relocation at offset $ra in __LD,__compact_unwind") }
+        slot_rel[sidx] = ri.to_u32()
+    }
+
+    let sec_data = sec.offset.to_u64()
+    ctx.unwind_recs.reserve(nrecs)
+    for rec_i in 0..nrecs {
+        let ri0 = slot_rel[rec_i * 3]
+        if ri0 == linker.core.NIL { fail obj_mal(label, "__LD,__compact_unwind record $rec_i missing start relocation") }
+        let ri1 = slot_rel[rec_i * 3 + 1]
+        let ri2 = slot_rel[rec_i * 3 + 2]
+        let cr = obj_read_cu_raw(g.blob_bytes(sp.blob)[bo..be], sec_data + rec_i * COMPACT_UNWIND_REC_SIZE, rel_base, ri0, ri1, ri2)
+
+        let s0 = cr.w0 & 0x00FF_FFFF
+        let owner = linker.core.AtomId.nil()
+        let owner_off: u64 = 0
+        if ((cr.w0 >> 27) & 1) == 1 {
+            let sid = obj_check_ext_sym(g, raw_syms, sp.sym_start, s0, label)?
+            sym_ref_nontlv[s0.to_u64()] = true
+            let sy = g.symbols[sid.idx()]
+            if sy.place != .Atom || sy.atom.is_nil() || g.atoms[sy.atom.idx()].kind != .Text {
+                fail obj_mal(label, "__LD,__compact_unwind start does not target a local text atom")
+            }
+            let .Some(oi) = linker.core.WideDelta.eval(sy.value, linker.core.bits_to_i64(cr.in_start), 0).to_i64() else {
+                fail obj_mal(label, "__LD,__compact_unwind start offset overflow")
+            }
+            if oi < 0 { fail obj_mal(label, "__LD,__compact_unwind start offset is negative") }
+            owner = sy.atom; owner_off = oi.to_u64()
+        } else {
+            let tsec = obj_check_alloc_sec_ord(secs, s0, label)?
+            if tsec.kind != .Text { fail obj_mal(label, "__LD,__compact_unwind start does not target a text section") }
+            let (tidx, rel_a) = obj_resolve_sec_addr(tsec, all_starts, cr.in_start, .MalformedObject, label, "__LD,__compact_unwind start outside text section")?
+            owner = linker.core.AtomId { raw: sp.atom_start + tidx.to_u32() }; owner_off = rel_a
+        }
+        if !linker.core.range_ok(g.atoms[owner.idx()].size, owner_off, cr.rec_len.to_u64()) {
+            fail obj_mal(label, "__LD,__compact_unwind record $rec_i exceeds owning text atom")
+        }
+
+        let personality = linker.core.SymId.nil()
+        if ri1 == linker.core.NIL {
+            if cr.in_pers != 0 { fail obj_mal(label, "__LD,__compact_unwind non-zero personality without relocation") }
+        } else {
+            let s1 = cr.w1 & 0x00FF_FFFF
+            if ((cr.w1 >> 27) & 1) == 1 {
+                if cr.in_pers != 0 { fail obj_mal(label, "__LD,__compact_unwind personality relocation has non-zero addend") }
+                personality = obj_check_ext_sym(g, raw_syms, sp.sym_start, s1, label)?
+                sym_ref_nontlv[s1.to_u64()] = true
+            } else {
+                let tsec = obj_check_alloc_sec_ord(secs, s1, label)?
+                let (tidx, rel_a) = obj_resolve_sec_addr(tsec, all_starts, cr.in_pers, .MalformedObject, label, "__LD,__compact_unwind personality outside target section")?
+                if rel_a != 0 { fail obj_mal(label, "__LD,__compact_unwind personality must start at atom offset 0") }
+                personality = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tidx, label)?
+            }
+        }
+
+        let lsda_sym = linker.core.SymId.nil()
+        let lsda_addend: i64 = 0
+        if ri2 == linker.core.NIL {
+            if cr.in_lsda != 0 { fail obj_mal(label, "__LD,__compact_unwind non-zero LSDA without relocation") }
+        } else {
+            let s2 = cr.w2 & 0x00FF_FFFF
+            let no_scan: u64 = 0
+            if ((cr.w2 >> 27) & 1) == 1 {
+                lsda_sym = obj_check_ext_sym(g, raw_syms, sp.sym_start, s2, label)?
+                sym_ref_nontlv[s2.to_u64()] = true
+                lsda_addend = linker.core.bits_to_i64(cr.in_lsda)
+                obj_guard_merge_target(mut g, sp.blob, lsda_sym, lsda_addend, true, mut no_scan)
+            } else {
+                let tsec = obj_check_alloc_sec_ord(secs, s2, label)?
+                let (tidx, rel_a) = obj_resolve_sec_addr(tsec, all_starts, cr.in_lsda, .MalformedObject, label, "__LD,__compact_unwind LSDA outside target section")?
+                if rel_a > OBJ_I64_MAX_U64 { fail linker.core.Error.of(.RelocOverflow, label, "__LD,__compact_unwind LSDA addend overflow") }
+                lsda_sym = obj_get_sub_sec_sym(mut g, mut sub_sec_sym, sp, tidx, label)?
+                lsda_addend = rel_a.to_i64()
+                obj_guard_merge_target(mut g, sp.blob, lsda_sym, lsda_addend, true, mut no_scan)
+            }
+        }
+
+        ctx.unwind_recs.push(CompactUnwindRec {
+            owner, owner_off, length: cr.rec_len, encoding: cr.encoding,
+            personality, lsda_sym, lsda_addend, file: sp.fid,
+        })
+    }
+}
+
+priv fn obj_parse_dice(
+    raw: [u8], dice_off: u64, dice_size: u64, secs: [ObjSec],
+    all_starts: [u64], all_ends: [u64], atom_start: u32, cap: u64, mut out: Vec<DiceRec>, label: str,
+) -> () fails { linker.core.Error } {
+    let ndice = dice_size / DICE_SIZE
+    if ndice == 0 { return }
+    if ndice > cap || out.len() > cap || ndice > cap - out.len() {
+        fail linker.core.Error.limit(label, "LC_DATA_IN_CODE entry count exceeds limit")
+    }
+    let text_secs: Vec<u64> = []
+    for si in 0..secs.len() {
+        if secs[si].role == .Alloc && secs[si].kind == .Text { text_secs.push(si) }
+    }
+    out.reserve(ndice)
+    for di in 0..ndice {
+        let dp = dice_off + di * DICE_SIZE
+        let doff = std.bytes.load_u32_le(raw, dp).to_u64()
+        let dlen = std.bytes.load_u16_le(raw, dp + 4)
+        let dkind = std.bytes.load_u16_le(raw, dp + 6)
+        if dkind < DICE_KIND_DATA || dkind > DICE_KIND_ABS_JUMP_TABLE32 {
+            fail obj_mal(label, "invalid LC_DATA_IN_CODE kind $dkind")
+        }
+        let found = for si in text_secs.view_of() {
+            let sec = secs[si]
+            let sbase = sec.offset.to_u64()
+            if doff < sbase { continue }
+            let sec_off = doff - sbase
+            if !linker.core.range_ok(sec.size, sec_off, dlen.to_u64()) { continue }
+            let sub_idx = sec.sub_start.to_u64() + obj_find_sub(all_starts, sec.sub_start, sec.sub_len, sec_off)
+            let rel_off = sec_off - all_starts[sub_idx]
+            if !linker.core.range_ok(all_ends[sub_idx] - all_starts[sub_idx], rel_off, dlen.to_u64()) {
+                fail obj_mal(label, "LC_DATA_IN_CODE entry straddles text subsection boundary")
+            }
+            if rel_off > std.u32.MAX.to_u64() { fail obj_mal(label, "LC_DATA_IN_CODE atom offset overflows u32") }
+            out.push(DiceRec { atom: linker.core.AtomId { raw: atom_start + sub_idx.to_u32() }, off: rel_off.to_u32(), length: dlen, kind: dkind })
+            break true
+        } else { false }
+        if !found { fail obj_mal(label, "LC_DATA_IN_CODE entry at file offset $doff is outside text") }
+    }
+}
+
+/// Ingest a Mach-O 64-bit arm64 `MH_OBJECT` residing at `g.blobs[blob][off .. off + len]`.
+pub fn ingest_object_slice(
+    mut g: linker.core.Graph, mut ctx: MachContext, blob: linker.core.BlobId,
+    off: u64, len: u64, label: str, from_archive: bool,
+) -> linker.core.FileId fails { linker.core.Error } {
+    if !g.blob_valid(blob) || !linker.core.range_ok(g.blob_bytes(blob).len(), off, len) {
+        fail linker.core.Error.of(.Internal, label, "object slice out of blob bounds")
+    }
+    if g.files.len() >= linker.core.NIL.to_u64() { fail linker.core.Error.limit(label, "too many input files") }
+    let lopt_start = ctx.linker_opts.len().to_u32()
+    let dbg_before = ctx.debug_files.len()
+    let hdr = obj_parse_header_and_cmds(
+        g.blob_bytes(blob)[off..off + len], g.limits.max_sections_per_obj,
+        g.limits.max_symbols_per_obj, mut ctx.linker_opts, label,
+    )?
+    if hdr.has_platform {
+        if hdr.max_minos > ctx.max_obj_minos { ctx.max_obj_minos = hdr.max_minos }
+        if hdr.max_sdk > ctx.max_obj_sdk { ctx.max_obj_sdk = hdr.max_sdk }
+        ctx.has_obj_platform = true
+    }
+
+    let nsyms = hdr.nsyms
+    if g.symbols.len() > g.limits.max_total_symbols || nsyms > g.limits.max_total_symbols - g.symbols.len()
+        || g.symbols.len() >= linker.core.NIL.to_u64() || nsyms >= linker.core.NIL.to_u64() - g.symbols.len() {
+        fail linker.core.Error.limit(label, "total symbol count exceeds limit")
+    }
+    let fid = linker.core.FileId { raw: g.files.len().to_u32() }
+    let atom_start = g.atoms.len().to_u32()
+    let sym_start = g.symbols.len().to_u32()
+
+    // 1. Parse and classify `section_64` records.
+    let nsects = hdr.nsects
+    let secs: Vec<ObjSec> = Vec.with_capacity(nsects)
+    let cu_secs: Vec<u64> = []
+    let eh_secs: Vec<u64> = []
+    let has_addrsig = false
+    let addrsig_sec: u64 = 0
+    let has_objc_ii = false
+    let objc_ii_flags: u32 = 0
+    let dw_spans = dwarf_spans_empty()
+    let obj_data: u64 = 0
+
+    for si in 0..nsects {
+        let raw_s = g.blob_bytes(blob)[off..off + len]
+        let p = hdr.sects_off + si * SECT64_SIZE
+        let sect = fixed16_slice(raw_s, p)
+        let seg = fixed16_slice(raw_s, p + 16)
+        if seg.is_empty() || sect.is_empty() { fail obj_mal(label, "section $si has empty segment or section name") }
+        if std.bytes.find_byte_opt(seg, ',') is .Some(_) || std.bytes.find_byte_opt(sect, ',') is .Some(_) {
+            fail obj_mal(label, "section $si name contains comma")
+        }
+        let addr = std.bytes.load_u64_le(raw_s, p + 32)
+        let size = std.bytes.load_u64_le(raw_s, p + 40)
+        let soff = std.bytes.load_u32_le(raw_s, p + 48)
+        let al_log2 = std.bytes.load_u32_le(raw_s, p + 52)
+        let reloff = std.bytes.load_u32_le(raw_s, p + 56)
+        let nreloc = std.bytes.load_u32_le(raw_s, p + 60)
+        let flags = std.bytes.load_u32_le(raw_s, p + 64)
+        if linker.core.checked_add(addr, size) is .None { fail obj_mal(label, "section $si addr + size overflows u64") }
+        if al_log2 > 20 { fail linker.core.Error.of(.BadAlignment, label, "section $si alignment exponent $al_log2 exceeds limit") }
+        let sec_align: u64 = 1u64 << al_log2.to_u64()
+        if sec_align > g.limits.max_align { fail linker.core.Error.of(.BadAlignment, label, "section $si alignment $sec_align exceeds limit") }
+        let stype = flags & SECTION_TYPE_MASK
+        let is_zf = stype == S_ZEROFILL || stype == S_GB_ZEROFILL || stype == S_THREAD_LOCAL_ZEROFILL
+        let is_exec = (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0
+        let rel_bytes = nreloc.to_u64() * RELOC_SIZE
+
+        let role: ObjSecRole = .Alloc
+        let kind: linker.core.AtomKind = .CustomRo
+        let atom_flags: u16 = 0
+        let ent_size: u32 = 0
+        let splittable = false
+        let name_id = linker.core.NameId.empty()
+
+        if std.bytes.eq(seg, b"__LD") && std.bytes.eq(sect, b"__compact_unwind") {
+            if stype != S_REGULAR || is_exec || (size % COMPACT_UNWIND_REC_SIZE) != 0 { fail obj_mal(label, "invalid __LD,__compact_unwind size or type") }
+            if size > 0 && !linker.core.range_ok(len, soff.to_u64(), size) { fail obj_mal(label, "__LD,__compact_unwind payload out of bounds") }
+            if nreloc > 0 && !linker.core.range_ok(len, reloff.to_u64(), rel_bytes) { fail obj_mal(label, "__LD,__compact_unwind relocations out of bounds") }
+            role = .CompactUnwind; cu_secs.push(si)
+        } else if std.bytes.eq(seg, b"__DATA") && std.bytes.eq(sect, b"__llvm_addrsig") {
+            if has_addrsig { fail obj_mal(label, "duplicate __DATA,__llvm_addrsig section") }
+            if stype != S_REGULAR || is_exec { fail obj_mal(label, "invalid __DATA,__llvm_addrsig section type") }
+            if size > 0 && !linker.core.range_ok(len, soff.to_u64(), size) { fail obj_mal(label, "__DATA,__llvm_addrsig payload out of bounds") }
+            if nreloc > 0 && !linker.core.range_ok(len, reloff.to_u64(), rel_bytes) { fail obj_mal(label, "__DATA,__llvm_addrsig relocations out of bounds") }
+            has_addrsig = true; addrsig_sec = si; role = .AddrSig
+        } else if std.bytes.eq(seg, b"__TEXT") && std.bytes.eq(sect, b"__eh_frame") {
+            if (stype != S_REGULAR && stype != S_COALESCED) || is_exec { fail obj_mal(label, "invalid __TEXT,__eh_frame section type") }
+            if size > 0 && !linker.core.range_ok(len, soff.to_u64(), size) { fail obj_mal(label, "__TEXT,__eh_frame payload out of bounds") }
+            if nreloc > 0 && !linker.core.range_ok(len, reloff.to_u64(), rel_bytes) { fail obj_mal(label, "__TEXT,__eh_frame relocations out of bounds") }
+            g.charge_section_payload(mut obj_data, false, size, label)?
+            role = .EhFrame; eh_secs.push(si)
+        } else if std.bytes.eq(sect, b"__objc_imageinfo") {
+            if !is_data_like_seg(seg) { fail obj_mal(label, "__objc_imageinfo must reside in a data segment") }
+            if has_objc_ii { fail obj_mal(label, "duplicate __objc_imageinfo section") }
+            if (flags & S_ATTR_DEBUG) != 0 { fail obj_mal(label, "__objc_imageinfo must not have S_ATTR_DEBUG") }
+            merge_objc_imageinfo(mut ctx, raw_s, soff.to_u64(), size, nreloc, stype, is_exec, label)?
+            objc_ii_flags = std.bytes.load_u32_le(raw_s, soff.to_u64() + 4)
+            has_objc_ii = true
+            role = .ObjcImageInfo
+        } else if std.bytes.eq(seg, b"__OBJC") && std.bytes.eq(sect, b"__image_info") {
+            fail obj_unsup(label, "legacy __OBJC,__image_info section is not supported")
+        } else if (flags & S_ATTR_DEBUG) != 0 || std.bytes.eq(seg, b"__DWARF") {
+            if (stype != S_REGULAR && stype != S_COALESCED && stype != S_CSTRING_LITERALS) || is_exec {
+                fail obj_mal(label, "invalid debug section $si type")
+            }
+            if size > 0 && !linker.core.range_ok(len, soff.to_u64(), size) { fail obj_mal(label, "debug section $si payload out of bounds") }
+            if !g.debug.skip && std.bytes.eq(seg, b"__DWARF") {
+                record_dwarf_sec(mut dw_spans, sect, soff.to_u64(), size)
+            }
+            role = .Skip
+        } else if std.bytes.eq(seg, b"__LD") || std.bytes.eq(seg, b"__LLVM") {
+            fail obj_unsup(label, "unsupported section '${linker.core.escape_bytes(seg)},${linker.core.escape_bytes(sect)}'")
+        } else {
+            if (flags & S_ATTR_LIVE_SUPPORT) != 0 {
+                fail obj_unsup(label, "unsupported S_ATTR_LIVE_SUPPORT section '${linker.core.escape_bytes(seg)},${linker.core.escape_bytes(sect)}'")
+            }
+            if sec_align > MACHO_PAGE_SIZE {
+                fail linker.core.Error.of(.BadAlignment, label, "alloc section $si alignment $sec_align exceeds 16 KiB page size")
+            }
+            if is_exec && !std.bytes.eq(seg, b"__TEXT") {
+                fail linker.core.Error.of(.WxSectionRefused, label, "executable section outside __TEXT")
+            }
+            if is_zf {
+                if nreloc != 0 || (!std.bytes.eq(seg, b"__DATA") && !std.bytes.eq(seg, b"__DATA_DIRTY")) {
+                    fail obj_mal(label, "invalid zerofill section $si")
+                }
+                g.charge_section_payload(mut obj_data, true, size, label)?
+            } else {
+                if size > 0 && !linker.core.range_ok(len, soff.to_u64(), size) { fail obj_mal(label, "section $si payload out of bounds") }
+                if nreloc > 0 && !linker.core.range_ok(len, reloff.to_u64(), rel_bytes) { fail obj_mal(label, "section $si relocations out of bounds") }
+                g.charge_section_payload(mut obj_data, false, size, label)?
+            }
+            let cls = obj_classify_alloc_sec(raw_s, seg, sect, stype, is_exec, soff.to_u64(), size, nreloc, label)?
+            if is_exec && (stype == S_REGULAR || stype == S_COALESCED) && !std.bytes.eq(sect, b"__text") {
+                let folded_nm = obj_join_seg_sect(seg, sect)
+                let hseed = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+                let in_nid = g.names.intern(folded_nm.view_of())?
+                folded_exec_insert(mut ctx, in_nid, hseed)
+            }
+            if cls.min_align > sec_align { sec_align = cls.min_align }
+            kind = cls.kind
+            atom_flags = cls.flags | (if (flags & S_ATTR_NO_DEAD_STRIP) != 0 { linker.core.ATOM_RETAIN } else { 0 })
+            ent_size = cls.ent_size
+            splittable = cls.splittable
+            // Always intern canonical "<SEG>,<SECT>" for Mach-O layout and boundary symbols.
+            name_id = g.names.intern(cls.canon.view_of())?
+            if kind == .CustomRo || kind == .CustomRw {
+                record_custom_sec_meta(mut ctx, g, name_id, stype, (flags & S_ATTR_NO_DEAD_STRIP) != 0, label)?
+            }
+        }
+        secs.push(ObjSec {
+            addr, size, offset: soff, align: sec_align.to_u32(), reloff, nreloc,
+            name: name_id, ent_size, sub_start: 0, sub_len: 0,
+            atom_flags, stype: stype.to_u8(), kind, role, splittable,
+        })
+    }
+    if !g.debug.skip && dw_spans.info.1 > 0 {
+        ctx.debug_files.push(parse_macho_debug_file(g.blob_bytes(blob)[off..off + len], fid, dw_spans))
+    }
+
+    // 2. Decode Mach-O `__DATA,__llvm_addrsig`: LLVM emits an 8-byte zero
+    //    placeholder (or 0 bytes when empty) and lists each address-significant
+    //    symbol as a 64-bit `ARM64_RELOC_UNSIGNED` relocation at offset 0.
+    //    If any relocation is section-relative (`r_extern == 0`), fall back
+    //    conservatively to treating every symbol in this object as address-significant.
+    let obj_relocs: u64 = 0
+    let sym_in_addrsig: Vec<bool> = if has_addrsig { Vec.filled(nsyms, false) } else { [] }
+    if has_addrsig {
+        let asec = secs[addrsig_sec]
+        if asec.size != 0 && asec.size != 8 {
+            fail obj_mal(label, "unexpected __DATA,__llvm_addrsig size ${asec.size}")
+        }
+        if asec.size == 8 {
+            let ao = off + asec.offset.to_u64()
+            if std.bytes.load_u64_le(g.blob_bytes(blob), ao) != 0 {
+                fail obj_mal(label, "non-zero payload in __DATA,__llvm_addrsig")
+            }
+        }
+        let anr = asec.nreloc.to_u64()
+        if anr > 0 {
+            if asec.size < 8 { fail obj_mal(label, "__DATA,__llvm_addrsig relocations require 8-byte slot") }
+            g.charge_relocs(mut obj_relocs, anr, label)?
+            let ro = off + asec.reloff.to_u64()
+            let raw_r = g.blob_bytes(blob)[ro..ro + anr * RELOC_SIZE]
+            for ri in 0..anr {
+                let rp = ri * RELOC_SIZE
+                let ra = std.bytes.load_u32_le(raw_r, rp)
+                let rw = std.bytes.load_u32_le(raw_r, rp + 4)
+                let r_sym = rw & 0x00FF_FFFF
+                let r_pcrel = (rw >> 24) & 1
+                let r_len = (rw >> 25) & 3
+                let r_ext = (rw >> 27) & 1
+                let r_type = (rw >> 28) & 0xF
+                if (ra & 0x8000_0000) != 0 || ra != 0 || r_pcrel != 0 || r_len != 3 || r_type != ARM64_RELOC_UNSIGNED {
+                    fail obj_mal(label, "invalid relocation in __DATA,__llvm_addrsig")
+                }
+                if r_ext == 1 {
+                    if r_sym.to_u64() >= nsyms {
+                        fail obj_mal(label, "__DATA,__llvm_addrsig symbol index $r_sym out of bounds")
+                    }
+                    sym_in_addrsig[r_sym.to_u64()] = true
+                } else {
+                    if r_sym == 0 || r_sym.to_u64() > nsects {
+                        fail obj_mal(label, "__DATA,__llvm_addrsig section ordinal $r_sym out of bounds")
+                    }
+                    has_addrsig = false
+                }
+            }
+        }
+    }
+
+    // 3. Read `nlist_64` symbols and gather `MH_SUBSECTIONS_VIA_SYMBOLS` split points.
+    let do_split = (hdr.mh_flags & MH_SUBSECTIONS_VIA_SYMBOLS) != 0
+    let raw_syms: Vec<ObjRawSym> = Vec.with_capacity(nsyms)
+    let split_pts: Vec<(u32, u64)> = []
+    let scan_budget: u64 = linker.core.MAX_POOL_BYTES
+    for i in 0..nsyms {
+        let raw_y = g.blob_bytes(blob)[off..off + len]
+        let yo = hdr.symoff + i * NLIST64_SIZE
+        let n_strx = std.bytes.load_u32_le(raw_y, yo)
+        let n_type = raw_y[yo + 4]
+        let n_sect = raw_y[yo + 5]
+        let n_desc = std.bytes.load_u16_le(raw_y, yo + 6)
+        let n_value = std.bytes.load_u64_le(raw_y, yo + 8)
+        let nm: [u8] = if n_strx == 0 {
+            b""
+        } else {
+            read_cstr_bounded(raw_y, hdr.stroff, hdr.strsize, n_strx.to_u64(), mut scan_budget, .MalformedObject, label)?
+        }
+        if (n_type & N_STAB) != 0 {
+            raw_syms.push(ObjRawSym { value: 0, name: linker.core.NameId.empty(), n_desc: 0, n_type, n_sect: 0, is_stab: true })
+            continue
+        }
+        let nt = n_type & N_TYPE
+        if nt == N_INDR || nt == N_PBUD || (nt != N_UNDF && nt != N_ABS && nt != N_SECT) {
+            fail obj_unsup(label, "unsupported Mach-O symbol n_type $n_type")
+        }
+        // On N_UNDF common symbols, n_desc bits 0x0f00 hold GET_COMM_ALIGN.
+        if (nt == N_SECT || nt == N_ABS) && (n_desc & N_SYMBOL_RESOLVER) != 0 {
+            fail obj_unsup(label, "N_SYMBOL_RESOLVER is not supported")
+        }
+        let nm_len = nm.len()
+        let nm_empty = nm_len == 0
+        if (n_type & N_EXT) != 0 && nm_empty { fail obj_mal(label, "external symbol $i has empty name") }
+        let is_upper_l = !nm_empty && nm[0] == 'L'
+        let nid = if nm_empty { linker.core.NameId.empty() } else { g.intern_blob_span(blob, off + hdr.stroff + n_strx.to_u64(), nm_len)? }
+        if nt == N_SECT {
+            if n_sect == NO_SECT || n_sect.to_u64() > nsects { fail obj_mal(label, "symbol $i n_sect $n_sect out of bounds") }
+            let si = n_sect.to_u64() - 1
+            let sec = secs[si]
+            if sec.role == .Alloc {
+                if n_value < sec.addr || n_value - sec.addr > sec.size { fail obj_mal(label, "symbol $i value $n_value outside section") }
+                let sec_off = n_value - sec.addr
+                if do_split && sec.splittable && sec.size > 0 && (n_desc & N_ALT_ENTRY) == 0 && !nm_empty && !is_upper_l && sec_off > 0 && sec_off < sec.size {
+                    if sec.stype.to_u32() == S_THREAD_LOCAL_VARIABLES && (sec_off % TLV_DESC_SIZE) != 0 {
+                        fail obj_mal(label, "misaligned symbol split in __DATA,__thread_vars")
+                    }
+                    if sec.stype.to_u32() == S_LITERAL_POINTERS && (sec_off % 8) != 0 {
+                        fail obj_mal(label, "misaligned symbol split in S_LITERAL_POINTERS section")
+                    }
+                    split_pts.push((si.to_u32(), sec_off))
+                }
+            }
+        } else if n_sect != NO_SECT {
+            fail obj_mal(label, "N_UNDF/N_ABS symbol $i has non-zero n_sect $n_sect")
+        }
+        raw_syms.push(ObjRawSym { value: n_value, name: nid, n_desc, n_type, n_sect, is_stab: false })
+    }
+
+    // 4. Materialize subsection atoms in deterministic section/offset order.
+    if split_pts.len() > 1 { split_pts.sort() }
+    let all_starts: Vec<u64> = Vec.with_capacity(nsects + split_pts.len())
+    let all_ends: Vec<u64> = Vec.with_capacity(nsects + split_pts.len())
+    let sp_cur: u64 = 0
+    for si in 0..nsects {
+        let sec = secs[si]
+        if sec.role != .Alloc { continue }
+        let sub_start = all_starts.len()
+        all_starts.push(0)
+        while sp_cur < split_pts.len() && split_pts[sp_cur].0.to_u64() == si {
+            let pt = split_pts[sp_cur].1
+            if pt != all_starts[all_starts.len() - 1] { all_starts.push(pt) }
+            sp_cur += 1
+        }
+        let sub_len = all_starts.len() - sub_start
+        if g.atoms.len() > g.limits.max_total_atoms || sub_len > g.limits.max_total_atoms - g.atoms.len()
+            || g.atoms.len() >= linker.core.NIL.to_u64() || sub_len >= linker.core.NIL.to_u64() - g.atoms.len() {
+            fail linker.core.Error.limit(label, "total atom count exceeds limit")
+        }
+        let is_nobits = (sec.atom_flags & linker.core.ATOM_NOBITS) != 0
+        let is_tlv_vars = sec.stype.to_u32() == S_THREAD_LOCAL_VARIABLES
+        let is_lit_ptrs = sec.stype.to_u32() == S_LITERAL_POINTERS
+        let base_al = sec.align.to_u64()
+        let base_fl = sec.atom_flags | (if !has_addrsig { linker.core.ATOM_ADDR_SIG } else { 0 })
+        for k in 0..sub_len {
+            let st = all_starts[sub_start + k]
+            let en = if k + 1 < sub_len { all_starts[sub_start + k + 1] } else { sec.size }
+            all_ends.push(en)
+            let sub_sz = en - st
+            let sub_al: u64 = if st == 0 { base_al } else {
+                let lsb = obj_lowest_set_bit(st)
+                if lsb < base_al { lsb } else { base_al }
+            }
+            if (is_tlv_vars || is_lit_ptrs) && sub_al < 8 { sub_al = 8 }
+            g.atoms.push(linker.core.Atom {
+                data_off: if is_nobits { 0 } else { off + sec.offset.to_u64() + st },
+                size: sub_sz, align: sub_al, file: fid,
+                blob: if is_nobits || sub_sz == 0 { linker.core.BlobId.nil() } else { blob },
+                name: sec.name, rel_start: 0, rel_len: 0, ent_size: sec.ent_size, flags: base_fl, kind: sec.kind,
+            })
+        }
+        secs[si].sub_start = sub_start.to_u32()
+        secs[si].sub_len = sub_len.to_u32()
+    }
+
+    // 5. Push `ldcore.Symbol` entries (1:1 with `nlist_64` index `0..nsyms`).
+    g.symbols.reserve(nsyms)
+    for i in 0..nsyms {
+        let rs = raw_syms[i]
+        if rs.is_stab {
+            g.symbols.push(obj_mk_sym(0, 0, linker.core.NameId.empty(), fid, linker.core.AtomId.nil(), .Local, .Default, .NoType, .SigOnly, false))
+            continue
+        }
+        let is_ext = (rs.n_type & N_EXT) != 0
+        let vis: linker.core.Vis = if (rs.n_type & N_PEXT) != 0 { .Hidden } else { .Default }
+        let nt = rs.n_type & N_TYPE
+        let asig = !has_addrsig || sym_in_addrsig[i]
+        if nt == N_UNDF {
+            if rs.value != 0 && is_ext {
+                let cal = common_align_bytes(((rs.n_desc >> 8) & 0xF).to_u32(), rs.value)
+                if cal > MACHO_PAGE_SIZE || cal > g.limits.max_align {
+                    fail linker.core.Error.of(.BadAlignment, label, "common symbol alignment $cal exceeds limit")
+                }
+                if rs.value > g.limits.max_bss_bytes { fail linker.core.Error.limit(label, "common symbol size exceeds limit") }
+                g.symbols.push(obj_mk_sym(cal, rs.value, rs.name, fid, linker.core.AtomId.nil(), .Global, vis, .Data, .Common, asig))
+            } else if !is_ext {
+                g.symbols.push(obj_mk_sym(0, 0, rs.name, fid, linker.core.AtomId.nil(), .Local, vis, .NoType, .SigOnly, asig))
+            } else {
+                let bind: linker.core.Bind = if (rs.n_desc & N_WEAK_REF) != 0 { .Weak } else { .Global }
+                g.symbols.push(obj_mk_sym(0, 0, rs.name, fid, linker.core.AtomId.nil(), bind, vis, .NoType, .Undef, asig))
+            }
+        } else if nt == N_ABS {
+            let bind: linker.core.Bind = if !is_ext { .Local } else if (rs.n_desc & N_WEAK_DEF) != 0 { .Weak } else { .Global }
+            g.symbols.push(obj_mk_sym(rs.value, 0, rs.name, fid, linker.core.AtomId.nil(), bind, vis, .NoType, .Abs, asig))
+        } else {
+            let sec = secs[rs.n_sect.to_u64() - 1]
+            if sec.role != .Alloc {
+                if sec.role == .ObjcImageInfo && is_ext {
+                    fail obj_mal(label, "external symbol in __objc_imageinfo is not allowed")
+                }
+                g.symbols.push(obj_mk_sym(0, 0, rs.name, fid, linker.core.AtomId.nil(), .Local, vis, .NoType, .SigOnly, false))
+            } else {
+                let sec_off = rs.value - sec.addr
+                let k = obj_find_sub(all_starts.view_of(), sec.sub_start, sec.sub_len, sec_off)
+                if (rs.n_desc & N_ALT_ENTRY) != 0 && k > 0 && all_starts[sec.sub_start.to_u64() + k] == sec_off { k -= 1 }
+                let sub_idx = sec.sub_start.to_u64() + k
+                let aid = linker.core.AtomId { raw: atom_start + sub_idx.to_u32() }
+                let af = g.atoms[aid.idx()].flags
+                let ak = g.atoms[aid.idx()].kind
+                if (rs.n_desc & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY)) != 0 { af |= linker.core.ATOM_RETAIN }
+                if ak == .Text && (rs.n_desc & N_COLD_FUNC) != 0 { af |= linker.core.ATOM_TEXT_COLD }
+                if asig { af |= linker.core.ATOM_ADDR_SIG }
+                if is_ext && (af & linker.core.ATOM_MERGE) != 0 { af &= 0xFFFF ^ linker.core.ATOM_MERGE }
+                g.atoms[aid.idx()].flags = af
+                let bind: linker.core.Bind = if !is_ext { .Local } else if (rs.n_desc & N_WEAK_DEF) != 0 { .Weak } else { .Global }
+                let kind: linker.core.SymKind = if (af & linker.core.ATOM_TLS) != 0 { .Tls } else if ak == .Text { .Func } else { .Data }
+                g.symbols.push(obj_mk_sym(sec_off - all_starts[sub_idx], 0, rs.name, fid, aid, bind, vis, kind, .Atom, asig))
+            }
+        }
+    }
+
+    // 6. Parse alloc-section relocations (lazily appending local section symbols).
+    let span = ObjSpan { base_off: off, obj_len: len, blob, fid, atom_start, sym_start, has_addrsig }
+    let sub_sec_sym: Vec<linker.core.SymId> = Vec.filled(all_starts.len(), linker.core.SymId.nil())
+    let sym_ref_tlv: Vec<bool> = Vec.filled(nsyms, false)
+    let sym_ref_nontlv: Vec<bool> = Vec.filled(nsyms, false)
+    for si in 0..nsects {
+        let sec = secs[si]
+        if sec.role != .Alloc || sec.nreloc == 0 { continue }
+        g.charge_relocs(mut obj_relocs, sec.nreloc.to_u64(), label)?
+        let views = ObjSecViews {
+            secs: secs.view_of(),
+            raw_syms: raw_syms.view_of(),
+            all_starts: all_starts.view_of(),
+            all_ends: all_ends.view_of(),
+        }
+        obj_parse_section_relocs(
+            mut g, span, sec, views,
+            mut sub_sec_sym, mut sym_ref_tlv, mut sym_ref_nontlv, mut ctx.merge_scan_rem, label,
+        )?
+    }
+
+    // 7. Parse `__LD,__compact_unwind` and `__TEXT,__eh_frame` before finalizing `N_UNDF` symbol kinds.
+    let cu_start = ctx.unwind_recs.len()
+    for si in cu_secs.view_of() {
+        let sec = secs[si]
+        g.charge_relocs(mut obj_relocs, sec.nreloc.to_u64(), label)?
+        obj_parse_compact_unwind(
+            mut g, mut ctx, span, sec, secs.view_of(), raw_syms.view_of(), all_starts.view_of(),
+            mut sub_sec_sym, mut sym_ref_nontlv, label,
+        )?
+    }
+    if !eh_secs.is_empty() {
+        for si in eh_secs.view_of() {
+            g.charge_relocs(mut obj_relocs, secs[si].nreloc.to_u64(), label)?
+        }
+        obj_parse_eh_frames(
+            mut g, mut ctx, span, eh_secs.view_of(), cu_start, secs.view_of(), raw_syms.view_of(),
+            all_starts.view_of(), mut sub_sec_sym, mut sym_ref_nontlv, label,
+        )?
+    }
+
+    // 8. Parse `LC_DATA_IN_CODE` entries anchored to `.Text` subsections.
+    if hdr.has_dice && hdr.dice_size > 0 {
+        let out_cap = g.limits.max_output_bytes / DICE_SIZE
+        let lim_cap = if g.limits.max_total_relocs < out_cap { g.limits.max_total_relocs } else { out_cap }
+        let dice_cap = if MAX_DICE_RECS < lim_cap { MAX_DICE_RECS } else { lim_cap }
+        obj_parse_dice(
+            g.blob_bytes(blob)[off..off + len], hdr.dice_off, hdr.dice_size,
+            secs.view_of(), all_starts.view_of(), all_ends.view_of(), atom_start, dice_cap, mut ctx.dice, label,
+        )?
+    }
+
+    // 9. Register `FileInfo` (including lazily created `SymKind.Section` symbols).
+    let atom_len = (g.atoms.len() - atom_start.to_u64()).to_u32()
+    let sym_len = (g.symbols.len() - sym_start.to_u64()).to_u32()
+    g.files.push(linker.core.FileInfo {
+        label: label.clone(), blob, atom_start, atom_len, sym_start, sym_len,
+        raw_rel_len: obj_relocs, x86_isa_needed: 0, feature_1_and: 0, from_archive, has_addrsig,
+    })
+    let lopt_len = (ctx.linker_opts.len() - lopt_start.to_u64()).to_u32()
+    ctx.file_meta.push(MachFileMeta {
+        file: fid,
+        minos: hdr.max_minos,
+        sdk: hdr.max_sdk,
+        objc_ii_flags,
+        lopt_start,
+        lopt_len,
+        has_platform: hdr.has_platform,
+        has_objc_ii,
+        has_debug_info: ctx.debug_files.len() > dbg_before,
+    })
+
+    // 10. Resolve `N_UNDF` TLV-ness from relocation usage and bind non-locals.
+    for i in 0..nsyms {
+        let sid = linker.core.SymId { raw: sym_start + i.to_u32() }
+        let sy = g.symbols[sid.idx()]
+        if sy.bind == .Local || sy.place == .SigOnly { continue }
+        if sy.place == .Undef {
+            let rt = sym_ref_tlv[i]
+            let rn = sym_ref_nontlv[i]
+            if rt && rn {
+                fail linker.core.Error.of(.TlsTypeMismatch, g.names.display(sy.name), "symbol referenced as both TLV and non-TLV in $label")
+            }
+            if rt {
+                g.symbols[sid.idx()].kind = .Tls
+            } else if !rn {
+                g.symbols[sid.idx()].place = .SigOnly
+                if sy.bind == .Global {
+                    let dgid = g.demand_symbol(sy.name)?
+                    g.symbols[sid.idx()].global = dgid
+                } else {
+                    g.symbols[sid.idx()].name = g.rewrite_undef_name(sy.name)
+                }
+                continue
+            }
+        }
+        let _ = g.bind_symbol(sid)?
+    }
+    fid
+}
+
+/// Extract exported defined symbol names from a Mach-O 64-bit `MH_OBJECT`
+/// (arm64) for BSD static archive symbol-table indexing.
+///
+/// Includes non-STAB symbols with `N_EXT` set (including `N_PEXT`
+/// `private_extern` symbols, which remain visible across objects in the same
+/// link) that are defined (`N_SECT`, `N_ABS`) or common (`N_UNDF` with
+/// `n_value != 0`).
+pub fn archive_symbols(raw: [u8], label: str) -> Vec<str> fails { linker.core.Error } {
+    let limits = linker.core.Limits.defaults()
+    let linker_opts: Vec<LinkerOpt> = []
+    let hdr = obj_parse_header_and_cmds(
+        raw,
+        limits.max_sections_per_obj,
+        limits.max_symbols_per_obj,
+        mut linker_opts,
+        label,
+    )?
+    let out: Vec<str> = []
+    let scan_budget: u64 = linker.core.MAX_POOL_BYTES
+    for i in 0..hdr.nsyms {
+        let yo = hdr.symoff + i * NLIST64_SIZE
+        let n_strx = std.bytes.load_u32_le(raw, yo)
+        let n_type = raw[yo + 4]
+        let n_sect = raw[yo + 5]
+        let n_value = std.bytes.load_u64_le(raw, yo + 8)
+        if (n_type & N_STAB) != 0 || (n_type & N_EXT) == 0 {
+            continue
+        }
+        let nt = n_type & N_TYPE
+        if nt == N_UNDF {
+            if n_value == 0 {
+                continue
+            }
+        } else if nt == N_SECT {
+            if n_sect == NO_SECT || n_sect.to_u64() > hdr.nsects {
+                fail obj_mal(label, "symbol $i n_sect $n_sect out of bounds")
+            }
+        } else if nt != N_ABS {
+            fail obj_unsup(label, "unsupported Mach-O symbol n_type $n_type")
+        }
+        if n_strx == 0 {
+            fail obj_mal(label, "external symbol $i has empty name")
+        }
+        let nm = read_cstr_bounded(raw, hdr.stroff, hdr.strsize, n_strx.to_u64(), mut scan_budget, .MalformedObject, label)?
+        if nm.is_empty() {
+            fail obj_mal(label, "external symbol $i has empty name")
+        }
+        let .Ok(s) = try std.text.from_utf8_slice(nm) else {
+            fail obj_mal(label, "external symbol $i name is not valid UTF-8")
+        }
+        out.push(s)
+    }
+    out
+}

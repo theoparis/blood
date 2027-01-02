@@ -1,7 +1,7 @@
 # todobackend
 
 Todo-Backend REST API, XSS-escaped HTMX fragments, and a self-contained offline dark-mode TodoMVC
-page built on `pkg/http` (`http.App`, CORS helpers), `pkg/html` (`html.Buffer`), `std.FieldPatch`,
+page built on `pkg/http` (`http.Router`, CORS helpers), `pkg/html` (`html.Buffer`), `std.FieldPatch`,
 and `pkg/sql` + `pkg/sql/sqlite`.
 
 ## Check, test, and run

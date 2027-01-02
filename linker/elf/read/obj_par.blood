@@ -1,0 +1,1951 @@
+namespace linker.elf
+
+// Two-stage parallel ELF64 `ET_REL` object ingestion, encapsulated behind
+// `ingest_et_rel_batch_par` so prepared offsets, group indices, `Limits`,
+// `Target`, `keep_atom_names`, and `NameHasher` are always bound to the exact
+// immutable input slice and destination `Graph`.
+//
+// Stage A (`preparse_object`) is pure and read-only: it validates headers,
+// sections, groups, relocs, and symbols, reserves an exact upper bound on
+// retained decoded storage (and remaining `max_total_*` counts) from a shared
+// atomic batch budget (`PAR_STAGE_MAX_BYTES`) before allocating staged vectors,
+// pre-computes keyed SipHash-1-3 digests via `ldcore.NameHasher`, pre-looks up
+// already-interned names via `NamePool.find_hashed`, and pre-binds provably
+// no-op `.Undef` symbols (`vis <= cur.vis`) via `Graph.try_fast_bind_undef`.
+// Relocation entries are validated without staging a per-object `Vec<Reloc>`;
+// Stage B records `RelFill` spans and decodes `SHT_RELA` directly into
+// `g.relocs` (in parallel via `par_for_chunks_mut` for large batches). Any
+// error, speculative COMDAT-member error, oversized input, or exhausted budget
+// returns `PreElfObj.Fallback` (refunding any charge), so Stage B replays the
+// serial `ingest_object_slice` on that file alone.
+//
+// Stage B commits files strictly in input order, interning names in the exact
+// order of `ingest_object_raw`, and pauses immediately after any object that
+// appends to `g.extract_queue` so the caller can drain archive extractions
+// before continuing.
+
+pub const PAR_BATCH_MAX_FILES: u64 = 64
+pub const PAR_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024
+priv const PAR_STAGE_MAX_BYTES: u64 = 128 * 1024 * 1024
+priv const PAR_RUN_SUB_MAX_FILES: u64 = 512
+priv const PAR_RUN_SUB_MAX_BYTES: u64 = 256 * 1024 * 1024
+
+/// One `ET_REL` input passed to `ingest_et_rel_batch_par`.
+pub enum ParObjInput {
+    Bytes { label: str, data: Vec<u8> },
+    Blob { label: str, blob: linker.core.BlobId },
+}
+
+/// Outcome of `ingest_et_rel_batch_par`. `remaining` holds the uncommitted tail
+/// in original input order when an ingested object grew `g.extract_queue`.
+pub struct ParBatchResult {
+    pub file_ids: Vec<linker.core.FileId>,
+    pub remaining: Vec<ParObjInput>,
+}
+
+@derive(Copy, Eq)
+priv struct PreparseConfig {
+    hasher: linker.core.NameHasher,
+    target: linker.core.Target,
+    keep_atom_names: bool,
+    skip_debug: bool,
+}
+
+@derive(Copy, Eq)
+priv struct StageCaps {
+    bytes: u64,
+    atoms: u64,
+    syms: u64,
+    relocs: u64,
+}
+
+priv fn stage_caps_zero() -> StageCaps {
+    StageCaps { bytes: 0, atoms: 0, syms: 0, relocs: 0 }
+}
+
+priv fn try_charge_atomic(cell: std.sync.Atomic<u64>, delta: u64, cap: u64) -> bool {
+    if delta == 0 { return true }
+    if delta > cap { return false }
+    let cur = cell.load(.Relaxed)
+    while true {
+        if cur > cap - delta { return false }
+        let (actual, ok) = cell.compare_exchange(cur, cur + delta, .Relaxed, .Relaxed)
+        if ok { return true }
+        cur = actual
+    }
+    false
+}
+
+priv fn refund_stage(used: [std.sync.Atomic<u64>], c: StageCaps) {
+    if c.bytes > 0 { let _ = used[0].fetch_sub(c.bytes, .Relaxed) }
+    if c.atoms > 0 { let _ = used[1].fetch_sub(c.atoms, .Relaxed) }
+    if c.syms > 0 { let _ = used[2].fetch_sub(c.syms, .Relaxed) }
+    if c.relocs > 0 { let _ = used[3].fetch_sub(c.relocs, .Relaxed) }
+}
+
+priv fn try_charge_stage(used: [std.sync.Atomic<u64>], caps: StageCaps, need: StageCaps) -> bool {
+    if !try_charge_atomic(used[0], need.bytes, caps.bytes) { return false }
+    if !try_charge_atomic(used[1], need.atoms, caps.atoms) {
+        refund_stage(used, StageCaps { bytes: need.bytes, atoms: 0, syms: 0, relocs: 0 })
+        return false
+    }
+    if !try_charge_atomic(used[2], need.syms, caps.syms) {
+        refund_stage(used, StageCaps { bytes: need.bytes, atoms: need.atoms, syms: 0, relocs: 0 })
+        return false
+    }
+    if !try_charge_atomic(used[3], need.relocs, caps.relocs) {
+        refund_stage(used, StageCaps { bytes: need.bytes, atoms: need.atoms, syms: need.syms, relocs: 0 })
+        return false
+    }
+    true
+}
+
+priv fn add_mul_checked(acc: u64, count: u64, elem: u64) -> Option<u64> {
+    let .Some(prod) = linker.core.checked_mul(count, elem) else { return .None }
+    linker.core.checked_add(acc, prod)
+}
+
+/// Conservative upper bound on retained heap bytes for one `ParsedElfObj` plus
+/// its deferred `RelFill` / `g.relocs` batch expansion (including 2x growth
+/// headroom and small-vector minimum capacity for the three dynamically-pushed
+/// metadata vectors).
+priv fn estimate_stage_bytes(n_groups: u64, est_atoms: u64, est_relocs: u64, nsyms: u64, first_global: u64, any_group: bool) -> Option<u64> {
+    let base = std.mem.size_of<ParsedElfObj>() + 1024
+    let .Some(b1) = add_mul_checked(base, n_groups, std.mem.size_of<PreGroup>()) else { return .None }
+    let atom_unit = std.mem.size_of<linker.core.Atom>() + std.mem.size_of<PreAtomMeta>() + std.mem.size_of<RelFill>() + 2 * std.mem.size_of<(u32, PreName)>()
+    let .Some(b2) = add_mul_checked(b1, est_atoms, atom_unit) else { return .None }
+    let .Some(b3) = add_mul_checked(b2, est_relocs, std.mem.size_of<linker.core.Reloc>()) else { return .None }
+    let .Some(b4) = add_mul_checked(b3, nsyms, std.mem.size_of<linker.core.Symbol>()) else { return .None }
+    let .Some(b5) = add_mul_checked(b4, nsyms - first_global, std.mem.size_of<PreName>()) else { return .None }
+    let .Some(b6) = add_mul_checked(b5, first_global, 2 * std.mem.size_of<(u32, PreName)>()) else { return .None }
+    if any_group {
+        add_mul_checked(b6, nsyms, 2 * std.mem.size_of<(u32, u32)>())
+    } else {
+        .Some(b6)
+    }
+}
+
+/// Extra heap bytes retained inside `DeferredSymsObj` beyond
+/// `estimate_stage_bytes` until `finish_deferred_syms_par` finishes.
+priv fn deferred_meta_bytes(sh_cap: u64, s2a_cap: u64, ic_cap: u64, ig_cap: u64) -> Option<u64> {
+    let base = std.mem.size_of<DeferredSymsObj>()
+    let .Some(b1) = add_mul_checked(base, sh_cap, std.mem.size_of<RawShdr>()) else { return .None }
+    let .Some(b2) = add_mul_checked(b1, s2a_cap, std.mem.size_of<u32>()) else { return .None }
+    let .Some(b3) = add_mul_checked(b2, ic_cap, std.mem.size_of<bool>()) else { return .None }
+    add_mul_checked(b3, ig_cap, std.mem.size_of<bool>())
+}
+
+/// Extra heap bytes held simultaneously during `finish_deferred_syms_par` for
+/// per-worker `SymRangeOut` bookkeeping (plus small-vec minimum capacity) and
+/// the final contiguous `symbols`/`global_names` vectors alongside worker parts.
+priv fn deferred_merge_pre_bytes(w: u64, nsyms: u64, n_glob: u64) -> Option<u64> {
+    let per_w = std.mem.size_of<Result<SymRangeOut, linker.core.Error>>() + std.mem.size_of<SymRangeOut>() + std.mem.size_of<u64>() + 1024
+    let .Some(b0) = add_mul_checked(0, w, per_w) else { return .None }
+    let .Some(b1) = add_mul_checked(b0, nsyms, std.mem.size_of<linker.core.Symbol>()) else { return .None }
+    add_mul_checked(b1, n_glob, std.mem.size_of<PreName>())
+}
+
+/// Extra heap bytes for the final `local_names`/`comdat_na_syms` vectors held
+/// alongside worker `ok_parts` while merging in `finish_deferred_syms_par`.
+priv fn deferred_merge_aux_bytes(tot_ln: u64, tot_cna: u64) -> Option<u64> {
+    let .Some(b0) = add_mul_checked(0, tot_ln, std.mem.size_of<(u32, PreName)>()) else { return .None }
+    add_mul_checked(b0, tot_cna, std.mem.size_of<(u32, u32)>())
+}
+
+priv const PAR_RELOC_FILL_MIN: u64 = 8192
+
+@derive(Copy, Eq)
+priv struct PreName {
+    hash: linker.core.NameHash,
+    off: u32,
+    len: u32,
+    hit: linker.core.NameId,
+}
+
+@derive(Copy, Eq)
+priv struct PreGroup {
+    off: u64,
+    n_words: u32,
+    is_comdat: bool,
+    sig: PreName,
+}
+
+@derive(Copy, Eq)
+priv struct PreAtomMeta {
+    sh_idx: u32,
+    rela_sh_idx: u32,
+    rela_off: u32,
+    raw_rel_cnt: u32,
+    has_tls_gd_ld: bool,
+}
+
+/// Deferred `SHT_RELA` span decoded directly into `g.relocs` (in parallel when
+/// a batch is large) without staging a per-object `Vec<Reloc>`.
+@derive(Copy, Eq)
+priv struct RelFill {
+    out_start: u32,
+    out_len: u32,
+    rela_off: u32,
+    raw_cnt: u32,
+    sym_start: u32,
+    blob: linker.core.BlobId,
+}
+
+// Cap deferred `RelFill` metadata across sub-batches in `ingest_et_rel_run_par` (~24 MiB).
+priv const PAR_RUN_MAX_FILLS: u64 = 1_048_576
+
+
+priv const PAR_BIG_SYMTAB_MIN: u64 = 16_384
+
+priv struct ParsedElfObj {
+    priv shnum: u32,
+    priv first_global: u32,
+    priv file_isa: u32,
+    priv file_feat: u32,
+    priv has_addrsig: bool,
+    priv has_tls_gd_ld: bool,
+    priv has_multi_group: bool,
+    priv n_fills: u32,
+    priv raw_relocs: u64,
+    priv kept_relocs: u64,
+    priv groups: Vec<PreGroup>,
+    priv atoms: Vec<linker.core.Atom>,
+    priv atom_meta: Vec<PreAtomMeta>,
+    priv sec_names: Vec<(u32, PreName)>,
+    priv symbols: Vec<linker.core.Symbol>,
+    priv local_names: Vec<(u32, PreName)>,
+    priv comdat_na_syms: Vec<(u32, u32)>,
+    priv global_names: Vec<PreName>,
+}
+
+/// Partially prepared object whose large `.symtab` (`>= PAR_BIG_SYMTAB_MIN`)
+/// is decoded in parallel across batch workers after the main object sweep.
+priv struct DeferredSymsObj {
+    priv shdrs: Vec<RawShdr>,
+    priv sec_to_local_atom: Vec<u32>,
+    priv in_comdat: Vec<bool>,
+    priv is_group_sig: Vec<bool>,
+    priv any_group: bool,
+    priv nsyms: u64,
+    priv sym_off: u64,
+    priv first_global: u64,
+    priv str_off: u64,
+    priv str_len: u64,
+    priv str_nul: bool,
+    priv shndx_off: u64,
+    priv has_shndx: bool,
+    priv addrsig_idx: Option<u64>,
+    priv has_addrsig: bool,
+    priv cstr_rem: u64,
+    priv charged: StageCaps,
+    priv file_isa: u32,
+    priv file_feat: u32,
+    priv has_tls_gd_ld: bool,
+    priv has_multi_group: bool,
+    priv n_fills: u32,
+    priv raw_relocs: u64,
+    priv kept_relocs: u64,
+    priv groups: Vec<PreGroup>,
+    priv atoms: Vec<linker.core.Atom>,
+    priv atom_meta: Vec<PreAtomMeta>,
+    priv sec_names: Vec<(u32, PreName)>,
+}
+
+priv enum PreElfObj {
+    Ready { obj: ParsedElfObj },
+    NeedSyms { def: DeferredSymsObj },
+    Fallback,
+}
+
+priv fn pre_elf_counts(p: PreElfObj) -> (u64, u64, u64) {
+    match p {
+        .Ready { obj } => (obj.atoms.len(), obj.symbols.len(), obj.kept_relocs),
+        .NeedSyms | .Fallback => (0, 0, 0),
+    }
+}
+
+priv fn actual_stage_bytes(obj: ParsedElfObj) -> Option<u64> {
+    let base = std.mem.size_of<ParsedElfObj>() + 1024
+    let .Some(b1) = add_mul_checked(base, obj.groups.cap(), std.mem.size_of<PreGroup>()) else { return .None }
+    let .Some(b2) = add_mul_checked(b1, obj.atoms.cap(), std.mem.size_of<linker.core.Atom>()) else { return .None }
+    let .Some(b3) = add_mul_checked(b2, obj.atom_meta.cap(), std.mem.size_of<PreAtomMeta>()) else { return .None }
+    let .Some(b4) = add_mul_checked(b3, obj.n_fills.to_u64(), std.mem.size_of<RelFill>()) else { return .None }
+    let .Some(b5) = add_mul_checked(b4, obj.kept_relocs, std.mem.size_of<linker.core.Reloc>()) else { return .None }
+    let .Some(b6) = add_mul_checked(b5, obj.symbols.cap(), std.mem.size_of<linker.core.Symbol>()) else { return .None }
+    let .Some(b7) = add_mul_checked(b6, obj.global_names.cap(), std.mem.size_of<PreName>()) else { return .None }
+    let .Some(b8) = add_mul_checked(b7, obj.sec_names.cap(), std.mem.size_of<(u32, PreName)>()) else { return .None }
+    let .Some(b9) = add_mul_checked(b8, obj.local_names.cap(), std.mem.size_of<(u32, PreName)>()) else { return .None }
+    add_mul_checked(b9, obj.comdat_na_syms.cap(), std.mem.size_of<(u32, u32)>())
+}
+
+priv fn refund_stage_slack(used: [std.sync.Atomic<u64>], charged: StageCaps, obj: ParsedElfObj) {
+    let db = if actual_stage_bytes(obj) is .Some(act) && act < charged.bytes { charged.bytes - act } else { 0 }
+    let da = if obj.atoms.len() < charged.atoms { charged.atoms - obj.atoms.len() } else { 0 }
+    let dr = if obj.raw_relocs < charged.relocs { charged.relocs - obj.raw_relocs } else { 0 }
+    if db > 0 || da > 0 || dr > 0 {
+        refund_stage(used, StageCaps { bytes: db, atoms: da, syms: 0, relocs: dr })
+    }
+}
+
+@inline(always)
+priv fn should_flush_fills_before(cur_fills: u64, add_atoms: u64) -> bool {
+    cur_fills > 0 && (cur_fills >= PAR_RUN_MAX_FILLS || add_atoms > PAR_RUN_MAX_FILLS - cur_fills)
+}
+
+@inline(always)
+priv fn mk_pre_name(names: linker.core.NamePool, raw: [u8], tab_off: u64, tab_len: u64, rel: u32, hasher: linker.core.NameHasher, mut cstr_rem: u64) -> PreName fails { linker.core.Error } {
+    let s = read_cstr_budget(raw, tab_off, tab_len, rel, mut cstr_rem)?
+    if s.is_empty() {
+        return PreName { hash: hasher.hash(b""), off: 0, len: 0, hit: linker.core.NameId.empty() }
+    }
+    let start = tab_off + rel.to_u64()
+    let h = hasher.hash(s)
+    let hit = names.find_hashed(s, h)
+    PreName { hash: h, off: start.to_u32(), len: s.len().to_u32(), hit }
+}
+
+@inline(always)
+priv fn intern_pre_name(mut names: linker.core.NamePool, raw: [u8], pn: PreName) -> linker.core.NameId fails { linker.core.Error } {
+    if !pn.hit.is_nil() {
+        return pn.hit
+    }
+    if pn.len == 0 {
+        return linker.core.NameId.empty()
+    }
+    let lo = pn.off.to_u64()
+    let hi = lo + pn.len.to_u64()
+    names.intern_hashed(raw[lo..hi], pn.hash)?
+}
+
+priv fn pre_charge_payload(limits: linker.core.Limits, mut obj_data: u64, is_nobits: bool, sz: u64) -> () fails { linker.core.Error } {
+    if is_nobits {
+        if sz > limits.max_bss_bytes {
+            fail linker.core.Error.limit("", "NOBITS section exceeds limit")
+        }
+        return
+    }
+    let .Some(nxt) = linker.core.checked_add(obj_data, sz) else {
+        fail linker.core.Error.limit("", "section data size overflow")
+    }
+    if nxt > limits.max_output_bytes {
+        fail linker.core.Error.limit("", "section data exceeds max_output_bytes")
+    }
+    obj_data = nxt
+}
+
+priv fn preparse_object_inner(
+    raw: [u8],
+    g_ro: linker.core.Graph,
+    limits: linker.core.Limits,
+    cfg: PreparseConfig,
+    stage_used: [std.sync.Atomic<u64>],
+    stage_caps: StageCaps,
+    allow_defer_syms: bool,
+    mut charged: StageCaps,
+) -> PreElfObj fails { linker.core.Error } {
+    let target = cfg.target
+    let is_x64 = target == .ElfX64
+    let hasher = cfg.hasher
+    let (shdrs, shstrndx) = parse_header_and_shdrs(
+        raw,
+        ET_REL,
+        elf_machine(target),
+        limits.max_sections_per_obj,
+        .MalformedObject,
+        "",
+    )?
+    let shnum = shdrs.len()
+    if shnum >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit("", "section count exceeds u32")
+    }
+    if shstrndx != 0 && (shdrs[shstrndx].flags & SHF_COMPRESSED) != 0 {
+        fail linker.core.Error.of(.Unsupported, "", "compressed shstrtab")
+    }
+    let shstr_off: u64 = if shstrndx != 0 { shdrs[shstrndx].offset } else { 0 }
+    let shstr_len: u64 = if shstrndx != 0 { shdrs[shstrndx].size } else { 0 }
+    let shstr_nul = shstrndx != 0 && shstr_len > 0 && raw[shstr_off + shstr_len - 1] == 0
+
+    let symtab_idx: Option<u64> = .None
+    let shndx_idx: Option<u64> = .None
+    let addrsig_idx: Option<u64> = .None
+    let file_isa: u32 = 0
+    let file_feat: u32 = 0
+    let is_gnu_prop: Vec<bool> = Vec.filled(shnum, false)
+    let n_groups: u64 = 0
+    let est_atoms: u64 = 0
+    let cstr_rem: u64 = linker.core.MAX_POOL_BYTES
+
+    for i in 0..shnum {
+        let sh = shdrs[i]
+        if (sh.flags & SHF_ALLOC) != 0 { est_atoms += 1 }
+        if sh.sh_type == SHT_GROUP { n_groups += 1 }
+        if i != 0 && shstrndx != 0 {
+            let need_name = sh.sh_type == SHT_NOTE || ((sh.flags & SHF_EXECINSTR) != 0 && (sh.flags & SHF_ALLOC) == 0) || !shstr_nul
+            if need_name {
+                let raw_nm = read_cstr_budget(raw, shstr_off, shstr_len, sh.name, mut cstr_rem)?
+                if (sh.flags & SHF_EXECINSTR) != 0 && std.bytes.eq(raw_nm, b".note.GNU-stack") {
+                    fail linker.core.Error.of(.ExecStackRefused, "", "execstack")
+                }
+                if sh.sh_type == SHT_NOTE && std.bytes.eq(raw_nm, b".note.gnu.property") {
+                    if (sh.flags & SHF_COMPRESSED) != 0 {
+                        fail linker.core.Error.of(.Unsupported, "", "compressed")
+                    }
+                    is_gnu_prop[i] = true
+                    let (mi, mf) = scan_gnu_property_note(raw, sh.offset, sh.size, sh.addralign, is_x64, "")?
+                    if is_x64 { file_isa |= mi }
+                    file_feat |= mf
+                } else if !cfg.skip_debug && (sh.flags & (SHF_ALLOC | SHF_EXCLUDE)) == 0 && sh.sh_type == SHT_PROGBITS && is_debug_or_zdebug_name(raw_nm) {
+                    fail linker.core.Error.of(.Unsupported, "", "debug fallback")
+                }
+            } else if sh.name.to_u64() >= shstr_len {
+                fail linker.core.Error.of(.MalformedObject, "", "sh_name oob")
+            } else if !cfg.skip_debug && (sh.flags & (SHF_ALLOC | SHF_EXCLUDE)) == 0 && sh.sh_type == SHT_PROGBITS && is_debug_or_zdebug_prefix(raw, shstr_off, shstr_len, sh.name) {
+                fail linker.core.Error.of(.Unsupported, "", "debug fallback")
+            }
+        }
+        if (sh.flags & SHF_COMPRESSED) != 0 && ((sh.flags & SHF_ALLOC) != 0 || sh.sh_type == SHT_SYMTAB || sh.sh_type == SHT_STRTAB || sh.sh_type == SHT_RELA || sh.sh_type == SHT_GROUP || sh.sh_type == SHT_SYMTAB_SHNDX || sh.sh_type == SHT_LLVM_ADDRSIG || sh.sh_type == SHT_NOTE) {
+            fail linker.core.Error.of(.Unsupported, "", "compressed")
+        }
+        if sh.sh_type == SHT_SYMTAB {
+            if symtab_idx is .Some(_) || sh.entsize != SYM_SIZE || (sh.size % SYM_SIZE) != 0 {
+                fail linker.core.Error.of(.MalformedObject, "", "bad symtab")
+            }
+            if sh.link.to_u64() >= shnum || shdrs[sh.link.to_u64()].sh_type != SHT_STRTAB {
+                fail linker.core.Error.of(.MalformedObject, "", "bad symtab link")
+            }
+            symtab_idx = .Some(i)
+        } else if sh.sh_type == SHT_SYMTAB_SHNDX {
+            if shndx_idx is .Some(_) {
+                fail linker.core.Error.of(.MalformedObject, "", "dup shndx")
+            }
+            shndx_idx = .Some(i)
+        } else if sh.sh_type == SHT_LLVM_ADDRSIG {
+            if addrsig_idx is .Some(_) || sh.link.to_u64() >= shnum {
+                fail linker.core.Error.of(.MalformedObject, "", "bad addrsig")
+            }
+            addrsig_idx = .Some(i)
+        }
+    }
+
+    let has_symtab = symtab_idx is .Some(_)
+    let (nsyms, sym_off, first_global, str_off, str_len): (u64, u64, u64, u64, u64) = if symtab_idx is .Some(si) {
+        let st = shdrs[si]
+        let sr = shdrs[st.link.to_u64()]
+        (st.size / SYM_SIZE, st.offset, st.info.to_u64(), sr.offset, sr.size)
+    } else {
+        (0, 0, 0, 0, 0)
+    }
+    if nsyms > limits.max_symbols_per_obj || nsyms > limits.max_total_symbols || nsyms >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit("", "nsyms")
+    }
+    if has_symtab && (nsyms == 0 || first_global > nsyms || first_global == 0) {
+        fail linker.core.Error.of(.MalformedObject, "", "bad sh_info")
+    }
+    let str_nul = has_symtab && str_len > 0 && raw[str_off + str_len - 1] == 0
+
+    let has_shndx = shndx_idx is .Some(_)
+    let shndx_off: u64 = 0
+    if shndx_idx is .Some(sxi) {
+        let sx = shdrs[sxi]
+        let .Some(want_sx) = linker.core.checked_mul(nsyms, 4) else {
+            fail linker.core.Error.of(.MalformedObject, "", "shndx overflow")
+        }
+        if symtab_idx != .Some(sx.link.to_u64()) || sx.size != want_sx || (sx.entsize != 0 && sx.entsize != 4) {
+            fail linker.core.Error.of(.MalformedObject, "", "bad shndx")
+        }
+        shndx_off = sx.offset
+    }
+
+    // 1. Map SHT_RELA sections to alloc targets and reserve aggregate staging
+    //    budget before allocating any retained `ParsedElfObj` vector.
+    let any_group = n_groups > 0
+    if est_atoms > limits.max_total_atoms || est_atoms >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit("", "atoms")
+    }
+    let rela_for_sec: Vec<u32> = Vec.filled(shnum, linker.core.NIL)
+    let est_relocs: u64 = 0
+    for i in 0..shnum {
+        let sh = shdrs[i]
+        if sh.sh_type == SHT_REL {
+            let tgt = sh.info.to_u64()
+            if tgt >= shnum {
+                fail linker.core.Error.of(.MalformedObject, "", "rel tgt oob")
+            }
+            if (shdrs[tgt].flags & SHF_ALLOC) != 0 || is_gnu_prop[tgt] {
+                fail linker.core.Error.of(.Unsupported, "", "SHT_REL")
+            }
+            continue
+        }
+        if sh.sh_type != SHT_RELA { continue }
+        if sh.entsize != RELA_SIZE || (sh.size % RELA_SIZE) != 0 {
+            fail linker.core.Error.of(.MalformedObject, "", "bad rela")
+        }
+        let tgt = sh.info.to_u64()
+        if tgt >= shnum {
+            fail linker.core.Error.of(.MalformedObject, "", "rela tgt oob")
+        }
+        if is_gnu_prop[tgt] {
+            fail linker.core.Error.of(.MalformedObject, "", "rela gnu prop")
+        }
+        if (shdrs[tgt].flags & SHF_ALLOC) == 0 { continue }
+        if symtab_idx != .Some(sh.link.to_u64()) || shdrs[tgt].sh_type == SHT_NOBITS || rela_for_sec[tgt] != linker.core.NIL {
+            fail linker.core.Error.of(.MalformedObject, "", "bad rela target")
+        }
+        rela_for_sec[tgt] = i.to_u32()
+        let rc = sh.size / RELA_SIZE
+        est_relocs = if rc > std.u64.MAX - est_relocs { std.u64.MAX } else { est_relocs + rc }
+    }
+    if est_relocs > limits.max_relocs_per_obj || est_relocs > limits.max_total_relocs || est_relocs >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit("", "relocs")
+    }
+    let .Some(need_bytes) = estimate_stage_bytes(n_groups, est_atoms, est_relocs, nsyms, first_global, any_group) else {
+        fail linker.core.Error.limit("", "stage bytes overflow")
+    }
+    let need = StageCaps { bytes: need_bytes, atoms: est_atoms, syms: nsyms, relocs: est_relocs }
+    if !try_charge_stage(stage_used, stage_caps, need) {
+        fail linker.core.Error.limit("", "stage budget exhausted")
+    }
+    charged = need
+
+    // 2. Validate SHT_GROUP sections and pre-hash signature names.
+    let in_comdat: Vec<bool> = if any_group { Vec.filled(shnum, false) } else { [] }
+    let sec_in_group: Vec<bool> = if any_group { Vec.filled(shnum, false) } else { [] }
+    let is_group_sig: Vec<bool> = if any_group { Vec.filled(nsyms, false) } else { [] }
+    let groups: Vec<PreGroup> = Vec.with_capacity(n_groups)
+    if any_group {
+        for i in 0..shnum {
+            let sh = shdrs[i]
+            if sh.sh_type != SHT_GROUP { continue }
+            if symtab_idx != .Some(sh.link.to_u64()) || sh.size < 4 || (sh.size % 4) != 0 || (sh.entsize != 0 && sh.entsize != 4) {
+                fail linker.core.Error.of(.MalformedObject, "", "bad group")
+            }
+            let sig_i = sh.info.to_u64()
+            if sig_i == 0 || sig_i >= nsyms {
+                fail linker.core.Error.of(.MalformedObject, "", "bad group sig")
+            }
+            is_group_sig[sig_i] = true
+            let grp_flags = std.bytes.load_u32_le(raw, sh.offset)
+            if grp_flags != GRP_COMDAT && grp_flags != 0 {
+                fail linker.core.Error.of(.Unsupported, "", "bad group flags")
+            }
+            let so = sym_off + sig_i * SYM_SIZE
+            let st_name = std.bytes.load_u32_le(raw, so)
+            let st_info = raw[so + 4]
+            let st_shndx = std.bytes.load_u16_le(raw, so + 6)
+            let sig: PreName = if (st_info & 0xF) == STT_SECTION {
+                let sidx = resolve_shndx(raw, st_shndx, sig_i, shndx_off, has_shndx, shnum, "")?
+                if sidx == 0 {
+                    fail linker.core.Error.of(.MalformedObject, "", "group undef sec")
+                }
+                if shstrndx == 0 {
+                    PreName { hash: hasher.hash(b""), off: 0, len: 0, hit: linker.core.NameId.empty() }
+                } else {
+                    mk_pre_name(g_ro.names, raw, shstr_off, shstr_len, shdrs[sidx].name, hasher, mut cstr_rem)?
+                }
+            } else {
+                mk_pre_name(g_ro.names, raw, str_off, str_len, st_name, hasher, mut cstr_rem)?
+            }
+            let is_comdat = grp_flags == GRP_COMDAT
+            let n_words = sh.size / 4
+            if n_words > std.u32.MAX.to_u64() {
+                fail linker.core.Error.limit("", "group words")
+            }
+            for w in 1..n_words {
+                let m = std.bytes.load_u32_le(raw, sh.offset + w * 4).to_u64()
+                claim_group_member(m, shdrs.view_of(), symtab_idx, shndx_idx, shstrndx, mut sec_in_group, "")?
+                if is_comdat {
+                    if is_gnu_prop[m] {
+                        fail linker.core.Error.of(.Unsupported, "", "comdat gnu prop")
+                    }
+                    in_comdat[m] = true
+                }
+            }
+            groups.push(PreGroup { off: sh.offset, n_words: n_words.to_u32(), is_comdat, sig })
+        }
+    }
+
+    // 3. Classify SHF_ALLOC sections and decode relocations with file-local indices.
+    let has_addrsig = if addrsig_idx is .Some(ai) { symtab_idx == .Some(shdrs[ai].link.to_u64()) } else { false }
+    let fast_sec_ok = shstr_nul && !cfg.keep_atom_names
+    let atoms: Vec<linker.core.Atom> = Vec.with_capacity(est_atoms)
+    let atom_meta: Vec<PreAtomMeta> = Vec.with_capacity(est_atoms)
+    let sec_names: Vec<(u32, PreName)> = []
+    let kept_relocs: u64 = 0
+    let obj_raw_relocs: u64 = 0
+    let n_fills: u32 = 0
+    let obj_tls_gd_ld = false
+    let sec_to_local_atom: Vec<u32> = Vec.filled(shnum, linker.core.NIL)
+    let obj_data: u64 = 0
+
+    for i in 1..shnum {
+        let sh = shdrs[i]
+        if (sh.flags & SHF_ALLOC) == 0 || is_gnu_prop[i] { continue }
+        if sh.sh_type != SHT_PROGBITS && (sh.sh_type == SHT_NULL || sh.sh_type == SHT_GROUP || sh.sh_type == SHT_SYMTAB || sh.sh_type == SHT_STRTAB || sh.sh_type == SHT_RELA || sh.sh_type == SHT_REL || sh.sh_type == SHT_SYMTAB_SHNDX || sh.sh_type == SHT_LLVM_ADDRSIG || sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_DYNAMIC) {
+            continue
+        }
+        let is_nobits = sh.sh_type == SHT_NOBITS
+        let la = atoms.len().to_u32()
+        let (kind, tier_fl, al): (linker.core.AtomKind, u16, u64) = if fast_sec_ok && try_fast_progbits_sec(raw, shstr_off, shstr_len, sh) is .Some((fk, ft)) {
+            let .Some(fa) = linker.core.norm_align(sh.addralign, limits.max_align) else {
+                fail linker.core.Error.of(.BadAlignment, "", "align")
+            }
+            pre_charge_payload(limits, mut obj_data, false, sh.size)?
+            if atoms.len() >= limits.max_total_atoms {
+                fail linker.core.Error.limit("", "atoms")
+            }
+            (fk, ft, fa)
+        } else {
+            let raw_snm: [u8] = if shstrndx == 0 {
+                b""
+            } else {
+                let s = read_cstr_budget(raw, shstr_off, shstr_len, sh.name, mut cstr_rem)?
+                s
+            }
+            if (sh.flags & SHF_EXECINSTR) != 0 && raw_snm.len() == 15 && std.bytes.eq(raw_snm, b".note.GNU-stack") {
+                fail linker.core.Error.of(.ExecStackRefused, "", "execstack")
+            }
+            if (sh.flags & SHF_WRITE) != 0 && (sh.flags & SHF_EXECINSTR) != 0 {
+                fail linker.core.Error.of(.WxSectionRefused, "", "wx")
+            }
+            let .Some(sa) = linker.core.norm_align(sh.addralign, limits.max_align) else {
+                fail linker.core.Error.of(.BadAlignment, "", "align")
+            }
+            pre_charge_payload(limits, mut obj_data, is_nobits, sh.size)?
+            if atoms.len() >= limits.max_total_atoms {
+                fail linker.core.Error.limit("", "atoms")
+            }
+            let sk = classify_section(sh, raw_snm, is_x64, "")?
+            let stf: u16 = if sk == .Text { linker.core.text_tier_flags(raw_snm) } else { 0 }
+            let need_sec_intern = cfg.keep_atom_names
+                || sk == .CustomRo || sk == .CustomRw
+                || sk == .PreinitArray || sk == .InitArray || sk == .FiniArray
+                || sk == .Note8
+                || (!raw_snm.is_empty() && raw_snm[0] != '.')
+            if need_sec_intern && !raw_snm.is_empty() {
+                let soff = (shstr_off + sh.name.to_u64()).to_u32()
+                let sh_h = hasher.hash(raw_snm)
+                let sh_hit = g_ro.names.find_hashed(raw_snm, sh_h)
+                sec_names.push((la, PreName { hash: sh_h, off: soff, len: raw_snm.len().to_u32(), hit: sh_hit }))
+            }
+            (sk, stf, sa)
+        }
+        let rel_start: u32 = kept_relocs.to_u32()
+        let rel_len: u32 = 0
+        let raw_rel_cnt: u32 = 0
+        let rela_off: u32 = 0
+        let atom_tls_gd_ld = false
+        let ri_sec = rela_for_sec[i]
+        if ri_sec != linker.core.NIL {
+            let rsh = shdrs[ri_sec.to_u64()]
+            let cnt = rsh.size / RELA_SIZE
+            raw_rel_cnt = cnt.to_u32()
+            rela_off = rsh.offset.to_u32()
+            for j in 0..cnt {
+                let ro = rsh.offset + j * RELA_SIZE
+                let r_off = std.bytes.load_u64_le(raw, ro)
+                let r_info = std.bytes.load_u64_le(raw, ro + 8)
+                let r_sym = (r_info >> 32).to_u32()
+                let r_type = (r_info & 0xFFFF_FFFF).to_u32()
+                if r_sym.to_u64() >= nsyms {
+                    fail linker.core.Error.of(.MalformedObject, "", "rsym oob")
+                }
+                if is_x64 && (r_type == R_X86_64_PLT32 || r_type == R_X86_64_PC32) {
+                    if !linker.core.range_ok(sh.size, r_off, 4) {
+                        fail linker.core.Error.of(.RelocOutOfBounds, "", "rel oob")
+                    }
+                } else {
+                    if elf_is_none_reloc(target, r_type) { continue }
+                    let .Some(w) = elf_reloc_width(target, r_type) else {
+                        fail linker.core.Error.of(.Unsupported, "", "rtype")
+                    }
+                    if !linker.core.range_ok(sh.size, r_off, w) {
+                        fail linker.core.Error.of(.RelocOutOfBounds, "", "rel oob")
+                    }
+                    if is_x64 && (r_type == R_X86_64_TLSGD || r_type == R_X86_64_TLSLD) {
+                        atom_tls_gd_ld = true
+                    }
+                }
+                rel_len += 1
+            }
+            obj_raw_relocs += cnt
+            if rel_len > 0 { n_fills += 1 }
+            if atom_tls_gd_ld { obj_tls_gd_ld = true }
+            kept_relocs += rel_len.to_u64()
+        }
+        if (sh.flags & SHF_MERGE) != 0 && sh.entsize > std.u32.MAX.to_u64() {
+            fail linker.core.Error.of(.MalformedMergeSection, "", "entsize")
+        }
+        let ent32: u32 = if sh.entsize > std.u32.MAX.to_u64() { 0 } else { sh.entsize.to_u32() }
+        let fl: u16 = linker.core.ATOM_ALLOC
+            | (if (sh.flags & SHF_WRITE) != 0 { linker.core.ATOM_WRITE } else { 0 })
+            | (if (sh.flags & SHF_EXECINSTR) != 0 { linker.core.ATOM_EXEC } else { 0 })
+            | (if (sh.flags & SHF_TLS) != 0 { linker.core.ATOM_TLS } else { 0 })
+            | (if is_nobits { linker.core.ATOM_NOBITS } else { 0 })
+            | (if (sh.flags & SHF_MERGE) != 0 { linker.core.ATOM_MERGE } else { 0 })
+            | (if (sh.flags & SHF_STRINGS) != 0 { linker.core.ATOM_STRINGS } else { 0 })
+            | (if (sh.flags & SHF_GNU_RETAIN) != 0 { linker.core.ATOM_RETAIN } else { 0 })
+            | (if !has_addrsig { linker.core.ATOM_ADDR_SIG } else { 0 })
+            | tier_fl
+        atoms.push(linker.core.Atom {
+            data_off: if is_nobits { 0 } else { sh.offset },
+            size: sh.size,
+            align: al,
+            file: linker.core.FileId.nil(),
+            blob: linker.core.BlobId.nil(),
+            name: linker.core.NameId.empty(),
+            rel_start,
+            rel_len,
+            ent_size: ent32,
+            flags: fl,
+            kind,
+        })
+        atom_meta.push(PreAtomMeta {
+            sh_idx: i.to_u32(),
+            rela_sh_idx: ri_sec,
+            rela_off,
+            raw_rel_cnt,
+            has_tls_gd_ld: atom_tls_gd_ld,
+        })
+        sec_to_local_atom[i] = la
+    }
+
+    let has_multi_group = false
+    if any_group {
+        for pg in groups.view_of() {
+            if pg.n_words <= 2 { continue }
+            let nw = pg.n_words.to_u64()
+            let ac: u64 = 0
+            for w in 1..nw {
+                let m = std.bytes.load_u32_le(raw, pg.off + w * 4).to_u64()
+                if sec_to_local_atom[m] != linker.core.NIL {
+                    ac += 1
+                    if ac >= 2 { has_multi_group = true; break }
+                }
+            }
+            if has_multi_group { break }
+        }
+    }
+
+    // 4. Decode symbols and pre-hash names (SipHash-1-3) with file-local atom indices.
+    if allow_defer_syms && nsyms >= PAR_BIG_SYMTAB_MIN {
+        let .Some(extra_b) = deferred_meta_bytes(shdrs.cap(), sec_to_local_atom.cap(), in_comdat.cap(), is_group_sig.cap()) else {
+            fail linker.core.Error.limit("", "deferred stage bytes overflow")
+        }
+        let .Some(new_cb) = linker.core.checked_add(charged.bytes, extra_b) else {
+            fail linker.core.Error.limit("", "deferred stage bytes overflow")
+        }
+        if !try_charge_stage(stage_used, stage_caps, StageCaps { bytes: extra_b, atoms: 0, syms: 0, relocs: 0 }) {
+            fail linker.core.Error.limit("", "deferred stage budget exhausted")
+        }
+        charged.bytes = new_cb
+        return .NeedSyms {
+            def: DeferredSymsObj {
+                shdrs, sec_to_local_atom, in_comdat, is_group_sig, any_group,
+                nsyms, sym_off, first_global, str_off, str_len, str_nul,
+                shndx_off, has_shndx, addrsig_idx, has_addrsig, cstr_rem, charged,
+                file_isa, file_feat, has_tls_gd_ld: obj_tls_gd_ld, has_multi_group,
+                n_fills, raw_relocs: obj_raw_relocs, kept_relocs,
+                groups, atoms, atom_meta, sec_names,
+            },
+        }
+    }
+    let sctx = SymDecodeContext {
+        sym_off, first_global, str_off, str_len, shndx_off, shnum,
+        str_nul, has_shndx, any_group, has_addrsig,
+    }
+    let sviews = SymSecViews {
+        shdrs: shdrs.view_of(),
+        sec_to_local_atom: sec_to_local_atom.view_of(),
+        in_comdat: in_comdat.view_of(),
+        is_group_sig: is_group_sig.view_of(),
+    }
+    let SymRangeOut { symbols, local_names, comdat_na_syms, global_names, cstr_used: _ } = decode_sym_range(
+        raw, g_ro, limits, hasher, sctx, sviews, 0, nsyms, cstr_rem,
+    )?
+
+    // 5. Decode `.llvm_addrsig`.
+    apply_pre_addrsig(raw, shdrs.view_of(), has_addrsig, addrsig_idx, nsyms, mut symbols, mut atoms)?
+
+    let obj = ParsedElfObj {
+        shnum: shnum.to_u32(),
+        first_global: first_global.to_u32(),
+        file_isa,
+        file_feat,
+        has_addrsig,
+        has_tls_gd_ld: obj_tls_gd_ld,
+        has_multi_group,
+        n_fills,
+        raw_relocs: obj_raw_relocs,
+        kept_relocs,
+        groups,
+        atoms,
+        atom_meta,
+        sec_names,
+        symbols,
+        local_names,
+        comdat_na_syms,
+        global_names,
+    }
+    refund_stage_slack(stage_used, charged, obj)
+    .Ready { obj }
+}
+
+priv fn preparse_object_with(
+    raw: [u8],
+    g_ro: linker.core.Graph,
+    limits: linker.core.Limits,
+    config: PreparseConfig,
+    stage_used: [std.sync.Atomic<u64>],
+    stage_caps: StageCaps,
+    allow_defer_syms: bool,
+) -> PreElfObj {
+    if raw.len() > PAR_BATCH_MAX_BYTES || raw.len() > std.u32.MAX.to_u64() {
+        return .Fallback
+    }
+    let charged = stage_caps_zero()
+    match try preparse_object_inner(raw, g_ro, limits, config, stage_used, stage_caps, allow_defer_syms, mut charged) {
+        .Ok(pre) => pre,
+        .Err(_) => {
+            refund_stage(stage_used, charged)
+            .Fallback
+        }
+    }
+}
+
+priv fn preparse_object(
+    raw: [u8],
+    g_ro: linker.core.Graph,
+    limits: linker.core.Limits,
+    config: PreparseConfig,
+    stage_used: [std.sync.Atomic<u64>],
+    stage_caps: StageCaps,
+) -> PreElfObj {
+    preparse_object_with(raw, g_ro, limits, config, stage_used, stage_caps, false)
+}
+
+priv struct SymRangeOut {
+    symbols: Vec<linker.core.Symbol>,
+    local_names: Vec<(u32, PreName)>,
+    comdat_na_syms: Vec<(u32, u32)>,
+    global_names: Vec<PreName>,
+    cstr_used: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SymDecodeContext {
+    sym_off: u64,
+    first_global: u64,
+    str_off: u64,
+    str_len: u64,
+    shndx_off: u64,
+    shnum: u64,
+    str_nul: bool,
+    has_shndx: bool,
+    any_group: bool,
+    has_addrsig: bool,
+}
+
+/// Read-only per-section and group-signature views for symbol-range decoding (64 B).
+@derive(Copy)
+priv struct SymSecViews {
+    priv shdrs: [RawShdr],
+    priv sec_to_local_atom: [u32],
+    priv in_comdat: [bool],
+    priv is_group_sig: [bool],
+}
+
+priv fn decode_sym_range(
+    raw: [u8],
+    g_ro: linker.core.Graph,
+    limits: linker.core.Limits,
+    hasher: linker.core.NameHasher,
+    ctx: SymDecodeContext,
+    secs: SymSecViews,
+    lo: u64,
+    hi: u64,
+    cstr_budget: u64,
+) -> SymRangeOut fails { linker.core.Error } {
+    let cnt = hi - lo
+    let symbols: Vec<linker.core.Symbol> = Vec.with_capacity(cnt)
+    let local_names: Vec<(u32, PreName)> = []
+    let comdat_na_syms: Vec<(u32, u32)> = []
+    let g_lo = if lo < ctx.first_global { ctx.first_global } else { lo }
+    let g_cnt = if hi > g_lo { hi - g_lo } else { 0 }
+    let global_names: Vec<PreName> = Vec.with_capacity(g_cnt)
+    let cstr_rem = cstr_budget
+    for i in lo..hi {
+        if i == 0 {
+            symbols.push(linker.core.Symbol {
+                value: 0, size: 0, name: linker.core.NameId.empty(), file: linker.core.FileId.nil(),
+                atom: linker.core.AtomId.nil(), global: linker.core.GlobalId.nil(),
+                bind: .Local, vis: .Default, kind: .NoType, place: .SigOnly, addr_sig: false,
+            })
+            continue
+        }
+        let so = ctx.sym_off + i * SYM_SIZE
+        let st_name = std.bytes.load_u32_le(raw, so)
+        let st_info = raw[so + 4]
+        let st_other = raw[so + 5]
+        let st_shndx = std.bytes.load_u16_le(raw, so + 6)
+        let st_val = std.bytes.load_u64_le(raw, so + 8)
+        let st_sz = std.bytes.load_u64_le(raw, so + 16)
+        let bind: linker.core.Bind = match st_info >> 4 {
+            0 => .Local,
+            1 => .Global,
+            2 => .Weak,
+            _ => fail linker.core.Error.of(.MalformedObject, "", "bind"),
+        }
+        if (i < ctx.first_global) != (bind == .Local) {
+            fail linker.core.Error.of(.MalformedObject, "", "bind order")
+        }
+        let kind = decode_sym_kind(st_info & 0xF, "")?
+        let vis = decode_vis(st_other)
+        let place: linker.core.SymPlace = .Undef
+        let aid = linker.core.AtomId.nil()
+        let val = st_val
+        let sym_in_comdat = false
+        if st_shndx == SHN_UNDEF {
+            place = if bind == .Local && ctx.any_group && secs.is_group_sig[i] { .SigOnly } else { .Undef }
+        } else if st_shndx == SHN_ABS {
+            if kind == .Tls { fail linker.core.Error.of(.TlsTypeMismatch, "", "abs tls") }
+            place = .Abs
+        } else if st_shndx == SHN_COMMON {
+            if bind == .Local || kind == .Tls { fail linker.core.Error.of(.MalformedObject, "", "common") }
+            let .Some(cal) = linker.core.norm_align(st_val, limits.max_align) else {
+                fail linker.core.Error.of(.BadAlignment, "", "common align")
+            }
+            if st_sz > limits.max_bss_bytes { fail linker.core.Error.limit("", "common sz") }
+            place = .Common
+            val = cal
+        } else {
+            let sidx = resolve_shndx(raw, st_shndx, i, ctx.shndx_off, ctx.has_shndx, ctx.shnum, "")?
+            sym_in_comdat = ctx.any_group && secs.in_comdat[sidx]
+            let tla = secs.sec_to_local_atom[sidx]
+            if tla == linker.core.NIL {
+                place = .SigOnly
+                if sym_in_comdat {
+                    comdat_na_syms.push((i.to_u32(), sidx.to_u32()))
+                }
+            } else {
+                if st_val > secs.shdrs[sidx].size {
+                    fail linker.core.Error.of(.MalformedObject, "", "sym val oob")
+                }
+                let at_tls = (secs.shdrs[sidx].flags & SHF_TLS) != 0
+                if !linker.core.atom_sym_tls_ok(bind, kind, at_tls) {
+                    fail linker.core.Error.of(.TlsTypeMismatch, "", "sym tls")
+                }
+                place = .Atom
+                aid = linker.core.AtomId { raw: tla }
+            }
+        }
+        let fast_gid = linker.core.GlobalId.nil()
+        if bind != .Local {
+            let pn = mk_pre_name(g_ro.names, raw, ctx.str_off, ctx.str_len, st_name, hasher, mut cstr_rem)?
+            if !pn.hit.is_nil() && place == .Undef {
+                fast_gid = g_ro.try_fast_bind_undef(pn.hit, bind == .Weak, kind, vis)
+            }
+            global_names.push(pn)
+        } else if sym_in_comdat || place == .Undef || (place == .SigOnly && kind != .File && kind != .Section) {
+            let pn = mk_pre_name(g_ro.names, raw, ctx.str_off, ctx.str_len, st_name, hasher, mut cstr_rem)?
+            if pn.len > 0 {
+                local_names.push((i.to_u32(), pn))
+            }
+        } else if ctx.str_nul {
+            if st_name.to_u64() >= ctx.str_len {
+                fail linker.core.Error.of(.MalformedObject, "", "st_name oob")
+            }
+        } else {
+            let _ = read_cstr_budget(raw, ctx.str_off, ctx.str_len, st_name, mut cstr_rem)?
+        }
+        symbols.push(linker.core.Symbol {
+            value: val,
+            size: st_sz,
+            name: linker.core.NameId.empty(),
+            file: linker.core.FileId.nil(),
+            atom: aid,
+            global: fast_gid,
+            bind,
+            vis,
+            kind,
+            place,
+            addr_sig: !ctx.has_addrsig,
+        })
+    }
+    SymRangeOut { symbols, local_names, comdat_na_syms, global_names, cstr_used: cstr_budget - cstr_rem }
+}
+
+priv fn apply_pre_addrsig(
+    raw: [u8],
+    shdrs: [RawShdr],
+    has_addrsig: bool,
+    addrsig_idx: Option<u64>,
+    nsyms: u64,
+    mut symbols: Vec<linker.core.Symbol>,
+    mut atoms: Vec<linker.core.Atom>,
+) -> () fails { linker.core.Error } {
+    if has_addrsig && addrsig_idx is .Some(ai) {
+        let ash = shdrs[ai]
+        let raw_a = raw[ash.offset..ash.offset + ash.size]
+        let pos: u64 = 0
+        while pos < ash.size {
+            let .Some((sidx, nxt)) = linker.core.read_uleb128(raw_a, pos) else {
+                fail linker.core.Error.of(.MalformedObject, "", "addrsig uleb")
+            }
+            if sidx >= nsyms {
+                fail linker.core.Error.of(.MalformedObject, "", "addrsig oob")
+            }
+            symbols[sidx].addr_sig = true
+            let ta = symbols[sidx].atom
+            if symbols[sidx].place == .Atom && !ta.is_nil() {
+                atoms[ta.idx()].flags |= linker.core.ATOM_ADDR_SIG
+            }
+            pos = nxt
+        }
+    }
+}
+
+priv fn finish_deferred_syms_par(
+    raw: [u8],
+    g_ro: linker.core.Graph,
+    limits: linker.core.Limits,
+    config: PreparseConfig,
+    stage_used: [std.sync.Atomic<u64>],
+    stage_caps: StageCaps,
+    w_max: u64,
+    move def: DeferredSymsObj,
+) -> PreElfObj from {} needs { std.tasks.Tasks } {
+    let DeferredSymsObj {
+        shdrs, sec_to_local_atom, in_comdat, is_group_sig, any_group,
+        nsyms, sym_off, first_global, str_off, str_len, str_nul,
+        shndx_off, has_shndx, addrsig_idx, has_addrsig, cstr_rem, charged,
+        file_isa, file_feat, has_tls_gd_ld, has_multi_group, n_fills,
+        raw_relocs, kept_relocs, groups, atoms, atom_meta, sec_names,
+    } = move def
+    let shnum = shdrs.len()
+    let ctx = SymDecodeContext {
+        sym_off, first_global, str_off, str_len, shndx_off, shnum,
+        str_nul, has_shndx, any_group, has_addrsig,
+    }
+    let w = std.num.min(w_max, std.num.max(2u64, nsyms / 2048))
+    let n_glob = nsyms - first_global
+    let .Some(pre_b) = deferred_merge_pre_bytes(w, nsyms, n_glob) else {
+        refund_stage(stage_used, charged)
+        return .Fallback
+    }
+    let .Some(cb_pre) = linker.core.checked_add(charged.bytes, pre_b) else {
+        refund_stage(stage_used, charged)
+        return .Fallback
+    }
+    if !try_charge_stage(stage_used, stage_caps, StageCaps { bytes: pre_b, atoms: 0, syms: 0, relocs: 0 }) {
+        refund_stage(stage_used, charged)
+        return .Fallback
+    }
+    charged.bytes = cb_pre
+    let step = (nsyms - 1) / w + 1
+    let sh_v = shdrs.view_of()
+    let s2a_v = sec_to_local_atom.view_of()
+    let ic_v = in_comdat.view_of()
+    let ig_v = is_group_sig.view_of()
+    let hasher = config.hasher
+    // Cap each worker to cstr_rem / w so aggregate string-table scanning across
+    // all workers never exceeds cstr_rem (skewed valid inputs fall back to serial).
+    let per_w_cstr = cstr_rem / w
+    let parts = std.tasks.run_workers<Result<SymRangeOut, linker.core.Error>>(w, |wi: u64| -> Result<SymRangeOut, linker.core.Error> {
+        let lo = std.num.min(nsyms, wi * step)
+        let hi = std.num.min(nsyms, lo + step)
+        let sviews = SymSecViews { shdrs: sh_v, sec_to_local_atom: s2a_v, in_comdat: ic_v, is_group_sig: ig_v }
+        try decode_sym_range(raw, g_ro, limits, hasher, ctx, sviews, lo, hi, per_w_cstr)
+    })
+    let ok_parts: Vec<SymRangeOut> = Vec.with_capacity(w)
+    let used_cstr: u64 = 0
+    let tot_ln: u64 = 0
+    let tot_cna: u64 = 0
+    for res in move parts {
+        let .Ok(p) = move res else {
+            refund_stage(stage_used, charged)
+            return .Fallback
+        }
+        if p.cstr_used > cstr_rem - used_cstr {
+            refund_stage(stage_used, charged)
+            return .Fallback
+        }
+        used_cstr += p.cstr_used
+        tot_ln += p.local_names.len()
+        tot_cna += p.comdat_na_syms.len()
+        ok_parts.push(move p)
+    }
+    let zero_s = linker.core.Symbol {
+        value: 0, size: 0,
+        name: linker.core.NameId { raw: 0 }, file: linker.core.FileId { raw: 0 },
+        atom: linker.core.AtomId { raw: 0 }, global: linker.core.GlobalId { raw: 0 },
+        bind: .Local, vis: .Default, kind: .NoType, place: .Undef, addr_sig: false,
+    }
+    let symbols: Vec<linker.core.Symbol> = Vec.filled(nsyms, zero_s)
+    let pv = ok_parts.view_of()
+    {
+        let ssl = symbols.slice_mut(0, nsyms)
+        std.tasks.par_for_chunks_mut<linker.core.Symbol>(mut ssl, step, |ci: u64, mut chunk: [linker.core.Symbol]| -> () {
+            let src = pv[ci].symbols.view_of()
+            for j in 0..chunk.len() {
+                chunk[j] = src[j]
+            }
+        })
+    }
+    let zero_pn = PreName { hash: hasher.hash(b""), off: 0, len: 0, hit: linker.core.NameId { raw: 0 } }
+    let global_names: Vec<PreName> = Vec.filled(n_glob, zero_pn)
+    if n_glob > 0 {
+        let g_offs: Vec<u64> = Vec.with_capacity(ok_parts.len())
+        let acc: u64 = 0
+        for pi in 0..ok_parts.len() {
+            g_offs.push(acc)
+            acc += ok_parts[pi].global_names.len()
+        }
+        let go_v = g_offs.view_of()
+        let gstep = (n_glob - 1) / w + 1
+        let gsl = global_names.slice_mut(0, n_glob)
+        std.tasks.par_for_chunks_mut<PreName>(mut gsl, gstep, |ci: u64, mut chunk: [PreName]| -> () {
+            let clo = ci * gstep
+            let clen = chunk.len()
+            let j: u64 = 0
+            for pi in 0..pv.len() {
+                if j >= clen { break }
+                let pb = go_v[pi]
+                let src = pv[pi].global_names.view_of()
+                let pe = pb + src.len()
+                let cur = clo + j
+                if cur >= pe { continue }
+                let si = cur - pb
+                let take = std.num.min(src.len() - si, clen - j)
+                for t in 0..take {
+                    chunk[j + t] = src[si + t]
+                }
+                j += take
+            }
+        })
+    }
+    if tot_ln > 0 || tot_cna > 0 {
+        let .Some(aux_b) = deferred_merge_aux_bytes(tot_ln, tot_cna) else {
+            refund_stage(stage_used, charged)
+            return .Fallback
+        }
+        let .Some(cb_aux) = linker.core.checked_add(charged.bytes, aux_b) else {
+            refund_stage(stage_used, charged)
+            return .Fallback
+        }
+        if !try_charge_stage(stage_used, stage_caps, StageCaps { bytes: aux_b, atoms: 0, syms: 0, relocs: 0 }) {
+            refund_stage(stage_used, charged)
+            return .Fallback
+        }
+        charged.bytes = cb_aux
+    }
+    let local_names: Vec<(u32, PreName)> = Vec.with_capacity(tot_ln)
+    let comdat_na_syms: Vec<(u32, u32)> = Vec.with_capacity(tot_cna)
+    for pi in 0..ok_parts.len() {
+        for ln in ok_parts[pi].local_names.view_of() { local_names.push(ln) }
+        for cn in ok_parts[pi].comdat_na_syms.view_of() { comdat_na_syms.push(cn) }
+    }
+    if (try apply_pre_addrsig(raw, sh_v, has_addrsig, addrsig_idx, nsyms, mut symbols, mut atoms)) is .Err(_) {
+        refund_stage(stage_used, charged)
+        return .Fallback
+    }
+    let obj = ParsedElfObj {
+        shnum: shnum.to_u32(),
+        first_global: first_global.to_u32(),
+        file_isa,
+        file_feat,
+        has_addrsig,
+        has_tls_gd_ld,
+        has_multi_group,
+        n_fills,
+        raw_relocs,
+        kept_relocs,
+        groups,
+        atoms,
+        atom_meta,
+        sec_names,
+        symbols,
+        local_names,
+        comdat_na_syms,
+        global_names,
+    }
+    refund_stage_slack(stage_used, charged, obj)
+    .Ready { obj }
+}
+
+priv fn commit_prepared_raw(
+    mut g: linker.core.Graph,
+    po: ParsedElfObj,
+    raw: [u8],
+    blob: linker.core.BlobId,
+    base_off: u64,
+    label: str,
+    target: linker.core.Target,
+    mut rel_cursor: u64,
+    mut fills: Vec<RelFill>,
+) -> linker.core.FileId fails { linker.core.Error } {
+    let nsyms = po.symbols.len()
+    if g.symbols.len() > g.limits.max_total_symbols || nsyms > g.limits.max_total_symbols - g.symbols.len() || g.symbols.len() >= linker.core.NIL.to_u64() || nsyms >= linker.core.NIL.to_u64() - g.symbols.len() {
+        fail linker.core.Error.limit(label, "total symbol count exceeds limit")
+    }
+    // 1. Claim SHT_GROUP (COMDAT) signatures in exact section order.
+    let shnum = po.shnum.to_u64()
+    let sec_discarded: Vec<bool> = []
+    let any_disc = false
+    let won_groups: Vec<u64> = []
+    for gi in 0..po.groups.len() {
+        let pg = po.groups[gi]
+        let sig_id = intern_pre_name(mut g.names, raw, pg.sig)?
+        if g.files.len() >= linker.core.NIL.to_u64() {
+            fail linker.core.Error.limit(label, "too many input files")
+        }
+        let won = if pg.is_comdat { g.claim_comdat(sig_id, linker.core.FileId { raw: g.files.len().to_u32() }) } else { true }
+        if !won {
+            if sec_discarded.is_empty() {
+                sec_discarded = Vec.filled(shnum, false)
+            }
+            any_disc = true
+            let nw = pg.n_words.to_u64()
+            for w in 1..nw {
+                let m = std.bytes.load_u32_le(raw, pg.off + w * 4).to_u64()
+                sec_discarded[m] = true
+            }
+        } else if po.has_multi_group && pg.n_words > 2 {
+            won_groups.push(gi)
+        }
+    }
+
+    // 2. Append atoms and non-discarded relocations.
+    if g.files.len() >= linker.core.NIL.to_u64() {
+        fail linker.core.Error.limit(label, "too many input files")
+    }
+    let fid = linker.core.FileId { raw: g.files.len().to_u32() }
+    let atom_start = g.atoms.len().to_u32()
+    let sym_start = g.symbols.len().to_u32()
+    let na = po.atoms.len()
+    let atom_disc: Vec<bool> = if any_disc { Vec.filled(na, false) } else { [] }
+    let sec_to_atom: Vec<linker.core.AtomId> = if !won_groups.is_empty() { Vec.filled(shnum, linker.core.AtomId.nil()) } else { [] }
+    let sn_pos: u64 = 0
+    let sn_len = po.sec_names.len()
+    let obj_relocs: u64 = 0
+
+    for la in 0..na {
+        if g.atoms.len() >= g.limits.max_total_atoms || g.atoms.len() >= linker.core.NIL.to_u64() {
+            fail linker.core.Error.limit(label, "total atom count exceeds limit")
+        }
+        let a = po.atoms[la]
+        let meta = po.atom_meta[la]
+        let snid = if sn_pos < sn_len && po.sec_names[sn_pos].0.to_u64() == la {
+            let pn = po.sec_names[sn_pos].1
+            sn_pos += 1
+            intern_pre_name(mut g.names, raw, pn)?
+        } else {
+            linker.core.NameId.empty()
+        }
+        let disc = any_disc && sec_discarded[meta.sh_idx.to_u64()]
+        let rela_disc = disc || (any_disc && meta.rela_sh_idx != linker.core.NIL && sec_discarded[meta.rela_sh_idx.to_u64()])
+        let out_rs = rel_cursor.to_u32()
+        let out_rl: u32 = 0
+        if !rela_disc && meta.raw_rel_cnt > 0 {
+            g.charge_relocs(mut obj_relocs, meta.raw_rel_cnt.to_u64(), label)?
+            let rl_u = a.rel_len.to_u64()
+            if rl_u > 0 {
+                if rel_cursor >= linker.core.NIL.to_u64() || rl_u >= linker.core.NIL.to_u64() - rel_cursor {
+                    fail linker.core.Error.limit(label, "total relocation count exceeds limit")
+                }
+                fills.push(RelFill {
+                    out_start: out_rs,
+                    out_len: a.rel_len,
+                    rela_off: meta.rela_off,
+                    raw_cnt: meta.raw_rel_cnt,
+                    sym_start,
+                    blob,
+                })
+                rel_cursor += rl_u
+            }
+            out_rl = a.rel_len
+            if meta.has_tls_gd_ld {
+                g.has_tls_gd_ld = true
+            }
+        }
+        let is_nobits = (a.flags & linker.core.ATOM_NOBITS) != 0
+        let fl = if disc {
+            atom_disc[la] = true
+            let base_fl = if po.has_addrsig { a.flags & ~linker.core.ATOM_ADDR_SIG } else { a.flags }
+            base_fl | linker.core.ATOM_DISCARDED
+        } else {
+            a.flags
+        }
+        let aid = linker.core.AtomId { raw: g.atoms.len().to_u32() }
+        g.atoms.push(linker.core.Atom {
+            data_off: if is_nobits { 0 } else { base_off + a.data_off },
+            size: a.size,
+            align: a.align,
+            file: fid,
+            blob: if is_nobits || a.size == 0 { linker.core.BlobId.nil() } else { blob },
+            name: snid,
+            rel_start: out_rs,
+            rel_len: out_rl,
+            ent_size: a.ent_size,
+            flags: fl,
+            kind: a.kind,
+        })
+        if !won_groups.is_empty() {
+            sec_to_atom[meta.sh_idx.to_u64()] = aid
+        }
+    }
+
+    if !won_groups.is_empty() {
+        let mems: Vec<linker.core.AtomId> = []
+        for gi in won_groups.view_of() {
+            let pg = po.groups[gi]
+            let nw = pg.n_words.to_u64()
+            mems.clear()
+            for w in 1..nw {
+                let m = std.bytes.load_u32_le(raw, pg.off + w * 4).to_u64()
+                let aid = sec_to_atom[m]
+                if !aid.is_nil() && !(any_disc && sec_discarded[m]) {
+                    mems.push(aid)
+                }
+            }
+            g.add_section_group(mems.view_of())?
+        }
+    }
+
+    // 3. Append symbols and intern pre-hashed names in exact symbol-index order.
+    let first_global = po.first_global.to_u64()
+    let ln_pos: u64 = 0
+    let ln_len = po.local_names.len()
+    let cna_pos: u64 = 0
+    let cna_len = po.comdat_na_syms.len()
+    g.symbols.reserve(nsyms)
+    if nsyms > 0 {
+        let sy0 = po.symbols[0]
+        sy0.file = fid
+        g.symbols.push(sy0)
+    }
+    let loc_end = if first_global < nsyms { first_global } else { nsyms }
+    let g_start = if first_global == 0 { 1u64 } else { first_global }
+    if !any_disc && ln_len == 0 && cna_len == 0 {
+        for i in 1..loc_end {
+            let sy = po.symbols[i]
+            sy.file = fid
+            if sy.place == .Atom {
+                sy.atom = linker.core.AtomId { raw: atom_start + sy.atom.raw }
+            }
+            g.symbols.push(sy)
+        }
+        for i in g_start..nsyms {
+            let sy = po.symbols[i]
+            sy.file = fid
+            if sy.place == .Atom {
+                sy.atom = linker.core.AtomId { raw: atom_start + sy.atom.raw }
+            }
+            sy.name = intern_pre_name(mut g.names, raw, po.global_names[i - first_global])?
+            g.symbols.push(sy)
+        }
+    } else {
+        for i in 1..loc_end {
+            let sy = po.symbols[i]
+            sy.file = fid
+            if sy.place == .Atom {
+                let la = sy.atom.raw
+                if any_disc && atom_disc[la.to_u64()] {
+                    sy.place = .Discarded
+                    sy.atom = linker.core.AtomId.nil()
+                } else {
+                    sy.atom = linker.core.AtomId { raw: atom_start + la }
+                }
+            } else if cna_pos < cna_len && po.comdat_na_syms[cna_pos].0.to_u64() == i {
+                let sidx = po.comdat_na_syms[cna_pos].1.to_u64()
+                cna_pos += 1
+                if any_disc && sec_discarded[sidx] {
+                    sy.place = .Discarded
+                }
+            }
+            if ln_pos < ln_len && po.local_names[ln_pos].0.to_u64() == i {
+                let pn = po.local_names[ln_pos].1
+                ln_pos += 1
+                if sy.place == .Discarded || sy.place == .Undef || (sy.place == .SigOnly && sy.kind != .File && sy.kind != .Section) {
+                    sy.name = intern_pre_name(mut g.names, raw, pn)?
+                }
+            }
+            g.symbols.push(sy)
+        }
+        for i in g_start..nsyms {
+            let sy = po.symbols[i]
+            sy.file = fid
+            if sy.place == .Atom {
+                let la = sy.atom.raw
+                if any_disc && atom_disc[la.to_u64()] {
+                    sy.place = .Discarded
+                    sy.atom = linker.core.AtomId.nil()
+                } else {
+                    sy.atom = linker.core.AtomId { raw: atom_start + la }
+                }
+            } else if cna_pos < cna_len && po.comdat_na_syms[cna_pos].0.to_u64() == i {
+                let sidx = po.comdat_na_syms[cna_pos].1.to_u64()
+                cna_pos += 1
+                if any_disc && sec_discarded[sidx] {
+                    sy.place = .Discarded
+                }
+            }
+            sy.name = intern_pre_name(mut g.names, raw, po.global_names[i - first_global])?
+            g.symbols.push(sy)
+        }
+    }
+
+    if target == .ElfX64 {
+        g.x86_isa_needed |= po.file_isa
+    }
+    g.files.push(linker.core.FileInfo {
+        label: label.clone(),
+        blob,
+        atom_start,
+        atom_len: na.to_u32(),
+        sym_start,
+        sym_len: nsyms.to_u32(),
+        raw_rel_len: obj_relocs,
+        x86_isa_needed: po.file_isa,
+        feature_1_and: po.file_feat,
+        from_archive: false,
+        has_addrsig: po.has_addrsig,
+    })
+
+    // 4. Bind non-local symbols in deterministic order (skipping pre-bound no-op undefs).
+    if first_global < nsyms {
+        g.ensure_global_map()
+    }
+    let ss_u = sym_start.to_u64()
+    for i in first_global..nsyms {
+        let si = ss_u + i
+        if g.symbols[si].global.is_nil() {
+            let _ = g.bind_symbol(linker.core.SymId { raw: si.to_u32() })?
+        }
+    }
+    fid
+}
+
+priv fn commit_ready_slice(
+    mut g: linker.core.Graph,
+    obj: ParsedElfObj,
+    blob: linker.core.BlobId,
+    obj_len: u64,
+    label: str,
+    target: linker.core.Target,
+    mut rel_cursor: u64,
+    mut fills: Vec<RelFill>,
+) -> linker.core.FileId fails { linker.core.Error } {
+    if !g.blob_valid(blob) || !linker.core.range_ok(g.blob_bytes(blob).len(), 0, obj_len) {
+        fail linker.core.Error.of(.Internal, label, "object slice out of blob bounds")
+    }
+    let st = g.detach_state()
+    let res = try commit_prepared_raw(mut st, obj, g.blob_bytes(blob)[0..obj_len], blob, 0, label, target, mut rel_cursor, mut fills)
+    let snap = st.into_state()
+    g.restore_state(move snap)
+    res?
+}
+
+/// Decode all `RelFill` entries overlapping `[glo, ghi)` (global indices in `g.relocs`)
+/// directly from immutable input blobs into `chunk` (which represents `g.relocs[glo..ghi]`).
+priv fn fill_reloc_range(
+    g: linker.core.Graph,
+    fills: [RelFill],
+    target: linker.core.Target,
+    glo: u64,
+    mut chunk: [linker.core.Reloc],
+) {
+    let ghi = glo + chunk.len()
+    // Binary search for the first fill whose end (`out_start + out_len`) exceeds `glo`.
+    let lo: u64 = 0
+    let hi = fills.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let fm = fills[mid]
+        if fm.out_start.to_u64() + fm.out_len.to_u64() <= glo {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let nil_sym = linker.core.SymId.nil()
+    for fi in lo..fills.len() {
+        let f = fills[fi]
+        let fs = f.out_start.to_u64()
+        if fs >= ghi {
+            break
+        }
+        let fl = f.out_len.to_u64()
+        let fe = fs + fl
+        let raw = g.blob_bytes(f.blob)
+        let ro_base = f.rela_off.to_u64()
+        let sym_start = f.sym_start
+        if f.out_len == f.raw_cnt {
+            let s0 = if fs < glo { glo } else { fs }
+            let s1 = if fe > ghi { ghi } else { fe }
+            let j0 = s0 - fs
+            let j1 = s1 - fs
+            let dst = s0 - glo
+            for j in j0..j1 {
+                let ro = ro_base + j * RELA_SIZE
+                let r_off = std.bytes.load_u64_le(raw, ro)
+                let r_info = std.bytes.load_u64_le(raw, ro + 8)
+                let r_add = linker.core.bits_to_i64(std.bytes.load_u64_le(raw, ro + 16))
+                chunk[dst] = linker.core.Reloc {
+                    offset: r_off,
+                    addend: r_add,
+                    sym: linker.core.SymId { raw: sym_start + (r_info >> 32).to_u32() },
+                    sub: nil_sym,
+                    code: (r_info & 0xFFFF_FFFF).to_u32(),
+                }
+                dst += 1
+            }
+        } else {
+            let out_i: u64 = 0
+            let rcnt = f.raw_cnt.to_u64()
+            for j in 0..rcnt {
+                let ro = ro_base + j * RELA_SIZE
+                let r_info = std.bytes.load_u64_le(raw, ro + 8)
+                let r_type = (r_info & 0xFFFF_FFFF).to_u32()
+                if elf_is_none_reloc(target, r_type) { continue }
+                let gp = fs + out_i
+                if gp >= ghi { break }
+                if gp >= glo {
+                    let r_off = std.bytes.load_u64_le(raw, ro)
+                    let r_add = linker.core.bits_to_i64(std.bytes.load_u64_le(raw, ro + 16))
+                    chunk[gp - glo] = linker.core.Reloc {
+                        offset: r_off,
+                        addend: r_add,
+                        sym: linker.core.SymId { raw: sym_start + (r_info >> 32).to_u32() },
+                        sub: nil_sym,
+                        code: r_type,
+                    }
+                }
+                out_i += 1
+            }
+        }
+    }
+}
+
+/// Extend `g.relocs` to `rel_cursor` and decode all pending `fills` directly
+/// from input blobs in parallel. When `g.relocs` starts empty and `total_add`
+/// reaches `PAR_RELOC_FILL_MIN`, allocates an all-zero `Vec.filled` (which
+/// routes to the zeroing allocator / `calloc` without serial main-thread page
+/// faults) plus bounded spare capacity, then lets workers fault their own 4 KiB
+/// aligned chunks in parallel while overwriting every slot in `[0, total_add)`.
+priv fn flush_rel_fills(
+    mut g: linker.core.Graph,
+    mut fills: Vec<RelFill>,
+    rel_cursor: u64,
+    target: linker.core.Target,
+    w_max: u64,
+) needs { std.tasks.Tasks } {
+    let base = g.relocs.len()
+    if rel_cursor <= base {
+        fills.clear()
+        return
+    }
+    let total_add = rel_cursor - base
+    let zero_r = linker.core.Reloc { offset: 0, addend: 0, sym: linker.core.SymId { raw: 0 }, sub: linker.core.SymId { raw: 0 }, code: 0 }
+    let rels: Vec<linker.core.Reloc> = if base == 0 && total_add >= PAR_RELOC_FILL_MIN && w_max > 1 {
+        let _ = std.mem.take(mut g.relocs)
+        let rem_r = rem_count_headroom(std.num.max(g.raw_relocs, total_add), g.limits.max_total_relocs)
+        let slack = std.num.min(std.num.min(std.num.max(4096u64, total_add / 32), 65_536u64), rem_r)
+        let v: Vec<linker.core.Reloc> = Vec.filled(total_add + slack, zero_r)
+        if slack > 0 { v.truncate(total_add) }
+        v
+    } else {
+        let v = std.mem.take(mut g.relocs)
+        v.reserve(total_add)
+        let pad_n = std.num.min(total_add, 4096u64)
+        let pad: Vec<linker.core.Reloc> = Vec.filled(pad_n, zero_r)
+        let rem = total_add
+        while rem >= pad_n {
+            v.append_copy(pad)
+            rem -= pad_n
+        }
+        if rem > 0 {
+            pad.truncate(rem)
+            v.append_copy(pad)
+        }
+        v
+    }
+    let fv = fills.view_of()
+    if total_add >= PAR_RELOC_FILL_MIN && w_max > 1 {
+        let raw_cl = (total_add - 1) / w_max + 1
+        // Align chunk_len to 128 Relocs (4 KiB) to avoid cross-worker cache/page sharing.
+        let cl = std.num.max(4096u64, (raw_cl + 127) & ~127u64)
+        let dst = rels.slice_mut(base, rel_cursor)
+        std.tasks.par_for_chunks_mut<linker.core.Reloc>(mut dst, cl, |ci: u64, mut chunk: [linker.core.Reloc]| -> () {
+            fill_reloc_range(g, fv, target, base + ci * cl, mut chunk)
+        })
+    } else {
+        let dst = rels.slice_mut(base, rel_cursor)
+        fill_reloc_range(g, fv, target, base, mut dst)
+    }
+    g.relocs = move rels
+    fills.clear()
+}
+
+priv fn par_item_bytes(g: linker.core.Graph, items: [ParObjInput], k: u64) -> [u8] from { g, items } {
+    match items[k] {
+        .Bytes { data, .. } => data.view_of(),
+        .Blob { blob, .. } => if g.blob_valid(blob) { g.blob_bytes(blob) } else { b"" },
+    }
+}
+
+priv fn rem_count_headroom(used: u64, limit: u64) -> u64 {
+    let cap = std.num.min(limit, linker.core.NIL.to_u64() - 1)
+    if used < cap { cap - used } else { 0 }
+}
+
+/// Remaining raw (pre-`NONE`-strip) relocation headroom matching `Graph.charge_relocs`.
+priv fn rem_reloc_headroom(g: linker.core.Graph) -> u64 {
+    rem_count_headroom(std.num.max(g.raw_relocs, g.relocs.len()), g.limits.max_total_relocs)
+}
+
+priv fn preparse_batch_workers_with(
+    g: linker.core.Graph,
+    items: [ParObjInput],
+    target: linker.core.Target,
+    w_max: u64,
+    max_files: u64,
+    max_bytes: u64,
+) -> Vec<PreElfObj> from {} needs { std.tasks.Tasks } {
+    // Bound all preparation metadata (`slots`, `slices`, `order`, worker `parts`)
+    // strictly to `max_files`, even for oversized direct-caller batches;
+    // entries at `k >= prep_len` or larger than `PAR_BATCH_MAX_BYTES` stay `.Fallback`.
+    let prep_len = std.num.min(items.len(), max_files)
+    let slots: Vec<PreElfObj> = Vec.with_capacity(prep_len)
+    let slices: Vec<[u8]> = Vec.with_capacity(prep_len)
+    let order: Vec<(u64, u64)> = Vec.with_capacity(prep_len)
+    let raw_sum: u64 = 0
+    for k in 0..prep_len {
+        slots.push(.Fallback)
+        let b = par_item_bytes(g, items, k)
+        slices.push(b)
+        if b.len() <= PAR_BATCH_MAX_BYTES && b.len() <= max_bytes - raw_sum {
+            raw_sum += b.len()
+            order.push((std.u64.MAX - b.len(), k))
+        }
+    }
+    let n_ord = order.len()
+    if n_ord < 2 || w_max <= 1 {
+        return slots
+    }
+    // Start largest objects first to eliminate straggler tails.
+    order.sort()
+    let w = std.num.min(w_max, n_ord)
+    let rem_a = rem_count_headroom(g.atoms.len(), g.limits.max_total_atoms)
+    let rem_s = rem_count_headroom(g.symbols.len(), g.limits.max_total_symbols)
+    let rem_r = rem_reloc_headroom(g)
+    let stage_caps = StageCaps { bytes: PAR_STAGE_MAX_BYTES, atoms: rem_a, syms: rem_s, relocs: rem_r }
+    let stage_used = Vec.zeroed_atomic_u64(4)
+    let cursor = Vec.zeroed_atomic_u64(1)
+    let su_v = stage_used.view_of()
+    let cur_v = cursor.view_of()
+    let sv = slices.view_of()
+    let ov = order.view_of()
+    let limits = g.limits.clone()
+    let config = PreparseConfig {
+        hasher: g.names.hasher(),
+        target,
+        keep_atom_names: g.keep_atom_names,
+        skip_debug: g.debug.skip,
+    }
+    let warm_bytes = if raw_sum >= 8 * 1024 * 1024 { std.num.min(raw_sum / (w * 2), 16 * 1024 * 1024) } else { 0u64 }
+    let parts = std.tasks.run_workers<Vec<(u64, PreElfObj)>>(w, |_: u64| -> Vec<(u64, PreElfObj)> {
+        if warm_bytes > 0 {
+            let warm: Vec<u8> = Vec.with_capacity(warm_bytes)
+            if warm.cap() == 0 { return [] }
+        }
+        let out: Vec<(u64, PreElfObj)> = []
+        while true {
+            let idx = cur_v[0].fetch_add(1, .Relaxed)
+            if idx >= n_ord { break }
+            let k = ov[idx].1
+            let pre = preparse_object_with(sv[k], g, limits, config, su_v, stage_caps, true)
+            out.push((k, move pre))
+        }
+        out
+    })
+    let deferred: Vec<u64> = []
+    for part in move parts {
+        for item in move part {
+            let (k, pre) = move item
+            if pre is .NeedSyms {
+                deferred.push(k)
+            }
+            slots[k] = move pre
+        }
+    }
+    if !deferred.is_empty() {
+        deferred.sort()
+        for k in deferred.view_of() {
+            let pre = std.mem.replace(mut slots[k], .Fallback)
+            if pre is .NeedSyms { def } {
+                slots[k] = finish_deferred_syms_par(sv[k], g, limits, config, su_v, stage_caps, w_max, move def)
+            }
+        }
+    }
+    slots
+}
+
+priv fn preparse_batch_workers(
+    g: linker.core.Graph,
+    items: [ParObjInput],
+    target: linker.core.Target,
+    w_max: u64,
+) -> Vec<PreElfObj> from {} needs { std.tasks.Tasks } {
+    preparse_batch_workers_with(g, items, target, w_max, PAR_BATCH_MAX_FILES, PAR_BATCH_MAX_BYTES)
+}
+
+priv fn reserve_for_prepared(mut g: linker.core.Graph, slots: [PreElfObj]) {
+    let sum_a: u64 = 0
+    let sum_s: u64 = 0
+    let sum_r: u64 = 0
+    for i in 0..slots.len() {
+        let (a, s, r) = pre_elf_counts(slots[i])
+        sum_a = if a > std.u64.MAX - sum_a { std.u64.MAX } else { sum_a + a }
+        sum_s = if s > std.u64.MAX - sum_s { std.u64.MAX } else { sum_s + s }
+        sum_r = if r > std.u64.MAX - sum_r { std.u64.MAX } else { sum_r + r }
+    }
+    let rem_a = rem_count_headroom(g.atoms.len(), g.limits.max_total_atoms)
+    if sum_a > 0 && rem_a > 0 {
+        g.atoms.reserve(std.num.min(sum_a, rem_a))
+    }
+    let rem_s = rem_count_headroom(g.symbols.len(), g.limits.max_total_symbols)
+    if sum_s > 0 && rem_s > 0 {
+        g.symbols.reserve(std.num.min(sum_s, rem_s))
+    }
+    if !g.relocs.is_empty() {
+        let rem_r = rem_reloc_headroom(g)
+        if sum_r > 0 && rem_r > 0 {
+            g.relocs.reserve(std.num.min(sum_r, rem_r))
+        }
+    }
+}
+
+priv fn commit_one_par_item(
+    mut g: linker.core.Graph,
+    move inp: ParObjInput,
+    move pre: PreElfObj,
+    owned_blobs_before: u64,
+    target: linker.core.Target,
+    w_max: u64,
+    mut rel_cursor: u64,
+    mut fills: Vec<RelFill>,
+) -> linker.core.FileId needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let (label, blob, dlen) = match move inp {
+        .Bytes { label, data } => {
+            let dl = data.len()
+            let b = match try g.add_blob(move data) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if !fills.is_empty() {
+                        flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+                    }
+                    fail e
+                }
+            }
+            (label, b, dl)
+        }
+        .Blob { label, blob } => {
+            let is_owned = (blob.raw & linker.core.BLOB_EXT_BIT) == 0
+            if !g.blob_valid(blob) || (is_owned && blob.raw.to_u64() >= owned_blobs_before) {
+                if !fills.is_empty() {
+                    flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+                }
+                fail linker.core.Error.of(.Internal, label, "object slice out of blob bounds")
+            }
+            let dl = g.blob_bytes(blob).len()
+            (label, blob, dl)
+        }
+    }
+    match move pre {
+        .Fallback | .NeedSyms => {
+            if !fills.is_empty() {
+                flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+            }
+            let f = ingest_object_slice(mut g, blob, 0, dlen, label, false, target)?
+            rel_cursor = g.relocs.len()
+            f
+        }
+        .Ready { obj } => {
+            if should_flush_fills_before(fills.len(), obj.atoms.len()) {
+                flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+            }
+            let f = match try commit_ready_slice(mut g, obj, blob, dlen, label, target, mut rel_cursor, mut fills) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if !fills.is_empty() {
+                        flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+                    }
+                    fail e
+                }
+            }
+            if fills.len() >= PAR_RUN_MAX_FILLS {
+                flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+            }
+            f
+        }
+    }
+}
+
+/// Pre-parse up to the first `PAR_BATCH_MAX_FILES` ELF64 `ET_REL` inputs in
+/// parallel (bounded by `PAR_BATCH_MAX_BYTES`, `PAR_STAGE_MAX_BYTES`, and
+/// remaining `g.limits`, including `g.raw_relocs`) and commit all `inputs` into
+/// `g` strictly in input order (trailing/excess entries fall back to serial).
+/// Owned `ParObjInput.Blob` IDs must already be valid on entry (no forward
+/// references to blobs added earlier in the same batch). Stops immediately
+/// after any object that appends to `g.extract_queue`, returning the
+/// uncommitted tail in `ParBatchResult.remaining`.
+pub fn ingest_et_rel_batch_par(
+    mut g: linker.core.Graph,
+    move inputs: Vec<ParObjInput>,
+    target: linker.core.Target,
+    threads: u32,
+) -> ParBatchResult needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let items = move inputs
+    let run_len = items.len()
+    if run_len == 0 {
+        return ParBatchResult { file_ids: [], remaining: [] }
+    }
+    let owned_blobs_before = g.blobs.len()
+    let w_max = std.num.min(threads.to_u64(), 64u64)
+    let slots: Vec<PreElfObj> = if run_len >= 2 && w_max > 1 {
+        let sl = preparse_batch_workers(g, items.view_of(), target, w_max)
+        reserve_for_prepared(mut g, sl.view_of())
+        sl
+    } else {
+        []
+    }
+    let fills: Vec<RelFill> = []
+    let rel_cursor = g.relocs.len()
+    let q_before = g.extract_queue.len()
+    let file_ids: Vec<linker.core.FileId> = Vec.with_capacity(std.num.min(run_len, PAR_BATCH_MAX_FILES))
+    let remaining: Vec<ParObjInput> = []
+    for k in 0..run_len {
+        let inp = std.mem.replace(mut items[k], .Bytes { label: "", data: [] })
+        let pre: PreElfObj = if k < slots.len() { std.mem.replace(mut slots[k], .Fallback) } else { .Fallback }
+        let fid = commit_one_par_item(mut g, move inp, move pre, owned_blobs_before, target, w_max, mut rel_cursor, mut fills)?
+        file_ids.push(fid)
+        if g.extract_queue.len() > q_before && k + 1 < run_len {
+            remaining.reserve(run_len - (k + 1))
+            for j in (k + 1)..run_len {
+                remaining.push(std.mem.replace(mut items[j], .Bytes { label: "", data: [] }))
+            }
+            break
+        }
+    }
+    if !fills.is_empty() {
+        flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+    }
+    ParBatchResult { file_ids, remaining }
+}
+
+/// Ingest a contiguous run of ELF64 `ET_REL` inputs in bounded parallel
+/// sub-batches (`<= PAR_RUN_SUB_MAX_FILES`, `<= PAR_RUN_SUB_MAX_BYTES`, each
+/// parallel-parsed object `<= PAR_BATCH_MAX_BYTES`, and `<= PAR_STAGE_MAX_BYTES`
+/// staged per sub-batch), committing the leading `.Ready` prefix in parallel
+/// when `g` is in its fresh initial state and deferring `SHT_RELA` decoding
+/// across sub-batches into one parallel `flush_rel_fills` pass (strictly
+/// bounded to `PAR_RUN_MAX_FILLS`, and flushed immediately before any serial
+/// fallback, error return, or `g.extract_queue` pause). Preserves exact
+/// input-order `1T == NT` `Graph` identity and first-error order.
+pub fn ingest_et_rel_run_par(
+    mut g: linker.core.Graph,
+    move inputs: Vec<ParObjInput>,
+    target: linker.core.Target,
+    threads: u32,
+) -> ParBatchResult needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let items = move inputs
+    let run_len = items.len()
+    if run_len == 0 {
+        return ParBatchResult { file_ids: [], remaining: [] }
+    }
+    let owned_blobs_before = g.blobs.len()
+    let w_max = std.num.min(threads.to_u64(), 64u64)
+    let fills: Vec<RelFill> = []
+    let rel_cursor = g.relocs.len()
+    let q_before = g.extract_queue.len()
+    let file_ids: Vec<linker.core.FileId> = Vec.with_capacity(std.num.min(run_len, 4096u64))
+    let remaining: Vec<ParObjInput> = []
+    let pos: u64 = 0
+    let stopped = false
+    while pos < run_len && !stopped {
+        let sub_end = pos
+        let sub_bytes: u64 = 0
+        while sub_end < run_len && sub_end - pos < PAR_RUN_SUB_MAX_FILES {
+            let blen = par_item_bytes(g, items.view_of(), sub_end).len()
+            if blen > PAR_RUN_SUB_MAX_BYTES - sub_bytes {
+                if sub_end == pos { sub_end += 1 }
+                break
+            }
+            sub_bytes += blen
+            sub_end += 1
+        }
+        let sub_len = sub_end - pos
+        let slots: Vec<PreElfObj> = if sub_len >= 2 && w_max > 1 {
+            preparse_batch_workers_with(g, items[pos..sub_end], target, w_max, PAR_RUN_SUB_MAX_FILES, PAR_RUN_SUB_MAX_BYTES)
+        } else {
+            []
+        }
+        let k_start: u64 = 0
+        if pos == 0 && !slots.is_empty() && g.can_bulk_commit_initial() {
+            let ready_len: u64 = 0
+            while ready_len < slots.len() {
+                let .Ready { obj } = slots[ready_len] else { break }
+                if !obj.local_names.is_empty() || !obj.comdat_na_syms.is_empty() { break }
+                if items[ready_len] is .Blob { blob, .. } {
+                    let is_owned = (blob.raw & linker.core.BLOB_EXT_BIT) == 0
+                    if !g.blob_valid(blob) || (is_owned && blob.raw.to_u64() >= owned_blobs_before) { break }
+                }
+                ready_len += 1
+            }
+            let did_bulk = if ready_len >= 2 {
+                match try try_commit_initial_par(mut g, mut items, slots.view_of(), ready_len, owned_blobs_before, target, w_max, mut rel_cursor, mut fills, mut file_ids) {
+                    .Ok(ok) => ok,
+                    .Err(e) => {
+                        flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+                        fail e
+                    }
+                }
+            } else {
+                false
+            }
+            if did_bulk {
+                k_start = ready_len
+            } else {
+                let run_bytes = sub_bytes
+                for j in sub_end..run_len {
+                    let bl = par_item_bytes(g, items.view_of(), j).len()
+                    run_bytes = if bl > std.u64.MAX - run_bytes { std.u64.MAX } else { run_bytes + bl }
+                }
+                g.reserve_for_elf_bytes(run_bytes, false)
+            }
+        }
+        if k_start < slots.len() {
+            reserve_for_prepared(mut g, slots[k_start..slots.len()])
+        }
+        for k in k_start..sub_len {
+            let gi = pos + k
+            let inp = std.mem.replace(mut items[gi], .Bytes { label: "", data: [] })
+            let pre: PreElfObj = if k < slots.len() { std.mem.replace(mut slots[k], .Fallback) } else { .Fallback }
+            let fid = commit_one_par_item(mut g, move inp, move pre, owned_blobs_before, target, w_max, mut rel_cursor, mut fills)?
+            file_ids.push(fid)
+            if g.extract_queue.len() > q_before && gi + 1 < run_len {
+                remaining.reserve(run_len - (gi + 1))
+                for j in (gi + 1)..run_len {
+                    remaining.push(std.mem.replace(mut items[j], .Bytes { label: "", data: [] }))
+                }
+                stopped = true
+                break
+            }
+        }
+        pos = sub_end
+    }
+    if !fills.is_empty() {
+        flush_rel_fills(mut g, mut fills, rel_cursor, target, w_max)
+    }
+    ParBatchResult { file_ids, remaining }
+}

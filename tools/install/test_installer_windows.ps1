@@ -1743,7 +1743,13 @@ function Remove-BloodFileNonRecursive {
     Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-V0.0.20-windows-x86_64.zip") -eq "0.0.20") "Get-BloodVersionFromArchiveName strips leading V before ASCII digit"
     $nonAsciiDigitVer = "v" + [char]0x0661 + ".0.0"
     Assert-True ((Get-BloodVersionFromArchiveName -ArchiveFileName "blood-$nonAsciiDigitVer-windows-x86_64.zip") -ceq $nonAsciiDigitVer) "Get-BloodVersionFromArchiveName keeps leading v before non-ASCII digit"
-    Assert-True ((Resolve-BloodInitialArchiveVersion -Version $nonAsciiDigitVer -ArchiveFileName "blood.zip") -ceq $nonAsciiDigitVer) "Resolve-BloodInitialArchiveVersion keeps leading v before non-ASCII digit"
+    $nonAsciiInitRejected = $false
+    try {
+        [void](Resolve-BloodInitialArchiveVersion -Version $nonAsciiDigitVer -ArchiveFileName "blood.zip")
+    } catch {
+        $nonAsciiInitRejected = ($_.Exception.Message -match 'Invalid -Version')
+    }
+    Assert-True $nonAsciiInitRejected "Resolve-BloodInitialArchiveVersion rejects non-ASCII digit in explicit -Version"
     Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood.zip")) "Get-BloodVersionFromArchiveName returns null when name has no version"
     Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood-latest-windows-x86_64.zip")) "Get-BloodVersionFromArchiveName rejects literal latest"
     Assert-True ((Resolve-BloodInitialArchiveVersion -Version "v0.0.9" -ArchiveFileName "blood-0.0.1-windows-x86_64.zip") -eq "0.0.9") "Resolve-BloodInitialArchiveVersion honors explicit -Version and strips leading v"
@@ -1764,6 +1770,134 @@ function Remove-BloodFileNonRecursive {
     Assert-True ($urlPlain.Version -eq "latest") "Resolve-BloodReleaseDownloadUrls keeps latest for versionless -ArchiveUrl until staged smoke test"
     $urlExplicit = Resolve-BloodReleaseDownloadUrls -Version "v0.0.21" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "https://example.invalid/releases/blood.zip" -ChecksumsUrl ""
     Assert-True ($urlExplicit.Version -eq "0.0.21") "Resolve-BloodReleaseDownloadUrls normalizes explicit -Version for -ArchiveUrl"
+
+    # Canonical X.Y.Z version validation, default release URL pinning, and GitHub header scoping
+    foreach ($validVer in @(
+        @("0.0.0", "0.0.0"),
+        @("0.1.0", "0.1.0"),
+        @("v0.1.0", "0.1.0"),
+        @("1.20.300", "1.20.300"),
+        @("v10.0.2", "10.0.2")
+    )) {
+        Assert-True ((ConvertTo-BloodCanonicalVersion -Version $validVer[0]) -ceq $validVer[1]) "ConvertTo-BloodCanonicalVersion accepts '$($validVer[0])'"
+    }
+    $invalidVersions = @(
+        "", "vv0.1.0", "V0.1.0", "01.0.0", "0.01.0", "0.0.01", "0.1", "0.1.2.3",
+        "0.1.0-rc.1", "v0.1.0-dev.1", "0.1.0+build.1", " 0.1.0", "0.1.0 ", "0.1.0`n",
+        "../0.1.0", "0.1.0/../../other", "test/../../escaped", "0.1.0\..\other",
+        "0.1.0?a=1", "0.1.0#frag", "0.1.0%2f1", "0.1.0%2e%2e", "latest", $nonAsciiDigitVer
+    )
+    Assert-True ($null -eq (ConvertTo-BloodCanonicalVersion -Version $null)) "ConvertTo-BloodCanonicalVersion rejects null"
+    foreach ($badVer in $invalidVersions) {
+        Assert-True ($null -eq (ConvertTo-BloodCanonicalVersion -Version $badVer)) "ConvertTo-BloodCanonicalVersion rejects '$badVer'"
+    }
+    $badTagCandidates = @(
+        [pscustomobject]@{ tag_name = "vv0.0.9" },
+        [pscustomobject]@{ tag_name = "V0.0.9" },
+        [pscustomobject]@{ tag_name = "v0.0.9-rc.1" },
+        [pscustomobject]@{ tag_name = "v0.0.9/../../other" },
+        [pscustomobject]@{ tag_name = "v0.0.9?x=1" },
+        [pscustomobject]@{ tag_name = "v0.0.9#frag" },
+        [pscustomobject]@{ tag_name = "v01.0.0" },
+        [pscustomobject]@{ tag_name = "v0.0.9`n" }
+    )
+    Assert-True ($null -eq (Select-BloodReleaseTag -Releases $badTagCandidates)) "Select-BloodReleaseTag returns null when only non-canonical tags exist"
+    Assert-True ((Select-BloodReleaseTag -Releases ($badTagCandidates + @([pscustomobject]@{ tag_name = "v0.0.2" }))) -ceq "v0.0.2") "Select-BloodReleaseTag skips non-canonical tags and picks next valid X.Y.Z tag"
+
+    foreach ($badVer in @("0.1.0-rc.1", "0.1.0/../../other")) {
+        $defRejected = $false
+        $script:badVerHitApi = $false
+        try {
+            & {
+                function Invoke-RestMethod {
+                    param($Uri, $Headers, [switch]$UseBasicParsing)
+                    $script:badVerHitApi = $true
+                    throw "Unexpected API call"
+                }
+                [void](Resolve-BloodReleaseDownloadUrls -Version $badVer -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl "")
+            }
+        } catch {
+            $defRejected = ($_.Exception.Message -match 'Invalid -Version')
+        }
+        Assert-True ($defRejected -and -not $script:badVerHitApi) "Resolve-BloodReleaseDownloadUrls rejects invalid -Version '$badVer' without API call"
+
+        $arcRejected = $false
+        try {
+            [void](Resolve-BloodReleaseDownloadUrls -Version $badVer -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "https://example.invalid/releases/blood.zip" -ChecksumsUrl "")
+        } catch {
+            $arcRejected = ($_.Exception.Message -match 'Invalid -Version')
+        }
+        Assert-True $arcRejected "Resolve-BloodReleaseDownloadUrls rejects invalid -Version '$badVer' with -ArchiveUrl"
+    }
+    foreach ($badRepo in @("", "./blood", "owner/.", "owner/..", "../blood", "a/b/c", "owner/repo?x=1")) {
+        $repoRejected = $false
+        try {
+            [void](Resolve-BloodReleaseDownloadUrls -Version "0.1.0" -Repo $badRepo -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl "")
+        } catch {
+            $repoRejected = ($_.Exception.Message -match 'Invalid -Repo')
+        }
+        Assert-True $repoRejected "Resolve-BloodReleaseDownloadUrls rejects invalid -Repo '$badRepo'"
+    }
+    $canonResolved = Resolve-BloodReleaseDownloadUrls -Version "v0.1.2" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl ""
+    Assert-True ($canonResolved.Version -ceq "0.1.2" -and
+        $canonResolved.ArchiveUrl -ceq "https://github.com/anomalyco/blood/releases/download/v0.1.2/blood-0.1.2-windows-x86_64.zip" -and
+        $canonResolved.ChecksumsUrl -ceq "https://github.com/anomalyco/blood/releases/download/v0.1.2/SHA256SUMS.txt") "Resolve-BloodReleaseDownloadUrls builds exact pinned default release URLs"
+    $customChkResolved = Resolve-BloodReleaseDownloadUrls -Version "0.1.2" -Repo "anomalyco/blood" -Arch "x86_64" -ArchiveUrl "" -ChecksumsUrl "https://example.invalid/SHA256SUMS.txt"
+    Assert-True ($customChkResolved.ChecksumsUrl -ceq "https://example.invalid/SHA256SUMS.txt") "Resolve-BloodReleaseDownloadUrls preserves explicit HTTPS -ChecksumsUrl override"
+
+    $savedGhToken = $env:GITHUB_TOKEN
+    $savedGhCliToken = $env:GH_TOKEN
+    try {
+        $env:GITHUB_TOKEN = "test-token-value"
+        $env:GH_TOKEN = ""
+        foreach ($allowedUrl in @(
+            "https://api.github.com/repos/anomalyco/blood/releases/latest",
+            "https://api.github.com/repos/anomalyco/blood/releases?per_page=100",
+            "https://github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt"
+        )) {
+            $hdr = Get-BloodGitHubHeaders -TargetUrl $allowedUrl -Repo "anomalyco/blood"
+            Assert-True ($hdr.ContainsKey("Authorization") -and $hdr["Authorization"] -ceq "Bearer test-token-value") "Get-BloodGitHubHeaders attaches token for '$allowedUrl'"
+        }
+        foreach ($deniedCase in @(
+            @("", "anomalyco/blood"),
+            @("https://github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt", ""),
+            @("http://github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt", "anomalyco/blood"),
+            @("http://api.github.com/repos/anomalyco/blood/releases/latest", "anomalyco/blood"),
+            @("https://github.com:8443/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt", "anomalyco/blood"),
+            @("https://user@github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt", "anomalyco/blood"),
+            @("https://github.com/other/repo/releases/download/v0.1.0/SHA256SUMS.txt", "anomalyco/blood"),
+            @("https://api.github.com/repos/other/repo/releases/latest", "anomalyco/blood"),
+            @("https://api.github.com/repos/anomalyco/blood/issues", "anomalyco/blood"),
+            @("https://github.com/anomalyco/blood/releases/download/v0.1.0/../../../../other/repo/x.zip", "anomalyco/blood"),
+            @("https://github.com/anomalyco/blood/releases/download/v0.1.0/%2e%2e/x.zip", "anomalyco/blood"),
+            @("https://github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt?x=1", "anomalyco/blood"),
+            @("https://github.com/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt#frag", "anomalyco/blood"),
+            @("https://example.invalid/anomalyco/blood/releases/download/v0.1.0/SHA256SUMS.txt", "anomalyco/blood")
+        )) {
+            $hdr = Get-BloodGitHubHeaders -TargetUrl $deniedCase[0] -Repo $deniedCase[1]
+            Assert-True (-not $hdr.ContainsKey("Authorization")) "Get-BloodGitHubHeaders omits token for '$($deniedCase[0])' (repo='$($deniedCase[1])')"
+        }
+    } finally {
+        $env:GITHUB_TOKEN = $savedGhToken
+        $env:GH_TOKEN = $savedGhCliToken
+    }
+
+    Assert-True ((Resolve-BloodUninstallLocalAppDataRoot -Path "C:\Users\Alice\AppData\Local") -ceq "C:\Users\Alice\AppData\Local") "Resolve-BloodUninstallLocalAppDataRoot accepts drive-absolute path"
+    Assert-True ((Resolve-BloodUninstallLocalAppDataRoot -Path "C:\Users\Alice\AppData\Local\") -ceq "C:\Users\Alice\AppData\Local") "Resolve-BloodUninstallLocalAppDataRoot trims trailing separator"
+    foreach ($badLa in @(
+        "", "   ", " C:\Users\Alice", "C:\Users\Alice ", "relative-localappdata",
+        "C:\Users\Alice \", "C:\Users\Alice /", "C:\Users\Alice\   \",
+        "C:relative", "\root-relative", "C:\Users\..\Other", "C:\Users\.\Local",
+        "\\?\C:\Users\Alice", "\\.\C:\Users\Alice", "HKCU:\Software", "C:\Users`nAlice"
+    )) {
+        $laRejected = $false
+        try {
+            [void](Resolve-BloodUninstallLocalAppDataRoot -Path $badLa)
+        } catch {
+            $laRejected = ($_.Exception.Message -match 'LOCALAPPDATA')
+        }
+        Assert-True $laRejected "Resolve-BloodUninstallLocalAppDataRoot rejects '$badLa'"
+    }
     Assert-True ($null -eq (Get-BloodVersionFromArchiveName -ArchiveFileName "blood-0.0.20-windows-x86_64.zip`n")) "Get-BloodVersionFromArchiveName rejects trailing newline"
     Assert-True ((Get-BloodVersionFromBanner -Banner "`n  blood 0.0.20 (abc)") -eq "0.0.20") "Get-BloodVersionFromBanner skips leading blank line"
     Assert-True (Test-BloodOwnedStdStoreDirName -Name (Get-BloodStdStoreSlotName -Version "0.1.0-rc.1+build.42" -Sha256 "abcdef0123456789")) "Build-metadata version produces an owned std-store slot name"
@@ -2127,22 +2261,18 @@ function Remove-BloodFileNonRecursive {
     # Exercise the real download entry point, with only the HTTP transport mocked.
     & {
         $mock = @{ ArchiveUrl = "https://fixture.invalid/$($pkg1.ArchiveName)"; SumsUrl = "https://fixture.invalid/SHA256SUMS.txt" }
-        $pathLikeName = "escaped-windows-$hostCanonArch.zip"
         $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
         try { $mock.User = $identity.User } finally { $identity.Dispose() }
         function Invoke-WebRequest {
             param($Uri, $OutFile, $Headers, [switch]$UseBasicParsing)
             if ($Uri -eq $mock.SumsUrl) {
+                $mock.SumsRequests++
                 $mock.Sums = $OutFile
                 $acl = Get-Acl -LiteralPath ([System.IO.Path]::GetDirectoryName($OutFile))
                 $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
                 $mock.Private = ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and
                     $rules[0].IdentityReference.Equals($mock.User) -and $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Equals($mock.User))
-                if ($mock.Mode -eq 'pathlike-name') {
-                    [System.IO.File]::WriteAllText($OutFile, "$pkg1Sha  $pathLikeName`n", [System.Text.UTF8Encoding]::new($false))
-                } else {
-                    [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg1.ChecksumsPath))
-                }
+                [System.IO.File]::WriteAllBytes($OutFile, [System.IO.File]::ReadAllBytes($pkg1.ChecksumsPath))
             } elseif ($Uri -eq $mock.ArchiveUrl) {
                 $mock.ArchiveRequests++
                 $mock.Archive = $OutFile
@@ -2169,6 +2299,7 @@ function Remove-BloodFileNonRecursive {
             $env:TMP = $swapTemp
             foreach ($mode in @('post-hash', 'rewrite-sums', 'pin-mismatch', 'pathlike-name')) {
                 $mock.Mode = $mode
+                $mock.SumsRequests = 0
                 $mock.ArchiveRequests = 0
                 $mock.Private = $false
                 $mock.SumsPrivate = $false
@@ -2191,7 +2322,6 @@ function Remove-BloodFileNonRecursive {
                     $downloadArgs.Remove('ArchiveUrl')
                     $downloadArgs.Version = 'test/../../escaped'
                     $downloadArgs.Repo = 'example-org/blood'
-                    $mock.ArchiveUrl = "https://github.com/example-org/blood/releases/download/vtest/../../escaped/blood-test/../../$pathLikeName"
                 }
                 $failure = ""
                 try {
@@ -2201,21 +2331,21 @@ function Remove-BloodFileNonRecursive {
                 } finally {
                     if ($null -ne $breakpoint) { Remove-PSBreakpoint -Breakpoint $breakpoint }
                 }
-                Assert-True $mock.Private "Download staging is owner-only before writing sums ($mode)"
-                if ($mode -eq 'pin-mismatch') {
-                    Assert-True ($mock.ArchiveRequests -eq 0 -and $failure -match 'Aborting before download' -and -not (Test-Path -LiteralPath $downloadRoot)) "Mismatched pinned download digest aborts before requesting archive"
+                if ($mode -eq 'pathlike-name') {
+                    Assert-True ($mock.SumsRequests -eq 0 -and $mock.ArchiveRequests -eq 0 -and $failure -match 'Invalid -Version' -and -not (Test-Path -LiteralPath $downloadRoot)) "Path-like -Version is rejected before any download or install mutation"
                 } else {
-                    Assert-True ($mock.SumsPrivate -and $mock.ArchiveRequests -eq 1) "Downloaded sums exclude other principals before archive request ($mode)"
-                    if ($mode -eq 'post-hash') {
-                        Assert-True ($failure -eq "" -and $mock.Blocked) "Downloaded archive rejects actual post-hash replacement with a sharing violation"
-                        $manifest = [System.IO.File]::ReadAllText((Join-Path $downloadRoot ".blood-install-manifest.json")) | ConvertFrom-Json
-                        Assert-True ($manifest.archive -eq $pkg1.ArchiveName -and $manifest.sha256 -eq $pkg1Sha -and $manifest.version_banner -eq "blood 0.0.1 (mock-v1)") "Downloaded archive retains trusted name, digest and smoke-run payload"
-                    } elseif ($mode -eq 'pathlike-name') {
-                        Assert-True ($failure -eq "") "Path-like release tag keeps the archive inside private staging"
-                        $manifest = [System.IO.File]::ReadAllText((Join-Path $downloadRoot ".blood-install-manifest.json")) | ConvertFrom-Json
-                        Assert-True ($manifest.archive -eq $pathLikeName -and $manifest.sha256 -eq $pkg1Sha) "Path-like release tag retains the published checksum basename"
+                    Assert-True $mock.Private "Download staging is owner-only before writing sums ($mode)"
+                    if ($mode -eq 'pin-mismatch') {
+                        Assert-True ($mock.ArchiveRequests -eq 0 -and $failure -match 'Aborting before download' -and -not (Test-Path -LiteralPath $downloadRoot)) "Mismatched pinned download digest aborts before requesting archive"
                     } else {
-                        Assert-True ($failure -match 'SHA-256 mismatch' -and $failure.Contains($pkg1Sha) -and -not (Test-Path -LiteralPath $downloadRoot)) "Changing staged sums and archive without a pin still rejects the replacement"
+                        Assert-True ($mock.SumsPrivate -and $mock.ArchiveRequests -eq 1) "Downloaded sums exclude other principals before archive request ($mode)"
+                        if ($mode -eq 'post-hash') {
+                            Assert-True ($failure -eq "" -and $mock.Blocked) "Downloaded archive rejects actual post-hash replacement with a sharing violation"
+                            $manifest = [System.IO.File]::ReadAllText((Join-Path $downloadRoot ".blood-install-manifest.json")) | ConvertFrom-Json
+                            Assert-True ($manifest.archive -eq $pkg1.ArchiveName -and $manifest.sha256 -eq $pkg1Sha -and $manifest.version_banner -eq "blood 0.0.1 (mock-v1)") "Downloaded archive retains trusted name, digest and smoke-run payload"
+                        } else {
+                            Assert-True ($failure -match 'SHA-256 mismatch' -and $failure.Contains($pkg1Sha) -and -not (Test-Path -LiteralPath $downloadRoot)) "Changing staged sums and archive without a pin still rejects the replacement"
+                        }
                     }
                 }
                 Assert-True (@(Get-ChildItem -LiteralPath $swapTemp -Force).Count -eq 0) "Download temp junction is clean after $mode"
@@ -2284,6 +2414,128 @@ function Remove-BloodFileNonRecursive {
             Remove-Item -LiteralPath $relWork -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+
+    # uninstall.ps1 -PurgeCache scopes removal to %LOCALAPPDATA%\blood\cache, preserves
+    # %LOCALAPPDATA%\Blood\toolchains, validates LOCALAPPDATA, and handles junctions safely.
+    $pcBase = Join-Path $WorkDir "purge-cache-tests"
+    $pcSavedLocalAppData = $env:LOCALAPPDATA
+    $pcBloodJunction = $null
+    try {
+        New-Item -ItemType Directory -Force -Path $pcBase | Out-Null
+
+        # (a) Removes blood\cache while preserving Blood\toolchains and sibling files.
+        $pcLocalA = Join-Path $pcBase "local-a"
+        $pcToolchainA = Join-Path $pcLocalA "Blood\toolchains\v0.0.1\bin"
+        $pcCacheA = Join-Path $pcLocalA "blood\cache\v1\pkgs"
+        New-Item -ItemType Directory -Force -Path $pcToolchainA | Out-Null
+        New-Item -ItemType Directory -Force -Path $pcCacheA | Out-Null
+        $pcToolchainExe = Join-Path $pcToolchainA "blood.exe"
+        $pcSibling = Join-Path $pcLocalA "blood\calls.jsonl"
+        [System.IO.File]::WriteAllText($pcToolchainExe, "keep-toolchain")
+        [System.IO.File]::WriteAllText($pcSibling, "keep-sibling")
+        [System.IO.File]::WriteAllText((Join-Path $pcCacheA "entry.bin"), "stale-cache")
+        $pcRootA = Join-Path $pcBase "root-a"
+        & $installScript -ArchivePath $pkg1.ArchivePath -ChecksumsPath $pkg1.ChecksumsPath -InstallRoot $pcRootA -NoPathUpdate -SkipDoctor | Out-Null
+        $env:LOCALAPPDATA = $pcLocalA
+        & $uninstallScript -InstallRoot $pcRootA -NoPathUpdate -PurgeCache | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $pcLocalA "blood\cache"))) "uninstall.ps1 -PurgeCache removes %LOCALAPPDATA%\blood\cache"
+        Assert-True (Test-Path -LiteralPath $pcToolchainExe) "uninstall.ps1 -PurgeCache preserves %LOCALAPPDATA%\Blood\toolchains"
+        Assert-True (Test-Path -LiteralPath $pcSibling) "uninstall.ps1 -PurgeCache preserves sibling files under %LOCALAPPDATA%\blood"
+        Assert-True (-not (Test-Path -LiteralPath $pcRootA)) "uninstall.ps1 -PurgeCache still removes install root"
+
+        # (b) Unlinks a junction at blood\cache without traversing into its target.
+        $pcOutside = Join-Path $pcBase "outside-target"
+        New-Item -ItemType Directory -Force -Path $pcOutside | Out-Null
+        $pcOutsideKeep = Join-Path $pcOutside "keep.txt"
+        [System.IO.File]::WriteAllText($pcOutsideKeep, "keep-outside")
+
+        $pcLocalB = Join-Path $pcBase "local-b"
+        $pcToolchainB = Join-Path $pcLocalB "Blood\toolchains\v0.0.1"
+        New-Item -ItemType Directory -Force -Path $pcToolchainB | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $pcToolchainB "keep.txt"), "keep-tc")
+        $pcCacheJuncB = Join-Path $pcLocalB "blood\cache"
+        & $env:ComSpec /c "mklink /J `"$pcCacheJuncB`" `"$pcOutside`"" | Out-Null
+        Assert-True (Test-Path -LiteralPath $pcCacheJuncB) "Test setup created blood\cache junction"
+        $pcRootB = Join-Path $pcBase "root-b"
+        & $installScript -ArchivePath $pkg1.ArchivePath -ChecksumsPath $pkg1.ChecksumsPath -InstallRoot $pcRootB -NoPathUpdate -SkipDoctor | Out-Null
+        $env:LOCALAPPDATA = $pcLocalB
+        & $uninstallScript -InstallRoot $pcRootB -NoPathUpdate -PurgeCache | Out-Null
+        Assert-True (-not [System.IO.Directory]::Exists((ConvertTo-BloodExtendedPath -Path $pcCacheJuncB))) "uninstall.ps1 -PurgeCache unlinks blood\cache junction"
+        Assert-True (Test-Path -LiteralPath $pcOutsideKeep) "uninstall.ps1 -PurgeCache does not traverse blood\cache junction target"
+        Assert-True (Test-Path -LiteralPath (Join-Path $pcToolchainB "keep.txt")) "uninstall.ps1 -PurgeCache preserves Blood\toolchains when unlinking cache junction"
+
+        # (c) Unlinks a nested junction inside blood\cache without traversing into its target.
+        $pcLocalC = Join-Path $pcBase "local-c"
+        $pcCacheC = Join-Path $pcLocalC "blood\cache"
+        New-Item -ItemType Directory -Force -Path $pcCacheC | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $pcCacheC "stale.bin"), "stale")
+        $pcNestedJunc = Join-Path $pcCacheC "linked"
+        & $env:ComSpec /c "mklink /J `"$pcNestedJunc`" `"$pcOutside`"" | Out-Null
+        Assert-True (Test-Path -LiteralPath $pcNestedJunc) "Test setup created nested blood\cache\linked junction"
+        $pcRootC = Join-Path $pcBase "root-c"
+        & $installScript -ArchivePath $pkg1.ArchivePath -ChecksumsPath $pkg1.ChecksumsPath -InstallRoot $pcRootC -NoPathUpdate -SkipDoctor | Out-Null
+        $env:LOCALAPPDATA = $pcLocalC
+        & $uninstallScript -InstallRoot $pcRootC -NoPathUpdate -PurgeCache | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $pcCacheC)) "uninstall.ps1 -PurgeCache removes blood\cache containing nested junction"
+        Assert-True (Test-Path -LiteralPath $pcOutsideKeep) "uninstall.ps1 -PurgeCache does not traverse nested junction target"
+
+        # (d) Refuses when %LOCALAPPDATA%\blood itself is a junction, before mutating install root.
+        $pcBloodOutside = Join-Path $pcBase "outside-blood"
+        $pcBloodOutsideCache = Join-Path $pcBloodOutside "cache"
+        New-Item -ItemType Directory -Force -Path $pcBloodOutsideCache | Out-Null
+        $pcBloodOutsideKeep = Join-Path $pcBloodOutsideCache "keep.txt"
+        [System.IO.File]::WriteAllText($pcBloodOutsideKeep, "keep-outside-blood")
+        $pcLocalD = Join-Path $pcBase "local-d"
+        New-Item -ItemType Directory -Force -Path $pcLocalD | Out-Null
+        $pcBloodJunction = Join-Path $pcLocalD "blood"
+        & $env:ComSpec /c "mklink /J `"$pcBloodJunction`" `"$pcBloodOutside`"" | Out-Null
+        Assert-True (Test-Path -LiteralPath $pcBloodJunction) "Test setup created %LOCALAPPDATA%\blood junction"
+        $pcRootD = Join-Path $pcBase "root-d"
+        & $installScript -ArchivePath $pkg1.ArchivePath -ChecksumsPath $pkg1.ChecksumsPath -InstallRoot $pcRootD -NoPathUpdate -SkipDoctor | Out-Null
+        $env:LOCALAPPDATA = $pcLocalD
+        $pcBloodJuncRefused = $false
+        try {
+            & $uninstallScript -InstallRoot $pcRootD -NoPathUpdate -PurgeCache | Out-Null
+        } catch {
+            $pcBloodJuncRefused = ($_.Exception.Message -match 'reparse point')
+        }
+        Assert-True $pcBloodJuncRefused "uninstall.ps1 -PurgeCache refuses when %LOCALAPPDATA%\blood is a junction"
+        Assert-True (Test-Path -LiteralPath $pcBloodOutsideKeep) "uninstall.ps1 -PurgeCache leaves %LOCALAPPDATA%\blood junction target untouched"
+        Assert-True ([System.IO.Directory]::Exists((ConvertTo-BloodExtendedPath -Path $pcBloodJunction))) "uninstall.ps1 -PurgeCache leaves %LOCALAPPDATA%\blood junction intact"
+        Assert-True (Test-Path -LiteralPath (Join-Path $pcRootD ".blood-install-manifest.json")) "uninstall.ps1 -PurgeCache refuses blood junction before removing install root"
+
+        # (e) Refuses relative LOCALAPPDATA before mutating install root.
+        $env:LOCALAPPDATA = "relative-localappdata"
+        $pcRelRefused = $false
+        try {
+            & $uninstallScript -InstallRoot $pcRootD -NoPathUpdate -PurgeCache | Out-Null
+        } catch {
+            $pcRelRefused = ($_.Exception.Message -match 'LOCALAPPDATA')
+        }
+        Assert-True $pcRelRefused "uninstall.ps1 -PurgeCache refuses relative LOCALAPPDATA"
+        Assert-True (Test-Path -LiteralPath (Join-Path $pcRootD ".blood-install-manifest.json")) "uninstall.ps1 -PurgeCache refuses relative LOCALAPPDATA before removing install root"
+    } finally {
+        $env:LOCALAPPDATA = $pcSavedLocalAppData
+        if ($null -ne $pcBloodJunction) {
+            $pcBloodJuncExt = ConvertTo-BloodExtendedPath -Path $pcBloodJunction
+            if ([System.IO.Directory]::Exists($pcBloodJuncExt)) {
+                [System.IO.Directory]::Delete($pcBloodJuncExt, $false)
+            }
+        }
+        if (Test-Path -LiteralPath $pcBase) {
+            Remove-BloodPathForce -Root $WorkDir -Path $pcBase
+        }
+    }
+
+    # install.ps1 rejects invalid explicit -Version even with -ArchivePath before creating InstallRoot.
+    $badArcVerRoot = Join-Path $WorkDir "install-bad-archive-version"
+    $badArcVerRejected = $false
+    try {
+        & $installScript -ArchivePath $pkg1.ArchivePath -ChecksumsPath $pkg1.ChecksumsPath -Version "vv0.0.1" -InstallRoot $badArcVerRoot -NoPathUpdate -SkipDoctor | Out-Null
+    } catch {
+        $badArcVerRejected = ($_.Exception.Message -match 'Invalid -Version')
+    }
+    Assert-True ($badArcVerRejected -and -not (Test-Path -LiteralPath $badArcVerRoot)) "install.ps1 rejects double-v -Version with -ArchivePath before creating InstallRoot"
 
     # Regression (#3102): -ArchivePath and -ArchiveUrl never record literal 'latest'; they
     # infer version from the archive name or staged 'blood.exe --version', else fail asking for -Version.

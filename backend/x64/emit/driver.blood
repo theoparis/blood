@@ -1,0 +1,1850 @@
+namespace backend.x64
+
+// Machine-code emission driver for a register-allocated `LoweredFunc`:
+// shared emission state, instruction dispatch, jump-table finalization, and entry points.
+
+/// Split trailing cold machine-code suffix sliced off an `EmittedFunc`.
+priv struct EmittedCold {
+    priv text: Vec<u8>,
+    priv relocs: Vec<AsmReloc>,
+    priv hot_to_cold: Vec<backend.codegen.FragCrossReloc>,
+    priv cold_to_hot: Vec<backend.codegen.FragCrossReloc>,
+}
+
+/// Whether `x64_em_func_with_scratch` may split a trailing cold block suffix.
+@derive(Copy, Eq)
+priv enum X64ColdSplit {
+    Off,
+    Allow,
+}
+
+priv const X64_COLD_SPLIT_MIN_BYTES: u64 = 32
+priv const X64_COLD_SPLIT_FT_MIN_INSTS: u64 = 12
+
+/// Emitted machine code, `.eh_frame` CFI ops, out-of-line jump tables, and DWARF line rows for one function.
+priv struct EmittedFunc {
+    priv asm: Asm,
+    priv cfi: Vec<backend.obj.CfiOp>,
+    priv jts: Vec<backend.codegen.FragJumpTable>,
+    priv lines: Vec<backend.obj.LineRow>,
+    priv cold: Option<EmittedCold>,
+    priv has_frame_base: bool = false,
+    priv slot_cfa_offs: Vec<Option<i64>> = [],
+}
+
+/// Append a deduplicated DWARF line row at `addr`, overwriting any prior row at the same PC.
+priv fn x64_em_push_line(mut lines: Vec<backend.obj.LineRow>, addr: u64, loc: backend.ir.SrcLoc) {
+    if !loc.is_set() { return }
+    let col = loc.col.to_u32()
+    let n = lines.len()
+    if n > 0 {
+        let prev = lines[n - 1]
+        if prev.file == loc.file && prev.line == loc.line && prev.col == col {
+            return
+        }
+        if prev.addr == addr {
+            lines[n - 1] = backend.obj.LineRow { addr, file: loc.file, line: loc.line, col, is_stmt: true }
+            return
+        }
+    }
+    lines.push(backend.obj.LineRow { addr, file: loc.file, line: loc.line, col, is_stmt: true })
+}
+
+/// Frame regime for the block currently being emitted.
+@derive(Copy, Eq)
+priv enum X64BlockFrame {
+    Normal,
+    Frameless,
+    FramedSink,
+}
+
+priv const X64_NO_SETCC_REG: u8 = 0xFF
+
+/// Tracked post-RA EFLAGS, setcc, 64-bit GPR copy, and zero-bitfield state.
+@derive(Copy, Eq)
+priv struct FlagState {
+    priv last_cmp: LastCmp,
+    priv reg_zbf: u64,
+    priv setcc_reg: u8,
+    priv setcc_cc: Cond,
+    priv copy_dst: u8,
+    priv copy_src: u8,
+}
+
+priv fn x64_em_flag_state_empty() -> FlagState {
+    FlagState {
+        last_cmp: x64_em_no_cmp(),
+        reg_zbf: 0,
+        setcc_reg: X64_NO_SETCC_REG,
+        setcc_cc: .E,
+        copy_dst: X64_NO_SETCC_REG,
+        copy_src: X64_NO_SETCC_REG,
+    }
+}
+
+priv const X64_MAX_SHARED_TAIL_EPIS: u64 = 64
+
+/// Lazily bound shared `epilogue; jmp sym` target for framed tail calls at minsize.
+@derive(Copy, Eq)
+priv struct X64TailEpi {
+    priv sym: backend.obj.SymId,
+    priv lbl: Label,
+}
+
+/// Mutable per-function emission state shared across instruction-family emitters.
+priv struct X64EmitState {
+    priv tramps: EdgeTrampTable,
+    priv br3_stubs: Vec<Br3Stub>,
+    priv jts: Vec<PendingJt>,
+    priv jt: JtEmit,
+    priv cfi: Vec<backend.obj.CfiOp> = [],
+    priv cfi_pos: u64,
+    priv flags: FlagState,
+    priv ymm_dirty: bool,
+    priv xmm15_zero: bool = false,
+    priv fell_through: bool,
+    priv epilogue_lbl: Label,
+    priv epilogue_emitted: bool,
+    priv tail_epis: Vec<X64TailEpi> = [],
+    priv emit_cfi: bool,
+    priv opt_size: bool = false,
+    priv min_size: bool = false,
+    priv sw_frameless: bool = false,
+    priv trap_aligned: bool = false,
+    priv ovf_flags_live: bool = false,
+    priv ct_remembered: bool,
+    priv blk_frame: X64BlockFrame,
+    priv pre_hoist: HoistedEdge = .Neither,
+    priv omitted_trap_pos: u64,
+    priv b: u64,
+    priv next_blk: u64,
+}
+
+/// Update the tracked 64-bit GPR copy `(copy_dst, copy_src)` across emitted RA edits.
+priv fn x64_em_copy_after_edits(mut es: X64EmitState, edits: [backend.codegen.Edit], skip0: u64, skip1: u64, xchg_mask: u64) {
+    let one: u64 = 1
+    for i in 0..edits.len() {
+        if i == skip0 || i == skip1 { continue }
+        if x64_em_edit_gpr_move(edits[i]) is .Some(mv) {
+            let (dr, sr) = mv
+            if dr != sr {
+                if i < 64 && (xchg_mask & (one << i)) != 0 {
+                    es.flags.copy_dst = X64_NO_SETCC_REG
+                    es.flags.copy_src = X64_NO_SETCC_REG
+                } else {
+                    es.flags.copy_dst = dr
+                    es.flags.copy_src = sr
+                }
+            }
+        } else {
+            es.flags.copy_dst = X64_NO_SETCC_REG
+        }
+    }
+}
+
+priv fn x64_em_copy_twin(copy_dst: u8, copy_src: u8, r: u8) -> u8 {
+    if copy_dst == r { copy_src } else if copy_dst != X64_NO_SETCC_REG && copy_src == r { copy_dst } else { X64_NO_SETCC_REG }
+}
+
+/// True when live `ii + 1` in block `b` (with no intervening RA edits) can reuse `lc`.
+priv fn x64_em_next_reuses_cmp(
+    lf: LoweredFunc, res: backend.codegen.RaResult, b: u64, ii: u64, lc: LastCmp, reg_zbf: u64,
+) -> bool fails { backend.codegen.Error } {
+    let ni = ii + 1
+    if (!lc.valid && !lc.zf_valid) || b >= lf.ra.blocks.len() { return false }
+    if ni >= lf.ra.blocks[b].inst_end.to_u64() || res.dead_insts[ni] || !res.after_edits[ii].is_empty() || !res.before_edits[ni].is_empty() { return false }
+    let nst = lf.ra.insts[ni].op_start.to_u64()
+    let nmi = lf.minsts[ni]
+    let flags = TermCmpFlags { prev_cmp: lc, reg_zbf, setcc_reg: X64_NO_SETCC_REG, setcc_cc: .E }
+    match nmi {
+        .ICmpImmSet { sz: cs, cc, imm: ci } => x64_em_cmp_ri_hits(lc, reg_zbf, cs, x64_em_op_reg(res, nst, 1)?, ci, cc),
+        .SelectICmpImm { cmp_sz, cc, imm: ci, is_64: _ } => x64_em_cmp_ri_hits(lc, reg_zbf, cmp_sz, x64_em_op_reg(res, nst, 1)?, ci, cc),
+        .ICmpSet { sz: cs, cc } => x64_em_cmp_rr_cc(lc, cs, x64_em_op_reg(res, nst, 1)?, x64_em_op_reg(res, nst, 2)?, cc) is .Some(_),
+        .SelectICmp { cmp_sz, cc, is_64: _ } => x64_em_cmp_rr_cc(lc, cmp_sz, x64_em_op_reg(res, nst, 1)?, x64_em_op_reg(res, nst, 2)?, cc) is .Some(_),
+        _ => {
+            let reused = x64_em_term_cmp_reuse(res, flags, nmi, nst)?
+            reused is .Some(_)
+        }
+    }
+}
+
+/// Return `Some(d)` when `Add3RI` (`d == x`) should use flag-preserving `lea` for `ii + 1` in `b`.
+priv fn x64_em_add3ri_keep_cmp(
+    lf: LoweredFunc, res: backend.codegen.RaResult, b: u64, ii: u64, prev_cmp: LastCmp, reg_zbf: u64, sz: Size, imm: i32,
+) -> Option<u8> fails { backend.codegen.Error } {
+    if imm == 0 || (sz != .D32 && sz != .Q64) || (!prev_cmp.valid && !prev_cmp.zf_valid) || b >= lf.ra.blocks.len() { return .None }
+    let st = lf.ra.insts[ii].op_start.to_u64()
+    let d = x64_em_op_reg(res, st, 0)?
+    let x = x64_em_op_reg(res, st, 1)?
+    if d != x { return .None }
+    let lc = prev_cmp
+    x64_em_kill_cmp_reg(mut lc, d)
+    if x64_em_next_reuses_cmp(lf, res, b, ii, lc, reg_zbf)? { .Some(d) } else { .None }
+}
+
+/// Record `EFLAGS == cmp(orig, rhs)` after `sub d, rhs` when `d` and `orig` held
+/// the same 64-bit value immediately before `sub` and `sub` overwrites neither.
+priv fn x64_em_record_sub_cmp(mut lc: LastCmp, copy_dst: u8, copy_src: u8, res: backend.codegen.RaResult, mi: MInst, st: u64) fails { backend.codegen.Error } {
+    if copy_dst == X64_NO_SETCC_REG { return }
+    let sub_info: Option<(Size, bool, i32)> = match mi {
+        .AluRR { sz, op } => if op == .Sub { .Some((sz, false, 0)) } else { .None },
+        .AluRI { sz, op, imm } => if op == .Sub { .Some((sz, true, imm)) } else { .None },
+        _ => .None,
+    }
+    let .Some(si) = sub_info else { return }
+    let (sz, is_imm, imm) = si
+    let d = x64_em_op_reg(res, st, 0)?
+    let orig = x64_em_copy_twin(copy_dst, copy_src, d)
+    let y: u8 = if is_imm { 0 } else { x64_em_op_reg(res, st, 2)? }
+    if orig != X64_NO_SETCC_REG && orig != d && (is_imm || y != d) {
+        let rhs: CmpRhs = if is_imm { .Imm(imm) } else { .Reg(y) }
+        lc = x64_em_cmp_state(sz, orig, rhs, .Cmp)
+        x64_em_set_zf(mut lc, sz, d)
+    }
+}
+
+/// Immutable per-function frame layout, shrink-wrap frame plan, and pre-allocated block labels.
+priv struct X64EmitPlan {
+    priv fl: FrameLayout,
+    priv blk_labels: Vec<Label>,
+    priv sw_skip_blk: Option<u64>,
+    priv ct_plan: Option<Vec<bool>>,
+}
+
+/// Reusable emission buffers kept across functions during module compilation.
+priv struct X64EmitScratch {
+    priv asm: Asm,
+    priv blk_labels: Vec<Label>,
+    priv jt_labels: Vec<Label>,
+    priv jt_refs: Vec<PendingJtRef>,
+    priv tramps: EdgeTrampTable,
+    priv br3_stubs: Vec<Br3Stub>,
+    priv spill_cache: backend.codegen.SpillCache,
+    priv preg_live: X64PregLive,
+}
+
+priv fn x64_em_scratch_new() -> X64EmitScratch {
+    X64EmitScratch {
+        asm: Asm.new(),
+        blk_labels: [],
+        jt_labels: [],
+        jt_refs: [],
+        tramps: x64_em_tramp_table_empty(),
+        br3_stubs: [],
+        spill_cache: backend.codegen.SpillCache.new(false),
+        preg_live: x64_em_preg_live_new(),
+    }
+}
+
+priv fn x64_em_recycle_asm(mut esc: X64EmitScratch, move a: Asm) {
+    a.reset()
+    esc.asm = move a
+}
+
+/// Fail loudly when `R11` is allocatable and `lf.minsts[ii]` can use `R11` as scratch
+/// without a trailing fixed-`R11` `EarlyDef` allocated to `R11`.
+priv fn x64_em_check_r11_scratch(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    ii: u64,
+) fails { backend.codegen.Error } {
+    if lf.r11_allocatable && x64_mi_uses_r11(lf.minsts[ii], lf.switches.view_of()) &&
+       !x64_em_has_trailing_r11_early_def(lf, res, lf.ra.insts[ii]) {
+        fail .Internal { item: "x64.emit", what: "x64 emit: R11 scratch MInst missing fixed R11 EarlyDef" }
+    }
+}
+
+priv fn x64_em_inst(
+    mut a: Asm,
+    mut es: X64EmitState,
+    plan: X64EmitPlan,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    ii: u64,
+) fails { backend.codegen.Error } {
+    let ri = lf.ra.insts[ii]
+    let st = ri.op_start.to_u64()
+    let mi = lf.minsts[ii]
+    // Default-invalidate tracked EFLAGS; only explicitly flag-preserving arms restore/update it.
+    let prev_cmp = es.flags.last_cmp
+    let prev_setcc_reg = es.flags.setcc_reg
+    let prev_setcc_cc = es.flags.setcc_cc
+    let prev_copy_dst = es.flags.copy_dst
+    let prev_copy_src = es.flags.copy_src
+    let prev_xmm15_zero = es.xmm15_zero
+    x64_em_invalidate_peep(mut es)
+    let last_cmp = es.flags.last_cmp
+    match mi {
+        .VconstZero { ymm: _ } => {
+            // 128-bit VEX vpxor zeroes all 256 bits of YMM without dirtying upper lanes.
+            let d = x64_em_op_reg(res, st, 0)?
+            a.vpxor(.W128, d, d, d)
+            es.flags.last_cmp = prev_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .Iconst { imm } => {
+            let d = x64_em_op_reg(res, st, 0)?
+            if imm == 0 {
+                a.alu_rr(.D32, .Xor, d, d)
+                x64_em_set_test_zero(mut last_cmp, .D32, d)
+            } else {
+                let mode = x64_em_push_imm_mode(es, plan.fl)
+                if es.min_size && !es.ovf_flags_live && d != RSP && imm == 0xFFFF_FFFF {
+                    a.alu_ri(.D32, .Or, d, -1)
+                    last_cmp = x64_em_no_cmp()
+                } else if es.min_size && !es.ovf_flags_live && d != RSP && mode == .Off && imm == 0xFFFF_FFFF_FFFF_FFFF {
+                    a.alu_ri(.Q64, .Or, d, -1)
+                    last_cmp = x64_em_no_cmp()
+                } else if es.min_size && !es.ovf_flags_live && d < 8 && d != RSP && mode == .Off && imm == 1 {
+                    a.alu_rr(.D32, .Xor, d, d)
+                    a.inc_r(.D32, d)
+                    last_cmp = x64_em_no_cmp()
+                } else {
+                    x64_em_mov_imm64(mut a, d, imm, mode)
+                    x64_em_kill_cmp_dst(mut last_cmp, prev_cmp, d)
+                }
+            }
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .IconstI32Neg { imm } => {
+            let d = x64_em_op_reg(res, st, 0)?
+            let mode = x64_em_push_imm_mode(es, plan.fl)
+            if mode == .Plain && d != RSP {
+                a.push_i8(imm)
+                a.pop_r(d)
+            } else {
+                a.mov_ri(.Q64, d, imm.to_i32().to_u32().to_u64())
+            }
+            x64_em_kill_cmp_dst(mut last_cmp, prev_cmp, d)
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .Copy { is_float, ymm } => {
+            let d = x64_em_op_reg(res, st, 0)?
+            let s = x64_em_op_reg(res, st, 1)?
+            if d != s {
+                if is_float {
+                    a.vmovap_rr(.F32, if ymm { .W256 } else { .W128 }, d, s)
+                } else {
+                    x64_em_mov_gpr_zbf(mut a, d, s, es.flags.reg_zbf)
+                }
+            }
+            last_cmp = prev_cmp
+            if !is_float {
+                if d != s { x64_em_kill_cmp_reg(mut last_cmp, d) }
+                es.flags.copy_dst = if d != s { d } else { prev_copy_dst }
+                es.flags.copy_src = if d != s { s } else { prev_copy_src }
+            }
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .Nop | .ArgReg | .ArgStack | .ArgByValAddr | .StoreOutArg | .OutArgAddr |
+        .CopyByValOut | .FconstZero | .FconstSym | .VconstOnes |
+        .VconstSym | .StackAddr | .SymAddr | .TlsAddr | .TlsOff | .FrameAddr => {
+            x64_em_inst_moves(mut a, mut last_cmp, prev_cmp, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+            if !(mi is .CopyByValOut) { es.xmm15_zero = prev_xmm15_zero }
+            if mi is .Nop {
+                es.flags.copy_dst = prev_copy_dst
+                es.flags.copy_src = prev_copy_src
+            }
+        }
+        .Add3RI { sz, imm } => {
+            let keep = x64_em_add3ri_keep_cmp(lf, res, es.b, ii, prev_cmp, es.flags.reg_zbf, sz, imm)?
+            if keep is .Some(d) {
+                a.lea(sz, d, Mem.base(d, imm))
+                x64_em_kill_cmp_dst(mut last_cmp, prev_cmp, d)
+            } else {
+                x64_em_inst_alu(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+            }
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .AluMemMI { sz, op, imm, addr, narrow_ok } => {
+            let (m, is_fs) = x64_em_resolve_addr_fs(plan.fl, res, st, 0, addr)?
+            if is_fs { a.fs_prefix() }
+            if es.min_size && narrow_ok {
+                if x64_em_narrow_alu_mi(sz, op, m, imm) is .Some(np) {
+                    a.alu_mi(.B8, op, np.0, np.1)
+                } else {
+                    x64_em_emit_alu_mi(mut a, sz, op, m, imm)
+                }
+            } else {
+                x64_em_emit_alu_mi(mut a, sz, op, m, imm)
+            }
+            es.flags.last_cmp = x64_em_no_cmp()
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .AluRI { sz, op, imm } => {
+            let emitted = false
+            if es.min_size {
+                if x64_em_aluri_bit_mod(sz, op, imm) is .Some(bm) {
+                    let d = x64_em_op_reg(res, st, 0)?
+                    let cand = x64_em_no_cmp()
+                    x64_em_set_test_zero(mut cand, sz, d)
+                    let prev_d = x64_em_zbf_get(es.flags.reg_zbf, d)
+                    let next_zbf = x64_em_zbf_set(es.flags.reg_zbf, d, x64_em_zbf_def_bits(mi, prev_d, prev_d, true))
+                    if !x64_em_next_reuses_cmp(lf, res, es.b, ii, cand, next_zbf)? {
+                        a.bit_mod_ri(bm.0, sz, d, bm.1)
+                        es.flags.last_cmp = x64_em_no_cmp()
+                        emitted = true
+                    }
+                }
+            }
+            if !emitted {
+                x64_em_inst_alu(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+                x64_em_record_sub_cmp(mut last_cmp, prev_copy_dst, prev_copy_src, res, mi, st)?
+                es.flags.last_cmp = last_cmp
+            }
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .Add3RR | .LeaIdx | .LeaScale | .AluRR | .BitModRI | .AluRM | .AluMemMR |
+        .Andn | .Bls | .Bzhi | .CmpAddCarry | .CmpImmAddCarry => {
+            x64_em_inst_alu(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+            x64_em_record_sub_cmp(mut last_cmp, prev_copy_dst, prev_copy_src, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .IMulRR | .IMulRM | .IMulRRI | .UnaryR | .IAbs | .MulHiWide | .Mulx2 | .MulxHi |
+        .UMulHi32Imm | .MulHiNarrow => {
+            x64_em_inst_mul(mut a, mut last_cmp, prev_cmp, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .DivRem | .DivRem2 | .AddSubOvf | .AddSubOvfImm | .AddSubAdc0 | .AddAdcRR | .AddAdc0Ovf |
+        .AdcChain => {
+            x64_em_inst_div_ovf(mut a, res, mi, st)?
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .UMulOvfWide | .SMulOvfWide | .MulOvfNarrow | .AddSubSat => {
+            x64_em_inst_mul_ovf(mut a, res, mi, st)?
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .IntMinMax { ty, cc, signed } => {
+            let d = x64_em_op_reg(res, st, 0)?
+            let orig_d = x64_em_copy_twin(prev_copy_dst, prev_copy_src, d)
+            let mm = IntMinMaxEmit {
+                ty, cc, signed, d,
+                x: x64_em_op_reg(res, st, 1)?,
+                y: x64_em_op_reg(res, st, 2)?,
+                orig_d,
+            }
+            x64_em_int_minmax_cmp(mut a, mut last_cmp, prev_cmp, mm)
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .RorxRI { sz, imm } => {
+            if es.min_size && !es.ovf_flags_live {
+                let d = x64_em_op_reg(res, st, 0)?
+                let x = x64_em_op_reg(res, st, 1)?
+                es.flags.last_cmp = x64_em_rorx_ri_minsize(mut a, prev_cmp, sz, d, x, imm)
+            } else {
+                x64_em_inst_bits(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+                es.flags.last_cmp = last_cmp
+            }
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .ShrAndRI { sz, sh, mask } => {
+            if es.min_size && !es.ovf_flags_live {
+                let d = x64_em_op_reg(res, st, 0)?
+                let x = x64_em_op_reg(res, st, 1)?
+                let shift_cmp = x64_em_shr_and_shift_minsize(mut a, prev_cmp, sz, d, x, sh)
+                x64_em_emit_shr_and_mask(mut a, mut last_cmp, shift_cmp, sz, d, mask)
+            } else {
+                x64_em_inst_bits(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+            }
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .ShiftX { ty, op } => {
+            let emitted = false
+            if es.min_size && !es.ovf_flags_live {
+                let d = x64_em_op_reg(res, st, 0)?
+                let x = x64_em_op_reg(res, st, 1)?
+                let cnt = x64_em_op_reg(res, st, 2)?
+                emitted = x64_em_shiftx_minsize(mut a, ty, op, d, x, cnt)
+            }
+            if !emitted {
+                x64_em_inst_bits(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+                es.flags.last_cmp = last_cmp
+            }
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .ShiftRI | .ShdRI | .RorxRIM | .ShiftXRM | .ShiftRcl |
+        .BitCount | .Bitrev32 | .Bitrev64 | .Ext => {
+            x64_em_inst_bits(mut a, mut last_cmp, prev_cmp, es.flags.reg_zbf, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .ICmpSet | .ICmpImmSet | .ICmpRMSet | .ICmpMISet | .TestImmSet | .TestMISet | .VPtestSet | .VPtestRMSet |
+        .BtSet | .BtImmSet | .FCmpSetSym | .FCmpSet | .SelectI | .SelectICmp | .SelectBt |
+        .SelectICmpImm | .SelectICmpRM | .SelectICmpMI | .SelectIFCmp | .SelectF | .SelectFFCmp => {
+            let cmp_prev = prev_cmp
+            let cmp_zbf = es.flags.reg_zbf
+            if es.min_size && !es.ovf_flags_live {
+                if x64_em_setcc_prezero_reg(prev_cmp, cmp_zbf, plan.fl, res, mi, st)? is .Some(d) {
+                    a.alu_rr(.D32, .Xor, d, d)
+                    cmp_prev = x64_em_no_cmp()
+                    cmp_zbf = x64_em_zbf_set(cmp_zbf, d, 1)
+                }
+            }
+            let emitted_setcc = x64_em_inst_cmp_sel(mut a, mut last_cmp, cmp_prev, cmp_zbf, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+            if !(mi is .SelectFFCmp) { es.xmm15_zero = prev_xmm15_zero }
+            if emitted_setcc is .Some(sc_pair) {
+                let (sr, scc) = sc_pair
+                es.flags.setcc_reg = sr
+                es.flags.setcc_cc = scc
+            }
+        }
+        .FpBin | .FpBinRM | .FpMinMax | .FpSqrt | .FpFma | .FpFmaRM | .FpRound | .FpNegAbs |
+        .FpCopysign | .FpCvt | .IntToFp | .FpToIntSat | .BitcastIF | .BitcastFI => {
+            x64_em_inst_fp(mut a, mut last_cmp, prev_cmp, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+        }
+        .StoreImm { sz, imm, addr } => {
+            let out_disp: Option<i32> = match addr {
+                .Slot { slot, disp } => if slot == X64_OUT_ARG_SLOT { .Some(disp) } else { .None },
+                _ => .None,
+            }
+            if out_disp is .Some(disp) {
+                let (ob, od) = x64_em_out_arg_mem(plan.fl, disp)
+                es.flags.last_cmp = x64_em_store_imm(mut a, prev_cmp, sz, Mem.base(ob, od), imm, es.min_size && !es.ovf_flags_live)
+            } else {
+                let (m, is_fs) = x64_em_resolve_addr_fs(plan.fl, res, st, 0, addr)?
+                if is_fs { a.fs_prefix() }
+                es.flags.last_cmp = x64_em_store_imm(mut a, prev_cmp, sz, m, imm, es.min_size && !es.ovf_flags_live)
+            }
+            es.xmm15_zero = prev_xmm15_zero
+        }
+        .Load | .LoadB8 | .LoadSExt | .Store | .MovbeRM | .MovbeMR | .VPextrStore | .InlineMemcpy |
+        .InlineMemset | .RepMovs | .RepStos => {
+            let z15 = prev_xmm15_zero
+            x64_em_inst_mem(mut a, mut last_cmp, prev_cmp, mut z15, lf, plan.fl, res, ii)?
+            es.flags.last_cmp = last_cmp
+            es.xmm15_zero = z15
+        }
+        .AtomicStoreSeqCst | .AtomicRmwSimple | .AtomicRmwCas | .AtomicCas | .FenceSeqCst |
+        .Pause | .VaStart | .DynAlloca | .TrapIf | .TrapIfICmp | .TrapIfICmpImm => {
+            x64_em_inst_atomic(mut a, mut last_cmp, prev_cmp, lf, plan.fl, res, ii)?
+            es.flags.last_cmp = last_cmp
+        }
+        .Xgetbv => a.xgetbv(),
+        .VSplat | .VSplatM | .VMovqM | .VPmovzxbwM | .VExtract | .VInsert |
+        .VExtractHi128 | .VConcat128 | .VExt | .VReduceAddI | .VReduceI | .VBitmask => {
+            x64_em_inst_vec_lane(mut a, mut last_cmp, prev_cmp, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+        }
+        .VPshufb | .VPmaddwd | .VPack | .VPmulhw | .VPclmulqdq | .VCrypto | .VBlend => {
+            x64_em_inst_vec_pack(mut a, res, mi, st)?
+        }
+        .VIntBin | .VIntBinRM | .VIntUnary | .VIntShiftI | .VIntShiftR | .VIntShiftV |
+        .VIntCmp | .VIntCmpRM => {
+            x64_em_inst_vec_int(mut a, plan.fl, res, mi, st)?
+        }
+        .VFpBin | .VFpBinRM | .VAddSubP | .VFpSqrt | .VFpRound | .VCvtDq2Ps | .VCvtTps2Dq | .VCvtDq2Pd |
+        .VCvtPs2Pd | .VCvtPd2Ps | .VBlendP | .VFpFma | .VFpFmaRM | .VFpNegAbs | .VFpCmp | .VPshufd |
+        .VShufps | .VInsertps | .VPermq | .VPermpd | .VPermd | .VPermps |
+        .VPerm2i128 | .VPunpck | .VPalignr => {
+            x64_em_inst_vec_fp(mut a, mut last_cmp, prev_cmp, plan.fl, res, mi, st)?
+            es.flags.last_cmp = last_cmp
+        }
+        .TlsAddrGd | .Call | .CallIndirect | .CallIndirectM | .Jump | .BrIf | .BrBt | .BrBtImm | .CmpBr | .CmpImmBr | .CmpRMBr | .CmpBr3 | .CmpRMBr3 |
+        .CmpMIBr | .TestImmBr | .TestMIBr | .AluMemMIBr | .AluMemMRBr | .VPtestBr | .VPtestRMBr | .BrICmp2 | .BrICmp3 | .BrICmp4 | .FCmpBrSym | .FCmpBr => {
+            es.flags.setcc_reg = prev_setcc_reg
+            es.flags.setcc_cc = prev_setcc_cc
+            x64_em_inst_flow_br(mut a, mut es, plan, lf, res, prev_cmp, ii)?
+            es.flags.setcc_reg = X64_NO_SETCC_REG
+        }
+        .JumpTableAddr | .SwitchJt | .Switch | .TailCall | .Ret | .Trap => {
+            x64_em_inst_flow_exit(mut a, mut es, plan, lf, res, prev_cmp, ii)?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TrampFlush {
+    HotOnly,
+    All,
+}
+
+priv fn x64_em_flush_tramps(
+    mut a: Asm, mut es: X64EmitState, plan: X64EmitPlan,
+    lf: LoweredFunc, res: backend.codegen.RaResult, ymm_in: [bool], mode: TrampFlush,
+) fails { backend.codegen.Error } {
+    let has_ct = plan.ct_plan is .Some(_)
+    let n_tramps = es.tramps.items.len()
+    for ti in 0..n_tramps {
+        if es.tramps.pending == 0 { break }
+        let t = es.tramps.items[ti]
+        if t.state != .Pending { continue }
+        let tb = t.blk.to_u64()
+        let tsi = t.succ_idx.to_u64()
+        let tsucc = x64_em_thread_blk(es.tramps, lf, lf.ra.blocks[tb].succs[tsi].to_u64())
+        if mode == .HotOnly && (lf.ra.blocks[tb].cold || lf.ra.blocks[tsucc].cold) { continue }
+        t.state = .Emitted
+        es.tramps.items[ti] = t
+        es.tramps.pending -= 1
+        let ct_src_is_framed = if plan.ct_plan is .Some(ctf) { ctf[tb] } else { false }
+        let ct_src_framed = es.emit_cfi && ct_src_is_framed
+        if ct_src_framed {
+            let cp = es.cfi_pos
+            x64_em_framed_cfi(plan.fl, a.pos(), true, mut es.cfi, mut cp)
+            es.cfi_pos = cp
+        }
+        a.bind(t.label)
+        x64_em_edits_from_es(mut a, mut es, lf, plan.fl, res.edge_edits_at(tb, tsi), t.skip.to_u64(), .Dead)?
+        let ymm_clean = !lf.uses_ymm || !ymm_in[tsucc]
+        let ct_frameless = if plan.ct_plan is .Some(ctf) { !ct_src_is_framed && !ctf[tsucc] } else { false }
+        let can_ret = (!has_ct || ct_frameless) && plan.sw_skip_blk != .Some(tsucc)
+        let ret_only = can_ret && x64_em_is_ret_only_blk(es.tramps, lf, tsucc, ymm_clean)
+        let zero_ret = can_ret && !ret_only && x64_em_is_zero_ret_blk(es.tramps, lf, tsucc, ymm_clean)
+        let inline_epi = !has_ct && (if es.opt_size {
+            !zero_ret && (x64_em_frame_is_empty(plan.fl) || x64_em_can_inline_epilogue(es, lf, plan.fl, tb))
+        } else {
+            x64_em_epilogue_is_tiny(plan.fl) || x64_em_can_inline_epilogue(es, lf, plan.fl, tb)
+        })
+        if (ret_only || zero_ret) && ct_frameless {
+            if zero_ret { a.alu_rr(.D32, .Xor, RAX, RAX) }
+            a.ret()
+        } else if (ret_only || zero_ret) && inline_epi {
+            if zero_ret { a.alu_rr(.D32, .Xor, RAX, RAX) }
+            let more = mode == .HotOnly || es.tramps.pending != 0 || !es.br3_stubs.is_empty()
+            let cfi_mode: X64EpilogueCfi = if !es.emit_cfi { .Omit } else if more { .EmitAndRemember } else { .Emit }
+            let cp = es.cfi_pos
+            let epi_mode = X64EpilogueMode { ymm: .Keep, cfi: cfi_mode, sp: x64_em_epilogue_sp(es, lf.cc, .None) }
+            es.cfi_pos = x64_em_epilogue_exit(mut a, plan.fl, epi_mode, .None, mut es.cfi, cp)
+        } else {
+            x64_em_jmp(mut a, if ret_only && es.epilogue_emitted { es.epilogue_lbl } else { t.target })
+        }
+        if ct_src_framed {
+            let cp = es.cfi_pos
+            es.cfi_pos = x64_em_cfi_op(mut es.cfi, cp, a.pos(), .RestoreState)
+        }
+    }
+}
+
+priv fn x64_em_emit_block_prefix(
+    mut a: Asm,
+    mut es: X64EmitState,
+    plan: X64EmitPlan,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    spec: backend.codegen.TargetSpec,
+    b: u64,
+    prev_loop_depth: u8,
+    falls_through: bool,
+) fails { backend.codegen.Error } {
+    let ft = falls_through
+    let ft_ld = prev_loop_depth
+    if b > 0 && !falls_through {
+        let blk_labels = plan.blk_labels.view_of()
+        if !es.tramps.back_scanned {
+            x64_em_scan_back_edges(mut es.tramps, blk_labels, lf, res, b)
+        }
+        let target = blk_labels[b]
+        let bucket = if !es.tramps.epi_lbl.is_none() && target == es.tramps.epi_lbl {
+            es.tramps.epi_blk.to_u64()
+        } else {
+            b
+        }
+        if bucket == b {
+            // Prefer the hottest forward or backward edge trampoline before any loop-header
+            // NOP padding; branch relaxation retains rel32 when the final displacement does not fit rel8.
+            let best: u32 = 0xFFFF_FFFF
+            let best_score: u64 = 0
+            if es.tramps.pending != 0 {
+                let cur = es.tramps.head_for_blk[b]
+                while cur != 0xFFFF_FFFF {
+                    let t = es.tramps.items[cur.to_u64()]
+                    if t.state == .Pending {
+                        let sc = x64_em_tramp_score(lf, t.blk.to_u64())
+                        if best == 0xFFFF_FFFF || sc > best_score {
+                            best = cur
+                            best_score = sc
+                        }
+                    }
+                    cur = t.next_same_tgt
+                }
+            }
+            let bb = if es.tramps.back_any { es.tramps.back_blk[b] } else { 0xFFFF_FFFF }
+            if bb != 0xFFFF_FFFF && (best == 0xFFFF_FFFF || x64_em_tramp_score(lf, bb.to_u64()) > best_score) {
+                let src = bb.to_u64()
+                let si = es.tramps.back_si[b].to_u64()
+                let edits = res.edge_edits_at(src, si)
+                let sk = x64_em_skip_noop_edits(edits, 0)
+                let (_, hit, _) = x64_em_find_tramp(es.tramps, lf, res, b, target, edits, sk)
+                if hit != 0xFFFF_FFFF && es.tramps.items[hit.to_u64()].state == .Pending {
+                    best = hit
+                } else if hit == 0xFFFF_FFFF || es.tramps.items[hit.to_u64()].state != .Fallthrough {
+                    let tl = a.new_label()
+                    a.bind(tl)
+                    x64_em_push_tramp(mut es.tramps, b, tl, src, si, sk, target, .Fallthrough)
+                    x64_em_edits_from_es(mut a, mut es, lf, plan.fl, edits, sk, .Dead)?
+                    ft = true
+                    ft_ld = lf.ra.blocks[src].loop_depth
+                    best = 0xFFFF_FFFF
+                }
+            }
+            if best != 0xFFFF_FFFF {
+                let bi = best.to_u64()
+                let t = es.tramps.items[bi]
+                t.state = .Fallthrough
+                es.tramps.items[bi] = t
+                es.tramps.pending -= 1
+                a.bind(t.label)
+                let src = t.blk.to_u64()
+                x64_em_edits_from_es(mut a, mut es, lf, plan.fl, res.edge_edits_at(src, t.succ_idx.to_u64()), t.skip.to_u64(), .Dead)?
+                ft = true
+                ft_ld = lf.ra.blocks[src].loop_depth
+            }
+        }
+    }
+    let align_loop = b > 0 && lf.is_loop_header[b] && lf.ra.blocks[b].loop_depth > 0 &&
+        !lf.ra.blocks[b].cold && spec.loop_align > 1
+    if align_loop {
+        let align = spec.loop_align.to_u64()
+        let rem = a.pos() % align
+        if rem != 0 {
+            let pad = align - rem
+            // Never execute alignment NOPs inside an enclosing loop, and on outer-loop
+            // fallthrough emit at most a single canonical 1..9-byte NOP.
+            if !ft || (ft_ld == 0 && pad <= 9) {
+                a.nop_n(pad)
+            }
+        }
+    }
+}
+
+priv fn x64_em_finish_jts(
+    mut a: Asm,
+    lf: LoweredFunc,
+    jts: [PendingJt],
+    jt_refs: [PendingJtRef],
+    inline_jt: bool,
+) -> Vec<backend.codegen.FragJumpTable> fails { backend.codegen.Error } {
+    let out_jts: Vec<backend.codegen.FragJumpTable> = []
+    if inline_jt {
+        // Emit function-local PIC jump tables inline (i32 offsets relative to table base, zero relocs).
+        for ji in 0..jts.len() {
+            a.align_nop(4)
+            let jt_off = a.pos().to_u32()
+            a.bind(jts[ji].label)
+            for ei in 0..jts[ji].entries.len() {
+                a.emit_rel32_from(jt_off, jts[ji].entries[ei])
+            }
+        }
+        a.finish()?
+    } else {
+        a.finish()?
+        if !jts.is_empty() || !jt_refs.is_empty() {
+            let nsw = lf.switches.len()
+            let sw_to_jt: Vec<u32> = Vec.filled<u32>(nsw, 0xFFFF_FFFF)
+            let labels = a.labels.view_of()
+            let nlbl = labels.len()
+            for ji in 0..jts.len() {
+                let swi = jts[ji].sw_idx.to_u64()
+                if swi >= nsw || sw_to_jt[swi] != 0xFFFF_FFFF {
+                    fail .Internal { item: "x64.emit", what: "x64 emit: duplicate or invalid jump table index" }
+                }
+                sw_to_jt[swi] = ji.to_u32()
+                let ents = jts[ji].entries.view_of()
+                let targets: Vec<u32> = Vec.with_capacity<u32>(ents.len())
+                for ei in 0..ents.len() {
+                    let lidx = ents[ei].idx()
+                    if lidx >= nlbl || labels[lidx] == 0xFFFF_FFFF {
+                        fail .Internal { item: "x64.emit", what: "x64 emit: unbound jump table target label" }
+                    }
+                    targets.push(labels[lidx])
+                }
+                out_jts.push(backend.codegen.FragJumpTable { lea_offs: [], targets: move targets })
+            }
+            for ri in 0..jt_refs.len() {
+                let jr = jt_refs[ri]
+                let swi = jr.sw_idx.to_u64()
+                if swi >= nsw || sw_to_jt[swi] == 0xFFFF_FFFF {
+                    fail .Internal { item: "x64.emit", what: "x64 emit: dangling JumpTableAddr without SwitchJt" }
+                }
+                out_jts[sw_to_jt[swi].to_u64()].lea_offs.push(jr.disp_off)
+            }
+        }
+    }
+    out_jts
+}
+
+priv fn x64_em_split_bounds_ok(a: Asm, jt_refs: [PendingJtRef], cut: u32) -> bool {
+    if a.err is .Some(_) { return false }
+    let total = a.bytes.len()
+    let cut_u64 = cut.to_u64()
+    if cut == 0 || cut_u64 >= total || total >= 0x8000_0000 { return false }
+    if total - cut_u64 < X64_COLD_SPLIT_MIN_BYTES { return false }
+    for r in a.relocs.view_of() {
+        let off = r.offset.to_u64()
+        let w = r.kind.byte_width()
+        if off > total || w > total - off { return false }
+        if off < cut_u64 && off + w > cut_u64 { return false }
+    }
+    for jr in jt_refs {
+        let off = jr.disp_off.to_u64()
+        if off > total || 4 > total - off { return false }
+        if off < cut_u64 && off + 4 > cut_u64 { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum X64SplitPhase {
+    Pre,
+    Post,
+}
+
+priv fn x64_em_is_rel32_branch_at(bytes: [u8], disp_off: u32, min_off: u32) -> bool {
+    if disp_off >= min_off + 1 && bytes[(disp_off - 1).to_u64()] == 0xE9 {
+        return true
+    }
+    if disp_off >= min_off + 2 && bytes[(disp_off - 2).to_u64()] == 0x0F {
+        let op = bytes[(disp_off - 1).to_u64()]
+        if op >= 0x80 && op <= 0x8F { return true }
+    }
+    false
+}
+
+/// Shared bounds, cross-cut `rel32` fixup, and profitability check for cutting `a` at `cut`.
+/// `.Pre` checks `a.branches` before relaxation so unprofitable cold tails never force cross-cut
+/// branches to stay `rel32`; `.Post` verifies encoded `rel32` opcodes and `jts` before slicing.
+priv fn x64_em_can_split(a: Asm, jts: [PendingJt], jt_refs: [PendingJtRef], cut: u32, phase: X64SplitPhase) -> bool {
+    if !x64_em_split_bounds_ok(a, jt_refs, cut) { return false }
+    let total = a.bytes.len()
+    let cut_u64 = cut.to_u64()
+    let bytes = a.bytes.view_of()
+    let labels = a.labels.view_of()
+    let nlbl = labels.len()
+    let fixups = a.fixups.view_of()
+    let branches = a.branches.view_of()
+    let (nbr, bi, cross_count): (u64, u64, u64) = (branches.len(), 0, 0)
+    for fi in 0..fixups.len() {
+        let fx = fixups[fi]
+        let off = fx.offset.to_u64()
+        if off > total || 4 > total - off || (off < cut_u64 && off + 4 > cut_u64) { return false }
+        let lidx = fx.label.idx()
+        if lidx >= nlbl { return false }
+        let tgt = labels[lidx]
+        if tgt == ENC_UNBOUND || tgt.to_u64() >= total { return false }
+        let src_cold = fx.offset >= cut
+        if src_cold == (tgt >= cut) { continue }
+        if fx.rip_after != fx.offset + 4 || fx.addend != 0 { return false }
+        if phase == .Pre {
+            while bi < nbr && branches[bi].fixup_idx.to_u64() < fi { bi += 1 }
+            if bi >= nbr || branches[bi].fixup_idx.to_u64() != fi { return false }
+            let hdr_len: u32 = match branches[bi].kind { .Jmp => 1, .Jcc(_) => 2 }
+            if fx.offset < hdr_len || (src_cold && fx.offset - hdr_len < cut) { return false }
+        } else {
+            let min_off: u32 = if src_cold { cut } else { 0 }
+            if !x64_em_is_rel32_branch_at(bytes, fx.offset, min_off) { return false }
+        }
+        cross_count += 1
+    }
+    if phase == .Post {
+        for ji in 0..jts.len() {
+            for lbl in jts[ji].entries.view_of() {
+                let lidx = lbl.idx()
+                if lidx >= nlbl || labels[lidx] == ENC_UNBOUND || labels[lidx].to_u64() >= total { return false }
+            }
+        }
+    }
+    total - cut_u64 > cross_count * 4 + 16
+}
+
+/// True when `lf` is eligible for trailing cold-block splitting (real PGO, no `returns_twice`,
+/// no debug vars or line locations, and no inline jump table).
+priv fn x64_em_lf_can_split_cold(lf: LoweredFunc, inline_jt: bool) -> bool {
+    lf.real_pgo &&
+        !lf.has_returns_twice &&
+        !lf.ra.has_returns_twice &&
+        lf.debug_vars.is_empty() &&
+        !lf.has_debug_vars &&
+        lf.minst_loc.is_empty() &&
+        !inline_jt
+}
+
+/// Remove cross-cut `rel32` branch fixups from `a`, zeroing their 4-byte disp
+/// fields, and return `(hot_to_cold, cold_to_hot)` relative to each half.
+priv fn x64_em_take_cross_fixups(
+    mut a: Asm,
+    cut: u32,
+) -> (Vec<backend.codegen.FragCrossReloc>, Vec<backend.codegen.FragCrossReloc>) {
+    let h2c: Vec<backend.codegen.FragCrossReloc> = []
+    let c2h: Vec<backend.codegen.FragCrossReloc> = []
+    let nfx = a.fixups.len()
+    let write: u64 = 0
+    for i in 0..nfx {
+        let fx = a.fixups[i]
+        let tgt = a.labels[fx.label.idx()]
+        let src_cold = fx.offset >= cut
+        let tgt_cold = tgt >= cut
+        if src_cold != tgt_cold {
+            a.patch_u32(fx.offset.to_u64(), 0)
+            if src_cold {
+                c2h.push(backend.codegen.FragCrossReloc { offset: fx.offset - cut, target: tgt })
+            } else {
+                h2c.push(backend.codegen.FragCrossReloc { offset: fx.offset, target: tgt - cut })
+            }
+        } else {
+            a.fixups[write] = fx
+            write += 1
+        }
+    }
+    a.fixups.truncate(write)
+    (move h2c, move c2h)
+}
+
+/// Slice finalized `a.bytes` and `a.relocs` at `cut` and tag cold jump-table
+/// `lea_offs` and `targets` with `codegen.JT_COLD_BIT`.
+priv fn x64_em_slice_cold(
+    mut a: Asm,
+    mut jts: Vec<backend.codegen.FragJumpTable>,
+    cut: u32,
+    move hot_to_cold: Vec<backend.codegen.FragCrossReloc>,
+    move cold_to_hot: Vec<backend.codegen.FragCrossReloc>,
+) -> EmittedCold {
+    for ji in 0..jts.len() {
+        for k in 0..jts[ji].lea_offs.len() {
+            let lo = jts[ji].lea_offs[k]
+            if lo >= cut {
+                jts[ji].lea_offs[k] = (lo - cut) | backend.codegen.JT_COLD_BIT
+            }
+        }
+        for k in 0..jts[ji].targets.len() {
+            let t = jts[ji].targets[k]
+            if t >= cut {
+                jts[ji].targets[k] = (t - cut) | backend.codegen.JT_COLD_BIT
+            }
+        }
+    }
+    let cold_relocs: Vec<AsmReloc> = []
+    let nr = a.relocs.len()
+    let rw: u64 = 0
+    for i in 0..nr {
+        let r = a.relocs[i]
+        if r.offset >= cut {
+            cold_relocs.push(AsmReloc {
+                offset: r.offset - cut,
+                sym: r.sym,
+                kind: r.kind,
+                addend: r.addend,
+            })
+        } else {
+            a.relocs[rw] = r
+            rw += 1
+        }
+    }
+    a.relocs.truncate(rw)
+    let cut_u64 = cut.to_u64()
+    let total = a.bytes.len()
+    let cold_text = Vec.with_capacity<u8>(total - cut_u64)
+    cold_text.push_bytes(a.bytes.view_range(cut_u64, total))
+    a.bytes.truncate(cut_u64)
+    EmittedCold {
+        text: move cold_text,
+        relocs: move cold_relocs,
+        hot_to_cold: move hot_to_cold,
+        cold_to_hot: move cold_to_hot,
+    }
+}
+
+@inline(always)
+priv fn x64_em_invalidate_peep(mut es: X64EmitState) {
+    es.flags.last_cmp.valid = false
+    es.flags.last_cmp.zf_valid = false
+    es.flags.setcc_reg = X64_NO_SETCC_REG
+    es.flags.copy_dst = X64_NO_SETCC_REG
+    es.xmm15_zero = false
+}
+
+@inline(always)
+priv fn x64_em_reset_peep(mut es: X64EmitState) {
+    es.flags = x64_em_flag_state_empty()
+    es.xmm15_zero = false
+    es.pre_hoist = .Neither
+}
+
+@derive(Copy, Eq)
+priv enum X64ZbfTrack {
+    Keep,
+    Drop,
+}
+
+@derive(Copy)
+priv struct X64EditTrack {
+    priv skip0: u64,
+    priv skip1: u64,
+    priv xchg_mask: u64 = 0,
+    priv zbf: X64ZbfTrack = .Keep,
+}
+
+@inline(always)
+priv fn x64_em_xchg_copy_ok(es: X64EmitState, lf: LoweredFunc) -> bool {
+    es.min_size && !lf.has_returns_twice && es.blk_frame == .Normal && !es.sw_frameless
+}
+
+/// Emit a dead-source GPR copy `d <- s` as short `xchg` with `RAX`, updating tracked
+/// compare, copy, zero-bitfield, and spill-cache state for both clobbered operands.
+priv fn x64_em_emit_xchg_copy(
+    mut a: Asm, mut es: X64EmitState, mut sc: backend.codegen.SpillCache,
+    lf: LoweredFunc, d: u8, s: u8,
+) {
+    let rz = es.flags.reg_zbf
+    a.xchg_rr(x64_em_gpr_copy_sz(d, s, rz), d, s)
+    let lc = es.flags.last_cmp
+    x64_em_kill_cmp_reg(mut lc, d)
+    x64_em_kill_cmp_reg(mut lc, s)
+    es.flags.last_cmp = lc
+    es.flags.setcc_reg = X64_NO_SETCC_REG
+    es.flags.copy_dst = X64_NO_SETCC_REG
+    es.flags.copy_src = X64_NO_SETCC_REG
+    let prev_s = x64_em_zbf_get(rz, s)
+    let rz_next = if rz != 0 && !lf.r11_allocatable { x64_em_zbf_set(rz, R11, 0) } else { rz }
+    es.flags.reg_zbf = x64_em_zbf_set(x64_em_zbf_set(rz_next, d, prev_s), s, 0)
+    if sc.active_mask() != 0 {
+        let si = x64_em_spill_cache_idx(gpr_preg(s), lf.r11_allocatable)
+        let di = x64_em_spill_cache_idx(gpr_preg(d), lf.r11_allocatable)
+        x64_em_spill_cache_copy(mut sc, di, si, 1)
+        sc.kill_idx(si)
+    }
+}
+
+@inline(always)
+priv fn x64_em_emit_edits_tracked(
+    mut a: Asm, mut es: X64EmitState, mut sc: backend.codegen.SpillCache,
+    plan: X64EmitPlan, lf: LoweredFunc, edits: [backend.codegen.Edit],
+    tr: X64EditTrack,
+) fails { backend.codegen.Error } {
+    es.flags.setcc_reg = X64_NO_SETCC_REG
+    es.xmm15_zero = false
+    let lc = es.flags.last_cmp
+    let mode = x64_em_push_imm_mode(es, plan.fl)
+    let track_zbf = tr.zbf == .Keep
+    let zbf: Option<u64> = if track_zbf { .Some(es.flags.reg_zbf) } else { .None }
+    let skip = X64EditSkip {
+        skip_idx: tr.skip0,
+        skip2: tr.skip1,
+        mode,
+        clobber_flags: es.min_size && !es.ovf_flags_live,
+        xchg_mask: tr.xchg_mask,
+        zbf,
+    }
+    let rz_out = x64_em_edits_cmp_skip_imm(mut a, mut es.jt, mut lc, mut sc, lf, plan.fl, edits, skip)?
+    es.flags.last_cmp = lc
+    x64_em_copy_after_edits(mut es, edits, tr.skip0, tr.skip1, tr.xchg_mask)
+    if track_zbf {
+        es.flags.reg_zbf = rz_out
+    }
+}
+
+/// Emit RA edits in a shrink-wrapped frameless block, optionally skipping
+/// edits targeting callee-saved GPRs or spill slots (which `sp.defer` replays
+/// immediately after the deferred prologue).
+priv fn x64_em_sw_emit_edits(
+    mut a: Asm, mut es: X64EmitState, mut sc: backend.codegen.SpillCache,
+    plan: X64EmitPlan, lf: LoweredFunc, edits: [backend.codegen.Edit], skip_framed: bool,
+) fails { backend.codegen.Error } {
+    let n = edits.len()
+    if n == 0 { return }
+    let has_skip = if skip_framed {
+        for e in edits { if !x64_em_sw_loc_ok(e.to) { break true } } else { false }
+    } else {
+        false
+    }
+    if !has_skip {
+        x64_em_emit_edits_tracked(mut a, mut es, mut sc, plan, lf, edits, X64EditTrack { skip0: n, skip1: n })?
+        return
+    }
+    for i in 0..n {
+        if !x64_em_sw_loc_ok(edits[i].to) { continue }
+        let j = i + 1
+        x64_em_emit_edits_tracked(mut a, mut es, mut sc, plan, lf, edits[i..j], X64EditTrack { skip0: 1, skip1: 1 })?
+    }
+}
+
+priv fn x64_em_sw_emit_range(
+    mut a: Asm,
+    mut es: X64EmitState,
+    mut lines: Vec<backend.obj.LineRow>,
+    mut sc: backend.codegen.SpillCache,
+    plan: X64EmitPlan,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    istart: u64,
+    iend: u64,
+    skip_defer: [X64SwDefer],
+) fails { backend.codegen.Error } {
+    let has_locs = !lf.minst_loc.is_empty()
+    let skip_framed = !skip_defer.is_empty()
+    for ii in istart..iend {
+        x64_em_sw_emit_edits(mut a, mut es, mut sc, plan, lf, res.before_edits[ii].view_of(), skip_framed)?
+        if !res.dead_insts[ii] && !x64_em_sw_has_defer_inst(skip_defer, ii) {
+            x64_em_check_r11_scratch(lf, res, ii)?
+            if has_locs {
+                x64_em_push_line(mut lines, a.bytes.len(), lf.minst_loc[ii])
+            }
+            x64_em_inst(mut a, mut es, plan, lf, res, ii)?
+            es.flags.reg_zbf = x64_em_zbf_inst(es.flags.reg_zbf, lf, res, ii)
+        }
+        x64_em_sw_emit_edits(mut a, mut es, mut sc, plan, lf, res.after_edits[ii].view_of(), skip_framed)?
+    }
+}
+
+/// Emit the frameless `b0` + `early_blk` (ending in bare `ret`), followed by
+/// the deferred prologue, deferred `b0` `Iconst`s, and `b0 -> slow_blk` edge edits.
+/// Before the prologue, the CIE default (`CFA = RSP + 8, RA = CFA - 8`) is exact.
+priv fn x64_em_sw_emit_entry(
+    mut a: Asm,
+    mut es: X64EmitState,
+    mut lines: Vec<backend.obj.LineRow>,
+    mut sc: backend.codegen.SpillCache,
+    plan: X64EmitPlan,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    sp: X64SwPlan,
+    first_main: u64,
+) fails { backend.codegen.Error } {
+    let has_locs = !lf.minst_loc.is_empty()
+    let sw_pro_lbl = a.new_label()
+    let early_lbl = a.new_label()
+    let b0_start = lf.ra.blocks[0].inst_start.to_u64()
+    let b0_end = lf.ra.blocks[0].inst_end.to_u64()
+    let term_ii = b0_end - 1
+
+    a.bind(plan.blk_labels[0])
+    es.sw_frameless = true
+    es.b = 0
+    es.next_blk = sp.early_blk
+    x64_em_reset_peep(mut es)
+    es.ymm_dirty = false
+    sc.clear()
+    x64_em_sw_emit_range(mut a, mut es, mut lines, mut sc, plan, lf, res, b0_start, term_ii, sp.defer.view_of())?
+
+    x64_em_sw_emit_edits(mut a, mut es, mut sc, plan, lf, res.before_edits[term_ii].view_of(), !sp.defer.is_empty())?
+    if has_locs {
+        x64_em_push_line(mut lines, a.bytes.len(), lf.minst_loc[term_ii])
+    }
+    x64_em_check_r11_scratch(lf, res, term_ii)?
+    let prev_cmp = es.flags.last_cmp
+    x64_em_sw_emit_term(mut a, plan.fl, lf, res, prev_cmp, term_ii, sp.early_si, early_lbl, sw_pro_lbl)?
+
+    // Frameless early-return path (moved when single-pred, cloned when shared).
+    a.bind(early_lbl)
+    x64_em_edits_from_es(mut a, mut es, lf, plan.fl, res.edge_edits_at(0, sp.early_si), 0, .Dead)?
+    if sp.skip_blk is .Some(sb) {
+        a.bind(plan.blk_labels[sb])
+    }
+    es.b = sp.early_blk
+    es.next_blk = lf.ra.blocks.len()
+    x64_em_reset_peep(mut es)
+    sc.clear()
+    let rs = lf.ra.blocks[sp.early_blk].inst_start.to_u64()
+    let re = lf.ra.blocks[sp.early_blk].inst_end.to_u64()
+    let ret_ii = re - 1
+    let no_skip: Vec<X64SwDefer> = []
+    x64_em_sw_emit_range(mut a, mut es, mut lines, mut sc, plan, lf, res, rs, ret_ii, no_skip.view_of())?
+    let rbe = res.before_edits[ret_ii].view_of()
+    if !rbe.is_empty() {
+        x64_em_edits_from_es(mut a, mut es, lf, plan.fl, rbe, 0, .Dead)?
+    }
+    if has_locs {
+        x64_em_push_line(mut lines, a.bytes.len(), lf.minst_loc[ret_ii])
+    }
+    a.ret()
+
+    // Framed slow path: emit prologue, deferred `b0` defs/edits, and `b0 -> slow` edge edits.
+    a.bind(sw_pro_lbl)
+    let cfi_pos = es.cfi_pos
+    let ec = es.emit_cfi
+    let pro_sp: X64PrologueSp = if es.min_size { .MinSize } else { .Plain }
+    x64_em_prologue(mut a, plan.fl, ec, pro_sp, mut es.cfi, mut cfi_pos)
+    es.cfi_pos = cfi_pos
+    es.sw_frameless = false
+    es.b = 0
+    x64_em_reset_peep(mut es)
+    for item in sp.defer.view_of() {
+        match item {
+            .Inst(di) => {
+                x64_em_check_r11_scratch(lf, res, di)?
+                if has_locs {
+                    x64_em_push_line(mut lines, a.bytes.len(), lf.minst_loc[di])
+                }
+                x64_em_inst(mut a, mut es, plan, lf, res, di)?
+            }
+            .Edit(e) => {
+                x64_em_edit(mut a, mut es.jt, lf, plan.fl, e)?
+                x64_em_reset_peep(mut es)
+            }
+        }
+    }
+    x64_em_edits_from_es(mut a, mut es, lf, plan.fl, res.edge_edits_at(0, sp.slow_si), 0, .Dead)?
+    if sp.slow_blk != first_main {
+        x64_em_jmp(mut a, plan.blk_labels[sp.slow_blk])
+    }
+}
+
+priv fn x64_em_slot_cfa_offs(lf: LoweredFunc, fl: FrameLayout) -> Vec<Option<i64>> {
+    let nslots = lf.slots.len()
+    let has_lay = lf.slot_layout.offsets.len() == nslots
+    let offs: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(nslots)
+    for si in 0..nslots {
+        let s = lf.slots[si]
+        let sz = s.size.to_u64()
+        let excl = !has_lay || (si < lf.slot_layout.exclusive.len() && lf.slot_layout.exclusive[si])
+        let off: Option<i64> = if !s.dead && sz != 0 && excl && si < fl.slot_offs.len() {
+            let soff = fl.slot_offs[si]
+            // push rbp; mov rbp, rsp runs before CSR pushes: CFA = RBP + 16, RSP = RBP - fp_to_sp.
+            if soff <= fl.sub_rsp && sz <= fl.sub_rsp - soff { .Some(soff.to_i64() - fl.fp_to_sp - 16) } else { .None }
+        } else {
+            .None
+        }
+        offs.push(off)
+    }
+    offs
+}
+
+@inline(always)
+priv fn x64_em_epilogue_op_count(fl: FrameLayout) -> u64 {
+    let frame_push: u64 = if fl.sub_rsp > 0 || fl.has_dyn_alloca { 1 } else { 0 }
+    let fp_push: u64 = if fl.use_fp { 1 } else { 0 }
+    fl.saved_regs.len() + fl.saved_xmms.len() + frame_push + fp_push
+}
+
+/// Share one epilogue across multiple returns when the frame restore is large enough,
+/// aliasing framed ret-only blocks directly to `epilogue_lbl` so branches skip stubs
+/// and edge trampolines targeting distinct ret-only blocks share one dedup bucket.
+priv fn x64_em_plan_shared_epilogue(
+    mut a: Asm, mut blk_labels: Vec<Label>, mut tramps: EdgeTrampTable,
+    lf: LoweredFunc, res: backend.codegen.RaResult,
+    sw_skip_blk: Option<u64>, ymm_in: [bool],
+) -> Label {
+    let nb = lf.ra.blocks.len()
+    let ret_count: u64 = 0
+    let need_rets: u64 = if sw_skip_blk is .Some(_) { 3 } else { 2 }
+    // `.Ret` is only emitted as the final instruction of a zero-successor block.
+    let epilogue_lbl: Label = for bi in 0..nb {
+        if !lf.ra.blocks[bi].succs.is_empty() { continue }
+        let bs = lf.ra.blocks[bi].inst_start.to_u64()
+        let be = lf.ra.blocks[bi].inst_end.to_u64()
+        if be > bs && !res.dead_insts[be - 1] && lf.minsts[be - 1] is .Ret {
+            ret_count += 1
+            if ret_count >= need_rets { break a.new_label() }
+        }
+    } else {
+        Label.none()
+    }
+    if epilogue_lbl.is_none() { return epilogue_lbl }
+    let epi_blk: u32 = 0xFFFF_FFFF
+    let bls: [Label] = blk_labels.slice_mut(0, nb)
+    for bi in 1..nb {
+        if sw_skip_blk == .Some(bi) { continue }
+        let ymm_clean = !lf.uses_ymm || !ymm_in[bi]
+        if x64_em_is_ret_only_blk(tramps, lf, bi, ymm_clean) {
+            bls[bi] = epilogue_lbl
+            if epi_blk == 0xFFFF_FFFF { epi_blk = bi.to_u32() }
+        }
+    }
+    if epi_blk != 0xFFFF_FFFF {
+        tramps.epi_lbl = epilogue_lbl
+        tramps.epi_blk = epi_blk
+    }
+    epilogue_lbl
+}
+
+/// Emit the instructions and surrounding RA edits of block `es.b`, returning any
+/// orphan-evacuation restore indices `(evac_r0, evac_r1)` on a branch terminator.
+priv fn x64_em_emit_block_body(
+    mut a: Asm, mut es: X64EmitState,
+    mut lines: Vec<backend.obj.LineRow>, mut sc: backend.codegen.SpillCache, mut pl: X64PregLive,
+    plan: X64EmitPlan, lf: LoweredFunc, res: backend.codegen.RaResult,
+    trap_frame: Option<X64TrapFrame>,
+) -> (u64, u64) fails { backend.codegen.Error } {
+    let b = es.b
+    let next_blk = es.next_blk
+    let nb = lf.ra.blocks.len()
+    let has_locs = !lf.minst_loc.is_empty()
+    let minsts = lf.minsts.view_of()
+    let dead_insts = res.dead_insts.view_of()
+    let before_edits = res.before_edits.view_of()
+    let after_edits = res.after_edits.view_of()
+    let evac_r0: u64 = X64_NO_EDIT
+    let evac_r1: u64 = X64_NO_EDIT
+    let ovf_fused_cc: Option<Cond> = .None
+    let ovf_fused_at: u64 = 0
+    es.xmm15_zero = false
+    let skip_until: u64 = 0
+    let trap_aligned = false
+    es.trap_aligned = false
+    es.ovf_flags_live = false
+    let xchg_ok = x64_em_xchg_copy_ok(es, lf)
+    let istart = lf.ra.blocks[b].inst_start.to_u64()
+    let iend = lf.ra.blocks[b].inst_end.to_u64()
+    for ii in istart..iend {
+        if ii < skip_until { continue }
+        let be = before_edits[ii].view_of()
+        let is_dead = dead_insts[ii]
+        let folded: Option<FoldedReload> = .None
+        if !be.is_empty() {
+            es.xmm15_zero = false
+            if !is_dead && !(ii == ovf_fused_at && ovf_fused_cc is .Some(_)) {
+                folded = x64_em_try_fold_reload(lf, res, b, ii, iend, be, mut pl)
+                if folded is .Some(fr) {
+                    if fr.kind == .Stack && x64_em_spill_cache_edit_hits(sc, lf.r11_allocatable, be, fr.edit_idx) {
+                        folded = .None
+                    } else {
+                        let fr2 = x64_em_attach_orphan_evac(es.tramps, lf, res, b, next_blk, ii, be, fr)
+                        if fr2.evac_save != X64_NO_EDIT && (lf.ra.insts[ii].flags & backend.codegen.RA_INST_BRANCH) != 0 {
+                            evac_r0 = fr2.evac_r0
+                            evac_r1 = fr2.evac_r1
+                        }
+                        folded = .Some(fr2)
+                    }
+                }
+            }
+            let skip_idx = be.len()
+            let skip_evac = be.len()
+            if folded is .Some(fr) {
+                skip_idx = fr.edit_idx
+                if fr.evac_save < be.len() { skip_evac = fr.evac_save }
+            }
+            if lf.uses_ymm && !es.ymm_dirty && x64_em_edits_dirty_ymm(lf, be) { es.ymm_dirty = true }
+            let be_xchg = if xchg_ok && skip_idx == be.len() && skip_evac == be.len() {
+                x64_em_edits_xchg_mask(plan.fl, lf, res, b, ii, be, .Before)
+            } else {
+                0
+            }
+            x64_em_emit_edits_tracked(mut a, mut es, mut sc, plan, lf, be, X64EditTrack { skip0: skip_idx, skip1: skip_evac, xchg_mask: be_xchg })?
+        }
+        let has_next = ii + 1 < iend
+        let ae_ii = ii
+        if !is_dead {
+            x64_em_check_r11_scratch(lf, res, ii)?
+            let mi = minsts[ii]
+            if has_locs && !(mi is .Trap && x64_em_omit_trap(es, lf, res, ii)) {
+                x64_em_push_line(mut lines, a.bytes.len(), lf.minst_loc[ii])
+            }
+            if trap_frame is .Some(tf) {
+                if !trap_aligned && (mi is .Call || mi is .CallIndirect || mi is .CallIndirectM || mi is .TlsAddrGd) {
+                    trap_aligned = true
+                    es.trap_aligned = true
+                    es.fell_through = false
+                    let more = next_blk < nb || x64_em_has_pending_tramp(es.tramps) || !es.br3_stubs.is_empty()
+                    let cp = es.cfi_pos
+                    let ec = es.emit_cfi
+                    if ec && more {
+                        cp = x64_em_cfi_op(mut es.cfi, cp, a.pos(), .RememberState)
+                        es.ct_remembered = true
+                    }
+                    if tf == .UnwindFramePtr {
+                        let epi_cfi: X64EpilogueCfi = if ec { .Emit } else { .Omit }
+                        let epi_mode = X64EpilogueMode { ymm: .Keep, cfi: epi_cfi, sp: .Add }
+                        let _ = x64_em_epilogue_body(mut a, plan.fl, epi_mode, mut es.cfi, mut cp)
+                    }
+                    x64_em_trap_frame(mut a, tf, ec, mut es.cfi, mut cp)
+                    es.cfi_pos = cp
+                }
+            }
+            let xchg_copy = false
+            if folded is .Some(fr) {
+                es.xmm15_zero = false
+                es.flags.copy_dst = X64_NO_SETCC_REG
+                x64_em_emit_folded_inst(mut a, mut es, plan, lf, res, ii, fr)?
+            } else {
+                let emitted_fused = false
+                if ii == ovf_fused_at {
+                    if ovf_fused_cc is .Some(fcc) {
+                        ovf_fused_cc = .None
+                        es.ovf_flags_live = false
+                        es.xmm15_zero = false
+                        x64_em_invalidate_peep(mut es)
+                        match mi {
+                            .BrIf { inv } => {
+                                let bcc = if inv { fcc.invert() } else { fcc }
+                                x64_em_cond_br(mut a, mut es, plan.blk_labels.view_of(), lf, plan.fl, res, b, next_blk, bcc)?
+                            }
+                            .TrapIf => {
+                                let ok = a.new_label()
+                                a.jcc_label(fcc.invert(), ok)
+                                a.ud2()
+                                a.bind(ok)
+                            }
+                            _ => fail .Internal { item: "x64.emit", what: "x64 emit: unexpected fused ovf target" },
+                        }
+                        emitted_fused = true
+                    }
+                }
+                if !emitted_fused {
+                    let skip_setcc = false
+                    if has_next && ovf_fused_cc is .None {
+                        let is_ovf = match mi {
+                            .AddSubOvf | .AddSubOvfImm | .UMulOvfWide | .SMulOvfWide | .MulOvfNarrow => true,
+                            _ => false,
+                        }
+                        if is_ovf {
+                            if x64_em_try_fuse_ovf_br(lf, res, ii, iend) is .Some(fp) {
+                                let (fjj, fcc, fskip) = fp
+                                ovf_fused_at = fjj
+                                ovf_fused_cc = .Some(fcc)
+                                es.ovf_flags_live = true
+                                skip_setcc = fskip
+                            }
+                        }
+                    }
+                    if skip_setcc {
+                        es.xmm15_zero = false
+                        x64_em_invalidate_peep(mut es)
+                        x64_em_emit_ovf_flags(mut a, res, mi, lf.ra.insts[ii].op_start.to_u64())?
+                    } else {
+                        let next_ii = if has_next && (mi is .StoreImm) {
+                            let z15 = es.xmm15_zero
+                            let ms = es.min_size && !es.ovf_flags_live
+                            let (end_ii, clobbered) = x64_em_coalesce_zero_stores(mut a, mut z15, plan.fl, lf, res, ii, iend, ms)?
+                            es.xmm15_zero = z15
+                            if clobbered { es.flags.last_cmp = x64_em_no_cmp() }
+                            end_ii
+                        } else if has_next && (mi is .InlineMemcpy) {
+                            let prev_cmp = es.flags.last_cmp
+                            let lc = es.flags.last_cmp
+                            if x64_em_fuse_inline_memcpy(mut a, mut lc, prev_cmp, plan.fl, lf, res, ii, iend)? {
+                                es.flags.last_cmp = lc
+                                es.xmm15_zero = false
+                                ae_ii = ii + 1
+                                ii + 2
+                            } else {
+                                ii
+                            }
+                        } else {
+                            ii
+                        }
+                        if next_ii > ii {
+                            es.flags.setcc_reg = X64_NO_SETCC_REG
+                            es.flags.copy_dst = X64_NO_SETCC_REG
+                            skip_until = next_ii
+                        } else {
+                            let is_gpr_copy = match mi {
+                                .Copy { is_float, ymm: _ } => !is_float,
+                                _ => false,
+                            }
+                            if xchg_ok && is_gpr_copy {
+                                let st = lf.ra.insts[ii].op_start.to_u64()
+                                let d = x64_em_op_reg(res, st, 0)?
+                                let s = x64_em_op_reg(res, st, 1)?
+                                if x64_em_can_xchg_copy(plan.fl, lf, d, s) &&
+                                   x64_em_preg_dead_after(lf, res, b, ii, iend, gpr_preg(s), mut pl) {
+                                    x64_em_emit_xchg_copy(mut a, mut es, mut sc, lf, d, s)
+                                    xchg_copy = true
+                                }
+                            }
+                            if !xchg_copy {
+                                x64_em_inst(mut a, mut es, plan, lf, res, ii)?
+                            }
+                        }
+                    }
+                }
+            }
+            if !xchg_copy {
+                if has_next {
+                    es.flags.reg_zbf = x64_em_zbf_inst(es.flags.reg_zbf, lf, res, ii)
+                }
+                if sc.active_mask() != 0 {
+                    x64_em_spill_cache_inst(mut sc, lf, res, ii)
+                }
+            }
+            if lf.uses_ymm && !es.ymm_dirty && x64_em_minst_dirties_ymm(mi) { es.ymm_dirty = true }
+        }
+        let ae = after_edits[ae_ii].view_of()
+        if !ae.is_empty() {
+            es.xmm15_zero = false
+            if lf.uses_ymm && !es.ymm_dirty && x64_em_edits_dirty_ymm(lf, ae) { es.ymm_dirty = true }
+            let ae_skip = ae.len()
+            if folded is .Some(fr) {
+                if fr.evac_save != X64_NO_EDIT && (lf.ra.insts[ii].flags & backend.codegen.RA_INST_BRANCH) == 0 && fr.evac_r0 < ae.len() {
+                    ae_skip = fr.evac_r0
+                }
+            }
+            let ae_xchg = if xchg_ok && ae_skip == ae.len() {
+                x64_em_edits_xchg_mask(plan.fl, lf, res, b, ae_ii, ae, .After)
+            } else {
+                0
+            }
+            let ae_zbf: X64ZbfTrack = if ae_ii + 1 < iend { .Keep } else { .Drop }
+            x64_em_emit_edits_tracked(mut a, mut es, mut sc, plan, lf, ae, X64EditTrack { skip0: ae_skip, skip1: ae.len(), xchg_mask: ae_xchg, zbf: ae_zbf })?
+        }
+    }
+    es.trap_aligned = false
+    es.ovf_flags_live = false
+    (evac_r0, evac_r1)
+}
+
+priv fn x64_em_func_jt_with_scratch(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    spec: backend.codegen.TargetSpec,
+    inline_jt: bool,
+    mut esc: X64EmitScratch,
+) -> EmittedFunc fails { backend.codegen.Error } {
+    x64_em_func_with_scratch(lf, res, spec, inline_jt, .Off, mut esc)?
+}
+
+priv fn x64_em_func_with_scratch(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    spec: backend.codegen.TargetSpec,
+    inline_jt: bool,
+    cold_split: X64ColdSplit,
+    mut esc: X64EmitScratch,
+) -> EmittedFunc fails { backend.codegen.Error } {
+    let fl = x64_em_build_frame(lf, res)?
+    let trap_frame: Option<X64TrapFrame> = if x64_em_can_defer_trap_frame(lf, res, fl, spec) {
+        let mode: X64TrapFrame = if fl.use_fp { .FramePtr } else { .Align }
+        fl.use_fp = false
+        fl.sub_rsp = 0
+        fl.num_pushes = 0
+        fl.fp_to_sp = 0
+        .Some(mode)
+    } else {
+        .None
+    }
+    let nb = lf.ra.blocks.len()
+    let nsw = lf.switches.len()
+    let a = std.mem.replace(mut esc.asm, Asm.new())
+    a.reset()
+    let code_cap = lf.minsts.len() * 5 + 64
+    let label_cap = nb + nsw + 4
+    a.bytes.reserve(code_cap)
+    a.labels.reserve(label_cap)
+    a.fixups.reserve(label_cap)
+    a.branches.reserve(label_cap)
+    let emit_cfi = spec.wants_eh_frame(0)
+    let cfi: Vec<backend.obj.CfiOp> = if emit_cfi && (!fl.saved_regs.is_empty() || fl.sub_rsp > 0 || fl.use_fp || trap_frame is .Some(_)) {
+        Vec.with_capacity<backend.obj.CfiOp>(fl.saved_regs.len() * 4 + 8)
+    } else {
+        []
+    }
+    let cfi_pos: u64 = 0
+    let lines: Vec<backend.obj.LineRow> = []
+
+    let ct_plan: Option<Vec<bool>> = if nb > 3 { x64_em_plan_cold_trap_sw(lf, res, fl, spec) } else { .None }
+    let sw_plan: Option<X64SwPlan> = if ct_plan is .None { x64_em_plan_shrink_wrap(lf, res, fl, spec) } else { .None }
+    if sw_plan is .None && ct_plan is .None && nb <= 3 {
+        ct_plan = x64_em_plan_cold_trap_sw(lf, res, fl, spec)
+    }
+    if trap_frame is .None && ct_plan is .None && x64_em_can_defer_trap_fp(lf, res, fl, spec) {
+        fl = x64_em_build_frame_mode(lf, res, .DeferTrapFp)?
+        trap_frame = .Some(.UnwindFramePtr)
+        if lf.r11_allocatable && fl.sub_rsp >= 8192 {
+            sw_plan = .None
+        } else if sw_plan is .None {
+            sw_plan = x64_em_plan_shrink_wrap(lf, res, fl, spec)
+        }
+    }
+    if fl.use_fp && res.used_regs.has(gpr_preg(RBP)) {
+        fail .Internal { item: "x64.emit", what: "x64 emit: RBP allocated as GPR while frame pointer is active" }
+    }
+    if !lf.r11_allocatable && res.used_regs.has(gpr_preg(R11)) {
+        fail .Internal { item: "x64.emit", what: "x64 emit: R11 allocated without scratch-operand injection" }
+    }
+    let sw_skip_blk: Option<u64> = if sw_plan is .Some(sp) { sp.skip_blk } else { .None }
+    let has_ct = ct_plan is .Some(_)
+    let has_frame_base = spec.emit_debug_line && emit_cfi && fl.use_fp && !fl.realign &&
+                         !fl.has_dyn_alloca && sw_plan is .None && !has_ct && trap_frame is .None
+    let slot_cfa_offs: Vec<Option<i64>> = if has_frame_base && lf.has_debug_vars && !lf.slots.is_empty() {
+        x64_em_slot_cfa_offs(lf, fl)
+    } else {
+        []
+    }
+    let min_size = lf.min_size || spec.size_goal == .MinSize
+    let pro_sp: X64PrologueSp = if min_size { .MinSize } else { .Plain }
+    if sw_plan is .None && !has_ct {
+        x64_em_prologue(mut a, fl, emit_cfi, pro_sp, mut cfi, mut cfi_pos)
+        if lf.has_va_start {
+            let (rsa_b, rsa_d) = x64_em_va_rsa_mem(fl)?
+            x64_em_save_va_regs(mut a, rsa_b, rsa_d, lf.va_named_gp, lf.va_named_fp)
+        }
+    }
+
+    // Allocate block and jump-table labels before any shrink-wrap helper labels.
+    let blk_labels: Vec<Label> = std.mem.replace(mut esc.blk_labels, [])
+    blk_labels.clear()
+    blk_labels.reserve(nb)
+    for _ in 0..nb { blk_labels.push(a.new_label()) }
+    let jt_labels: Vec<Label> = std.mem.replace(mut esc.jt_labels, [])
+    jt_labels.clear()
+    if nsw > 0 {
+        jt_labels.reserve(nsw)
+        for _ in 0..nsw { jt_labels.push(a.new_label()) }
+    }
+    let jt_refs: Vec<PendingJtRef> = std.mem.replace(mut esc.jt_refs, [])
+    jt_refs.clear()
+    let tramps = std.mem.replace(mut esc.tramps, x64_em_tramp_table_empty())
+    let sw_skip_u32: u32 = if sw_skip_blk is .Some(sb) { sb.to_u32() } else { 0xFFFF_FFFF }
+    x64_em_tramp_table_reset(mut tramps, lf, res, sw_skip_u32, has_ct)
+    let br3_stubs: Vec<Br3Stub> = std.mem.replace(mut esc.br3_stubs, [])
+    br3_stubs.clear()
+
+    let ymm_in: Vec<bool> = if lf.uses_ymm { x64_em_compute_ymm_in(lf, res) } else { [] }
+    let min_epi_ops: u64 = if min_size { 1 } else { 3 }
+    let epilogue_lbl: Label = if !has_ct && x64_em_epilogue_op_count(fl) >= min_epi_ops {
+        x64_em_plan_shared_epilogue(mut a, mut blk_labels, mut tramps, lf, res, sw_skip_blk, ymm_in.view_of())
+    } else {
+        Label.none()
+    }
+
+    let plan = X64EmitPlan {
+        fl: move fl,
+        blk_labels: move blk_labels,
+        sw_skip_blk,
+        ct_plan: move ct_plan,
+    }
+    let es = X64EmitState {
+        tramps: move tramps,
+        br3_stubs: move br3_stubs,
+        jts: [],
+        jt: JtEmit { inline_jt, labels: move jt_labels, refs: move jt_refs },
+        cfi: move cfi,
+        cfi_pos,
+        flags: x64_em_flag_state_empty(),
+        ymm_dirty: false,
+        fell_through: false,
+        epilogue_lbl,
+        epilogue_emitted: false,
+        emit_cfi,
+        opt_size: lf.opt_size || spec.size_goal != .Speed,
+        min_size,
+        ct_remembered: false,
+        blk_frame: .Normal,
+        omitted_trap_pos: 0xFFFF_FFFF_FFFF_FFFF,
+        b: 0,
+        next_blk: 0,
+    }
+
+    let sc = if res.spill_units > 0 && !lf.has_returns_twice {
+        let s = std.mem.replace(mut esc.spill_cache, backend.codegen.SpillCache.new(false))
+        if s.is_enabled() {
+            s.clear()
+            move s
+        } else {
+            backend.codegen.SpillCache.new(true)
+        }
+    } else {
+        backend.codegen.SpillCache.new(false)
+    }
+    esc.preg_live.fn_ready = false
+    let start_b: u64 = 0
+    let prev_b: Option<u64> = .None
+    let sw_slow_blk: u64 = nb
+    if sw_plan is .Some(sp) {
+        let first_main: u64 = if sw_skip_blk == .Some(1) { 2 } else { 1 }
+        sw_slow_blk = sp.slow_blk
+        x64_em_sw_emit_entry(mut a, mut es, mut lines, mut sc, plan, lf, res, sp, first_main)?
+        start_b = 1
+    }
+
+    let ra_blocks = lf.ra.blocks.view_of()
+    let pred_cnt: Vec<u8> = if nb > 1 && !lf.has_returns_twice { x64_em_pred_counts(lf) } else { [] }
+    let prev_evac_r0: u64 = X64_NO_EDIT
+    let prev_evac_r1: u64 = X64_NO_EDIT
+    let cold_start = nb
+    while cold_start > start_b {
+        let cb = cold_start - 1
+        if sw_skip_blk != .Some(cb) && !ra_blocks[cb].cold { break }
+        cold_start = cb
+    }
+    let want_split = cold_split == .Allow &&
+        backend.codegen.can_split_cold_target(spec) &&
+        x64_em_lf_can_split_cold(lf, inline_jt) &&
+        !emit_cfi &&
+        cold_start > start_b &&
+        cold_start < nb
+    let cold_minsts: u64 = 0
+    if want_split {
+        for cb in cold_start..nb {
+            if sw_skip_blk == .Some(cb) { continue }
+            cold_minsts += (ra_blocks[cb].inst_end - ra_blocks[cb].inst_start).to_u64()
+        }
+    }
+    let cold_cut_lbl = Label.none()
+    let split_attempted = false
+    let ct_body: Vec<bool> = if plan.ct_plan is .Some(ctf) { x64_em_ct_body_flags(lf, ctf.view_of()) } else { [] }
+    let flushed_hot_tramps = false
+    let ej_keep: Vec<bool> = []
+    for b in start_b..nb {
+        if sw_skip_blk == .Some(b) { continue }
+        let entry_pb = prev_b
+        let prev_ld: u8 = 0
+        let falls_through = false
+        if prev_b is .Some(pb) {
+            prev_ld = ra_blocks[pb].loop_depth
+            falls_through = es.fell_through
+        } else if start_b == 1 {
+            falls_through = sw_slow_blk == b
+        }
+        let cut_here = false
+        let cut_jmp_to_b = false
+        if want_split && !split_attempted && b >= cold_start {
+            split_attempted = true
+            if !falls_through {
+                cut_here = true
+            } else if cold_minsts >= X64_COLD_SPLIT_FT_MIN_INSTS {
+                // Break fallthrough from the last hot block into the cold suffix.
+                x64_em_jmp(mut a, plan.blk_labels[b])
+                falls_through = false
+                cut_here = true
+                cut_jmp_to_b = true
+            }
+        }
+        if !flushed_hot_tramps && b >= cold_start && !falls_through {
+            flushed_hot_tramps = true
+            if es.tramps.pending != 0 {
+                x64_em_flush_tramps(mut a, mut es, plan, lf, res, ymm_in.view_of(), .HotOnly)?
+            }
+        }
+        if cut_here {
+            // Keep 3-way compare stubs requested by hot blocks in the hot half.
+            if !es.br3_stubs.is_empty() {
+                for st in es.br3_stubs {
+                    a.bind(st.label)
+                    x64_em_jcc(mut a, st.cc_gt, st.t_lbl)
+                    x64_em_jmp(mut a, st.f_lbl)
+                }
+                es.br3_stubs.clear()
+            }
+            // Keep a trailing hot noreturn call's return RIP inside the hot section.
+            if es.omitted_trap_pos == a.pos() {
+                a.ud2()
+            }
+            if a.pos() > 0 {
+                cold_cut_lbl = a.new_label()
+                a.bind(cold_cut_lbl)
+            }
+        }
+        let next_blk = if sw_skip_blk == .Some(b + 1) { b + 2 } else { b + 1 }
+        let is_epi_alias = !epilogue_lbl.is_none() && plan.blk_labels[b] == epilogue_lbl
+        if !falls_through && !has_ct && b > 0 {
+            if is_epi_alias && es.epilogue_emitted { continue }
+            if !cut_jmp_to_b && b != sw_slow_blk && es.tramps.head_for_blk[b] == 0xFFFF_FFFF {
+                if x64_em_empty_jmp_succ(es.tramps, lf, b) is .Some(ej_tgt) {
+                    if ej_tgt != 0 && ej_tgt != b && ej_tgt.to_u32() != es.tramps.sw_skip {
+                        if ej_keep.is_empty() { ej_keep = x64_em_compute_ej_keep(es.tramps, lf) }
+                        if !ej_keep[b] { continue }
+                    }
+                }
+            }
+        }
+        let is_ct_framed = if plan.ct_plan is .Some(ct_framed) { ct_framed[b] } else { false }
+        let is_ct_body = is_ct_framed && ct_body[b]
+        let ct_more = is_ct_framed && (next_blk < nb || x64_em_has_pending_tramp(es.tramps) ||
+            !es.br3_stubs.is_empty() || !ra_blocks[b].succs.is_empty())
+        es.ct_remembered = false
+        if is_ct_body && es.emit_cfi {
+            // Cover any framed prefix trampoline and loop-align NOPs before `b`.
+            let cp = es.cfi_pos
+            x64_em_framed_cfi(plan.fl, a.pos(), ct_more, mut es.cfi, mut cp)
+            es.cfi_pos = cp
+            es.ct_remembered = ct_more
+        }
+        x64_em_emit_block_prefix(mut a, mut es, plan, lf, res, spec, b, prev_ld, falls_through)?
+        if !is_epi_alias {
+            a.bind(plan.blk_labels[b])
+        }
+        prev_b = .Some(b)
+        es.b = b
+        es.next_blk = next_blk
+        // Default conservatively to true; terminators clear it when they cannot fall through.
+        es.fell_through = true
+        if has_ct {
+            if is_ct_framed {
+                es.blk_frame = .FramedSink
+                if !is_ct_body {
+                    let cp = es.cfi_pos
+                    if emit_cfi && ct_more {
+                        cp = x64_em_cfi_op(mut es.cfi, cp, a.pos(), .RememberState)
+                        es.ct_remembered = true
+                    }
+                    x64_em_prologue(mut a, plan.fl, emit_cfi, pro_sp, mut es.cfi, mut cp)
+                    es.cfi_pos = cp
+                }
+            } else {
+                es.blk_frame = .Frameless
+            }
+        }
+        let carry_cmp = es.flags.last_cmp
+        x64_em_reset_peep(mut es)
+        sc.clear()
+        if !lf.has_returns_twice && b > 0 && falls_through && es.blk_frame == .Normal && pred_cnt[b] == 1 {
+            if entry_pb is .Some(pb) {
+                if !is_epi_alias && b != sw_slow_blk { es.flags.last_cmp = carry_cmp }
+                if sc.is_enabled() { x64_em_seed_fallthrough_sc(mut sc, lf, res, pb, b, prev_evac_r0, prev_evac_r1) }
+            }
+        }
+        es.ymm_dirty = if lf.uses_ymm { ymm_in[b] } else { false }
+        let (er0, er1) = x64_em_emit_block_body(mut a, mut es, mut lines, mut sc, mut esc.preg_live, plan, lf, res, trap_frame)?
+        prev_evac_r0 = er0
+        prev_evac_r1 = er1
+        if es.ct_remembered {
+            let cp = es.cfi_pos
+            es.cfi_pos = x64_em_cfi_op(mut es.cfi, cp, a.pos(), .RestoreState)
+            es.ct_remembered = false
+        }
+    }
+
+    if es.tramps.pending != 0 {
+        x64_em_flush_tramps(mut a, mut es, plan, lf, res, ymm_in.view_of(), .All)?
+    }
+    for st in es.br3_stubs {
+        a.bind(st.label)
+        x64_em_jcc(mut a, st.cc_gt, st.t_lbl)
+        x64_em_jmp(mut a, st.f_lbl)
+    }
+    // Keep a trailing noreturn call's return RIP inside the function/FDE if later blocks were skipped.
+    if es.omitted_trap_pos == a.pos() {
+        a.ud2()
+    }
+
+    let out_cfi = std.mem.replace(mut es.cfi, [])
+    let relax_cut: u32 = if !cold_cut_lbl.is_none() && lines.is_empty() && out_cfi.is_empty() {
+        let raw_cut = a.labels[cold_cut_lbl.idx()]
+        if x64_em_can_split(a, [], es.jt.refs.view_of(), raw_cut, .Pre) { raw_cut } else { RLX_UNBOUND }
+    } else {
+        RLX_UNBOUND
+    }
+    if relax_cut == RLX_UNBOUND {
+        x64_em_relax_branches(mut a, mut out_cfi, mut lines, mut es.jt.refs)?
+    } else {
+        x64_em_relax_branches_cut(mut a, mut out_cfi, mut lines, mut es.jt.refs, relax_cut)?
+    }
+    let split_cut: u32 = if relax_cut != RLX_UNBOUND {
+        let new_cut = a.labels[cold_cut_lbl.idx()]
+        if x64_em_can_split(a, es.jts.view_of(), es.jt.refs.view_of(), new_cut, .Post) { new_cut } else { RLX_UNBOUND }
+    } else {
+        RLX_UNBOUND
+    }
+    let h2c: Vec<backend.codegen.FragCrossReloc> = []
+    let c2h: Vec<backend.codegen.FragCrossReloc> = []
+    if split_cut != RLX_UNBOUND {
+        let (xh, xc) = x64_em_take_cross_fixups(mut a, split_cut)
+        h2c = move xh
+        c2h = move xc
+    }
+    let out_jts = x64_em_finish_jts(mut a, lf, es.jts.view_of(), es.jt.refs.view_of(), inline_jt)?
+    let out_cold: Option<EmittedCold> = if split_cut != RLX_UNBOUND {
+        .Some(x64_em_slice_cold(mut a, mut out_jts, split_cut, move h2c, move c2h))
+    } else {
+        .None
+    }
+    esc.blk_labels = std.mem.replace(mut plan.blk_labels, [])
+    esc.jt_labels = std.mem.replace(mut es.jt.labels, [])
+    esc.jt_refs = std.mem.replace(mut es.jt.refs, [])
+    esc.tramps = std.mem.replace(mut es.tramps, x64_em_tramp_table_empty())
+    esc.br3_stubs = std.mem.replace(mut es.br3_stubs, [])
+    if sc.is_enabled() {
+        sc.clear()
+        esc.spill_cache = move sc
+    }
+    EmittedFunc { asm: move a, cfi: move out_cfi, jts: move out_jts, lines: move lines, cold: move out_cold, has_frame_base, slot_cfa_offs: move slot_cfa_offs }
+}

@@ -1,4 +1,4 @@
-/* Internal test-only seams for `pkg/ui_desktop/mac/desktop_mac_tests.m`.
+/* Internal test-only seams for `pkg/ui/desktop/mac/desktop_mac_tests.m`.
  * Compiled only when `-DBLOOD_UI_DESKTOP_TESTING` is defined; not part of `desktop_abi.h`.
  */
 #ifndef BLOOD_UI_DESKTOP_MAC_TEST_HOOKS_H

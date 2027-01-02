@@ -1,0 +1,816 @@
+/// Non-shareable HTTP request-call seam ([[Call]]), adapter from [[Client]] ([[Call.FromClient]]),
+/// and sealed zero-socket in-memory loopback backing store ([[Loopback]], [[Loopback.Memory]]) for
+/// generated `{T}.Http.Loopback` layers emitted by `@derive(http.Api)`.
+///
+/// Keeping [[Call]] non-shareable lets single-threaded reactor handlers and domain layers stay
+/// non-shareable (no mutex required around app state) while generated typed clients
+/// (`{T}.Http.Client`) round-trip in memory through the real HTTP/1.1 [[Conn]] framing path.
+/// Callers executing across forked tasks bridge the `shareable` [[Client]] via
+/// `provide { http.Call.FromClient } { ... }` *inside* each forked task (non-`shareable` [[Call]]
+/// cannot cross a parallel task boundary; inside `par_map`-style closures call a non-`@inline`
+/// `needs { Client }` helper such as [[Client.execute]]).
+///
+/// Covers [[Call]], [[Call.close_body_quiet]], [[Call.execute]], [[Call.FromClient]],
+/// [[Loopback]], [[Loopback.Memory]].
+namespace http
+
+/// Non-shareable HTTP transport seam mirroring [[Client]]'s three response-streaming operations (omitting the streaming upload operations and [[Client.execute_all]]).
+///
+/// Providers stamp every returned [[BodyHandle]] with their own [[BodyMintCap]] obtained from
+/// [[next_client_issuer]] and verify issuer/slot/generation on `read_body` and `close_body`.
+pub service Call {
+    /// Sends `req` and returns the response head plus its must-consume [[BodyHandle]].
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError };
+    /// Reads up to `max_bytes` from `handle`'s response body without consuming `handle`.
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError };
+    /// Consumes `handle` and releases its underlying provider slot or connection.
+    fn close_body(move handle: BodyHandle) fails { ClientError };
+}
+
+/// Consumes `handle` in cleanup (`defer` / `errdefer`), discarding any secondary close error
+/// so cleanup never masks an earlier failure.
+pub fn Call.close_body_quiet(move handle: BodyHandle) needs { Call } {
+    Call.close_body(move handle) ?? ()
+}
+
+/// Sends `req`, buffers the entire response body up to `req.max_response_bytes`, and always
+/// closes the underlying [[BodyHandle]] on normal return or failure.
+///
+/// Fails with `ClientError.Response` (`ResponseError.BodyTooLarge`) if the response body
+/// exceeds `req.max_response_bytes`.
+pub fn Call.execute(req: ClientRequest) -> ClientResponse needs { Call } fails { ClientError } {
+    let opened: OpenedResponse = Call.open(req)?
+    Call.read_response(req, move opened)?
+}
+
+/// Buffers `opened`'s entire response body up to `req.max_response_bytes`, wiping buffered bytes on
+/// failure and always closing the underlying [[BodyHandle]] on normal return or failure.
+///
+/// `opened` must belong to the same underlying provider used for reads and cleanup (for example,
+/// opening `req` via [[Client]] and reading via [[Call.FromClient]] over that same [[Client]]
+/// provider is valid; `req` supplies `max_response_bytes` and response metadata). Fails with
+/// `ClientError.Response` (`ResponseError.BodyTooLarge`) if the response body exceeds
+/// `req.max_response_bytes`.
+pub fn Call.read_response(
+    req: ClientRequest,
+    move opened: OpenedResponse,
+) -> ClientResponse needs { Call } fails { ClientError } {
+    let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+    defer Call.close_body_quiet(move body)
+    let limit: u64 = req.max_response_bytes
+    let out: Vec<u8> = []
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+    loop {
+        let have: u64 = out.len()
+        let rem: u64 = limit - have
+        // Request at most one byte past `rem` (clamped to `CLIENT_READ_CHUNK_BYTES`,
+        // saturating at `std.u64.MAX`) so overflow is detected without unbounded buffering
+        // and an exact-size body still observes EOF or an extra byte.
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < CLIENT_READ_CHUNK_BYTES { probe } else { CLIENT_READ_CHUNK_BYTES }
+        let chunk: ClientBodyChunk = Call.read_body(mut body, ask)?
+        let ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        let n: u64 = data.len()
+        if n > rem {
+            let seen: u64 = if n > std.u64.MAX - have { std.u64.MAX } else { have + n }
+            fail ClientError.Response {
+                method: req.method,
+                url: req.url.clone(),
+                status,
+                headers: move headers,
+                body: [],
+                kind: ResponseError.BodyTooLarge { seen, max: limit },
+            }
+        }
+        if n > 0u64 {
+            if have == 0u64 {
+                // Adopt the first non-empty chunk directly without allocating, copying, or
+                // wiping the temporary; `wipe_transfer` leaves `data` empty for its `defer`,
+                // and `errdefer` still wipes `out` if a later read fails.
+                std.crypto.Wipe.wipe_transfer(mut data, mut out)
+            } else {
+                out.push_bytes(data.view_of())
+            }
+        }
+        if done {
+            break
+        }
+    }
+    ClientResponse {
+        status,
+        headers,
+        body: move out,
+        method: req.method,
+        url: req.url.clone(),
+    }
+}
+
+/// Bridges the enclosing `shareable` [[Client]] onto the non-shareable [[Call]] seam.
+pub layer http.Call.FromClient: Call needs { Client } {
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        Client.open(req)?
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        Client.close_body(move handle)?
+    }
+}
+
+priv fn loopback_shutdown(move store: std.sync.Mutex<http.internal.BodySlotTable>) {
+    let st = std.sync.Mutex.into_inner<http.internal.BodySlotTable>(move store)
+    http.internal.body_slots_wipe(mut st)
+}
+
+priv fn loopback_push_body(mut dst: std.bytes.Bytes, body: ClientBody) {
+    match body {
+        ClientBody.Empty => (),
+        ClientBody.Bytes { data } => dst.push_bytes(data.view_of()),
+        ClientBody.Text { data } => dst.push_str(data),
+        ClientBody.Json { data } => dst.push_str(data),
+    }
+}
+
+/// Sealed, non-shareable body-slot and router-cache backing service strictly for generated
+/// `{T}.Http.Loopback` layers emitted by `@derive(http.Api)`. Provide it with
+/// [[Loopback.Memory]] in `provide { Notes.Memory, http.Loopback.Memory, Notes.Http.Loopback }`.
+@sealed
+pub service Loopback {
+    priv fn get_router(key: std.mem.TypeId) -> Option<Router>
+    priv fn put_router(key: std.mem.TypeId, move router: Router)
+    priv fn alloc_body(method: Method, url: str, move body: Vec<u8>) -> Option<(BodyMintCap, u32, u32)>
+    priv fn read_slot(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError }
+    priv fn close_slot(move handle: BodyHandle) fails { ClientError }
+}
+
+/// In-memory [[Loopback]] backing layer strictly for generated `{T}.Http.Loopback` layers.
+///
+/// Owns a scoped response-body slot table (wiped on scope exit, with a distinct issuer so
+/// [[BodyHandle]] values cannot cross scopes) and a `BTreeMap<std.mem.TypeId, Router>` cache keyed
+/// by the full 128-bit `std.mem.type_id<{T}.Http.Routes>()` so multiple APIs can share one
+/// `provide` scope without colliding. Compiled routers are cloned out before invoking handlers so
+/// nested loopback calls cannot deadlock; failed compiles are not cached.
+///
+/// Both `http://` and `https://` URLs are accepted locally without opening sockets or performing
+/// DNS lookups; invalid URLs, non-canonical IP literals (checked via
+/// `std.sys.ServerHost.parse_bytes`), malformed headers, and forbidden `TRACE` payloads fail with
+/// the same [[ClientError]] variants as `http.client.ClientFetch`. Uses default server [[Config]]
+/// limits (1 MiB body, 8 KiB head), ignores `req.timeout`, and stamps the deterministic fixed
+/// `Date` from the in-memory testkit clock (so callers need no `Clock` service).
+pub layer http.Loopback.Memory: Loopback {
+    let store: std.sync.Mutex<http.internal.BodySlotTable> =
+        std.sync.Mutex.new<http.internal.BodySlotTable>(http.internal.body_slots_new())
+    let routers: std.sync.Mutex<std.BTreeMap<std.mem.TypeId, Router>> =
+        std.sync.Mutex.new<std.BTreeMap<std.mem.TypeId, Router>>(std.BTreeMap.new<std.mem.TypeId, Router>())
+    defer loopback_shutdown(move store)
+
+    fn get_router(key: std.mem.TypeId) -> Option<Router> {
+        let found: Option<Router> = .None
+        std.sync.Mutex.with<std.BTreeMap<std.mem.TypeId, Router>, ()>(routers, { mut map =>
+            found = map.get_cloned(key)
+        })
+        found
+    }
+
+    fn put_router(key: std.mem.TypeId, move router: Router) {
+        std.sync.Mutex.with<std.BTreeMap<std.mem.TypeId, Router>, ()>(routers, { mut map =>
+            map.insert(key, move router)
+        })
+    }
+
+    fn alloc_body(method: Method, url: str, move body: Vec<u8>) -> Option<(BodyMintCap, u32, u32)> {
+        let alloc: Option<(BodyMintCap, u32, u32)> = .None
+        std.sync.Mutex.with<http.internal.BodySlotTable, ()>(store, { mut st =>
+            alloc = http.internal.body_slots_alloc(mut st, method, url, move body)
+        })
+        alloc
+    }
+
+    fn read_slot(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        loopback_read_handle(store, handle, max_bytes)?
+    }
+
+    fn close_slot(move handle: BodyHandle) fails { ClientError } {
+        loopback_close_handle(store, move handle)?
+    }
+}
+
+/// Internal in-flight connection and wire framing snapshot for [[http.internal.LoopbackStep]].
+pub struct http.internal.LoopbackPending {
+    priv conn: Conn,
+    priv frame: ReplyFrame,
+}
+
+/// Internal step returned by [[http.internal.loopback_begin]] for generated `{T}.Http.Loopback`.
+pub enum http.internal.LoopbackStep<R> {
+    Done { opened: OpenedResponse },
+    Dispatch { router: Api.Router<R>, req: Request, pending: http.internal.LoopbackPending },
+}
+
+priv fn loopback_resolve_router<R: ApiTable>(
+    method: Method,
+    url: str,
+) -> Api.Router<R> needs { Loopback } fails { ClientError } {
+    let key: std.mem.TypeId = std.mem.type_id<R>()
+    if Loopback.get_router(key) is .Some(r) {
+        return Api.Router<R> { router: move r }
+    }
+    let compiled: Api.Router<R> = try {
+        http.internal.compile_api_router<R>()?
+    } catch {
+        err => {
+            let msg: str = std.text.show(err)
+            fail ClientError.Request {
+                method,
+                url: url.clone(),
+                kind: RequestError.Transport { detail: "loopback route conflict: $msg" },
+            }
+        },
+    }
+    Loopback.put_router(key, compiled.router.clone())
+    compiled
+}
+
+priv fn loopback_parse_tx(
+    tx: [u8],
+    server_closed: bool,
+    method: Method,
+    url: str,
+    max_body: u64,
+) -> Reply fails { ClientError } {
+    let head_only: bool = method is Method.Head
+    let reader: Reader = Reader.new(max_body, head_only)
+    defer reader.plain.zeroize()
+    if tx.len() > 0u64 {
+        reader.plain.push_bytes(tx)
+        try {
+            reader.process()?
+        } catch {
+            BadReply { at } => fail loopback_bad_reply_error(method, url, BadReply { at }),
+            BodyTooLarge { len, max } => fail loopback_too_large_error(method, url, BodyTooLarge { len, max }),
+        }
+    }
+    if reader.whole() || (reader.open_ended() && server_closed) {
+        return try {
+            reader.reply()?
+        } catch {
+            BadReply { at } => fail loopback_bad_reply_error(method, url, BadReply { at }),
+        }
+    }
+    fail ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: RequestError.BodyRead { detail: "loopback connection ended before reply completed" },
+    }
+}
+
+priv fn loopback_open_reply(
+    req: ClientRequest,
+    move reply: Reply,
+) -> OpenedResponse needs { Loopback } fails { ClientError } {
+    let Reply { status, headers: raw_headers, body: reply_body, trailers: _ } = move reply
+    if std.tasks.scope_cancelled() {
+        std.crypto.Wipe.wipe_in_place(mut reply_body)
+        fail client_fetch_cancelled(req.method, req.url)
+    }
+    let resp_headers: ClientHeaders = try {
+        client_fetch_parse_headers(raw_headers, req.method, req.url, status)?
+    } catch {
+        err => {
+            std.crypto.Wipe.wipe_in_place(mut reply_body)
+            client_fetch_check_cancel(req.method, req.url)?
+            fail err
+        },
+    }
+    match Loopback.alloc_body(req.method, req.url, move reply_body) {
+        .Some((cap, slot, gen)) =>
+            OpenedResponse.new(status, move resp_headers, BodyHandle.mint(cap, slot, gen)),
+        .None => {
+            client_headers_zeroize(mut resp_headers)
+            fail ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: RequestError.Transport { detail: "loopback body slot table exhausted" },
+            }
+        },
+    }
+}
+
+priv fn loopback_read_conn(
+    move conn: Conn,
+    req: ClientRequest,
+) -> OpenedResponse needs { Loopback } fails { ClientError } {
+    defer conn.rx.zeroize()
+    defer conn.tx.zeroize()
+    let server_closed: bool = is_conn_closed(conn, false)
+    let pending: u64 = if conn.tx.len() > conn.sent { conn.tx.len() - conn.sent } else { 0u64 }
+    let reply: Reply = try {
+        let tx_view: [u8] = conn.tx.view_range(conn.sent, conn.sent + pending)
+        let closed_after: bool = server_closed || pending > 0u64
+        loopback_parse_tx(tx_view, closed_after, req.method, req.url, req.max_response_bytes)?
+    } catch {
+        err => {
+            client_fetch_check_cancel(req.method, req.url)?
+            fail err
+        },
+    }
+    loopback_open_reply(req, move reply)?
+}
+
+/// Internal `@derive(http.Api)` helper: validates `req`, resolves/caches `R`'s compiled [[Router]],
+/// and runs HTTP/1.1 head/body framing up to handler dispatch. Returns `.Done` for early framing
+/// replies (such as `400`, `413`, `501`, or `OPTIONS *`) and `.Dispatch` with the original wire
+/// framing snapshot when the handler should answer the parsed [[Request]].
+pub fn http.internal.loopback_begin<R: ApiTable>(
+    req: ClientRequest,
+) -> http.internal.LoopbackStep<R> needs { Loopback } fails { ClientError } {
+    client_fetch_check_cancel(req.method, req.url)?
+    let parsed: Url = client_fetch_parse_url(req.method, req.url)?
+    if (try std.sys.ServerHost.parse_bytes(parsed.host)) is .Err(_) {
+        fail ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: RequestError.InvalidUrl { detail: "bad url: ${req.url}" },
+        }
+    }
+    let headers: str = client_fetch_headers_str(req)?
+    defer std.text.zeroize(mut headers)
+    let body_len: u64 = ClientBody.len(req.body)
+    let wire_head: str = try {
+        http.format_request_head(req.method, parsed, "*/*", headers, body_len, false)?
+    } catch {
+        BadUrl { url: bad } => fail ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: RequestError.InvalidUrl { detail: "bad url: $bad" },
+        },
+    }
+    defer std.text.zeroize(mut wire_head)
+    let router: Api.Router<R> = try {
+        loopback_resolve_router<R>(req.method, req.url)?
+    } catch {
+        err => {
+            client_fetch_check_cancel(req.method, req.url)?
+            fail err
+        },
+    }
+    client_fetch_check_cancel(req.method, req.url)?
+    let cfg: Config = Config {}
+    let now: Now = testkit_now()
+    let conn: Conn = Conn.open(cfg, now.ms)
+    mark_wipe_rx(mut conn)
+    conn.rx.reserve(wire_head.len + body_len)
+    conn.rx.push_str(wire_head)
+    loopback_push_body(mut conn.rx, req.body)
+    let step: ReadyStep = provide { http.internal.ReplyDispatchOps } {
+        pull_ready_request(mut conn, router.router, NO_CONN_ID, cfg, now, .Close)
+    }
+    match move step {
+        .Ready { wire, .. } => {
+            let (app_req, frame) = take_ready_request(mut conn, wire, .Close)
+            .Dispatch {
+                router: move router,
+                req: move app_req,
+                pending: http.internal.LoopbackPending { conn: move conn, frame: move frame },
+            }
+        },
+        .Done { close } => {
+            finish_reading(mut conn, close, cfg, now.ms)
+            let opened: OpenedResponse = loopback_read_conn(move conn, req)?
+            .Done { opened: move opened }
+        },
+    }
+}
+
+/// Internal `@derive(http.Api)` helper: completes `pending` with `answer` (defaulting `.None` to
+/// `404`) using the shared buffered-reply driver and original wire framing metadata, parses the
+/// response via [[Reader]], zeroes connection buffers, and stores the body in [[Loopback]].
+pub fn http.internal.loopback_finish(
+    req: ClientRequest,
+    move pending: http.internal.LoopbackPending,
+    move app_req: Request,
+    move answer: Option<Response>,
+) -> OpenedResponse needs { Loopback } fails { ClientError } {
+    let http.internal.LoopbackPending { conn, frame } = move pending
+    let answered: Response = match move answer {
+        .Some(r) => r,
+        .None => Response.status(404u16),
+    }
+    let cfg: Config = Config {}
+    let now: Now = testkit_now()
+    let close: bool = finish_buffered_reply(mut conn, move frame, move app_req, move answered, now.date)
+    finish_reading(mut conn, close, cfg, now.ms)
+    loopback_read_conn(move conn, req)?
+}
+
+priv fn loopback_read_body_inner(
+    mut handle: BodyHandle,
+    max_bytes: u64,
+) -> ClientBodyChunk needs { Loopback } fails { ClientError } {
+    Loopback.read_slot(mut handle, max_bytes)?
+}
+
+priv fn loopback_close_body_inner(
+    move handle: BodyHandle,
+) needs { Loopback } fails { ClientError } {
+    Loopback.close_slot(move handle)?
+}
+
+/// Internal `@derive(http.Api)` helper delegating `Call.read_body` to [[Loopback]].
+pub fn http.internal.loopback_read_body(
+    mut handle: BodyHandle,
+    max_bytes: u64,
+) -> ClientBodyChunk needs { Loopback } fails { ClientError } {
+    loopback_read_body_inner(mut handle, max_bytes)?
+}
+
+/// Internal `@derive(http.Api)` helper delegating `Call.close_body` to [[Loopback]].
+pub fn http.internal.loopback_close_body(
+    move handle: BodyHandle,
+) needs { Loopback } fails { ClientError } {
+    loopback_close_body_inner(move handle)?
+}
+
+// ── Shared pure request-prep, response-header parsing, and body-slot table ─────────────
+
+priv fn client_fetch_parse_url(method: Method, url: str) -> Url fails { ClientError } {
+    try {
+        http.parse_url(url)?
+    } catch {
+        http.BadUrl { url: bad } => fail ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.InvalidUrl { detail: "bad url: $bad" },
+        },
+    }
+}
+
+priv fn client_fetch_headers_str(req: ClientRequest) -> str fails { ClientError } {
+    let entries: [ClientHeader] = req.headers.entries()
+    let count: u64 = entries.len()
+    let has_ct: bool = req.headers.contains("Content-Type")
+    let cap: u64 = if !has_ct { 64u64 } else { 0u64 }
+    for i in 0u64..count {
+        cap += entries[i].name.len + entries[i].value.len() + 4u64
+    }
+    let out: str = std.text.with_capacity(cap)
+    for i in 0u64..count {
+        let name: str = entries[i].name
+        out.push(name)
+        out.push(": ")
+        try {
+            std.text.push_utf8(mut out, entries[i].value.view_of())?
+        } catch {
+            std.Malformed { at } => {
+                let bad_byte: u8 = if at < entries[i].value.len() { entries[i].value[at] } else { 0u8 }
+                fail ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: RequestError.InvalidHeader {
+                        err: InvalidHeader.BadValueByte { name: name.clone(), at, byte: bad_byte },
+                    },
+                }
+            },
+        }
+        out.push("\r\n")
+    }
+    if !has_ct {
+        match req.body.default_content_type() {
+            .Some(ct) => {
+                out.push("Content-Type: ")
+                out.push(ct)
+                out.push("\r\n")
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn client_fetch_malformed_headers(method: Method, url: str, status: u16, detail: str) -> ClientError {
+    ClientError.Response {
+        method,
+        url: url.clone(),
+        status,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind: ResponseError.Malformed { detail: detail.clone() },
+    }
+}
+
+@cold
+priv fn client_fetch_parse_header_err(raw: [u8], at: u64, method: Method, url: str, status: u16) -> ClientHeaders
+    fails { ClientError } {
+    let total: u64 = raw.len()
+    let end: u64 = http.line_end_of(raw, at, total)
+    if end == total || end + 1u64 >= total {
+        fail client_fetch_malformed_headers(method, url, status, "response header line missing CRLF terminator")
+    }
+    if end == at {
+        fail client_fetch_malformed_headers(method, url, status, "unexpected empty line in response headers")
+    }
+    let colon = std.bytes.find_byte(raw, at, end, ':')
+    if colon == at || colon >= end {
+        fail client_fetch_malformed_headers(method, url, status, "response header line missing name or colon")
+    }
+    let v0: u64 = 0u64; let v1: u64 = 0u64
+    trim_ows(raw, colon + 1u64, end, mut v0, mut v1)
+    let name = std.text.from_utf8_lossy(raw[at..colon])
+    let bad = scan_nibble_not_32(raw, at, colon, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
+    let tmp: ClientHeaders = ClientHeaders.new()
+    try {
+        // `name` may hold `U+FFFD`, so the refused byte comes from `raw`.
+        if bad < colon { fail InvalidHeader.BadNameByte { name, at: bad - at, byte: raw[bad] } }
+        tmp.append_bytes(name, raw[v0..v1])?
+    } catch {
+        err => {
+            let msg: str = std.text.show(err)
+            fail client_fetch_malformed_headers(method, url, status, "invalid response header: $msg")
+        },
+    }
+    tmp
+}
+
+@overflow(wrap)
+priv fn client_fetch_parse_headers(raw: [u8], method: Method, url: str, status: u16) -> ClientHeaders
+    fails { ClientError } {
+    let total: u64 = raw.len()
+    let cap_est: u64 = if total == 0u64 { 0u64 } else { std.num.min<u64>(64u64, total / 24u64 + 4u64) }
+    let out: ClientHeaders = client_headers_with_cap(cap_est)
+    let at: u64 = 0u64
+    while at < total {
+        let colon: u64 = scan_nibble_not_32(raw, at, total, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
+        if colon == at || colon >= total || raw[colon] != ':' {
+            return client_fetch_parse_header_err(raw, at, method, url, status)?
+        }
+        let end: u64 = scan_field_value_inner(raw, colon + 1, total)
+        if end + 1 >= total || raw[end] != '\r' || raw[end + 1] != '\n' {
+            return client_fetch_parse_header_err(raw, at, method, url, status)?
+        }
+        let v0: u64 = 0u64; let v1: u64 = 0u64
+        trim_ows(raw, colon + 1, end, mut v0, mut v1)
+        client_headers_push_validated(mut out, std.text.from_utf8_lossy(raw[at..colon]), raw[v0..v1])
+        at = end + 2u64
+    }
+    out
+}
+
+priv fn client_fetch_cancelled(method: Method, url: str) -> ClientError {
+    ClientError.Request { method, url: url.clone(), kind: RequestError.Cancelled }
+}
+
+priv fn client_fetch_check_cancel(method: Method, url: str) fails { ClientError } {
+    if std.tasks.scope_cancelled() { fail client_fetch_cancelled(method, url) }
+}
+
+/// Internal shared request-prep and header-parsing hooks for `http.client` and `http.server`.
+pub fn http.internal.client_fetch_parse_url(method: Method, url: str) -> Url fails { ClientError } {
+    client_fetch_parse_url(method, url)?
+}
+
+pub fn http.internal.client_fetch_headers_str(req: ClientRequest) -> str fails { ClientError } {
+    client_fetch_headers_str(req)?
+}
+
+pub fn http.internal.client_fetch_parse_headers(raw: [u8], method: Method, url: str, status: u16) -> ClientHeaders fails { ClientError } {
+    client_fetch_parse_headers(raw, method, url, status)?
+}
+
+pub fn http.internal.client_fetch_cancelled(method: Method, url: str) -> ClientError {
+    client_fetch_cancelled(method, url)
+}
+
+pub fn http.internal.client_fetch_check_cancel(method: Method, url: str) fails { ClientError } {
+    client_fetch_check_cancel(method, url)?
+}
+
+priv struct BodySlot {
+    pub live: bool,
+    pub gen: u32,
+    pub method: Method,
+    pub url: str,
+    pub body: Vec<u8>,
+    pub cursor: u64,
+}
+
+/// Internal buffered response-body slot table shared by `http.Loopback.Memory` and
+/// `http.client.ClientFetch` (zero TLS/I/O state).
+pub struct http.internal.BodySlotTable {
+    priv cap: BodyMintCap,
+    priv slots: Vec<BodySlot>,
+    priv free_list: Vec<u32>,
+    priv open_count: u64,
+}
+
+pub fn http.internal.body_slots_new() -> http.internal.BodySlotTable {
+    http.internal.BodySlotTable {
+        cap: next_client_issuer(),
+        slots: [],
+        free_list: [],
+        open_count: 0u64,
+    }
+}
+
+pub fn http.internal.body_slots_cap(st: http.internal.BodySlotTable) -> BodyMintCap {
+    st.cap
+}
+
+pub fn http.internal.body_slots_open_count(st: http.internal.BodySlotTable) -> u64 {
+    st.open_count
+}
+
+priv fn http.internal.body_slots_wipe(mut st: http.internal.BodySlotTable) {
+    for slot in mut st.slots {
+        std.crypto.Wipe.wipe_in_place(mut slot.body)
+        slot.live = false
+    }
+    st.open_count = 0u64
+}
+
+pub fn http.internal.body_slots_alloc(
+    mut st: http.internal.BodySlotTable,
+    method: Method,
+    url: str,
+    move body: Vec<u8>,
+) -> Option<(BodyMintCap, u32, u32)> {
+    let reused: Option<u32> = if st.free_list.len() > 0u64 {
+        try { Option.Some(st.free_list.pop()?) } catch { NotFound {} => Option.None }
+    } else {
+        Option.None
+    }
+    match reused {
+        .Some(slot_u32) => {
+            let idx: u64 = slot_u32.to_u64()
+            let gen: u32 = st.slots[idx].gen
+            let entry: BodySlot = BodySlot { live: true, gen, method, url: url.clone(), body, cursor: 0u64 }
+            st.slots.set(idx, move entry) ?? ()
+            st.open_count += 1u64
+            Option.Some((st.cap, slot_u32, gen))
+        },
+        .None => {
+            let idx: u64 = st.slots.len()
+            if idx >= std.u32.MAX.to_u64() {
+                std.crypto.Wipe.wipe_in_place(mut body)
+                return .None
+            }
+            let slot_u32: u32 = idx.to_u32()
+            let gen: u32 = 1u32
+            let entry: BodySlot = BodySlot { live: true, gen, method, url: url.clone(), body, cursor: 0u64 }
+            st.slots.push(move entry)
+            st.open_count += 1u64
+            Option.Some((st.cap, slot_u32, gen))
+        },
+    }
+}
+
+pub fn http.internal.body_slots_read_locked(
+    mut st: http.internal.BodySlotTable,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+    max_bytes: u64,
+    cancelled: bool,
+) -> Result<ClientBodyChunk, ClientError> {
+    let valid_issuer: bool = issuer != 0u64 && issuer == st.cap.id()
+    let idx: u64 = slot.to_u64()
+    let valid_slot: bool = valid_issuer && idx < st.slots.len() && st.slots[idx].live && st.slots[idx].gen == gen
+    if cancelled {
+        let error: ClientError = if valid_slot {
+            client_fetch_cancelled(st.slots[idx].method, st.slots[idx].url)
+        } else {
+            client_fetch_cancelled(Method.Get, "")
+        }
+        return Result<ClientBodyChunk, ClientError>.Err { error }
+    }
+    if !valid_issuer {
+        return Result<ClientBodyChunk, ClientError>.Err {
+            error: invalid_body_handle_error(Method.Get, "", "body handle belongs to a different http.Client provider"),
+        }
+    }
+    if !valid_slot {
+        return Result<ClientBodyChunk, ClientError>.Err {
+            error: invalid_body_handle_error(Method.Get, "", "body handle is invalid or already closed"),
+        }
+    }
+    let total: u64 = st.slots[idx].body.len()
+    let cur: u64 = st.slots[idx].cursor
+    let rem: u64 = if cur < total { total - cur } else { 0u64 }
+    let take: u64 = if max_bytes < rem { max_bytes } else { rem }
+    if take > 0u64 {
+        let data: Vec<u8> = Vec.with_capacity_u8(take)
+        data.push_bytes(st.slots[idx].body.view_of()[cur..cur + take])
+        let next_cur: u64 = cur + take
+        st.slots[idx].cursor = next_cur
+        let done: bool = next_cur >= total
+        return Result<ClientBodyChunk, ClientError>.Ok {
+            value: ClientBodyChunk { data, done },
+        }
+    }
+    Result<ClientBodyChunk, ClientError>.Ok {
+        value: ClientBodyChunk { data: [], done: cur >= total },
+    }
+}
+
+pub fn http.internal.body_slots_close_locked(
+    mut st: http.internal.BodySlotTable,
+    issuer: u64,
+    slot: u32,
+    gen: u32,
+) -> Option<ClientError> {
+    if issuer == 0u64 || issuer != st.cap.id() {
+        return .Some(invalid_body_handle_error(Method.Get, "", "body handle belongs to a different http.Client provider"))
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= st.slots.len() || !st.slots[idx].live || st.slots[idx].gen != gen {
+        return .Some(invalid_body_handle_error(Method.Get, "", "body handle is invalid or already closed"))
+    }
+    std.crypto.Wipe.wipe_in_place(mut st.slots[idx].body)
+    let next_gen: u32 = if st.slots[idx].gen == std.u32.MAX { 1u32 } else { st.slots[idx].gen + 1u32 }
+    let cleared: BodySlot = BodySlot {
+        live: false,
+        gen: next_gen,
+        method: Method.Get,
+        url: "",
+        body: [],
+        cursor: 0u64,
+    }
+    st.slots.set(idx, move cleared) ?? ()
+    st.free_list.push(slot)
+    if st.open_count > 0u64 {
+        st.open_count -= 1u64
+    }
+    Option.None
+}
+
+priv fn loopback_bad_reply_error(method: Method, url: str, bad: BadReply) -> ClientError {
+    ClientError.Response {
+        method,
+        url: url.clone(),
+        status: 0u16,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind: ResponseError.Malformed { detail: "bad reply at byte ${bad.at}" },
+    }
+}
+
+priv fn loopback_too_large_error(method: Method, url: str, big: BodyTooLarge) -> ClientError {
+    ClientError.Response {
+        method,
+        url: url.clone(),
+        status: 0u16,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind: ResponseError.BodyTooLarge { seen: big.len, max: big.max },
+    }
+}
+
+priv fn loopback_read_handle(
+    store: std.sync.Mutex<http.internal.BodySlotTable>,
+    handle: BodyHandle,
+    max_bytes: u64,
+) -> ClientBodyChunk fails { ClientError } {
+    let cap: BodyMintCap = std.sync.Mutex.with<http.internal.BodySlotTable, BodyMintCap>(
+        store,
+        |mut st: http.internal.BodySlotTable| -> BodyMintCap { http.internal.body_slots_cap(st) },
+    )
+    let .Some((slot, gen)) = BodyHandle.parts(cap, handle) else {
+        client_fetch_check_cancel(Method.Get, "")?
+        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different http.Client provider")
+    }
+    let cancelled: bool = std.tasks.scope_cancelled()
+    let outcome: Result<ClientBodyChunk, ClientError> = Result<ClientBodyChunk, ClientError>.Ok {
+        value: ClientBodyChunk { data: [], done: true },
+    }
+    std.sync.Mutex.with<http.internal.BodySlotTable, ()>(store, |mut st: http.internal.BodySlotTable| {
+        outcome = http.internal.body_slots_read_locked(mut st, cap.id(), slot, gen, max_bytes, cancelled)
+    })
+    match outcome {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn loopback_close_handle(
+    store: std.sync.Mutex<http.internal.BodySlotTable>,
+    move handle: BodyHandle,
+) fails { ClientError } {
+    let cap: BodyMintCap = std.sync.Mutex.with<http.internal.BodySlotTable, BodyMintCap>(
+        store,
+        |mut st: http.internal.BodySlotTable| -> BodyMintCap { http.internal.body_slots_cap(st) },
+    )
+    let .Some((slot, gen)) = BodyHandle.unpack(cap, move handle) else {
+        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different http.Client provider")
+    }
+    let err_opt: Option<ClientError> = Option.None
+    std.sync.Mutex.with<http.internal.BodySlotTable, ()>(store, |mut st: http.internal.BodySlotTable| {
+        err_opt = http.internal.body_slots_close_locked(mut st, cap.id(), slot, gen)
+    })
+    match err_opt {
+        .None => (),
+        .Some(err) => fail err,
+    }
+}

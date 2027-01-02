@@ -1,0 +1,919 @@
+namespace backend.interp
+
+// Reference interpreter for the compact SSA IR. Total, deterministic,
+// fuel-bounded, with checked virtual memory and explicit traps.
+
+// Virtual address layout:
+// - 0: null (0x0000_0000_xxxx_xxxx is unmapped).
+// - [aid << 32, (aid << 32) + size) for 1 <= aid < STATIC_TAG: dynamic
+//   allocations (heap, stack frames, byval copies), unknown-size .Extern
+//   globals (kept in isolated 4 GiB slots so positive PtrAdd offsets cannot
+//   collide with adjacent compact globals), and any known-size global that
+//   does not fit in the compact static window.
+// - [FNPTR_BASE, FNPTR_LIMIT): function pointers (FNPTR_BASE + FuncId.id).
+// - [GLOBAL_BASE, GLOBAL_LIMIT): compact static window for known-size globals.
+//   Together with [FNPTR_BASE, FNPTR_LIMIT) it spans 2 GiB (0x8000_0000
+//   bytes), so any pair of addresses in the static window has a signed delta
+//   fitting in i32.
+priv const STATIC_TAG: u64 = 0x7FFF_0000
+priv const FNPTR_BASE: u64 = 0x7FFF_0000_0000_0000
+priv const FNPTR_LIMIT: u64 = 0x7FFF_0000_1000_0000
+priv const GLOBAL_BASE: u64 = 0x7FFF_0000_1000_0000
+priv const GLOBAL_LIMIT: u64 = 0x7FFF_0000_8000_0000
+priv const GLOBAL_MIN_ALIGN: u64 = 4096
+priv const GLOBAL_GUARD: u64 = 64
+priv const MAX_ALLOC_BYTES: u64 = 268_435_456
+pub const MAX_TOTAL_BYTES: u64 = 536_870_912
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RVal {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+pub fn RVal.zero() -> RVal {
+    RVal { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+pub fn RVal.from_u64(x: u64) -> RVal {
+    RVal { w0: x, w1: 0, w2: 0, w3: 0 }
+}
+
+pub fn RVal.from_f64(x: f64) -> RVal {
+    RVal { w0: std.f64.to_bits(x), w1: 0, w2: 0, w3: 0 }
+}
+
+pub fn RVal.from_f32(x: f32) -> RVal {
+    RVal { w0: std.f32.to_bits(x).to_u64(), w1: 0, w2: 0, w3: 0 }
+}
+
+pub fn RVal.from_bytes(bytes: [u8]) -> RVal {
+    let out = RVal.zero()
+    let m: u64 = if bytes.len() > 32 { 32 } else { bytes.len() }
+    for i in 0..m {
+        out.set_lane_u64(8, i.to_u32(), bytes[i].to_u64())
+    }
+    out
+}
+
+priv fn is_valid_lane_bits(lane_bits: u32) -> bool {
+    lane_bits != 0 && lane_bits <= 64 && (lane_bits & (lane_bits - 1)) == 0
+}
+
+/// Read lane `lane` of width `lane_bits`, zero-extended to `u64`.
+///
+/// Valid `lane_bits` values are power-of-two divisors of 64 (1, 2, 4, 8, 16,
+/// 32, 64) so each lane fits within a single 64-bit word; lanes never span word
+/// boundaries. Valid indices satisfy `lane * lane_bits < 256`; invalid widths
+/// and out-of-range indices return 0.
+@overflow(wrap)
+pub fn RVal.lane_u64(v: RVal, lane_bits: u32, lane: u32) -> u64 {
+    if !is_valid_lane_bits(lane_bits) { return 0 }
+    let off = lane.to_u64() * lane_bits.to_u64()
+    let w = off / 64
+    let sh = off % 64
+    if w >= 4 { return 0 }
+    let word = if w == 0 { v.w0 } else if w == 1 { v.w1 } else if w == 2 { v.w2 } else { v.w3 }
+    (word >> sh) & bits_mask(lane_bits)
+}
+
+/// Write the low `lane_bits` bits of `val` into lane `lane`.
+///
+/// Valid `lane_bits` values are power-of-two divisors of 64 (1, 2, 4, 8, 16,
+/// 32, 64) so each lane fits within a single 64-bit word; lanes never span word
+/// boundaries. Valid indices satisfy `lane * lane_bits < 256`; invalid widths
+/// and out-of-range indices are ignored.
+@overflow(wrap)
+pub fn RVal.set_lane_u64(mut v: RVal, lane_bits: u32, lane: u32, val: u64) {
+    if !is_valid_lane_bits(lane_bits) { return }
+    let off = lane.to_u64() * lane_bits.to_u64()
+    let w = off / 64
+    let sh = off % 64
+    if w >= 4 { return }
+    let lm = bits_mask(lane_bits)
+    let mask = lm << sh
+    let ins = (val & lm) << sh
+    let inv = mask ^ 0xFFFF_FFFF_FFFF_FFFF
+    if w == 0 { v.w0 = (v.w0 & inv) | ins }
+    else if w == 1 { v.w1 = (v.w1 & inv) | ins }
+    else if w == 2 { v.w2 = (v.w2 & inv) | ins }
+    else { v.w3 = (v.w3 & inv) | ins }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub fuel: u64,
+    pub max_depth: u32,
+    pub check_proofs: bool,
+    pub max_mem_bytes: u64 = MAX_TOTAL_BYTES,
+}
+
+pub fn Options.default() -> Options {
+    Options { fuel: 1_000_000, max_depth: 256, check_proofs: false, max_mem_bytes: MAX_TOTAL_BYTES }
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Return(Vec<RVal>),
+    Trap(backend.ir.TrapKind),
+    OutOfFuel,
+    MemFault(str),
+    ProofViolation(str),
+    Unsupported(str),
+}
+
+priv struct Stop {
+    priv outcome: Outcome,
+}
+
+priv fn stop_mem(msg: str) -> Stop { Stop { outcome: .MemFault(msg.clone()) } }
+priv fn stop_unsupported(msg: str) -> Stop { Stop { outcome: .Unsupported(msg.clone()) } }
+priv fn stop_proof(msg: str) -> Stop { Stop { outcome: .ProofViolation(msg.clone()) } }
+
+pub fn outcomes_equal_bits(a: Outcome, b: Outcome) -> bool {
+    a == b
+}
+
+@derive(Copy, Eq)
+priv enum FpWidth {
+    F32,
+    F64,
+}
+
+priv fn fp_width(ty: backend.ir.Ty) -> FpWidth fails { Stop } {
+    match ty {
+        .F32 => .F32,
+        .F64 => .F64,
+        _ => fail stop_unsupported("expected scalar float type"),
+    }
+}
+
+priv fn fp_nan_bits(w: FpWidth, x: u64) -> bool {
+    match w {
+        .F32 => (x & 0x7F80_0000) == 0x7F80_0000 && (x & 0x007F_FFFF) != 0,
+        .F64 => (x & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 && (x & 0x000F_FFFF_FFFF_FFFF) != 0,
+    }
+}
+
+priv fn fp_to_f64(w: FpWidth, x: u64) -> f64 {
+    match w {
+        .F32 => std.f32.from_bits((x & 0xFFFF_FFFF).to_u32()).to_f64(),
+        .F64 => std.f64.from_bits(x),
+    }
+}
+
+// Virtual memory, frames, VM state.
+
+priv const BYTE_UNINIT: u8 = 0
+priv const BYTE_INIT: u8 = 1
+priv const BYTE_DEAD: u8 = 2
+
+@derive(Copy, Eq)
+priv enum AllocKind {
+    Reserved,
+    Heap,
+    Stack,
+    Global,
+    ByVal,
+}
+
+@derive(Copy, Eq)
+priv struct StaticGlobal {
+    priv base: u64,
+    priv aid: u32,
+}
+
+@derive(Copy, Eq)
+priv struct SlotSpan {
+    priv start: u32,
+    priv end: u32,
+}
+
+priv struct Alloc {
+    priv bytes: Vec<u8>,
+    // Empty when untracked (check_proofs == false, or all-initialized
+    // globals/heap). When non-empty, holds BYTE_UNINIT/BYTE_INIT/BYTE_DEAD
+    // with the same length as bytes.
+    priv state: Vec<u8>,
+    // Original byte length, preserved after vm_kill_alloc releases bytes so
+    // FLAG_INBOUNDS can still check deallocated objects. .None for .Extern
+    // globals whose size is unknown.
+    priv size: Option<u64>,
+    // Sorted, strictly separated [start, end] spans for stack-frame slots
+    // (populated only under check_proofs; slots[i].end < slots[i + 1].start).
+    // Preserved after vm_kill_alloc so FLAG_INBOUNDS keeps checking dangling
+    // stack pointers against their original slot bounds.
+    priv slots: Vec<SlotSpan>,
+    priv base: u64,
+    priv kind: AllocKind,
+    priv readonly: bool,
+    priv alive: bool,
+}
+
+priv struct Frame {
+    priv base_alloc: u32,
+    priv slot_off: Vec<u64>,
+    priv byval_allocs: Vec<u32>,
+}
+
+/// Per-instruction execution-point fact bit indicating an initialized I1
+/// result evaluated to true (1) on every observed dynamic execution.
+/// Bits 0..=5 mirror ir.FLAG_NUW..ir.FLAG_INBOUNDS and ir.MEM_DROPPABLE.
+pub const TRACE_I1_TRUE: u8 = 64
+
+/// Per-instruction bit indicating the instruction executed at least once.
+pub const TRACE_SEEN: u8 = 128
+
+/// Flat per-module table of execution-point facts observed during `run_trace`.
+/// Empty (zero allocation) during ordinary `run` calls.
+pub struct FactTrace {
+    priv offsets: Vec<u64>,
+    priv bits: Vec<u8>,
+}
+
+priv fn trace_empty() -> FactTrace {
+    FactTrace { offsets: [], bits: [] }
+}
+
+priv fn trace_active(t: FactTrace) -> bool {
+    t.offsets.len() != 0
+}
+
+priv fn trace_for_module(m: backend.ir.Module) -> FactTrace {
+    let nf = m.funcs.len()
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(nf + 1)
+    let total: u64 = 0
+    for fi in 0..nf {
+        offsets.push(total)
+        if m.funcs[fi].body is .Some(f) {
+            total += f.insts.len()
+        }
+    }
+    offsets.push(total)
+    let bits = Vec.filled<u8>(total, 0)
+    FactTrace { offsets: move offsets, bits: move bits }
+}
+
+priv fn trace_slot(t: FactTrace, fid: backend.ir.FuncId, iid: backend.ir.InstId) -> Option<u64> {
+    let fi = fid.idx()
+    if fi + 1 >= t.offsets.len() { return .None }
+    let start = t.offsets[fi]
+    let end = t.offsets[fi + 1]
+    let ii = iid.idx()
+    if ii >= end - start { return .None }
+    .Some(start + ii)
+}
+
+/// Return the observed bitmask for `(fid, iid)`, or 0 if unexecuted/absent.
+pub fn FactTrace.inst_bits(t: FactTrace, fid: backend.ir.FuncId, iid: backend.ir.InstId) -> u8 {
+    let .Some(idx) = trace_slot(t, fid, iid) else { return 0 }
+    t.bits[idx]
+}
+
+priv fn trace_combine(prev: u8, obs: u8) -> u8 {
+    let all: u8 = 0xFF
+    let clean = obs & (all ^ TRACE_SEEN)
+    if (prev & TRACE_SEEN) == 0 {
+        TRACE_SEEN | clean
+    } else {
+        TRACE_SEEN | (prev & clean)
+    }
+}
+
+priv fn trace_begin(mut t: FactTrace, fid: backend.ir.FuncId, iid: backend.ir.InstId) -> u8 {
+    let .Some(idx) = trace_slot(t, fid, iid) else { return 0 }
+    let prev = t.bits[idx]
+    // Clear candidate facts before executing so a trap or fault on a later
+    // iteration never preserves facts observed on an earlier iteration.
+    t.bits[idx] = TRACE_SEEN
+    prev
+}
+
+priv fn trace_finish(mut t: FactTrace, fid: backend.ir.FuncId, iid: backend.ir.InstId, prev: u8, obs: u8) {
+    let .Some(idx) = trace_slot(t, fid, iid) else { return }
+    t.bits[idx] = trace_combine(prev, obs)
+}
+
+priv fn trace_meet(mut t: FactTrace, fid: backend.ir.FuncId, iid: backend.ir.InstId, obs: u8) {
+    let .Some(idx) = trace_slot(t, fid, iid) else { return }
+    let prev = t.bits[idx]
+    t.bits[idx] = trace_combine(prev, obs)
+}
+
+priv struct Vm {
+    priv mem: Vec<Alloc>,
+    priv globals: Vec<u32>,
+    // Compact-window globals sorted by strictly increasing base address.
+    priv static_globals: Vec<StaticGlobal>,
+    priv frames: Vec<Frame>,
+    priv fuel: u64,
+    priv max_depth: u32,
+    priv check_proofs: bool,
+    priv live_bytes: u64,
+    priv max_mem_bytes: u64,
+    priv trace: FactTrace,
+}
+
+priv fn vm_charge_bytes(mut vm: Vm, n: u64) fails { Stop } {
+    if vm.live_bytes > vm.max_mem_bytes || n > vm.max_mem_bytes - vm.live_bytes {
+        fail stop_mem("memory limit exceeded")
+    }
+    vm.live_bytes += n
+}
+
+priv fn vm_release_bytes(mut vm: Vm, n: u64) {
+    if n >= vm.live_bytes {
+        vm.live_bytes = 0
+    } else {
+        vm.live_bytes -= n
+    }
+}
+
+priv fn vm_alloc(mut vm: Vm, size: u64, kind: AllocKind, readonly: bool) -> u32 fails { Stop } {
+    if size > MAX_ALLOC_BYTES { fail stop_mem("allocation too large") }
+    if vm.mem.len() >= STATIC_TAG { fail stop_mem("out of allocation ids") }
+    vm_charge_bytes(mut vm, size)?
+    let bs = Vec.filled<u8>(size, 0)
+    let id = vm.mem.len().to_u32()
+    let base = id.to_u64() << 32
+    vm.mem.push(Alloc { bytes: move bs, state: [], size: .Some(size), slots: [], base, kind, readonly, alive: true })
+    id
+}
+
+priv fn vm_alloc_stack(mut vm: Vm, size: u64) -> u32 fails { Stop } {
+    let id = vm_alloc(mut vm, size, .Stack, false)?
+    if vm.check_proofs && size > 0 {
+        match try vm_charge_bytes(mut vm, size) {
+            .Ok(_) => {}
+            .Err(e) => {
+                vm_kill_alloc(mut vm, id.to_u64())
+                fail e
+            }
+        }
+        let st = Vec.filled<u8>(size, BYTE_UNINIT)
+        vm.mem[id.to_u64()].state = move st
+    }
+    id
+}
+
+priv fn sext32_bits(x: u32) -> i64 {
+    x.to_i32().to_i64()
+}
+
+@overflow(wrap)
+priv fn addr_add(base: u64, delta: i64) -> u64 {
+    base + delta.to_u64()
+}
+
+priv fn encode_fnptr(fid: backend.ir.FuncId) -> u64 fails { Stop } {
+    let idx = fid.id.to_u64()
+    if idx >= FNPTR_LIMIT - FNPTR_BASE {
+        fail stop_unsupported("function id out of range")
+    }
+    FNPTR_BASE + idx
+}
+
+priv fn decode_fnptr(ptr: u64) -> Option<backend.ir.FuncId> {
+    if ptr < FNPTR_BASE || ptr >= FNPTR_LIMIT { return .None }
+    .Some(backend.ir.FuncId { id: (ptr - FNPTR_BASE).to_u32() })
+}
+
+priv fn vm_resolve_addr(vm: Vm, addr: u64) -> Option<(u64, u64)> {
+    let tag = addr >> 32
+    if tag == STATIC_TAG {
+        if addr < GLOBAL_BASE || addr >= GLOBAL_LIMIT { return .None }
+        let n = vm.static_globals.len()
+        if n == 0 || addr < vm.static_globals[0].base { return .None }
+        let lo: u64 = 0
+        let hi: u64 = n
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2
+            if vm.static_globals[mid].base <= addr {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let sg = vm.static_globals[lo]
+        return .Some((sg.aid.to_u64(), addr - sg.base))
+    }
+    if tag == 0 || tag >= vm.mem.len() { return .None }
+    if vm.mem[tag].base != (tag << 32) { return .None }
+    .Some((tag, addr & 0xFFFF_FFFF))
+}
+
+priv fn mem_stop(vm: Vm, mem_flags: u8, msg: str) -> Stop {
+    if vm.check_proofs {
+        if (mem_flags & backend.ir.MEM_NOTRAP) != 0 {
+            return stop_proof("MEM_NOTRAP violated: $msg")
+        }
+        if (mem_flags & backend.ir.MEM_DROPPABLE) != 0 {
+            return stop_proof("MEM_DROPPABLE violated: $msg")
+        }
+    }
+    stop_mem(msg)
+}
+
+priv fn fail_mem(vm: Vm, mem_flags: u8, msg: str) -> () fails { Stop } {
+    fail mem_stop(vm, mem_flags, msg)
+}
+
+priv fn vm_check(vm: Vm, addr: u64, len: u64, write: bool, mem_flags: u8) -> (u64, u64) fails { Stop } {
+    let .Some((ai, off)) = vm_resolve_addr(vm, addr) else {
+        fail mem_stop(vm, mem_flags, "invalid memory access")
+    }
+    if !vm.mem[ai].alive { fail_mem(vm, mem_flags, "use of dead allocation")? }
+    let blen = vm.mem[ai].bytes.len()
+    if off > blen || len > blen - off { fail_mem(vm, mem_flags, "memory access out of bounds")? }
+    if write && vm.mem[ai].readonly { fail_mem(vm, mem_flags, "write to readonly memory")? }
+    (ai, off)
+}
+
+priv fn vm_find_slot(vm: Vm, ai: u64, off: u64) -> Option<SlotSpan> {
+    let lo: u64 = 0
+    let hi: u64 = vm.mem[ai].slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let sp = vm.mem[ai].slots[mid]
+        if off < sp.start.to_u64() {
+            hi = mid
+        } else if off > sp.end.to_u64() {
+            lo = mid + 1
+        } else {
+            return .Some(sp)
+        }
+    }
+    .None
+}
+
+priv fn vm_check_inbounds(vm: Vm, base: u64, idx: i64, off_bits: u32) fails { Stop } {
+    let off = sext32_bits(off_bits)
+    let (delta_u, delta_ovf) = ovf_sadd(idx.to_u64(), off.to_u64(), 64)
+    if delta_ovf {
+        fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: offset overflow")
+    }
+    let delta = delta_u.to_i64()
+    if delta == 0 { return }
+    if base == 0 {
+        fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: non-zero offset from null")
+    }
+    let .Some((ai, base_off)) = vm_resolve_addr(vm, base) else {
+        fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: invalid base pointer")
+    }
+    let lo: u64 = 0
+    let upper: Option<u64> = vm.mem[ai].size
+    if vm.mem[ai].slots.len() > 0 {
+        let .Some(sp) = vm_find_slot(vm, ai, base_off) else {
+            fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: base out of bounds")
+        }
+        lo = sp.start.to_u64()
+        upper = .Some(sp.end.to_u64())
+    }
+    if upper is .Some(hi) {
+        if base_off > hi {
+            fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: base out of bounds")
+        }
+        if delta > 0 && delta.to_u64() > hi - base_off {
+            fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: result past allocation end")
+        }
+    }
+    if delta < 0 && i64_mag(delta) > base_off - lo {
+        fail stop_proof("FLAG_INBOUNDS violated by PtrAdd: result before allocation start")
+    }
+}
+
+@derive(Copy, Eq)
+priv struct MemCheck {
+    priv flags: u8,
+    priv align_log2: u8,
+    priv op: backend.ir.Op,
+}
+
+priv fn vm_check_align(vm: Vm, addr: u64, align_log2: u8, op: backend.ir.Op) fails { Stop } {
+    if !vm.check_proofs || align_log2 == 0 { return }
+    let align = align_bytes(align_log2)
+    if align > 1 && (addr & (align - 1)) != 0 {
+        let nm = op.name()
+        fail stop_proof("misaligned $nm (requires align $align)")
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StateCheck {
+    ReadAlive,
+    WriteAlive,
+    ReadInit,
+    ReadUninitMask,
+}
+
+@overflow(wrap)
+priv fn vm_scan_state(vm: Vm, ai: u64, off: u64, len: u64, mode: StateCheck) -> u32 fails { Stop } {
+    if !vm.check_proofs || vm.mem[ai].state.len() == 0 { return 0 }
+    let mask: u32 = 0
+    let one: u32 = 1
+    for i in 0..len {
+        let st = vm.mem[ai].state[off + i]
+        if st == BYTE_DEAD {
+            if mode == .WriteAlive { fail stop_proof("write to dead stack slot after lifetime_end") }
+            fail stop_proof("read of dead stack slot after lifetime_end")
+        }
+        if st == BYTE_UNINIT {
+            if mode == .ReadInit { fail stop_proof("read of uninitialized stack slot byte") }
+            if mode == .ReadUninitMask && i < 32 { mask = mask | (one << i.to_u32()) }
+        }
+    }
+    mask
+}
+
+priv fn vm_ensure_state(mut vm: Vm, ai: u64) fails { Stop } {
+    if vm.mem[ai].state.len() == 0 {
+        let blen = vm.mem[ai].bytes.len()
+        if blen > 0 {
+            vm_charge_bytes(mut vm, blen)?
+            let st = Vec.filled<u8>(blen, BYTE_INIT)
+            vm.mem[ai].state = move st
+        }
+    }
+}
+
+priv fn vm_set_state(mut vm: Vm, ai: u64, off: u64, len: u64, tag: u8) {
+    if !vm.check_proofs || ai >= vm.mem.len() { return }
+    let slen = vm.mem[ai].state.len()
+    if slen == 0 || off > slen || len > slen - off { return }
+    for i in 0..len { vm.mem[ai].state[off + i] = tag }
+}
+
+priv fn vm_read_bytes_raw(vm: Vm, ai: u64, off: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len { out.push(vm.mem[ai].bytes[off + i]) }
+    out
+}
+
+// Compare two initialized byte ranges in place without allocating.
+// Validates and scans both full ranges in order (a, then b) before comparing,
+// returning 0 when equal, 1 when a > b, and all-ones (-1) when a < b.
+// Matches vm_copy/vm_memset in charging no per-byte fuel.
+priv fn vm_cmp_bytes(vm: Vm, a: u64, b: u64, len: u64) -> u64 fails { Stop } {
+    if len == 0 { return 0 }
+    let (aai, aoff) = vm_check(vm, a, len, false, 0)?
+    let _ = vm_scan_state(vm, aai, aoff, len, .ReadInit)?
+    let (bai, boff) = vm_check(vm, b, len, false, 0)?
+    let _ = vm_scan_state(vm, bai, boff, len, .ReadInit)?
+    match std.slice.cmp(vm.mem[aai].bytes[aoff..aoff + len], vm.mem[bai].bytes[boff..boff + len]) {
+        .Less => 0xFFFF_FFFF_FFFF_FFFFu64,
+        .Equal => 0u64,
+        .Greater => 1u64,
+    }
+}
+
+@overflow(wrap)
+priv fn vm_write_rval_at(mut vm: Vm, ai: u64, off: u64, v: RVal, n: u64, uninit_mask: u32) fails { Stop } {
+    let _ = vm_scan_state(vm, ai, off, n, .WriteAlive)?
+    for i in 0..n { vm.mem[ai].bytes[off + i] = v.lane_u64(8, i.to_u32()).to_u8() }
+    if !vm.check_proofs || n == 0 { return }
+    let nm: u32 = if n >= 32 { 0xFFFF_FFFF } else { bytes_mask(n.to_u32()) }
+    let um = uninit_mask & nm
+    if um == 0 {
+        vm_set_state(mut vm, ai, off, n, BYTE_INIT)
+        return
+    }
+    vm_ensure_state(mut vm, ai)?
+    for i in 0..n {
+        let is_u = i < 32 && ((um >> i.to_u32()) & 1) != 0
+        vm.mem[ai].state[off + i] = if is_u { BYTE_UNINIT } else { BYTE_INIT }
+    }
+}
+
+priv fn vm_memset(mut vm: Vm, addr: u64, b: u8, len: u64, chk: MemCheck, tag: u8) fails { Stop } {
+    if len == 0 { return }
+    let (ai, off) = vm_check(vm, addr, len, true, chk.flags)?
+    vm_check_align(vm, addr, chk.align_log2, chk.op)?
+    let _ = vm_scan_state(vm, ai, off, len, .WriteAlive)?
+    for i in 0..len { vm.mem[ai].bytes[off + i] = b }
+    if vm.check_proofs {
+        if tag == BYTE_UNINIT { vm_ensure_state(mut vm, ai)? }
+        vm_set_state(mut vm, ai, off, len, tag)
+    }
+}
+
+priv fn vm_copy(mut vm: Vm, dst: u64, src: u64, len: u64, chk: MemCheck) fails { Stop } {
+    if len == 0 { return }
+    let (sai, soff) = vm_check(vm, src, len, false, chk.flags)?
+    let (dai, doff) = vm_check(vm, dst, len, true, chk.flags)?
+    vm_check_align(vm, dst, chk.align_log2, chk.op)?
+    vm_check_align(vm, src, chk.align_log2, chk.op)?
+    let src_mode: StateCheck = if (chk.flags & backend.ir.MEM_VOLATILE) != 0 { .ReadInit } else { .ReadAlive }
+    let _ = vm_scan_state(vm, sai, soff, len, src_mode)?
+    let _ = vm_scan_state(vm, dai, doff, len, .WriteAlive)?
+    vm_charge_bytes(mut vm, len)?
+    let tmp = vm_read_bytes_raw(vm, sai, soff, len)
+    if vm.check_proofs {
+        if vm.mem[sai].state.len() != 0 {
+            match try vm_charge_bytes(mut vm, len) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    vm_release_bytes(mut vm, len)
+                    fail e
+                }
+            }
+            let st_tmp: Vec<u8> = Vec.with_capacity<u8>(len)
+            let has_uninit = false
+            for i in 0..len {
+                let st = vm.mem[sai].state[soff + i]
+                if st == BYTE_UNINIT { has_uninit = true }
+                st_tmp.push(st)
+            }
+            if has_uninit {
+                match try vm_ensure_state(mut vm, dai) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        vm_release_bytes(mut vm, len)
+                        vm_release_bytes(mut vm, len)
+                        fail e
+                    }
+                }
+            }
+            if vm.mem[dai].state.len() != 0 {
+                for i in 0..len { vm.mem[dai].state[doff + i] = st_tmp[i] }
+            }
+            vm_release_bytes(mut vm, len)
+        } else {
+            vm_set_state(mut vm, dai, doff, len, BYTE_INIT)
+        }
+    }
+    for i in 0..len { vm.mem[dai].bytes[doff + i] = tmp[i] }
+    vm_release_bytes(mut vm, len)
+}
+
+priv fn vm_kill_alloc(mut vm: Vm, ai: u64) {
+    if ai >= vm.mem.len() { return }
+    vm.mem[ai].alive = false
+    let old_bytes = std.mem.replace(mut vm.mem[ai].bytes, [])
+    let old_state = std.mem.replace(mut vm.mem[ai].state, [])
+    vm_release_bytes(mut vm, old_bytes.len())
+    vm_release_bytes(mut vm, old_state.len())
+}
+
+priv fn vm_free(mut vm: Vm, addr: u64) fails { Stop } {
+    if addr == 0 { return }
+    let .Some((ai, off)) = vm_resolve_addr(vm, addr) else {
+        fail stop_mem("free: invalid pointer")
+    }
+    if vm.mem[ai].kind != .Heap {
+        fail stop_mem("free: non-heap allocation")
+    }
+    if off != 0 {
+        fail stop_mem("free: invalid pointer")
+    }
+    if !vm.mem[ai].alive { fail stop_mem("free: double free") }
+    vm_kill_alloc(mut vm, ai)
+}
+
+@overflow(wrap)
+priv fn addr_rel32(target: u64, addend: i64, place: u64) -> u64 fails { Stop } {
+    let d_neg = target < place
+    let d_mag: u64 = if d_neg { place - target } else { target - place }
+    let a_neg = addend < 0
+    let a_mag = i64_mag(addend)
+    let r_neg = d_neg
+    let r_mag: u64 = 0
+    if d_neg == a_neg {
+        let (sum, carry) = std.u64.add_carry(d_mag, a_mag, 0)
+        if carry != 0 { fail stop_unsupported("global rel32 relocation out of i32 range") }
+        r_mag = sum
+    } else if d_mag >= a_mag {
+        r_mag = d_mag - a_mag
+    } else {
+        r_neg = a_neg
+        r_mag = a_mag - d_mag
+    }
+    let limit: u64 = if r_neg { 0x8000_0000 } else { 0x7FFF_FFFF }
+    if r_mag > limit { fail stop_unsupported("global rel32 relocation out of i32 range") }
+    let z: u64 = 0
+    if r_neg { (z - r_mag) & 0xFFFF_FFFF } else { r_mag }
+}
+
+priv fn vm_init(m: backend.ir.Module, opts: Options) -> Vm fails { Stop } {
+    if m.funcs.len() > FNPTR_LIMIT - FNPTR_BASE {
+        fail stop_unsupported("too many functions")
+    }
+    let mem: Vec<Alloc> = []
+    mem.push(Alloc { bytes: [], state: [], size: .Some(0), slots: [], base: 0, kind: .Reserved, readonly: true, alive: false })
+    let vm = Vm {
+        mem: move mem,
+        globals: [],
+        static_globals: [],
+        frames: [],
+        fuel: opts.fuel,
+        max_depth: opts.max_depth,
+        check_proofs: opts.check_proofs,
+        live_bytes: 0,
+        max_mem_bytes: opts.max_mem_bytes,
+        trace: trace_empty(),
+    }
+    let ng = m.globals.len()
+    let static_cur: u64 = GLOBAL_BASE
+    for gi in 0..ng {
+        if m.globals[gi].addr_space != backend.ir.ADDR_SPACE_GENERIC {
+            fail stop_unsupported("interp: nonzero global address space is unsupported")
+        }
+        let gsz = m.globals[gi].byte_size()
+        if gsz > MAX_ALLOC_BYTES { fail stop_mem("global too large") }
+        if vm.mem.len() >= STATIC_TAG { fail stop_mem("out of allocation ids") }
+        let is_extern = m.globals[gi].init is .Extern
+        if !is_extern { vm_charge_bytes(mut vm, gsz)? }
+        let bs: Vec<u8> = match m.globals[gi].init {
+            .Extern => Vec.with_capacity<u8>(0),
+            .Zero(k) => Vec.filled<u8>(k, 0),
+            .Bytes(src) => src.clone(),
+        }
+        let blen = bs.len()
+        let size: Option<u64> = if is_extern { .None } else { .Some(blen) }
+        let aid = vm.mem.len().to_u32()
+        let base: u64 = aid.to_u64() << 32
+        // Keep unknown-size .Extern globals in their isolated (aid << 32) slot
+        // so positive inbounds PtrAdd offsets cannot alias a following global.
+        if size is .Some(span) {
+            let gal = m.globals[gi].align.to_u64()
+            let align: u64 = if gal > GLOBAL_MIN_ALIGN { gal } else { GLOBAL_MIN_ALIGN }
+            if backend.ir.align_up_checked(static_cur, align) is .Some(cand) {
+                if cand < GLOBAL_LIMIT && span <= GLOBAL_LIMIT - cand && GLOBAL_GUARD <= GLOBAL_LIMIT - cand - span {
+                    base = cand
+                    static_cur = cand + span + GLOBAL_GUARD
+                    vm.static_globals.push(StaticGlobal { base: cand, aid })
+                }
+            }
+        }
+        vm.mem.push(Alloc { bytes: move bs, state: [], size, slots: [], base, kind: .Global, readonly: m.globals[gi].readonly, alive: true })
+        vm.globals.push(aid)
+    }
+    for gi in 0..ng {
+        let ai = vm.globals[gi].to_u64()
+        let base = vm.mem[ai].base
+        for ri in 0..m.globals[gi].relocs.len() {
+            let rel = m.globals[gi].relocs[ri]
+            let target_addr = match rel.target {
+                .Func(fid) => {
+                    if fid.idx() >= m.funcs.len() { fail stop_mem("reloc target function missing") }
+                    encode_fnptr(fid)?
+                }
+                .Global(gid) => {
+                    if gid.idx() >= vm.globals.len() { fail stop_mem("reloc target global missing") }
+                    let tai = vm.globals[gid.idx()].to_u64()
+                    vm.mem[tai].base
+                }
+            }
+            let off = rel.offset.to_u64()
+            let width: u64 = match rel.kind { .Abs64 => 8, .Rel32 => 4 }
+            let glen = vm.mem[ai].bytes.len()
+            if off > glen || width > glen - off { fail stop_mem("global reloc out of bounds") }
+            let val = match rel.kind {
+                .Abs64 => addr_add(target_addr, rel.addend),
+                .Rel32 => addr_rel32(target_addr, rel.addend, base + off)?,
+            }
+            for k in 0..width {
+                vm.mem[ai].bytes[off + k] = (val >> (k * 8)).to_u8()
+            }
+        }
+    }
+    vm
+}
+
+// Value and type helpers.
+
+priv fn bits_mask(bits: u32) -> u64 {
+    if bits >= 64 { return 0xFFFF_FFFF_FFFF_FFFF }
+    let one: u64 = 1
+    (one << bits.to_u64()) - 1
+}
+
+priv fn mask_rval(ty: backend.ir.Ty, v: RVal) -> RVal {
+    let bits = ty.bits()
+    if bits <= 64 { RVal.from_u64(v.w0 & bits_mask(bits)) }
+    else if bits == 128 { RVal { w0: v.w0, w1: v.w1, w2: 0, w3: 0 } }
+    else { v }
+}
+
+// Precondition (from `run`): `f` is verified, so any non-NONE `id` has an
+// acyclic, in-bounds alias chain in `f.val_def` and resolves within `vals`.
+// Keeps `@inline(always)` `Func.resolve` instead of `Func.resolve_strict` so
+// hot operand reads stay fast without silently substituting a fallback value.
+priv fn read_val(f: backend.ir.Func, vals: Vec<RVal>, id: u32) -> RVal {
+    let r = f.resolve(backend.ir.Val { id })
+    if r.is_none() { return RVal.zero() }
+    vals[r.idx()]
+}
+
+// Precondition (from `run`): any non-NONE `id` is in bounds of `vals`.
+priv fn write_val(mut vals: Vec<RVal>, id: u32, val: RVal) {
+    let v = backend.ir.Val { id }
+    if v.is_none() { return }
+    vals[v.idx()] = val
+}
+
+priv struct FrameVals {
+    priv vals: Vec<RVal>,
+    // Per-SSA-value byte-uninit bitmask (1 bit per byte; max ir.Ty is 32B).
+    // Empty (zero allocation) when check_proofs is false or no SSA value in
+    // this frame has received a non-zero uninit mask yet.
+    priv uninit: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn bytes_mask(n: u32) -> u32 {
+    if n == 0 { return 0 }
+    if n >= 32 { return 0xFFFF_FFFF }
+    let one: u32 = 1
+    (one << n) - 1
+}
+
+priv fn ty_byte_mask(ty: backend.ir.Ty) -> u32 {
+    bytes_mask(ty.bytes())
+}
+
+priv fn read_uninit(f: backend.ir.Func, uninit: Vec<u32>, id: u32) -> u32 {
+    if uninit.len() == 0 { return 0 }
+    let r = f.resolve(backend.ir.Val { id })
+    if r.is_none() { return 0 }
+    uninit[r.idx()]
+}
+
+priv fn write_uninit(mut uninit: Vec<u32>, nvals: u64, id: u32, mask: u32) {
+    let v = backend.ir.Val { id }
+    if v.is_none() { return }
+    if uninit.len() == 0 {
+        if mask == 0 { return }
+        uninit = Vec.filled<u32>(nvals, 0)
+    }
+    uninit[v.idx()] = mask
+}
+
+priv fn require_init(mask: u32, what: str) fails { Stop } {
+    if mask != 0 {
+        fail stop_proof("use of uninitialized value in $what")
+    }
+}
+
+priv fn val_ty_of(f: backend.ir.Func, id: u32) -> backend.ir.Ty {
+    let r = f.resolve(backend.ir.Val { id })
+    if r.is_none() { return .Void }
+    f.val_ty[r.idx()]
+}
+
+/// Execute `entry` in `m` with `args` and `options`.
+///
+/// Precondition: `m` must pass `backend.ir` verification (in-bounds SSA value,
+/// block, instruction, and signature IDs, acyclic alias chains, and matching
+/// `val_ty`/`val_def` lengths). Verification is intentionally skipped here so
+/// high-frequency callers (`check-i8`, fuzzers) avoid per-call overhead; an
+/// out-of-range `entry` still returns `.Unsupported`.
+pub fn run(m: backend.ir.Module, entry: backend.ir.FuncId, args: [RVal], options: Options) -> Outcome {
+    let out: Outcome = try {
+        let vm = vm_init(m, options)?
+        if entry.idx() >= m.funcs.len() { fail stop_unsupported("function id out of range") }
+        let sid = m.funcs[entry.idx()].sig
+        let (vals, _) = exec_func(mut vm, m, entry, sid, args, [], 0)?
+        .Return(vals)
+    } catch {
+        Stop { outcome: o } => o
+    }
+    out
+}
+
+/// Execute `entry` with `check_proofs` enabled and record execution-point
+/// facts that held on every dynamic execution of each reached instruction.
+///
+/// Precondition: `m` must pass `backend.ir` verification (same contract as `run`).
+pub fn run_trace(m: backend.ir.Module, entry: backend.ir.FuncId, args: [RVal], options: Options) -> (Outcome, FactTrace) {
+    let run_options = options
+    // Proof checking tracks uninit bytes, alignment, stack-slot lifetimes, and per-slot bounds.
+    run_options.check_proofs = true
+    let vm: Vm = try {
+        vm_init(m, run_options)?
+    } catch {
+        Stop { outcome: o } => return (move o, trace_empty())
+    }
+    vm.trace = trace_for_module(m)
+    let out: Outcome = try {
+        if entry.idx() >= m.funcs.len() { fail stop_unsupported("function id out of range") }
+        let sid = m.funcs[entry.idx()].sig
+        let (vals, _) = exec_func(mut vm, m, entry, sid, args, [], 0)?
+        .Return(vals)
+    } catch {
+        Stop { outcome: o } => o
+    }
+    let trace = std.mem.replace(mut vm.trace, trace_empty())
+    (move out, move trace)
+}
+
+/// Look up `name` in `m` and execute it via `run`, returning `.Unsupported` if absent.
+///
+/// Precondition: `m` must pass `backend.ir` verification (same contract as `run`).
+pub fn run_named(m: backend.ir.Module, name: str, args: [RVal], options: Options) -> Outcome {
+    if m.find_func(name) is .Some(fid) {
+        return run(m, fid, args, options)
+    }
+    .Unsupported("unknown function")
+}

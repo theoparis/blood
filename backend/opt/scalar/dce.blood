@@ -1,0 +1,638 @@
+namespace backend.opt
+
+// Dead code elimination: copy forwarding, side-effect mark-and-sweep,
+// dead block-param cycle removal, and dead stack-slot cleanup.
+
+priv fn dce_mem_notrap_ok(m: backend.ir.Module, f: backend.ir.Func, ptr: backend.ir.Val, off_bits: u32, size: u64) -> bool {
+    opt_ptr_known_in_bounds(m, f, ptr, off_bits.to_i32().to_i64(), size, 5, .ConstOnly)
+}
+
+priv struct DceScratch {
+    inst_live: Vec<u64>,
+    val_live: Vec<u64>,
+    slot_hi: Vec<u64>,
+    work: Vec<u32>,
+}
+
+priv fn dce_scratch_new() -> DceScratch {
+    DceScratch { inst_live: [], val_live: [], slot_hi: [], work: [] }
+}
+
+priv fn DceScratch.reset(mut sc: DceScratch, ninsts: u64, nvals: u64, nslots: u64) {
+    dce_bits_reset(mut sc.inst_live, ninsts)
+    dce_bits_reset(mut sc.val_live, nvals)
+    if nslots > 64 { dce_bits_reset(mut sc.slot_hi, nslots - 64) }
+}
+
+@derive(Copy, Eq)
+priv enum DceCopyMode { Check, Skip }
+
+@derive(Copy)
+priv struct DceMark {
+    any_dead_inst: bool,
+    any_dead_param: bool,
+    saw_lifetime: bool,
+    saw_copy: bool,
+    slot_mask: u64,
+}
+
+@overflow(wrap)
+priv fn dce_bits_reset(mut v: Vec<u64>, n: u64) {
+    let nw0 = (n + 63) >> 6
+    let nw = if nw0 == 0 { 1 } else { nw0 }
+    let old = v.len()
+    if old >= nw {
+        let s: [u64] = v.slice_mut(0, nw)
+        for i in 0..nw { s[i] = 0 }
+    } else if nw >= 64 && nw - old > old {
+        let fresh = Vec.filled<u64>(nw, 0)
+        let _ = std.mem.replace(mut v, move fresh)
+    } else {
+        if old > 0 {
+            let s: [u64] = v.slice_mut(0, old)
+            for i in 0..old { s[i] = 0 }
+        }
+        v.reserve(nw - old)
+        for _ in old..nw { v.push(0) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_bits_get(bits: [u64], i: u64) -> bool {
+    (bits[i >> 6] & (1u64 << (i & 63))) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_bits_set(mut bits: [u64], i: u64) -> bool {
+    let wi = i >> 6
+    let mask = 1u64 << (i & 63)
+    let w = bits[wi]
+    if (w & mask) != 0 { return false }
+    bits[wi] = w | mask
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_bits_or(mut bits: [u64], i: u64) {
+    bits[i >> 6] = bits[i >> 6] | (1u64 << (i & 63))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_mark_raw(mut val_live: [u64], mut work: [u32], mut wlen: u64, raw: u32, nvals: u64, push: bool) {
+    let i = raw.to_u64()
+    if i >= nvals { return }
+    if !push {
+        dce_bits_or(mut val_live, i)
+    } else if dce_bits_set(mut val_live, i) {
+        work[wlen] = raw
+        wlen += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_mark_pool(pool: [u32], start: u64, len: u32, mut val_live: [u64], mut work: [u32], mut wlen: u64, nvals: u64, push: bool) {
+    let end = start + len.to_u64()
+    for i in start..end {
+        dce_mark_raw(mut val_live, mut work, mut wlen, pool[i], nvals, push)
+    }
+}
+
+// Mark direct operands of `inst` (excluding terminator edge args, which follow
+// target block-param liveness). Caller guarantees `!f.has_pending_alias`.
+@inline(always)
+@overflow(wrap)
+priv fn dce_mark_inst_uses(pool: [u32], inst: backend.ir.Inst, mut val_live: [u64], mut work: [u32], mut wlen: u64, nvals: u64, push: bool) {
+    match inst.op.use_shape() {
+        .Nullary | .Jump => {}
+        .Unary | .BrIf | .Switch => dce_mark_raw(mut val_live, mut work, mut wlen, inst.a, nvals, push),
+        .PtrAdd | .Binary => {
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.a, nvals, push)
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.b, nvals, push)
+        }
+        .Ternary => {
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.a, nvals, push)
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.b, nvals, push)
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.c, nvals, push)
+        }
+        .Call => dce_mark_pool(pool, inst.b.to_u64(), inst.c, mut val_live, mut work, mut wlen, nvals, push),
+        .CallIndirect => {
+            dce_mark_raw(mut val_live, mut work, mut wlen, inst.a, nvals, push)
+            dce_mark_pool(pool, inst.b.to_u64() + 1, inst.c, mut val_live, mut work, mut wlen, nvals, push)
+        }
+        .Ret => dce_mark_pool(pool, inst.a.to_u64(), inst.b, mut val_live, mut work, mut wlen, nvals, push),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_inst_res_live(inst: backend.ir.Inst, pool: [u32], vl: [u64], nvals: u64) -> bool {
+    let r0 = inst.res.to_u64()
+    if inst.res2 == backend.ir.NONE { return r0 < nvals && dce_bits_get(vl, r0) }
+    let r1 = inst.res2.to_u64()
+    if !inst.has_multi_res() {
+        return (r0 < nvals && dce_bits_get(vl, r0)) || (r1 < nvals && dce_bits_get(vl, r1))
+    }
+    let end = r0 + r1
+    for k in r0..end {
+        let r = pool[k].to_u64()
+        if r < nvals && dce_bits_get(vl, r) { return true }
+    }
+    false
+}
+
+@inline
+priv fn dce_inst_is_root(m: backend.ir.Module, f: backend.ir.Func, inst: backend.ir.Inst) -> bool {
+    match inst.op {
+        .Load => {
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                true
+            } else if inst.is_mem_droppable() {
+                false
+            } else {
+                let ptr = backend.ir.Val { id: inst.a }
+                let size = inst.ty.bytes().to_u64()
+                !dce_mem_notrap_ok(m, f, ptr, inst.b, size)
+            }
+        },
+        .Call | .CallIndirect => aa_call_is_dce_root(m, inst),
+        _ => inst.has_side_effect(),
+    }
+}
+
+priv fn run_strip_assume(mut f: backend.ir.Func) -> bool {
+    let removed = false
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let id = f.blocks[bi].insts[ii]
+            if f.insts[id.idx()].op == .Assume {
+                f.kill_inst(id)
+                removed = true
+            }
+        }
+    }
+    if removed { f.bump_flow() }
+    removed
+}
+
+priv fn dce_first_copy_block(f: backend.ir.Func) -> u64 {
+    let blocks = f.blocks.view_of()
+    let nb0 = blocks.len()
+    let insts = f.insts.view_of()
+    for bi in 0..nb0 {
+        let binsts = blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            if insts[binsts[ii].idx()].op == .Copy { return bi }
+        }
+    }
+    nb0
+}
+
+@overflow(wrap)
+priv fn dce_has_unreach_copy(f: backend.ir.Func, flow: backend.ir.FlowGraph) -> bool {
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let reach = flow.reachable.view_of()
+    let nreach = reach.len()
+    for bi in 0..blocks.len() {
+        if bi < nreach && reach[bi] { continue }
+        let binsts = blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            if insts[binsts[ii].idx()].op == .Copy { return true }
+        }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dce_mark_slot(si: u64, nslots: u64, mut slot_mask: u64, mut slot_hi: Vec<u64>) {
+    let one: u64 = 1
+    if si < 64 {
+        slot_mask = slot_mask | (one << si)
+    } else if si < nslots {
+        let hi = si - 64
+        let wi = hi >> 6
+        slot_hi[wi] = slot_hi[wi] | (one << (hi & 63))
+    }
+}
+
+// Keep slots still named by `StackAddr` in unreachable blocks alive until
+// CFG cleanup drops those blocks, so no instruction references a dead slot.
+@overflow(wrap)
+priv fn dce_mark_unreach_slots(f: backend.ir.Func, flow: backend.ir.FlowGraph, nslots: u64, mut slot_mask: u64, mut slot_hi: Vec<u64>) {
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let reach = flow.reachable.view_of()
+    let nreach = reach.len()
+    for bi in 0..blocks.len() {
+        if bi < nreach && reach[bi] { continue }
+        let binsts = blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let inst = insts[binsts[ii].idx()]
+            if inst.op == .StackAddr {
+                dce_mark_slot(inst.a.to_u64(), nslots, mut slot_mask, mut slot_hi)
+            }
+        }
+    }
+}
+
+priv fn dce_forward_copies(mut f: backend.ir.Func) -> bool {
+    let nb0 = f.blocks.len()
+    let first_bi = dce_first_copy_block(f)
+    let copy_changed = false
+    if first_bi < nb0 {
+        for bi in first_bi..nb0 {
+            let ni = f.blocks[bi].insts.len()
+            for ii in 0..ni {
+                let id = f.blocks[bi].insts[ii]
+                if f.insts[id.idx()].op == .Copy {
+                    let inst = f.insts[id.idx()]
+                    let rv = backend.ir.Val { id: inst.res }
+                    if f.owns_val(id, rv) {
+                        f.replace_val(rv, backend.ir.Val { id: inst.a })
+                    }
+                    f.kill_inst(id)
+                    copy_changed = true
+                }
+            }
+        }
+    }
+    if f.has_pending_alias { f.resolve_all() }
+    copy_changed
+}
+
+@overflow(wrap)
+priv fn dce_sweep_insts_vecs(
+    blocks_v: Vec<backend.ir.Block>,
+    slots_v: Vec<backend.ir.StackSlot>,
+    flow: backend.ir.FlowGraph,
+    inst_live: Vec<u64>,
+    kill_lifetimes: bool,
+    mut insts_v: Vec<backend.ir.Inst>,
+    mut loc_v: Vec<backend.ir.SrcLoc>,
+    mut tbaa_v: Vec<u32>,
+    mut fact_v: Vec<u32>,
+) -> bool {
+    let ninst = insts_v.len()
+    if ninst == 0 { return false }
+    let blocks = blocks_v.view_of()
+    let slots = slots_v.view_of()
+    let nslots = slots.len()
+    let rpo = flow.rpo.view_of()
+    let il = inst_live.view_of()
+    let nr = rpo.len()
+    let nloc = loc_v.len()
+    let ntbaa = tbaa_v.len()
+    let nfact = fact_v.len()
+    let ins: [backend.ir.Inst] = insts_v.slice_mut(0, ninst)
+    let locs: [backend.ir.SrcLoc] = loc_v.slice_mut(0, nloc)
+    let tbaas: [u32] = tbaa_v.slice_mut(0, ntbaa)
+    let facts: [u32] = fact_v.slice_mut(0, nfact)
+    let nop = backend.ir.Inst.nop()
+    let unset_loc = backend.ir.SrcLoc.unset()
+    let changed = false
+    for ri in 0..nr {
+        let binsts = blocks[rpo[ri].idx()].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            let kill = if !dce_bits_get(il, iidx) {
+                let op = ins[iidx].op
+                op != .Nop && !op.is_terminator()
+            } else if kill_lifetimes {
+                let op = ins[iidx].op
+                if op == .LifetimeStart || op == .LifetimeEnd {
+                    let sa = ins[iidx].a
+                    sa != backend.ir.NONE && sa.to_u64() < nslots && slots[sa.to_u64()].dead
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if kill {
+                ins[iidx] = nop
+                if iidx < nloc { locs[iidx] = unset_loc }
+                if iidx < ntbaa { tbaas[iidx] = 0 }
+                if iidx < nfact { facts[iidx] = 0 }
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn dce_sweep_insts(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, inst_live: Vec<u64>, kill_lifetimes: bool) -> bool {
+    let changed = dce_sweep_insts_vecs(
+        f.blocks, f.slots, flow, inst_live, kill_lifetimes,
+        mut f.insts, mut f.inst_loc, mut f.inst_tbaa, mut f.inst_fact,
+    )
+    if changed { f.epoch += 1 }
+    changed
+}
+
+priv fn dce_trim_dead_params(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, val_live: Vec<u64>, nb0: u64, nvals: u64) -> bool {
+    let vl = val_live.view_of()
+    let nr = flow.rpo.len()
+    let blk_trimmed: Vec<bool> = []
+    let any_trimmed = false
+    for ri in 0..nr {
+        let b = flow.rpo[ri]
+        if b.id == f.entry.id { continue }
+        let bi = b.idx()
+        let np = f.blocks[bi].params.len()
+        if np == 0 { continue }
+        let any_dead = for k in 0..np {
+            let pv = f.blocks[bi].params[k]
+            if pv.idx() >= nvals || !dce_bits_get(vl, pv.idx()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_dead {
+            if !any_trimmed {
+                blk_trimmed = Vec.filled<bool>(nb0, false)
+                any_trimmed = true
+            }
+            blk_trimmed[bi] = true
+        }
+    }
+    if !any_trimmed { return false }
+
+    let newargs: Vec<backend.ir.Val> = []
+    let ne_all = f.edges.len()
+    for ei in 0..ne_all {
+        let tgt = f.edges[ei].target
+        if tgt.is_none() || tgt.idx() >= nb0 || !blk_trimmed[tgt.idx()] { continue }
+        let ti = tgt.idx()
+        let np = f.blocks[ti].params.len()
+        let st = f.edges[ei].args_start.to_u64()
+        let ln = f.edges[ei].args_len.to_u64()
+        newargs.clear()
+        for k in 0..ln {
+            if k < np {
+                let pv = f.blocks[ti].params[k]
+                if pv.idx() < nvals && dce_bits_get(vl, pv.idx()) {
+                    newargs.push(backend.ir.Val { id: f.pool[st + k] })
+                }
+            }
+        }
+        f.set_edge_args(backend.ir.EdgeId.from_idx(ei), newargs)
+    }
+    for ri in 0..nr {
+        let b = flow.rpo[ri]
+        let bi = b.idx()
+        if !blk_trimmed[bi] { continue }
+        let np = f.blocks[bi].params.len()
+        let w: u64 = 0
+        let newidx: u16 = 0
+        for k in 0..np {
+            let pv = f.blocks[bi].params[k]
+            if pv.idx() < nvals && dce_bits_get(vl, pv.idx()) {
+                f.blocks[bi].params[w] = pv
+                w += 1
+                f.val_def[pv.idx()] = backend.ir.ValDef {
+                    kind: .Param,
+                    idx: newidx,
+                    owner: b.id,
+                }
+                newidx += 1
+            } else {
+                f.val_def[pv.idx()] = backend.ir.ValDef {
+                    kind: .Dead,
+                    idx: 0,
+                    owner: backend.ir.NONE,
+                }
+            }
+        }
+        f.blocks[bi].params.truncate(w)
+    }
+    true
+}
+
+// Reverse-RPO mark: SSA defs dominate uses, so acyclic uses settle in `val_live`
+// without `work` or `val_def`; only backedge param args queue for closure.
+// Live `StackAddr` slots go in `slot_mask`/`slot_hi`; early-exits on `.Copy`.
+@overflow(wrap)
+priv fn dce_mark_live(m: backend.ir.Module, f: backend.ir.Func, flow: backend.ir.FlowGraph, mut sc: DceScratch, copy_mode: DceCopyMode) -> DceMark {
+    let nvals = f.val_ty.len()
+    let nslots = f.slots.len()
+    let has_be = flow.has_backedge
+    let wcap = if has_be { nvals } else { 0 }
+    if wcap > 0 { backend.ir.grow_u32(mut sc.work, wcap, 0) }
+    // Swap out scratch buffers so slice_mut borrows stay disjoint from sc.slot_hi.
+    let inst_live: Vec<u64> = std.mem.replace(mut sc.inst_live, [])
+    let val_live: Vec<u64> = std.mem.replace(mut sc.val_live, [])
+    let work: Vec<u32> = std.mem.replace(mut sc.work, [])
+    let total_insts: u64 = 0
+    let marked_insts: u64 = 0
+    let total_params: u64 = 0
+    let marked_params: u64 = 0
+    let saw_lifetime = false
+    let saw_copy = false
+    let slot_mask: u64 = 0
+    {
+        let il_s: [u64] = inst_live.slice_mut(0, inst_live.len())
+        let vl_s: [u64] = val_live.slice_mut(0, val_live.len())
+        let work_s: [u32] = work.slice_mut(0, wcap)
+        let wlen: u64 = 0
+        let blocks = f.blocks.view_of()
+        let insts = f.insts.view_of()
+        let val_def = f.val_def.view_of()
+        let edges = f.edges.view_of()
+        let pool = f.pool.view_of()
+        let rpo = flow.rpo.view_of()
+        let rpo_pos = flow.rpo_pos.view_of()
+        let reach = flow.reachable.view_of()
+        let preds_off = flow.preds_off.view_of()
+        let preds_data = flow.preds_data.view_of()
+        let nrpos = rpo_pos.len()
+        let npoff = preds_off.len()
+        let entry_id = f.entry.id
+        let ri = rpo.len()
+        while ri > 0 {
+            ri -= 1
+            let b = rpo[ri]
+            let bi = b.idx()
+            let binsts = blocks[bi].insts.view_of()
+            let ii = binsts.len()
+            while ii > 0 {
+                ii -= 1
+                let iidx = binsts[ii].idx()
+                let op = insts[iidx].op
+                if op == .Nop { continue }
+                total_insts += 1
+                if op == .Iconst {
+                    let r = insts[iidx].res.to_u64()
+                    if r < nvals && dce_bits_get(vl_s, r) {
+                        dce_bits_or(mut il_s, iidx)
+                        marked_insts += 1
+                    }
+                    continue
+                }
+                if op == .Copy && copy_mode == .Check {
+                    saw_copy = true
+                    break
+                }
+                let inst = insts[iidx]
+                if !dce_inst_res_live(inst, pool, vl_s, nvals) && op != .Store && !op.is_terminator() {
+                    if op.is_pure_notrap() { continue }
+                    if op == .Load && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && (inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) != 0 { continue }
+                    if op == .LifetimeStart || op == .LifetimeEnd { saw_lifetime = true }
+                    if !dce_inst_is_root(m, f, inst) { continue }
+                }
+                dce_bits_or(mut il_s, iidx)
+                marked_insts += 1
+                if op == .StackAddr {
+                    dce_mark_slot(inst.a.to_u64(), nslots, mut slot_mask, mut sc.slot_hi)
+                } else {
+                    dce_mark_inst_uses(pool, inst, mut vl_s, mut work_s, mut wlen, nvals, false)
+                }
+            }
+            if saw_copy { break }
+            if b.id == entry_id || blocks[bi].params.is_empty() { continue }
+            let params = blocks[bi].params.view_of()
+            let np = params.len()
+            total_params += np
+            let lo = if bi + 1 < npoff { preds_off[bi].to_u64() } else { 0 }
+            let hi = if bi + 1 < npoff { preds_off[bi + 1].to_u64() } else { 0 }
+            for k in 0..np {
+                let pvi = params[k].idx()
+                if pvi >= nvals || !dce_bits_get(vl_s, pvi) { continue }
+                marked_params += 1
+                for pk in lo..hi {
+                    let pe = preds_data[pk]
+                    let raw = pool[edges[pe.edge.idx()].args_start.to_u64() + k]
+                    let ai = raw.to_u64()
+                    if ai >= nvals { continue }
+                    if !has_be || (pe.pred.idx() < nrpos && rpo_pos[pe.pred.idx()].to_u64() < ri) {
+                        dce_bits_or(mut vl_s, ai)
+                    } else if dce_bits_set(mut vl_s, ai) {
+                        let d = val_def[ai]
+                        let obi = d.owner.to_u64()
+                        let orp = if d.kind == .Param && obi < nrpos { rpo_pos[obi].to_u64() } else { ri + 1 }
+                        if d.kind == .Inst || (d.kind == .Param && (orp > ri || (orp == ri && d.idx.to_u64() <= k))) {
+                            work_s[wlen] = raw
+                            wlen += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Backedge closure. Each pushed Val is resolved, in-bounds, and pushed once.
+        while !saw_copy && wlen > 0 {
+            wlen -= 1
+            let d = val_def[work_s[wlen].to_u64()]
+            if d.kind == .Inst {
+                let oi = d.owner.to_u64()
+                if oi >= insts.len() || !dce_bits_set(mut il_s, oi) { continue }
+                let op = insts[oi].op
+                if op == .Nop { continue }
+                marked_insts += 1
+                if op == .StackAddr {
+                    dce_mark_slot(insts[oi].a.to_u64(), nslots, mut slot_mask, mut sc.slot_hi)
+                } else if op != .Iconst {
+                    dce_mark_inst_uses(pool, insts[oi], mut vl_s, mut work_s, mut wlen, nvals, true)
+                }
+            } else if d.kind == .Param {
+                let bi = d.owner.to_u64()
+                let pi = d.idx.to_u64()
+                if d.owner == entry_id || bi >= blocks.len() || pi >= blocks[bi].params.len() { continue }
+                if bi < reach.len() && reach[bi] { marked_params += 1 }
+                if bi + 1 >= npoff { continue }
+                for pk in preds_off[bi].to_u64()..preds_off[bi + 1].to_u64() {
+                    dce_mark_raw(mut vl_s, mut work_s, mut wlen, pool[edges[preds_data[pk].edge.idx()].args_start.to_u64() + pi], nvals, true)
+                }
+            }
+        }
+    }
+    sc.inst_live = move inst_live
+    sc.val_live = move val_live
+    sc.work = move work
+    if saw_copy {
+        return DceMark { any_dead_inst: false, any_dead_param: false, saw_lifetime: false, saw_copy: true, slot_mask: 0 }
+    }
+    DceMark { any_dead_inst: marked_insts != total_insts, any_dead_param: marked_params != total_params, saw_lifetime, saw_copy: false, slot_mask }
+}
+
+@overflow(wrap)
+priv fn dce_run_with_flow(m: backend.ir.Module, mut f: backend.ir.Func, flow: backend.ir.FlowGraph, mut sc: DceScratch) -> (bool, bool) {
+    let nb0 = f.blocks.len()
+    let has_unreach = flow.rpo.len() < nb0
+    let copy_changed = false
+    let copy_mode: DceCopyMode = .Check
+    if f.has_pending_alias { f.resolve_all() }
+    if has_unreach && dce_has_unreach_copy(f, flow) {
+        copy_changed = dce_forward_copies(mut f)
+        copy_mode = .Skip
+    }
+    let ninsts = f.insts.len()
+    let nvals = f.val_ty.len()
+    let nslots = f.slots.len()
+    sc.reset(ninsts, nvals, nslots)
+    let mk = dce_mark_live(m, f, flow, mut sc, copy_mode)
+    if mk.saw_copy {
+        if dce_forward_copies(mut f) { copy_changed = true }
+        sc.reset(ninsts, nvals, nslots)
+        mk = dce_mark_live(m, f, flow, mut sc, .Skip)
+    }
+
+    let slot_mask = mk.slot_mask
+    if has_unreach && nslots > 0 {
+        dce_mark_unreach_slots(f, flow, nslots, mut slot_mask, mut sc.slot_hi)
+    }
+
+    let swept = false
+    let any_dead_slot = false
+    let one: u64 = 1
+    for si in 0..nslots {
+        if f.slots[si].dead {
+            any_dead_slot = true
+        } else {
+            let used = if si < 64 { (slot_mask & (one << si)) != 0 } else { dce_bits_get(sc.slot_hi.view_of(), si - 64) }
+            if !used {
+                f.slots[si].dead = true
+                any_dead_slot = true
+                swept = true
+            }
+        }
+    }
+    let kill_lifetimes = mk.saw_lifetime && any_dead_slot
+    if mk.any_dead_inst || kill_lifetimes {
+        if dce_sweep_insts(mut f, flow, sc.inst_live, kill_lifetimes) {
+            swept = true
+        }
+    }
+    let flow_changed = if mk.any_dead_param { dce_trim_dead_params(mut f, flow, sc.val_live, nb0, nvals) } else { false }
+    let changed = copy_changed || swept || flow_changed
+
+    if changed {
+        if flow_changed {
+            f.bump_flow()
+        } else {
+            f.bump()
+        }
+    }
+    (changed, flow_changed)
+}
+
+priv fn run_dce_cached(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, mut sc: DceScratch) -> bool {
+    ac.ensure_flow(f)
+    let (changed, flow_changed) = dce_run_with_flow(m, mut f, ac.flow, mut sc)
+    if flow_changed {
+        ac.invalidate_all()
+    } else if changed {
+        ac.invalidate_values()
+    }
+    changed
+}

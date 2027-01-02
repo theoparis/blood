@@ -23,7 +23,8 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
   - `Screen.cached_ascii_base` embeds `screen_pen_bits(s)` (`s.semantic` and the `DECSCA` flag `s.protected`) via
     `ascii_cell_base_pen(sid, has_link, screen_pen_bits(s))`, so OSC 133 tagging and cell protection keep the SIMD fast path active.
 - `row_budget_bytes(cols)` returns `size_of<RowMeta>() + size_of<Cell>() * min(cols, MAX_COLS)` (`16 + 8 * cols`), used by `default_scrollback_bytes` and byte-capped `PageList` sizing.
-- `default_scrollback_lines()` (used by `Config`'s default, `Config.new`, and `Terminal.new`) returns `DEFAULT_SCROLLBACK_LINES_WASM` (`2,000`) when `std.os.target_os() == 3` (`wasm32`) and `DEFAULT_SCROLLBACK_LINES` (`10,000`) on all other targets.
+- `default_scrollback_lines()` (used by `Config`'s default, `Config.new`, and `Terminal.new`)
+  returns `2,000` when `std.os.target() is .Wasm` (`wasm32`) and `10,000` on all other targets.
 - `Palette.default_dark()` and `PromptMarks.new()` perform zero heap allocations until `Palette.set(.Palette(_), _)`
   or `PromptMarks.record(...)` is called.
 - `KittyStack` is inline (`[u8; 8]`, `KITTY_STACK_CAP = 8`), zero heap allocations. Pushing onto a full
@@ -41,7 +42,7 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
 - **Half-open ranges:** `BgSpan`, `LinkSpan`, `CellRun`, and `SearchMatch` use half-open `[start_col, end_col)`.
 - **Inclusive endpoints:** `Selection` spans inclusive `[start, end]` after `Selection.ordered()`.
 - **Sinks (`*_into`):** take `mut out` as the final parameter and append (encoders) or overwrite/reuse
-  in place (`build_snapshot_into`, `Terminal.drain_events`).
+  in place (`Terminal.snapshot_into`, `Terminal.drain_events`).
 - **Ownership:** `Terminal.set_palette(move palette)` and `TermSink.push_event(move ev)` take ownership.
   All read accessors borrow `Terminal` / `Screen` and clone only the returned `str` / `Hyperlink` / `Snapshot`.
 - **Single-namespace helper naming:** all files in `pkg/vt/` share `namespace vt`. In Blood, free `priv fn`
@@ -139,7 +140,7 @@ pub fn screen_reflow_resize(
 
 ### 3.3 `snapshot` (`pkg/vt/snapshot.blood`)
 ```blood
-pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
+pub fn Terminal.snapshot_into(t: Terminal, mut out: Snapshot)
 ```
 - Reads the active screen (`t.primary` or `t.alt`) according to `t.modes.screen`.
 - Does **not** mutate `t` (does not clear dirty bits; caller calls `t.clear_dirty()` after consuming).
@@ -181,10 +182,11 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
 ### 3.4 `encode` (`pkg/vt/encode.blood`)
 - All `*_into` functions **append** to `out` (do not clear `out`).
 - `KeySide { Either, Left, Right }` and `KeyMods.alt_side: KeySide` (defaulting to `.Either` in `KeyMods.none()`
-  and `KeyMods.from_ui_bits()`; helper `KeyMods.with_alt_side(m, side)`) distinguish left vs right Alt/Option:
+  and `KeyMods.from_ui_bits()`; update via `KeyMods { alt_side: side, ..m }`) distinguish left vs
+  right Alt/Option:
   `OptionAsAlt.Left` rejects `.Right`, `OptionAsAlt.Right` rejects `.Left`, `.Either` matches both, and
   `win32-input-mode` maps `.Right` to `RIGHT_ALT_PRESSED` (`0x01`) and `.Left`/`.Either` to `LEFT_ALT_PRESSED`.
-- `encode_key_into(ev, config, mut out)`:
+- `encode_key_into(ev, mut out, config = KeyEncodeConfig {})`:
   - When `config.kitty.is_empty()`: legacy xterm/VT encoding (ignore `KeyAction.Release`; respect `app_cursor`,
     `app_keypad`, `newline_mode` for Enter, `modify_other_keys`, `option_as_alt`, and `ev.text` for printable chars),
     or `win32-input-mode` when `modes.win32_input` is active (physical Vk/Sc from `ev.key`, UTF-16 code units from
@@ -262,13 +264,14 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
 - Private fields of `SearchState` may be changed freely by the `search` worker.
 
 ### 3.7 `format` (`pkg/vt/format.blood`)
-- `DEFAULT_PERSIST_ROWS = 2000`.
 - Reads the active screen (`t.primary` or `t.alt`). On `primary`, starts at
   `start_row = if sb > max_scrollback_rows { sb - max_scrollback_rows } else { 0 }` through `total_rows - 1`.
   On `alt`, emits `0..rows - 1`.
-- `format_terminal_plain`: trimmed rows separated by `\n` (omitting `\n` across `ROW_WRAP`, preserving trailing
+- `Terminal.format_plain`: trimmed rows separated by `\n` (omitting `\n` across `ROW_WRAP`,
+  preserving trailing
   spaces on soft-wrapped rows), stripping `WideTail`/`WideHead`, expanding graphemes.
-- `format_terminal_vt`: replayable VT stream emitting minimal delta SGR sequences (resetting before newline/end when non-default),
+- `Terminal.format_vt`: replayable VT stream emitting minimal delta SGR sequences (resetting
+  before newline/end when non-default),
   OSC 8 hyperlinks (stripping C0, DEL, and UTF-8 C1 controls from id/URI), wide/grapheme text (toggling `?2027` as needed
   and pinning interior narrow clusters whose Unicode width is 2 with temporary `DECLRMM`/`DECSLRM` + `?7l`),
   BCE trailing fills (clearing wrapped-scroll BCE taint), `ROW_WRAP` / `pending_wrap` preservation (including horizontal
@@ -380,14 +383,14 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `max_pages` bounds attempted eligible pages (`pages_compressed + pages_skipped`); `max_pages == 0` performs no allocation, compression, or free-list pruning and reports `has_more` accurately, including when more than `2` resident slabs remain on `PageList.free`.
   - Excess resident pages in `PageList.free` are pruned down to `2` warm slabs (retaining slot IDs in `free`). `Page.release_buffers` preserves `epoch` and monotonically bumps `links.epoch`, and `compress_cold_scrollback` invalidates the screen's style/link cache whenever any page is compressed or pruned.
   - `Screen.materialize_viewport` (called by `Terminal.scroll`, eviction while scrolled back, and same-width height resize) materializes any cold page covering the visible viewport plus one guard page above it and the live viewport plus one guard page above it (zero allocation when all protected pages are already live). On same-width height changes where the page-count budget is unchanged, screens with `!has_scrollback` would not acquire a nonzero `head_skip`, and any newly appended bottom rows fit within `max_pages * rows_cap` without changing eviction, `screen_resize` (and `screen_reflow_resize` / `screen_reflow_resize_with_kitty` on same-width resizes) resizes `PageList` in place; only rows inspected for trimming or trailing wrap cleanup plus pages in the final protected bands (after anchoring the scrolled viewport on reflow resizes) are materialized, leaving other cold pages compressed, and height-only `PromptMark` remapping keeps each mark's recorded `row_id` on still-cold rows while refreshing resident rows from row metadata (so a corrupt page replaced by a blank fallback during resize updates its marks to the fallback `RowId`s). Width-changing resizes, page-budget changes, `!has_scrollback` top-cropping shrinks, and full-capacity vertical grows that would exceed `max_pages * rows_cap` materialize all cold pages and rebuild a fresh `PageList`. Dropping whole cold pages from either end or during `PageList.acquire_page` releases them directly without decompressing (partial head trims advance `start_row` and unbind stale links lazily on decode; partial tail trims materialize only the trimmed tail page).
-  - Range read-only paths (`build_snapshot_into`, `search_step` / `search_find_all`,
+  - Range read-only paths (`Terminal.snapshot_into`, `search_step` / `search_find_all`,
     `Screen.selection_line_range`, `selection_extract_text` / `selection_extract_html`,
-    `format_terminal_plain` / `format_terminal_vt`) decode cold pages transparently using a
+    `Terminal.format_plain` / `Terminal.format_vt`) decode cold pages transparently using a
     single-entry `PageReadCache` (zero allocation on the `cold_count == 0` live fast path).
     Single-item accessors (`Terminal.scrollback_row_text`, `Terminal.scrollback_cell`,
     `Screen.row_meta`, `copy_row_between`, and viewport cell accessors if ever pointed at a cold
     page) decode a cold page once per call; callers scanning large cold ranges should use
-    `format_terminal_plain` / `format_terminal_vt` / `search_step` or call
+    `Terminal.format_plain` / `Terminal.format_vt` / `search_step` or call
     `decompress_all_scrollback` first.
 - Runtime page release:
   - Replacing backing fields with zero-capacity buffers routes every buffer with `> 4096` B usable payload (`> 4104` B whole-block, per `BUF_CACHE_CLASS_MAX = 4104` and `BUF_GUARD_BYTES = 8` in `std/rt/mem.blood`) directly to `rt_host_free` via `std/rt/buf.blood`; 32/64 B blocks live in `std/rt/slab.blood` 16 KiB slabs released via `madvise` (`MADV_DONTNEED` / `MADV_FREE_REUSABLE`) / `VirtualAlloc(MEM_RESET)` and chunk `munmap`.

@@ -6,9 +6,8 @@
 Pure-Blood client TLS provider (`http.tls.Live`) implementing `pkg/http`'s
 `service http.Tls` over `pkg/tls/io` and `pkg/tls`.
 
-Callers using `service http.Tls` (such as `http.HttpStream`) that provide `http.TlsNone`
-omit the native TLS transport (note: host validation still reuses `tls.ServerName.parse`,
-and `http.ClientFetch`, `http.H2Socket`, and `http.accept_tls` still depend on `pkg/tls` and
+Callers using `service http.Tls` (such as `http.client.HttpStream`) that provide `http.TlsNone`
+omit the native TLS transport (note: `http.client.ClientFetch`, `http.client.H2Socket`, and `http.client.accept_tls` still depend on `pkg/tls` and
 `pkg/tls/io` directly);
 callers that
 want TLS 1.3 provide `http.tls.Live` alongside the host (or simulated)
@@ -20,7 +19,7 @@ want TLS 1.3 provide `http.tls.Live` alongside the host (or simulated)
 - `std.sys.Random`
 - `std.sys.TlsRoots`
 
-The package declares the `caps` ceiling of its `http` dependency (see
+The package declares the `caps` ceiling of its `http.client` dependency (see
 `package.blood`, with no `provide` sites of its own) and zero FFI: every OS interaction passes through
 those explicit service requirements.
 
@@ -38,22 +37,23 @@ package-private helpers.
 
 ## Ownership and lifecycle
 
-- `connect(fd_raw_or_token, config)` validates the token and server name (via
+- `connect(move fd, config)` takes an owned `std.os.Fd`, validates the server name (via
   `tls.ServerName.parse`), loads trust anchors via `tls.TrustStore.system()`,
   draws and zeroizes a 32-byte handshake seed from `std.sys.Random`, configures
   the socket non-blocking, and drives the TLS 1.3 handshake over `tls.io.Wire`
   under `config.timeout_ms` (defaulting to 30 seconds when `0`, retrying `EINTR`,
   and offering `["h2", "http/1.1"]` when `config.alpn_h2` is `true`, otherwise
   `["http/1.1"]`), flushing the client `Finished` flight before returning
-  `http.TlsOpened`.
+  `Result<http.TlsOpened, http.TlsConnectError>`.
 - On any `connect` failure, `http.tls.Live` aborts the handshake, closes its
-  `std.sys.Poller`, and releases the descriptor back via `std.os.into_raw`
-  without calling `std.sys.Net.close`, so the caller retains ownership of the
-  underlying descriptor or token as promised by `http.Tls.connect`.
-- `connect_start(fd_raw_or_token, config)` performs the same validation, setup,
-  and `tls.Tls.open_client` construction without blocking on handshake I/O,
-  leaving descriptor ownership with the caller on error and transferring it to
-  the returned linear `http.TlsStream` on success. `handshake_within(s,
+  `std.sys.Poller`, and returns the unclosed `std.os.Fd` inside
+  `http.TlsConnectError` without calling `std.sys.Net.close`, so the caller
+  retains ownership of the underlying descriptor as promised by `http.Tls.connect`.
+- `connect_start(move fd, config)` performs the same validation, setup, and
+  `tls.Tls.open_client` construction without blocking on handshake I/O,
+  returning `Result<http.TlsStream, http.TlsConnectError>` (returning `fd` inside
+  `http.TlsConnectError` on error and transferring it to the returned linear
+  `http.TlsStream` on success). `handshake_within(s,
   timeout_ns)` advances that single in-progress handshake (and flushes the
   final client `Finished` flight) in bounded 50 ms `CLOSE_POLL_SLICE_NS`
   slices, returning `None` when `timeout_ns` elapses without closing the

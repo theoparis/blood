@@ -28,7 +28,7 @@ t.clear_dirty()
 ## Limits and contract
 
 - Scrollback defaults to 10,000 lines (2,000 on `wasm32`; width multiplier clamped to `80..=240`, line cap `10,000,000`), and caps at 1 GiB of cell storage; the cap excludes row metadata and per-page side tables.
-- OSC payloads are capped at 16 KiB; queued events are capped at 1,024 entries (256 reserved for replies), plus a separate 65,536-entry bucket for all `tmux -CC` control-mode frames (whose `Enter`/`Exit` lifecycle events are never dropped).
+- OSC payloads are capped at 16 KiB; queued events are capped at 1,024 entries (256 reserved for replies, 1 MiB payload cap), plus a separate 65,536-entry / 4 MiB bucket for all `tmux -CC` control-mode frames (whose `Enter`/`Exit` lifecycle events are never dropped; an `Exit` reason exceeding the remaining byte budget clears to `""`).
 - Plain `Terminal.feed` rejects external Kitty `t=f/t/s` transfers with `ENOTSUP`; hosts handle them through `Terminal.feed_until_kitty_transfer` and `Terminal.complete_kitty_transfer`.
 - Hosts can call `std.mem.trim_heap()` after an idle compression pass or when a background tab detaches to return freed heap pages promptly, as `pkg/ui/terminal` does.
 - `pkg/vt` itself has `caps: []` and no FFI (`test_caps: [.Env]` is used only for `test_deps` round-trip checks against `pkg/terminal`). See [`INTERFACE.md`](INTERFACE.md) for full invariants, coordinate conventions, and behavioral contracts.

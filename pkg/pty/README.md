@@ -12,7 +12,7 @@ behind a structurally linear `Pty` handle.
 - `ProcessId` — sealed OS process ID (`ProcessId.raw(id) -> u32`).
 - `WaitHandle` — borrowed platform-native handle: `PosixFd(i32)` (pollable for read readiness) or
   `WindowsPipe(u64)` (raw synchronous anonymous output pipe handle for `PeekNamedPipe`, NOT
-  waitable with `WaitForSingleObject`; `.as_raw_fd()`, `.as_windows_handle()`). Never close directly.
+  waitable with `WaitForSingleObject`; `.raw_fd()`, `.windows_handle()`). Never close directly.
 - `Signal` — `Hangup`, `Interrupt`, `Quit`, `Terminate`, `Kill`. Mapped to real `<signal.h>`
   constants in `pty.c` on POSIX; on Windows ConPTY, `Interrupt` writes Ctrl-C (`0x03`), `Quit`
   writes `0x1C`, and `Hangup` / `Terminate` / `Kill` terminate the child's Job Object.

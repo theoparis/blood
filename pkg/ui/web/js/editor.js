@@ -36,7 +36,7 @@ function diffGraphemes(prev, next) {
 
 export function bindEditor(b, id, commit, onCompositionSettled = null) {
   let composing = false, canceledComposition = false, reparenting = false, current = '', anchor = 0, caret = 0, rev = 0n
-  let pendingSync = null
+  let pendingSync = null, syncSeq = 0
   b.autocomplete = 'off'
   b.spellcheck = false
   b.isComposing = () => composing
@@ -131,8 +131,18 @@ export function bindEditor(b, id, commit, onCompositionSettled = null) {
     }
     const [startByte, endByte, replacement] = diffGraphemes(current, b.value)
     const op = replacement.length === 0 ? EDIT_OP.cut : (fromComposition ? EDIT_OP.commit : EDIT_OP.paste)
+    const deferred = pendingSync
+    const beforeSync = syncSeq
     pendingSync = null
-    commit(id, op, startByte, endByte, replacement, rev)
+    if (commit(id, op, startByte, endByte, replacement, rev) === false && syncSeq === beforeSync) {
+      const active = typeof document !== 'undefined' && document.activeElement === b
+      if (deferred) {
+        pendingSync = deferred
+        flushPending(active)
+      } else {
+        applySync(current, active, rev, anchor, caret, true)
+      }
+    }
   }
   const finishComposition = () => {
     if (composing) return
@@ -165,6 +175,7 @@ export function bindEditor(b, id, commit, onCompositionSettled = null) {
     onCompositionSettled?.()
   }
   const sync = (c, frame) => {
+    syncSeq++
     const focused = frame.focus === id
     const nextRev = focused ? (frame.focusRev ?? 0n) : (pendingSync ? pendingSync.rev : rev)
     const nextAnchor = focused ? frame.selection[0] : (pendingSync ? pendingSync.anchor : anchor)

@@ -1,0 +1,805 @@
+/// Native pure-Blood multicall shim dispatch, loop-proof PATH lookup, and guarded execution.
+namespace blood_tools
+
+/// Poll timeout in nanoseconds for live stdout reads while checking ready stderr (50 ms).
+priv const STDOUT_POLL_NS: u64 = 50_000_000u64
+
+/// Maximum stderr bytes parked in memory before streaming through and blocking fallback (256 KiB).
+priv const STDERR_PARK_MAX: u64 = 262_144u64
+
+/// POSIX execute permission mask (`0o111`).
+priv const POSIX_EXEC_MASK: u16 = 0o111u16
+
+/// Which executable role [[find_on_path]] searches for.
+@derive(Copy, Eq)
+priv enum SearchKind {
+    /// Upstream standard tool: skip `shim_dir`, `self_id`, and any other `blood-tools` shim.
+    Upstream,
+    /// Blood drop-in binary: skip `self_id` only.
+    Blood,
+}
+
+/// Replay-safety snapshot of stdin captured before running the Blood binary.
+@derive(Copy, Eq)
+priv enum StdinProbe {
+    Null,
+    EmptyFile,
+    FileOffset { pos: u64 },
+    Untrackable,
+}
+
+/// Outcome of [[decide_native_shim]] and [[run_guarded]] before replacing the process image.
+@derive(Eq)
+priv enum ShimAction {
+    Done { code: u8 },
+    Exec { path: str },
+}
+
+/// Streaming relay state for a guarded child run.
+priv struct GuardState {
+    priv err_buf: std.bytes.Bytes,
+    priv saw_stdout: bool,
+    priv stderr_flushed: bool,
+    priv out_err: bool,
+    priv err_eof: bool,
+}
+
+/// Match `argv[0]`'s basename against [[ToolSpec]] standard names. On Windows, strips a trailing
+/// `.exe` case-insensitively and ASCII-lowercases before matching; on POSIX, matches exactly.
+priv fn match_arg0_tool(flavor: std.path.PathFlavor, arg0: [u8]) -> Option<ToolId> {
+    let n: u64 = arg0.len()
+    if n == 0u64 { return Option.None }
+    let start: u64 = 0u64
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if std.path.is_sep_in(flavor, arg0[i]) {
+            start = i + 1u64
+            break
+        }
+    }
+    if start >= n { return Option.None }
+    let raw_name: str = try {
+        std.text.from_utf8_slice(arg0[start..n])?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let name: str = if flavor is std.path.PathFlavor.Windows {
+        let low: str = std.text.ascii_lower_str(raw_name)
+        if low.len >= 4u64 && low.ends_with(".exe") {
+            low[0u64..low.len - 4u64].clone()
+        } else {
+            low
+        }
+    } else {
+        raw_name
+    }
+    for idx in 0u64..TOOLS.len() {
+        if TOOLS[idx].standard == name {
+            return Option.Some(ToolId { raw: idx })
+        }
+    }
+    Option.None
+}
+
+/// `FileId` of the currently executing binary, or `None` if unavailable.
+priv fn current_self_id() -> Option<std.sys.FileId> needs { std.sys.Fs, std.sys.Process } {
+    let self_path: str = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    followed_file_id(self_path)
+}
+
+/// Read `PATH` (falling back to `Path` on Windows).
+priv fn env_path_raw(flavor: std.path.PathFlavor) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PATH") {
+        Option.Some(v) => if v.len > 0u64 { return v },
+        Option.None => (),
+    }
+    if flavor is std.path.PathFlavor.Windows {
+        std.sys.Env.var("Path") ?? ""
+    } else {
+        ""
+    }
+}
+
+/// Split `PATH` into candidate directories for `flavor`, keeping only fully-qualified entries on
+/// Windows.
+priv fn env_path_dirs(flavor: std.path.PathFlavor) -> Vec<str> needs { std.sys.Env } {
+    let raw: str = env_path_raw(flavor)
+    if flavor is std.path.PathFlavor.Windows {
+        std.sys.win_parse_path_dirs(raw)
+    } else {
+        std.path.split_paths_in(flavor, raw)
+    }
+}
+
+/// Read `PATHEXT` (falling back to `PathExt`) for Windows binary-only executable resolution.
+priv fn env_pathext_raw() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PATHEXT") {
+        Option.Some(v) => if v.len > 0u64 { v } else { std.sys.Env.var("PathExt") ?? "" },
+        Option.None => std.sys.Env.var("PathExt") ?? "",
+    }
+}
+
+/// Whether `path` resolves to the running `blood-tools` binary's `FileId`.
+priv fn matches_self_id(path: str, self_id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    match self_id {
+        Option.Some(want) => followed_file_id(path) == Option.Some(want),
+        Option.None => false,
+    }
+}
+
+/// Whether `arg0` contains a path separator for `flavor`.
+priv fn has_sep_bytes(flavor: std.path.PathFlavor, arg0: [u8]) -> bool {
+    for i in 0u64..arg0.len() {
+        if std.path.is_sep_in(flavor, arg0[i]) { return true }
+    }
+    false
+}
+
+/// Locate the shim directory for an `argv[0]` invocation.
+priv fn resolve_shim_dir(
+    flavor: std.path.PathFlavor,
+    arg0: [u8],
+    self_id: Option<std.sys.FileId>,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let a0_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(arg0)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match a0_opt {
+        Option.Some(a0) => {
+            if has_sep_bytes(flavor, arg0) {
+                let parent: str = try { std.path.parent_in(flavor, a0)? } catch {
+                    std.NotFound { .. } => ".",
+                }
+                let base: str = if parent.len == 0u64 { "." } else { parent }
+                return absolute_dir(base)
+            }
+            if a0.len > 0u64 {
+                let dirs: Vec<str> = env_path_dirs(flavor)
+                for d in dirs {
+                    if d.len == 0u64 { continue }
+                    let cand: str = std.path.join_in(flavor, d, a0)
+                    if is_shim_in(flavor, cand) || matches_self_id(cand, self_id) {
+                        return absolute_dir(d)
+                    }
+                    if flavor is std.path.PathFlavor.Windows {
+                        let exe: str = std.path.join_in(flavor, d, shim_file_name(flavor, a0))
+                        if is_shim_in(flavor, exe) || matches_self_id(exe, self_id) {
+                            return absolute_dir(d)
+                        }
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    match resolve_dir(Option.None) {
+        Option.Some(d) => absolute_dir(d),
+        Option.None => "",
+    }
+}
+
+/// Whether `cand` is an eligible executable regular file, skipping `self_id` and (for `Upstream`)
+/// any other `blood-tools` shim.
+priv fn candidate_matches(
+    flavor: std.path.PathFlavor,
+    cand: str,
+    self_id: Option<std.sys.FileId>,
+    kind: SearchKind,
+) -> bool needs { std.sys.Fs } {
+    let Option.Some(st) = stat_follow_quiet(cand) else { return false }
+    if !(st.kind is std.sys.FileKind.File) { return false }
+    if (flavor is std.path.PathFlavor.Posix) && (st.mode & POSIX_EXEC_MASK) == 0u16 {
+        return false
+    }
+    match self_id {
+        Option.Some(want) => {
+            if st.file_id() == Option.Some(want) { return false }
+        },
+        Option.None => (),
+    }
+    if (kind is SearchKind.Upstream) && is_shim_in(flavor, cand) {
+        return false
+    }
+    true
+}
+
+/// Search `PATH` for `prog` without glob expansion, skipping empty entries, `self_id`, and (for
+/// `Upstream`) `shim_dir` and any `blood-tools` shim.
+priv fn find_on_path(
+    flavor: std.path.PathFlavor,
+    prog: str,
+    shim_dir: str,
+    self_id: Option<std.sys.FileId>,
+    kind: SearchKind,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if prog.len == 0u64 { return Option.None }
+    let dirs: Vec<str> = env_path_dirs(flavor)
+    let trimmed_shim: str = if shim_dir.len > 0u64 {
+        std.path.trim_dir_in(flavor, shim_dir)
+    } else {
+        ""
+    }
+    let exts: Vec<str> = if flavor is std.path.PathFlavor.Windows {
+        std.sys.win_parse_pathext_for(env_pathext_raw(), std.sys.WhichMode.BinaryOnly)
+    } else {
+        Vec.new()
+    }
+    for d in dirs {
+        if d.len == 0u64 { continue }
+        if (kind is SearchKind.Upstream) && trimmed_shim.len > 0u64 {
+            if std.path.trim_dir_in(flavor, d) == trimmed_shim { continue }
+        }
+        if flavor is std.path.PathFlavor.Windows {
+            for ext in exts {
+                let cand: str = std.path.join_in(flavor, d, "$prog$ext")
+                if candidate_matches(flavor, cand, self_id, kind) {
+                    return Option.Some(cand)
+                }
+            }
+        } else {
+            let cand: str = std.path.join_in(flavor, d, prog)
+            if candidate_matches(flavor, cand, self_id, kind) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Sentinel `default_missing` value distinguishing bare `-i` from an attached `-iSUFFIX` in
+/// `cli.prescan`; combined with `!tok.ends_with(SED_BARE_IN_PLACE)` so even a synthetic trailing
+/// NUL cannot be confused with a bare `-i`.
+priv const SED_BARE_IN_PLACE: str = "\0"
+
+/// Register single-character boolean short flags so `cli.prescan` continues stepping through
+/// bundled clusters (such as `-rx` or `-Ei`) instead of stopping at `ShortUnknown`.
+priv fn add_short_flags(mut s: cli.Spec, shorts: [str]) {
+    for i in 0u64..shorts.len() {
+        let ch: str = shorts[i]
+        let _ = cli.arg(mut s, cli.ROOT_CMD, "flag_$ch", cli.Kind.Flag, cli.Attrs {
+            role: cli.ArgRole.Flag { short: ch.clone() },
+        })
+    }
+}
+
+/// Whether a routing-spec option triggers upstream fallback or only consumes its value word.
+@derive(Copy, Eq)
+priv enum ScanMatch {
+    Fallback,
+    SkipValue,
+}
+
+/// Register a required-value option in a `cli.prescan` routing spec.
+priv fn add_value_opt(mut s: cli.Spec, name: str, short: str, long: str, mode: ScanMatch) {
+    let _ = cli.arg(mut s, cli.ROOT_CMD, name.clone(), cli.Kind.Many, cli.Attrs {
+        role: cli.ArgRole.Option { short: short.clone(), long: long.clone() },
+        opts: cli.ArgOptions { prescan: mode is ScanMatch.Fallback },
+    })
+}
+
+/// Register an attached-only optional-value long option (`--name[=VAL]`) via `default_missing` so
+/// `cli.prescan` never consumes the following argv word when `--name` is given bare.
+priv fn add_inline_long(mut s: cli.Spec, long: str, fallback: str) {
+    let _ = cli.arg(mut s, cli.ROOT_CMD, long.clone(), cli.Kind.Many, cli.Attrs {
+        role: cli.ArgRole.Option { long: long.clone() },
+        opts: cli.ArgOptions { default_missing: fallback.clone() },
+    })
+}
+
+/// `cli.prescan` spec matching `diff` options unsupported by `bdiff`, plus `bdiff`'s value-taking,
+/// attached-only (`--unified[=N]`, `--context[=N]`, `--color[=WHEN]`), and boolean short flags
+/// (including upstream `E`, `H`, `l`, and `P` cluster prefixes so bundles like `-rEx` reach `x`).
+priv fn diff_fallback_spec() -> cli.Spec {
+    let s: cli.Spec = cli.root("diff", "")
+    add_value_opt(mut s, "exclude", "x", "exclude", ScanMatch.Fallback)
+    add_value_opt(mut s, "exclude_from", "X", "exclude-from", ScanMatch.Fallback)
+    add_value_opt(mut s, "ignore_matching_lines", "I", "ignore-matching-lines", ScanMatch.Fallback)
+    add_value_opt(mut s, "starting_file", "S", "starting-file", ScanMatch.Fallback)
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "show_c_function", cli.Kind.Flag, cli.Attrs {
+        role: cli.ArgRole.Flag { short: "p", long: "show-c-function" },
+        opts: cli.ArgOptions { prescan: true },
+    })
+    add_value_opt(mut s, "unified_short", "U", "", ScanMatch.SkipValue)
+    add_value_opt(mut s, "context_short", "C", "", ScanMatch.SkipValue)
+    add_value_opt(mut s, "width", "W", "width", ScanMatch.SkipValue)
+    add_value_opt(mut s, "label", "L", "label", ScanMatch.SkipValue)
+    add_value_opt(mut s, "output", "o", "output", ScanMatch.SkipValue)
+    add_inline_long(mut s, "unified", "3")
+    add_inline_long(mut s, "context", "3")
+    add_inline_long(mut s, "color", "auto")
+    let shorts: [str; 34] = [
+        "u", "c", "e", "f", "n", "y", "q", "s", "r", "N",
+        "a", "d", "i", "w", "b", "Z", "B", "t", "T", "v",
+        "E", "H", "l", "P",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    ]
+    add_short_flags(mut s, shorts)
+    s
+}
+
+/// Whether `diff` arguments contain an option unsupported by `bdiff` before `--`.
+priv fn diff_needs_flag_fallback(args: [str]) -> bool {
+    cli.prescan(diff_fallback_spec(), args).len() > 0u64
+}
+
+/// `cli.prescan` spec detecting bare `-i` on macOS. Short `-l` is registered as a boolean flag
+/// (matching BSD `sed` line-buffering) so `sed -l -i ''` and `sed -li ''` still route upstream;
+/// `--line-length` keeps its required value.
+priv fn sed_macos_fallback_spec() -> cli.Spec {
+    let s: cli.Spec = cli.root("sed", "")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "in_place_short", cli.Kind.Many, cli.Attrs {
+        role: cli.ArgRole.Option { short: "i" },
+        opts: cli.ArgOptions { prescan: true, default_missing: SED_BARE_IN_PLACE },
+    })
+    add_inline_long(mut s, "in-place", SED_BARE_IN_PLACE)
+    add_value_opt(mut s, "expression", "e", "expression", ScanMatch.SkipValue)
+    add_value_opt(mut s, "file", "f", "file", ScanMatch.SkipValue)
+    add_value_opt(mut s, "line_length", "", "line-length", ScanMatch.SkipValue)
+    let shorts: [str; 8] = ["n", "E", "r", "s", "z", "u", "l", "a"]
+    add_short_flags(mut s, shorts)
+    s
+}
+
+/// Whether macOS `sed` arguments use a bare `-i` without an attached suffix before `--`. BSD
+/// `sed` consumes the next word as the backup suffix, whereas `bsed` uses attached `-i[SUFFIX]`.
+priv fn sed_macos_needs_flag_fallback(args: [str]) -> bool {
+    for hit in cli.prescan(sed_macos_fallback_spec(), args) {
+        if hit.arg_no > 0u64 && hit.text == Option.Some(SED_BARE_IN_PLACE) {
+            if !args[hit.arg_no - 1u64].ends_with(SED_BARE_IN_PLACE) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `id` invoked with `args` on `host_os` must route straight to the upstream binary before
+/// executing the Blood drop-in.
+priv fn needs_flag_fallback_for(id: ToolId, args: [str], host_os: HostOs) -> bool {
+    let sname: str = id.standard()
+    if sname == "diff" {
+        diff_needs_flag_fallback(args)
+    } else if sname == "sed" && (host_os is HostOs.MacOs) {
+        sed_macos_needs_flag_fallback(args)
+    } else {
+        false
+    }
+}
+
+/// Pre-exec flag-fallback check for the current host OS.
+priv fn needs_flag_fallback(id: ToolId, args: [str]) -> bool {
+    needs_flag_fallback_for(id, args, current_host_os())
+}
+
+/// Decode every raw argument as strict UTF-8, returning `None` if any word is non-UTF-8.
+priv fn decode_utf8_args(raw_args: [std.bytes.Bytes]) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..raw_args.len() {
+        let s: str = try {
+            std.text.from_utf8_slice(raw_args[i].view_of())?
+        } catch {
+            std.Malformed { .. } => return Option.None,
+        }
+        out.push(s)
+    }
+    Option.Some(out)
+}
+
+/// Read the current file offset of descriptor 0 on POSIX without closing descriptor 0.
+priv fn stdin_offset() -> Option<u64> needs { std.os.Libc } {
+    if (std.os.target() is .Windows) || (std.os.target() is .Wasm) {
+        return Option.None
+    }
+    let fd0: std.os.Fd = std.os.from_raw(0)
+    let pos: Option<u64> = (try fd0.lseek(0i64, std.os.SEEK_CUR)).ok()
+    let _ = std.os.into_raw(move fd0)
+    pos
+}
+
+/// Inspect stdin to decide whether a pre-I/O fallback can safely replay it.
+priv fn probe_stdin() -> StdinProbe needs { std.sys.Fs, std.os.Libc } {
+    let Option.Some(st) = std.sys.stdin_stat() else {
+        return StdinProbe.Untrackable
+    }
+    if std.os.target() is .Windows {
+        if (st.kind is std.sys.FileKind.File) && st.len == 0u64 {
+            return StdinProbe.EmptyFile
+        }
+        return StdinProbe.Untrackable
+    }
+    match (st.file_id(), file_id_of("/dev/null")) {
+        (Option.Some(a), Option.Some(b)) => {
+            if a == b { return StdinProbe.Null }
+        },
+        _ => (),
+    }
+    if st.kind is std.sys.FileKind.File {
+        match stdin_offset() {
+            Option.Some(pos) => StdinProbe.FileOffset { pos },
+            Option.None => if st.len == 0u64 { StdinProbe.EmptyFile } else { StdinProbe.Untrackable },
+        }
+    } else {
+        StdinProbe.Untrackable
+    }
+}
+
+/// Verify that stdin still matches `probe` after the Blood binary exited.
+priv fn stdin_untouched(probe: StdinProbe) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match probe {
+        StdinProbe.Null => true,
+        StdinProbe.FileOffset { pos } => stdin_offset() == Option.Some(pos),
+        StdinProbe.EmptyFile => match std.sys.stdin_stat() {
+            Option.Some(st) => (st.kind is std.sys.FileKind.File) && st.len == 0u64,
+            Option.None => false,
+        },
+        StdinProbe.Untrackable => false,
+    }
+}
+
+/// Map a child [[std.sys.Exit]] to a shell-style `u8` status (`128 + sig` on signal).
+priv fn exit_code_of(exit: std.sys.Exit) -> u8 {
+    match exit {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => if number <= 127u8 { 128u8 + number } else { 255u8 },
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+/// Append one UTC fallback record to the configured fallback log, silently ignoring I/O errors.
+priv fn log_fallback(id: ToolId, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let log: str = resolve_log(Option.None)
+    if log.len == 0u64 { return }
+    let parent: str = std.path.parent_in(std.path.host_flavor(), log) ?? ""
+    if parent.len > 0u64 {
+        std.sys.Fs.make_dir_all(parent) ?? ()
+    }
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let ts: str = if wall.ns < 0i64 {
+        "unknown"
+    } else {
+        let whole_ns: i64 = wall.ns - (wall.ns % 1_000_000_000i64)
+        std.time.format_rfc3339(std.time.Timestamp { ns: whole_ns })
+    }
+    let sname: str = id.standard()
+    let bname: str = id.blood()
+    let line: str = "$ts tool=$sname blood=$bname reason=$reason\n"
+    let opened: Option<std.os.Fd> = (try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log),
+        std.sys.OpenHow.Append,
+        STAGE_MODE,
+    )).ok()
+    match move opened {
+        Option.Some(fd) => {
+            std.sys.Fs.write_all(fd, line) ?? ()
+            std.sys.close_quiet(move fd)
+        },
+        Option.None => (),
+    }
+}
+
+/// Write `bytes` to stderr without triggering `SIGPIPE`, ignoring write errors.
+priv fn flush_stderr_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.len() == 0u64 { return }
+    std.sys.Stdio.write_err_bytes_no_sigpipe(bytes) ?? ()
+}
+
+/// Park or stream one stderr chunk according to [[GuardState]] and [[STDERR_PARK_MAX]].
+priv fn accept_stderr_chunk(chunk: [u8], mut state: GuardState) needs { std.sys.Stdio } {
+    if chunk.len() == 0u64 { return }
+    if state.stderr_flushed {
+        flush_stderr_bytes(chunk)
+        return
+    }
+    let over_cap: bool = chunk.len() > STDERR_PARK_MAX - state.err_buf.len()
+    if state.saw_stdout || over_cap {
+        if state.err_buf.len() > 0u64 {
+            flush_stderr_bytes(state.err_buf.view_of())
+            state.err_buf.clear()
+        }
+        flush_stderr_bytes(chunk)
+        state.stderr_flushed = true
+    } else {
+        state.err_buf.push_bytes(chunk)
+    }
+}
+
+/// Drain all currently ready stderr bytes from `child` without blocking.
+priv fn drain_stderr_ready(
+    mut child: std.sys.IoChild,
+    mut err_chunk: std.bytes.Bytes,
+    mut state: GuardState,
+) needs { std.sys.Stdio } {
+    while !state.err_eof {
+        err_chunk.clear()
+        try {
+            let n: u64 = child.read_stderr_within(mut err_chunk, 0u64)?
+            if n == 0u64 {
+                state.err_eof = true
+                break
+            }
+            accept_stderr_chunk(err_chunk.view_of(), mut state)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.TimedOut) {
+                    state.err_eof = true
+                }
+                break
+            },
+        }
+    }
+}
+
+/// Run `blood_path` with live stdout streaming and bounded stderr parking, returning `Exec` for
+/// the real upstream tool only on a clean pre-I/O exit permitted by `id.replay()`.
+priv fn run_guarded(
+    id: ToolId,
+    blood_path: str,
+    args: Vec<str>,
+    probe: StdinProbe,
+    shim_dir: str,
+    self_id: Option<std.sys.FileId>,
+) -> ShimAction needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let cmd: std.sys.Command = std.sys.command(blood_path)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let spawn_options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, spawn_options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-tools: cannot exec $blood_path: $kind")
+            return ShimAction.Done { code: if kind is std.sys.IoKind.NotFound { 127u8 } else { 126u8 } }
+        },
+    }
+    let state: GuardState = GuardState {
+        err_buf: std.bytes.Bytes.new(),
+        saw_stdout: false,
+        stderr_flushed: false,
+        out_err: false,
+        err_eof: false,
+    }
+    let out_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let abort_code: Option<u8> = Option.None
+    loop {
+        out_chunk.clear()
+        let out_done: bool = false
+        try {
+            let n: u64 = child.read_stdout_within(mut out_chunk, STDOUT_POLL_NS)?
+            if n == 0u64 {
+                out_done = true
+            } else {
+                state.saw_stdout = true
+                try {
+                    std.sys.Stdio.write_out_no_sigpipe(out_chunk.view_of())?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let code: u8 = if kind is std.sys.IoKind.BrokenPipe { 0u8 } else { 1u8 }
+                        abort_code = Option.Some(code)
+                    },
+                }
+                if (abort_code is .None) && !state.stderr_flushed && state.err_buf.len() > 0u64 {
+                    flush_stderr_bytes(state.err_buf.view_of())
+                    state.err_buf.clear()
+                    state.stderr_flushed = true
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.TimedOut) {
+                    state.out_err = true
+                    out_done = true
+                }
+            },
+        }
+        if abort_code is .Some { break }
+        drain_stderr_ready(mut child, mut err_chunk, mut state)
+        if out_done { break }
+    }
+    match abort_code {
+        Option.Some(code) => {
+            if state.err_buf.len() > 0u64 {
+                flush_stderr_bytes(state.err_buf.view_of())
+                state.err_buf.clear()
+            }
+            std.sys.IoChild.abort(move child)
+            return ShimAction.Done { code }
+        },
+        Option.None => (),
+    }
+    while !state.err_eof {
+        err_chunk.clear()
+        try {
+            let n: u64 = child.read_stderr_some(mut err_chunk)?
+            if n == 0u64 {
+                state.err_eof = true
+            } else {
+                accept_stderr_chunk(err_chunk.view_of(), mut state)
+            }
+        } catch {
+            std.sys.IoError { .. } => { state.err_eof = true },
+        }
+    }
+    let rc: u8 = try {
+        exit_code_of(std.sys.IoChild.close_exit(move child)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            state.out_err = true
+            1u8
+        },
+    }
+    let fallback_rc: bool = match id.replay() {
+        ReplayPolicy.Exit2 => rc == 2u8,
+        ReplayPolicy.Exit2Or3 => rc == 2u8 || rc == 3u8,
+        ReplayPolicy.Disabled => false,
+    }
+    let clean_io: bool = !state.saw_stdout && !state.stderr_flushed && !state.out_err
+    if fallback_rc && clean_io && stdin_untouched(probe) {
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        match find_on_path(flavor, id.standard(), shim_dir, self_id, SearchKind.Upstream) {
+            Option.Some(real) => {
+                let reason: str = if rc == 3u8 { "exit3" } else { "exit2" }
+                log_fallback(id, reason)
+                return ShimAction.Exec { path: real }
+            },
+            Option.None => (),
+        }
+    }
+    if state.err_buf.len() > 0u64 {
+        flush_stderr_bytes(state.err_buf.view_of())
+    }
+    let final_rc: u8 = if rc == 0u8 && state.out_err { 1u8 } else { rc }
+    ShimAction.Done { code: final_rc }
+}
+
+/// Resolve the shim action for `id`, running the guarded path when eligible and returning `Exec`
+/// whenever the caller should replace (or inherit-run) a target binary.
+priv fn decide_native_shim(
+    id: ToolId,
+    arg0: [u8],
+    raw_args: [std.bytes.Bytes],
+    self_id: Option<std.sys.FileId>,
+) -> ShimAction needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let sname: str = id.standard()
+    let bname: str = id.blood()
+    let shim_dir: str = resolve_shim_dir(flavor, arg0, self_id)
+    let fallback: FallbackMode = if no_fallback_contains(shim_dir, sname) {
+        FallbackMode.Disabled
+    } else {
+        FallbackMode.Enabled
+    }
+    if (std.sys.Env.var("BLOOD_SHIM_OFF") ?? "") == "1" {
+        return match find_on_path(flavor, sname, shim_dir, self_id, SearchKind.Upstream) {
+            Option.Some(real) => ShimAction.Exec { path: real },
+            Option.None => {
+                std.sys.Stdio.eprintln("blood-tools: $sname not found on PATH")
+                ShimAction.Done { code: 127u8 }
+            },
+        }
+    }
+    let blood_path: str = match find_on_path(flavor, bname, shim_dir, self_id, SearchKind.Blood) {
+        Option.Some(p) => p,
+        Option.None => {
+            if fallback is FallbackMode.Enabled {
+                match find_on_path(flavor, sname, shim_dir, self_id, SearchKind.Upstream) {
+                    Option.Some(real) => {
+                        log_fallback(id, "missing")
+                        return ShimAction.Exec { path: real }
+                    },
+                    Option.None => {
+                        std.sys.Stdio.eprintln("blood-tools: neither $bname nor $sname found on PATH")
+                        return ShimAction.Done { code: 127u8 }
+                    },
+                }
+            }
+            std.sys.Stdio.eprintln("blood-tools: $bname not found on PATH")
+            return ShimAction.Done { code: 127u8 }
+        },
+    }
+    let utf8_args: Option<Vec<str>> = decode_utf8_args(raw_args)
+    if fallback is FallbackMode.Enabled {
+        match utf8_args {
+            Option.Some(args) => {
+                if needs_flag_fallback(id, args.view_of()) {
+                    match find_on_path(flavor, sname, shim_dir, self_id, SearchKind.Upstream) {
+                        Option.Some(real) => {
+                            log_fallback(id, "flag")
+                            return ShimAction.Exec { path: real }
+                        },
+                        Option.None => (),
+                    }
+                }
+            },
+            Option.None => (),
+        }
+    }
+    if (fallback is FallbackMode.Disabled)
+        || (id.replay() is ReplayPolicy.Disabled)
+        || std.sys.Stdio.is_tty(0)
+        || std.sys.Stdio.is_tty(1)
+    {
+        return ShimAction.Exec { path: blood_path }
+    }
+    let Option.Some(args) = utf8_args else {
+        return ShimAction.Exec { path: blood_path }
+    }
+    let probe: StdinProbe = probe_stdin()
+    if probe is StdinProbe.Untrackable {
+        return ShimAction.Exec { path: blood_path }
+    }
+    run_guarded(id, blood_path, args, probe, shim_dir, self_id)
+}
+
+/// Replace the current process with `path` on POSIX when all `raw_args` are valid UTF-8; otherwise
+/// run `path` with inherited stdio via `run_raw_inherit` to preserve raw argument bytes verbatim.
+priv fn exec_target(path: str, raw_args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys }
+{
+    if !(std.os.target() is .Windows) && !(std.os.target() is .Wasm) {
+        match decode_utf8_args(raw_args) {
+            Option.Some(args) => {
+                let argv: Vec<str> = Vec.new()
+                argv.push(path.clone())
+                for a in args { argv.push(a.clone()) }
+                let env: std.sys.EnvMap = std.sys.Env.snapshot()
+                return try {
+                    std.sys.exec_replace(path, argv, env)?
+                    126u8
+                } catch {
+                    std.os.Errno { code } => {
+                        let msg: str = (std.os.Errno { code }).message()
+                        std.sys.Stdio.eprintln("blood-tools: cannot exec $path: $msg")
+                        if code == std.os.ENOENT { 127u8 } else { 126u8 }
+                    },
+                }
+            },
+            Option.None => (),
+        }
+    }
+    let raw_argv: Vec<std.bytes.Bytes> = Vec.new()
+    let prog: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len)
+    prog.push_str(path)
+    raw_argv.push(move prog)
+    for i in 0u64..raw_args.len() {
+        let word: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_args[i].len())
+        word.push_bytes(raw_args[i].view_of())
+        raw_argv.push(move word)
+    }
+    let spawn_options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        exit_code_of(std.sys.run_raw_inherit(std.sys.RawCommand.new(move raw_argv), spawn_options)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-tools: cannot exec $path: $kind")
+            if kind is std.sys.IoKind.NotFound { 127u8 } else { 126u8 }
+        },
+    }
+}
+
+/// Entry point for multicall `argv[0]` shim invocations.
+priv fn run_native_shim(id: ToolId, arg0: [u8], raw_args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys }
+{
+    let self_id: Option<std.sys.FileId> = current_self_id()
+    match decide_native_shim(id, arg0, raw_args, self_id) {
+        ShimAction.Done { code } => code,
+        ShimAction.Exec { path } => exec_target(path, raw_args),
+    }
+}

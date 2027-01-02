@@ -3,7 +3,8 @@
 Pure-Blood, zero-FFI color science (`caps: []`, no `unsafe`, no dependencies outside `std`). All
 per-pixel operations allocate no heap memory (verified with `@budget(max_heap_allocs: 0)` in
 `color_tests.blood`), evaluate curves and matrices in `f64`, preserve negative and HDR excursions,
-and map non-finite input channels to `0.0`.
+and map non-finite input channels to `0.0` (except `CubeLut.sample`, which clamps them to the LUT
+domain).
 
 ## Layout
 
@@ -36,8 +37,8 @@ let packed = color.to_rgba_u32(back.with_alpha(1.0))
   `exposure` do not clip gamuts or highlights above `1.0`, and `f64` intermediates saturate only at
   the finite `f32` boundary (`±3.4028235e38`).
 - **Non-finite hygiene:** `NaN` and `±inf` input channels become `0.0`; `CubeLut.sample` clamps
-  `NaN` to `domain_min`; invalid correction controls fall back to neutral; `Rgba.unpremultiply`
-  returns `Rgba.clear()` when `a <= 0.0`.
+  `NaN` and `-Inf` to `domain_min` and `+Inf` to `domain_max`; invalid correction controls fall
+  back to neutral; `Rgba.unpremultiply` returns `Rgba.clear()` when `a <= 0.0`.
 - **`.cube` parsing:** Accepts LF/CRLF/CR, an optional UTF-8 BOM, full-line or trailing `#`
   comments, and matching DaVinci Resolve `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE` headers as
   uniform domain bounds (one 1D or 3D table per file; combining with `DOMAIN_MIN` / `DOMAIN_MAX`

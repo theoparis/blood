@@ -229,12 +229,12 @@ In LLVM IR, internal Blood symbols follow `blood$$<qualified.name>$$<hash>` or `
 
 | Intrinsic | Declared in `std/crypto/` | LLVM lowering | Behavior and hardware dispatch |
 | --- | --- | --- | --- |
-| `try_crypto_aes_ctr_xor` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses AES-NI on x86-64 (`+aes`, cached CPUID leaf 1 ECX bit 25) or ARMv8 AES on AArch64 (`NeonCrypto`, Linux `getauxval`, or Windows `IsProcessorFeaturePresent(30)`). Returns `false` without writing `dst` when absent so the bitsliced pure-Blood AES path runs. |
-| `try_crypto_ghash_blocks` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses PCLMULQDQ on x86-64 (`+pclmul`) or ARMv8 PMULL64 on AArch64 over complete 16-byte blocks. Returns `false` when absent so the SIMD-swizzle software GHASH runs. |
+| `try_crypto_aes_ctr_xor` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses AES-NI on x86-64 (`+aes`, cached CPUID leaf 1 ECX bit 25), plus runtime-dispatched 256-bit VAES for `len >= 128` on `SimdIsa.X86Avx2` / `SimdIsa.X86Avx512Bw` (AVX2+ / `x86-64-v3`+) builds only, omitted on `SimdIsa.Generic` / `SimdIsa.X86Ssse3` baseline builds (`+avx2,+vaes,+aes,-avx512f`, `noinline`, `zero-call-used-regs="used"`, separate cached `@__blood_cpuid_vaes` / `@__blood_probe_vaes` checking AES, AVX2, `XCR0 & 6 == 6`, and CPUID leaf 7 subleaf 0 ECX bit 9 without requiring AVX-512, unless disabled by target features), or ARMv8 AES on AArch64 (`NeonCrypto`, Linux `getauxval`, or Windows `IsProcessorFeaturePresent(30)`). Returns `false` without writing `dst` when absent so the bitsliced pure-Blood AES path runs. |
+| `try_crypto_ghash_blocks` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses PCLMULQDQ on x86-64 (`+pclmul`), plus runtime-dispatched 256-bit VPCLMULQDQ for `nblocks >= 8` on `SimdIsa.X86Avx2` / `SimdIsa.X86Avx512Bw` (AVX2+ / `x86-64-v3`+) builds only, omitted on `SimdIsa.Generic` / `SimdIsa.X86Ssse3` baseline builds (`+avx2,+vpclmulqdq,+pclmul,-avx512f`, `noinline`, `zero-call-used-regs="used"`, separate cached `@__blood_cpuid_vpclmulqdq` / `@__blood_probe_vpclmulqdq` checking PCLMULQDQ, AVX2, `XCR0 & 6 == 6`, and CPUID leaf 7 subleaf 0 ECX bit 10 without requiring AVX-512, unless disabled by target features), or ARMv8 PMULL64 on AArch64 over complete 16-byte blocks. Returns `false` when absent so the SIMD-swizzle software GHASH runs. |
 | `crypto_sha256_blocks` | `std/crypto/sha256.blood` | `compiler/llvm/crypto/sha256.blood`, `compiler/llvm/crypto/sha256_avx2.blood` | Processes complete 64-byte blocks. Dispatches SHA-NI, 8-lane AVX2 plus a `noinline` 4-lane tail for `4..=7` blocks (volatile-zeroes its three 2,048-byte (6,144-byte) double-buffered / 1,024-byte stack message schedules before return or tail-call), or scalar on x86-64; ARMv8 SHA-256 on AArch64; `v128` on Wasm SIMD128; or scalar. |
 | `try_crypto_sha512_blocks` | `std/crypto/sha512.blood` | `compiler/llvm/crypto/sha512.blood` | Returns `bool`. Uses ARMv8.2 SHA-512 instructions (gated under LLVM `+sha3` on AArch64 macOS `NeonCrypto` or Linux `getauxval` `HWCAP_SHA3 \| HWCAP_SHA512`) over complete 128-byte blocks. Returns `false` on x86-64 and other targets so pure-Blood SHA-512 runs. |
 | `try_crypto_sha1_blocks` | `std/crypto/sha1.blood` | `compiler/llvm/crypto/sha1.blood` | Returns `bool`. Uses x86-64 SHA-NI instructions (gated under LLVM `+sha,+ssse3,+sse4.1` on Linux, macOS, and Windows via cached CPUID probe `@__blood_cpuid_shani`, skipped under `monotonic_contracts` or disable flags) or ARMv8 `FEAT_SHA1` instructions (gated under LLVM `+sha2` on Apple ARM64 `NeonCrypto` or Linux `getauxval` `HWCAP_SHA1`, skipped under `SimdIsa.Generic`) over complete 64-byte blocks, keeping the schedule in vector registers (zero stack allocas). Returns `false` without writing `state` on Wasm32, Windows ARM64, CPUs without the feature, and other targets so pure-Blood SHA-1 runs. Not used by `pkg/tls`. |
-| `atomic_addr` | `std/crypto/secret.blood`, `std/crypto/siphash.blood` | `compiler/llvm/llvm_body.blood` | Returns the address of a slot as `u64`. Used by `std.rt.crypto_volatile_zero_vec_u8` to inspect the `data` pointer and `cap` field of a 24-byte `Vec<u8>` header in place without copying. |
+| `atomic_addr` | `std/crypto/secret.blood`, `std/crypto/siphash.blood` | `compiler/llvm/llvm_body.blood` | Returns the address of a slot as `u64`. Used by `std.rt.crypto_volatile_zero_vec_u8` to inspect the `cap` field and update `len` in a 24-byte `Vec<u8>` header in place without copying. |
 | `buf_grow_u8` | `std/crypto/secret.blood` | `compiler/llvm/buf.blood` | Exposes already-allocated spare tail bytes `used..cap` of a `buf<u8>` in place so `crypto_volatile_zero_vec_u8` wipes `[0..cap)` via `std.mem.volatile_zero` before truncating back to `0`. |
 
 Outside `std/crypto/`, the TLS stack also reaches `@intrinsic("black_box")` (`std/num.blood`),
@@ -264,7 +264,7 @@ matches across `/`, so `pkg/tls/handshake/` and `pkg/tls/x509/` belong to the `t
 | `std/crypto/` — remaining files | 8 | 4,041 | 3,049 | `argon2`, `blake2b`, `blake2s`, `md5`, `redacted`, `sha1`, `sha3`, `siphash` (all 20 non-test: 12,031 raw / 9,572 code; 20 test files, 230 tests) |
 | `std/rand.blood` | 1 | 298 | 200 | `std.sys.Random` (`getentropy` / `BCryptGenRandom`) and non-crypto SplitMix64 `Rng` |
 | `std/sys/{tls_roots,darwin_tls_roots,pal/win/tls_roots}.blood` | 3 | 1,681 | 1,296 | `tls_roots`, `darwin_tls_roots`, `pal/win/tls_roots` |
-| `compiler/llvm/` TLS crypto IR files | 3 | 1,063 | 875 | `aes_gcm`, `sha256_avx2`, `sha512`; plus SHA-256 emitter in `compiler/llvm/crypto/sha256.blood` and shared probe helpers in `compiler/llvm/crypto/probes.blood` |
+| `compiler/llvm/` TLS crypto IR files | 3 | 1,652 | 1,347 | `aes_gcm`, `sha256_avx2`, `sha512`; plus SHA-256 emitter in `compiler/llvm/crypto/sha256.blood` and shared probe helpers in `compiler/llvm/crypto/probes.blood` |
 | `compiler/llvm/crypto/sha1.blood` | 1 | 242 | 182 | Not used by `pkg/tls` |
 | `pkg/http/tls` (optional adapter) | 4 | 1,965 | 1,764 | `http.Tls` provider `http.tls.Live` over `pkg/tls/io` + `pkg/tls`; plus 2 test files (4,987 raw / 4,538 code, 27 tests) |
 
@@ -276,8 +276,8 @@ Cumulative non-test `.blood` totals for common engagement scopes:
 | `pkg/tls` full (client + server + issuance) | 26 | 13,652 | 10,377 |
 | `pkg/tls` + `pkg/tls/io` | 28 | 14,305 | 10,820 |
 | `pkg/tls` + `pkg/tls/io` + 12 TLS-used `std/crypto/` files | 40 | 22,295 | 17,343 |
-| Above + `std/rand.blood` + 3 root loaders + 3 `compiler/llvm/` TLS IR files | 47 | 25,337 | 19,714 |
-| Above + `pkg/http/tls` | 51 | 27,302 | 21,478 |
+| Above + `std/rand.blood` + 3 root loaders + 3 `compiler/llvm/` TLS IR files | 47 | 25,926 | 20,186 |
+| Above + `pkg/http/tls` | 51 | 27,891 | 21,950 |
 
 ### 2.2 In-Scope Attackers and Security Goals
 
@@ -363,7 +363,9 @@ verification only).
     both `.github/workflows/crypto-binsec.yml` (push/PR) and
     `.github/workflows/compiler-release.yml` (6-way sharded release gate); `BLOOD_LTO=thin` and
     `full` are available only via manual `workflow_dispatch`. Latches `__blood_cpuid_*` to `1`
-    (software path only, skipping AES-NI, PCLMULQDQ, and SHA-NI). Covers AES-128/256-GCM key init,
+    (software path only, skipping AES-NI, PCLMULQDQ, and SHA-NI; 256-bit VAES and VPCLMULQDQ helpers
+    are omitted on `BLOOD_CPU=x86-64` baseline builds, and their latches are also pinned to `1` on
+    `x86-64-v3`+/AVX2 builds). Covers AES-128/256-GCM key init,
     hoist, and `seal`, `HalfConn` seal/rekey, `KeySchedule`, and erasure checks for `tls.AeadKey`
     (ChaCha20), `tls.Sha2`, `tls.Hmac`, and `std.crypto` hash/HMAC/SipKey/BLAKE3 state, but omits
     `aes128_gcm_open`, `aes256_gcm_open`, `chacha20_poly1305_open`, `rsa_sign`, and ECDSA `sign`.
@@ -382,9 +384,13 @@ verification only).
     also pass `--arm64-div` to verify emitted `aarch64-unknown-linux-gnu` object files contain zero
     integer `udiv`/`sdiv` instructions, and `rsa_sign.blood` baseline sites are resolved
     dynamically from `// ctgrind:allow(...)` comment anchors (`tools/ctgrind/src/anchors.blood`).
-    Unlike BINSEC, `ctgrind` does not latch `__blood_cpuid_*`: it executes whichever
+    Unlike BINSEC, `ctgrind` does not latch `__blood_cpuid_*`: it executes whichever 128-bit
     AES-NI/PCLMULQDQ path Valgrind exposes on the runner CPU (including `gcm_open_hw` when
-    supported) rather than forcing both software and hardware paths separately. See Section 4.4
+    supported) rather than forcing both software and hardware paths separately. Valgrind supports
+    VEX.128 AES-NI/PCLMULQDQ only and does not expose 256-bit VAES or VPCLMULQDQ in CPUID, so
+    `__blood_cpuid_vaes` and `__blood_cpuid_vpclmulqdq` latch to `1` under `ctgrind`; the 256-bit
+    VAES and VPCLMULQDQ paths have no automated `ctgrind` or BINSEC constant-time coverage yet.
+    See Section 4.4
     regarding raw-log inspection of the 4 capped suites.
 - **Protocol conformance and fuzzing:** C2SP `x509-limbo` (`tools/tls-limbo`,
   `.github/workflows/crypto-limbo.yml`, `.github/workflows/compiler-release.yml`, pinned
@@ -489,7 +495,7 @@ kernels, or HTTP integration:
 | `std/sys/tls_roots.blood` | Platform-independent `std.sys.TlsRoots` service definition |
 | `std/sys/darwin_tls_roots.blood` | macOS system root loader (`extern service DarwinTlsSys`, `rt_slice_ptr`) |
 | `std/sys/pal/win/tls_roots.blood` | Windows system root loader (`crypt32.dll`, `extern service`, `rt_slice_ptr`) |
-| `compiler/llvm/crypto/aes_gcm.blood` | Raw LLVM IR emitters for AES-NI and PCLMULQDQ / ARMv8 AES and PMULL64 |
+| `compiler/llvm/crypto/aes_gcm.blood` | Raw LLVM IR emitters for AES-NI, 256-bit VAES, PCLMULQDQ, and 256-bit VPCLMULQDQ / ARMv8 AES and PMULL64 |
 | `compiler/llvm/crypto/sha256_avx2.blood` | 8-block AVX2 SHA-256 LLVM IR emitter (with 4-block tail) for x86-64 without SHA-NI |
 | `compiler/llvm/crypto/sha512.blood` | ARMv8.2 SHA-512 LLVM IR emitter (`+sha3`) |
 | `compiler/llvm/crypto/sha256.blood` | Contains `emit_crypto_sha256_blocks` and `clmul_u64` IR emitters |
@@ -609,8 +615,11 @@ run with poisoned secrets), 2 negative controls, a zero-tolerance `objdump -d` i
 gate on `x86-64` (plus `udiv`/`sdiv` on `aarch64-unknown-linux-gnu` with `--arm64-div`) across
 `std.crypto`, `std.Redacted`, `tls`, and `ctgrind_harness`, and (with `--include-known-leaks`) 4
 tracked capped suites. Because `ctgrind` does not latch
-`__blood_cpuid_*`, it executes whichever AES-NI/PCLMULQDQ path Valgrind exposes on the runner CPU
-rather than forcing both software and hardware paths independently.
+`__blood_cpuid_*`, it executes whichever 128-bit AES-NI/PCLMULQDQ path Valgrind exposes on the
+runner CPU rather than forcing both software and hardware paths independently. Valgrind supports
+VEX.128 AES-NI/PCLMULQDQ only and does not expose 256-bit VAES or VPCLMULQDQ in CPUID, so
+`__blood_cpuid_vaes` and `__blood_cpuid_vpclmulqdq` latch to `1` under `ctgrind`; the 256-bit VAES
+and VPCLMULQDQ paths have no automated `ctgrind` or BINSEC constant-time coverage yet.
 
 | Suite | Cap (errors / contexts) | Primary documented causes |
 | --- | --- | --- |

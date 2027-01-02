@@ -1,0 +1,631 @@
+namespace blood.query;
+
+// Barrier-frontier worker claims, tickets, reusable lanes, and batch dispatch.
+
+priv struct Claim { priv product: blood_core.Product, priv gap: Option<blood_core.Gap> }
+
+@derive(Copy)
+priv struct FrontierJob<S> {
+    priv lane: u64
+    priv lane_count: u64
+    /// The round's requested worker count; a ring's members attempt in parallel only above one.
+    priv width: u64
+    priv reconcile: bool
+    priv profile: bool = false
+    priv stage: S
+    priv next: u64
+    priv order: [u64]
+    priv horizon: u64
+    // A DAG packet's boxed epoch (`run_frontier_dag`); 0 for a round, which lends `horizon`.
+    priv dag: u64 = 0
+    priv tasks: [Claim]
+    priv groups: [QueryGroup]
+    priv domains: StageDomains
+    priv fence: blood_core.PublishFence
+}
+
+/// A mixed input/output miss retains *all* selectors in encounter order.
+/// Failed completion and failed production have distinct fault contracts.
+priv enum Finished {
+    Ready(blood_core.Proposal)
+    Waiting(Vec<blood_core.Selector>)
+    NeedInput(Vec<blood_core.Selector>)
+    Ring
+    Solved(LoanBatch)
+    Invalid(blood_core.ReadFault)
+    Failed(blood_core.ReadFault)
+    Blocked(Vec<u8>)
+}
+
+priv struct Ticket {
+    priv index: u64
+    priv answer: Finished
+    priv gap: Option<blood_core.Gap>
+    priv worker_ns: u64 = 0
+    priv cpu_ns: Option<u64> = .None
+    priv pack_ns: u64 = 0
+    priv access: blood.drive_core.AccessPhaseStats = blood.drive_core.AccessPhaseStats {}
+    priv bir_verify_ns: u64 = 0
+    priv follow_budget: u64 = 0
+    priv follow_target_mask: u16 = blood.TARGET_OS_ALL
+    // The worker's `FrontReads.hint`s; read only for a `.Ready` answer on a cold wave.
+    priv hints: Vec<blood_core.Product> = []
+    // The worker's resolution of a `.Ready` tracked proposal's reads; Thread 0 checks it still holds.
+    priv obs: ObsPre = ObsPre {}
+    // First refused provider that triggered `Finished.Blocked`, when observed via an `.Output` read.
+    priv blocked_provider: Option<blood_core.Product> = .None
+    priv cold_blobs: Vec<(blood_core.Facet, ColdBlob)> = []
+}
+struct Replies {
+    priv tickets: Vec<Ticket> = [],
+    priv timing: PhaseStats = PhaseStats {},
+    priv warm_programs: Vec<blood_core.DefId> = [],
+}
+
+/// Takes only the buffers an answer carries; the lane reclaims the rest of `r`.
+priv fn finish_ticket(
+    mut r: WaveRecorder, fence: blood_core.PublishFence, probe: blood_core.Probe,
+    move result: std.Result<Vec<blood_core.Output>, blood_core.ReadFault>,
+) -> Finished {
+    if r.invalid { return .Invalid(.Inconsistent) }
+    if r.blocked is .Some(bytes) { return .Blocked(bytes.clone()) }
+    if r.peers.len() != 0 { return .Ring }
+    if r.demands.len() != 0 {
+        let input = for demand in r.demands {
+            if demand is .Input(_) { break true }
+        } else { false }
+        let demands = move r.demands
+        r.demands = []
+        if input { return .NeedInput(move demands) }
+        return .Waiting(move demands)
+    }
+    match move result {
+        .Ok(outputs) => {
+            // Here `r` is valid, unblocked and has no peer or demand: `finish` reads nothing else.
+            let reads = move r.reads
+            r.reads = []
+            let sealed = WaveRecorder { at: r.at, product: r.product, gap: r.gap, reads: move reads }
+            try { .Ready(WaveRecorder.finish(move sealed, fence, probe, move outputs)?) }
+                catch { fault => .Invalid(fault) }
+        }
+        .Err(fault) => .Failed(fault)
+    }
+}
+
+/// A phase tag is not permission to substitute a different stage. A pure
+/// stage can delegate only by accepting the offer on *every* member, with
+/// no other answer, observation or demand. This recorder owns no horizon.
+priv fn joint_offers<S: blood_core.Stage<WaveRecorder>>(
+    stage: S, at: blood_core.SnapshotId, product: blood_core.Product,
+) -> bool {
+    let r = WaveRecorder { at, product, joint_offer: true }
+    let out = blood_core.Stage.produce(stage, mut r, product) ?? return false
+    r.joint_accepted && out.len() == 0 && r.reads.len() == 0 && r.demands.len() == 0 && r.peers.len() == 0 &&
+        !r.invalid && !(r.gap is .Some) && !(r.blocked is .Some)
+}
+
+priv fn joint_solver<S: blood_core.Stage<WaveRecorder>>(
+    stage: S, at: blood_core.SnapshotId, members: Vec<blood_core.Product>,
+) -> bool {
+    for product in members {
+        if !joint_offers(stage, at, product) { return false }
+    }
+    true
+}
+
+/// One ring member's grouped attempt. The slot owns its recorder and work, so members can run
+/// in any order and still land in declaration order.
+priv struct LoanAttempt {
+    priv product: blood_core.Product
+    priv r: Option<WaveRecorder> = .None
+    priv work: Vec<AccessWork> = []
+}
+
+/// Every member reads the same peer placeholders (an empty answer per member, never written)
+/// and starts from an empty `FrontMemo`. The memo only replays reads a fresh decode records too,
+/// so each member's reads, peers and demands match a serial attempt's. `slot.r` stays `.None`
+/// unless the attempt is a clean grouped proposal with exactly one unit of work.
+priv fn loan_attempt(
+    horizon: u64, dag: u64, at: blood_core.SnapshotId, members: [blood_core.Product], profile: bool,
+    mut slot: LoanAttempt,
+) {
+    let ring = Map.new<blood_core.Product, Vec<blood_core.Output>>()
+    for q in members { ring.insert(q, []) }
+    let p = slot.product
+    let r = WaveRecorder { horizon, dag, profile, at, product: p, ring: move ring }
+    let rows = body_attempt(mut r, p, true, mut slot.work) ?? return
+    if rows.len() != 0 || r.invalid || r.demands.len() != 0 || r.blocked is .Some || r.gap is .Some { return }
+    if slot.work.len() != 1 { return }
+    r.ring = Map.new()
+    r.memo = FrontMemo {}
+    slot.r = .Some(move r)
+}
+
+/// A sink SCC is a single scheduling claim. Its declaration order is the
+/// solver order, not the order workers happened to start. Only the members'
+/// final sites escape. From `RING_PAR_MIN` members on a multi-worker round,
+/// the attempts and the lowering after the solve run on the pool.
+priv fn frontier_loans<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJob<S>, members: Vec<blood_core.Product>) -> Finished {
+    for p in members { if !(p.phase is .Access) { return .Ring } }
+    if !joint_solver(job.stage, job.fence.head, members) { return .Ring }
+    let n = members.len()
+    let par = ring_parallel(job.width, n)
+    let slots = [LoanAttempt { product: p } for p in members]
+    if par {
+        let all = std.buf.slice_mut<LoanAttempt>(mut slots.items, 0, n)
+        let step = ring_step(job.width, n)
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_for_chunks_mut<LoanAttempt>(mut all, step, |_k: u64, mut part: [LoanAttempt]| {
+                for item in mut part {
+                    loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), job.profile, mut item)
+                }
+            })
+        }
+    } else {
+        for k in 0..n {
+            loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), job.profile, mut slots[k])
+            if slots[k].r is .None { return .Ring }
+        }
+    }
+    let work: Vec<AccessWork> = []
+    let recorders: Vec<WaveRecorder> = []
+    let prep_access = blood.drive_core.AccessPhaseStats {}
+    for k in 0..n {
+        let r = std.mem.replace<Option<WaveRecorder>>(mut slots[k].r, .None) ?? return .Ring
+        let w = slots[k].work.pop() ?? return .Ring
+        if job.profile { prep_access.add(r.access) }
+        recorders.push(move r)
+        work.push(move w)
+    }
+    let .Some(batch) = solve_access(members, job.fence, job.domains.access, move recorders, move work, job.width, job.profile) else { return .Ring }
+    if job.profile { batch.timing.access.add(prep_access) }
+    .Solved(move batch)
+}
+
+/// Disjoint worker scratch. Only owned decodes with replayable witnesses
+/// travel to the next round, never a horizon, recorder, or tentative answer.
+@repr(C)
+struct Lane {
+    priv memo: FrontMemo = FrontMemo {}
+    priv programs: Vec<Vec<compiler.BirFunctionEntry>> = []
+    priv scratch: LaneScratch = LaneScratch {}
+    priv replies: Replies = Replies {}
+    // Tail padding past one 128 B line, so neighbouring lanes in `Vec<Lane>` never false-share
+    // while workers write back `memo` and `replies`.
+    priv _pad: [u64; 16] = [0u64; 16]
+}
+
+/// Recorder buffers a lane hands from attempt to attempt. Only emptied capacity crosses an
+/// attempt; a buffer that grew past its cap is dropped, so one huge task cannot pin it.
+/// `settled`, `pinned` and `ring` stay fresh: a frontier worker never fills them.
+priv struct LaneScratch {
+    priv reads: Vec<blood_core.Read> = []
+    priv demands: Vec<blood_core.Selector> = []
+    priv peers: Vec<blood_core.OutputKey> = []
+    priv seen_peers: Set<blood_core.OutputKey> = Set.new()
+    priv inputs: Map<blood_core.InputKey, blood.store_v2.InputValue> = Map.new()
+    priv outputs: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+    priv warm_programs: Vec<blood_core.DefId> = []
+}
+
+priv const SCRATCH_READS_LIMIT: u64 = 4096
+priv const SCRATCH_LIMIT: u64 = 1024
+
+/// A fresh recorder over the lane's emptied buffers; every scalar field starts at its default.
+priv fn lane_recorder(mut s: LaneScratch, horizon: u64, at: blood_core.SnapshotId, claim: Claim, move memo: FrontMemo, move programs: Vec<Vec<compiler.BirFunctionEntry>>) -> WaveRecorder {
+    let b = move s
+    s = LaneScratch {}
+    WaveRecorder {
+        horizon, at, product: claim.product, gap: claim.gap, memo: move memo, programs: move programs
+        reads: move b.reads, demands: move b.demands, peers: move b.peers, seen_peers: move b.seen_peers
+        inputs: move b.inputs, outputs: move b.outputs, warm_programs: move b.warm_programs
+    }
+}
+
+/// Take back whatever `finish_ticket` left in `r`, emptied, on every outcome.
+priv fn reclaim_scratch(mut s: LaneScratch, mut r: WaveRecorder) {
+    if r.reads.len() <= SCRATCH_READS_LIMIT { r.reads.clear(); s.reads = move r.reads; r.reads = [] }
+    if r.demands.len() <= SCRATCH_LIMIT { r.demands.clear(); s.demands = move r.demands; r.demands = [] }
+    if r.peers.len() <= SCRATCH_LIMIT { r.peers.clear(); s.peers = move r.peers; r.peers = [] }
+    if r.seen_peers.len() <= SCRATCH_LIMIT { r.seen_peers.clear(); s.seen_peers = move r.seen_peers; r.seen_peers = Set.new() }
+    if r.inputs.len() <= SCRATCH_LIMIT { r.inputs.clear(); s.inputs = move r.inputs; r.inputs = Map.new() }
+    if r.outputs.len() <= SCRATCH_LIMIT { r.outputs.clear(); s.outputs = move r.outputs; r.outputs = Map.new() }
+    if r.warm_programs.len() <= SCRATCH_LIMIT { r.warm_programs.clear(); s.warm_programs = move r.warm_programs; r.warm_programs = [] }
+}
+
+priv const LANE_SIG_LIMIT: u64 = 4096
+priv const LANE_FIELDS_LIMIT: u64 = 2048
+priv const WARM_SIG_LIMIT: u64 = 8192
+priv const WARM_FIELDS_LIMIT: u64 = 4096
+priv const TOTAL_WARM_SIG_LIMIT: u64 = 65_536
+priv const TOTAL_WARM_FIELDS_LIMIT: u64 = 32_768
+priv const LANE_REFLECT_LIMIT: u64 = 2048
+priv const WARM_REFLECT_LIMIT: u64 = 4096
+priv const TOTAL_WARM_REFLECT_LIMIT: u64 = 16_384
+
+priv fn lane_budget(total: u64, per_lane: u64, lanes: u64) -> u64 {
+    if lanes <= 1 { return per_lane }
+    let share = total / lanes
+    if share == 0 { 1 } else if share < per_lane { share } else { per_lane }
+}
+
+/// Make every retained decode revalidate before reuse, after a warm wave may have replaced a
+/// parent facet: bump the epoch (clearing both tables rather than wrap) and drop decoded programs.
+fn Lane.expire(mut lane: Lane) {
+    if lane.memo.epoch == std.u64.MAX {
+        lane.memo.epoch = 0
+        lane.memo.signatures = Map.new()
+        lane.memo.fields = Map.new()
+        lane.memo.loans = Map.new()
+    } else {
+        lane.memo.epoch += 1
+    }
+    lane.memo.programs = Map.new()
+    lane.memo.own_types.clear()
+    lane.memo.own_types_at = .None
+    lane.programs = []
+}
+
+/// A serial ring solve between rounds needs no fresh lanes. It never sees one, and a lane only
+/// holds rows read from settled, non-ring products. A reconcile wave only appends answers, so every
+/// row stays exact. A warm wave can replace a parent facet, so the lanes expire as after any round
+/// (`frontier_batch`). The replay and prior-ring solves in `frontier_tasks` already run between
+/// rounds on the same terms. Buckets, bindings and inputs are pin-sealed inputs, and heads and
+/// runtime tables are pure.
+priv fn reset_lanes_for_ring(mut lanes: Vec<Lane>, reconcile: bool) {
+    if reconcile { return }
+    for i in 0..lanes.len() { lanes[i].expire() }
+}
+
+/// Bound the decoded working set independently of source, cone size and worker count.
+/// Resetting the whole table releases backing capacity and avoids allocator fragmentation;
+/// these tables are accelerators, so eviction cannot remove a recorded read.
+fn Lane.trim(mut lane: Lane, lane_count: u64, reconcile: bool) {
+    let sig_limit = if reconcile { LANE_SIG_LIMIT } else { lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, lane_count) }
+    let fields_limit = if reconcile { LANE_FIELDS_LIMIT } else { lane_budget(TOTAL_WARM_FIELDS_LIMIT, WARM_FIELDS_LIMIT, lane_count) }
+    let reflect_limit = if reconcile { LANE_REFLECT_LIMIT } else { lane_budget(TOTAL_WARM_REFLECT_LIMIT, WARM_REFLECT_LIMIT, lane_count) }
+    if lane.memo.signatures.len() > sig_limit { lane.memo.signatures = Map.new() }
+    if lane.memo.fields.len() > fields_limit { lane.memo.fields = Map.new() }
+    if lane.memo.loans.len() > sig_limit { lane.memo.loans = Map.new() }
+    if lane.memo.reflections.len() > reflect_limit { lane.memo.reflections = Map.new() }
+    if lane.memo.buckets.len() > 16384 { lane.memo.buckets = Map.new() }
+    if lane.memo.bindings.len() > 16384 { lane.memo.bindings = Map.new() }
+    if lane.memo.heads.len() > 16384 { lane.memo.heads = Map.new() }
+    if lane.programs.len() > 64 { lane.memo.programs = Map.new(); lane.programs = [] }
+}
+
+/// The first of `chunk` claim indices: one atomic bump on the shared counter at `next`, never a
+/// lock. Relaxed suffices: the counter guards no data, and the pool's fork and join publish the
+/// job to workers and their replies back.
+priv fn frontier_claim(next: u64, chunk: u32) -> u64 {
+    std.rt.atomic_fetch_add_at<u32>(next, chunk, std.sync.Ordering.Relaxed).to_u64()
+}
+
+/// Claim the cost-ranked head and the tail one task at a time so lanes stay balanced, and the
+/// middle eight at a time to cut traffic on the shared counter. `last` is the lane's last claim.
+priv fn claim_chunk(total: u64, width: u64, last: u64, grouped: bool) -> u32 {
+    if grouped || last < width * 2 || last >= total || total - last <= width * 4 { 1u32 } else { 8u32 }
+}
+
+/// An atomic claim changes execution order, never the admission slot.
+priv fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    job: FrontierJob<S>, mut lane: Lane,
+) {
+    // `job.horizon` is an uncounted alias: the coordinator's handle in `with_shared_horizon`
+    // outlives this synchronous join, so a trapped worker strands no reference. A DAG packet's
+    // `job.dag` stays readable while its epoch is pinned (`DagSched.ep_live`).
+    let done = Replies {}
+    let memo = move lane.memo
+    lane.memo = FrontMemo {}
+    let programs = move lane.programs
+    lane.programs = []
+    let scratch = move lane.scratch
+    lane.scratch = LaneScratch {}
+    let zstd_scratch = std.compress.zstd.CompressScratch.new()
+    let zstd_buf: Vec<u8> = []
+    // The last `groups.len` claims are sink heads, after any single claims.
+    let split = job.tasks.len - job.groups.len
+    // Give each lane a cost-ranked claim before sharing the remaining work.
+    let tick = job.lane
+    let stop = job.lane + 1
+    loop {
+        if tick >= stop {
+            let chunk = claim_chunk(job.tasks.len, job.lane_count, tick, job.groups.len != 0)
+            tick = frontier_claim(job.next, chunk)
+            stop = tick + chunk.to_u64()
+        }
+        if tick >= job.tasks.len { break }
+        let index = job.order[tick]
+        tick += 1
+        let claim = job.tasks[index]
+        let product = claim.product
+        let begin = std.rt.monotonic_ns()
+        if index >= split {
+            let answer = frontier_loans(job, job.groups[index - split].members)
+            done.timing.calls += 1
+            done.timing.worker_ns += std.rt.monotonic_ns() - begin
+            done.tickets.push(Ticket { index, answer, gap: .None })
+            continue
+        }
+        let cpu0: Option<u64> = if job.profile { std.rt.thread_cpu_ns() } else { .None }
+        let r = lane_recorder(mut scratch, job.horizon, job.fence.head, claim, move memo, move programs)
+        r.dag = job.dag
+        r.profile = job.profile
+        let result = try blood_core.Stage.produce(job.stage, mut r, product)
+        let end = std.rt.monotonic_ns()
+        let cpu_ns: Option<u64> = if job.profile { blood.drive_core.profile_cpu_delta_ns(cpu0, std.rt.thread_cpu_ns()) } else { .None }
+        done.timing.calls += 1
+        done.timing.worker_ns += end - begin
+        if r.demands.len() != 0 {
+            done.timing.waits += 1
+            done.timing.wait_ns += end - begin
+        }
+        programs = move r.programs
+        r.programs = []
+        memo = move r.memo
+        r.memo = FrontMemo {}
+        for pid in r.warm_programs { if !done.warm_programs.contains(pid) { done.warm_programs.push(pid) } }
+        let gap = r.gap
+        let blocked_provider = r.blocked_provider
+        let follow_budget = r.follow_budget
+        let follow_target_mask = r.follow_target_mask
+        let access = r.access
+        let bir_verify_ns = r.bir_verify_ns
+        let hints = move r.hints
+        r.hints = []
+        let probe = blood_core.Probe { domain: job.domains.at(product.phase), product }
+        let answer = finish_ticket(mut r, job.fence, probe, move result)
+        reclaim_scratch(mut scratch, mut r)
+        let ticket_cold_blobs: Vec<(blood_core.Facet, ColdBlob)> = []
+        let obs = ObsPre {}
+        let answer = match move answer {
+            .Ready(proposal) => {
+                if proposal.evidence is .Tracked(entry) { obs = horizon_obs_pre(job.horizon, job.dag, product, entry.key.reads.view_of(), true) }
+                if job.reconcile && !outputs_refused(proposal.outputs.view_of()) {
+                    for oi in 0..proposal.outputs.len() {
+                        if !cold_blob_eligible(product, proposal.outputs[oi].facet) { continue }
+                        let compressed: Option<ColdBlob> = match proposal.outputs[oi].answer {
+                            .Ready(bytes) => cold_blob_compress_into(bytes.view_of(), mut zstd_scratch, mut zstd_buf)
+                            _ => .None
+                        }
+                        if move compressed is .Some(blob) {
+                            ticket_cold_blobs.push((proposal.outputs[oi].facet, move blob))
+                            proposal.outputs[oi].answer = blood_core.Answer.Ready([])
+                        }
+                    }
+                }
+                Finished.Ready(move proposal)
+            }
+            other => move other
+        }
+        let pack_ns = std.rt.monotonic_ns() - end
+        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, cpu_ns, pack_ns, access, bir_verify_ns, follow_budget, follow_target_mask, hints, obs, blocked_provider, cold_blobs: move ticket_cold_blobs })
+        done.timing.pack_ns += pack_ns
+    }
+    lane.memo = move memo
+    lane.programs = move programs
+    lane.scratch = move scratch
+    lane.trim(job.lane_count, job.reconcile)
+    lane.replies = move done
+}
+
+priv struct Round {
+    priv slots: Vec<Option<Ticket>>
+    priv timing: PhaseStats = PhaseStats {}
+    priv active: u64 = 0
+    priv invalid: bool = false
+    priv warm_programs: Vec<blood_core.DefId> = []
+}
+
+fn PhaseStats.add_work(mut t: PhaseStats, info: PhaseStats) {
+    t.calls += info.calls
+    t.waits += info.waits
+    t.worker_ns += info.worker_ns
+    t.wait_ns += info.wait_ns
+    t.pack_ns += info.pack_ns
+}
+
+fn Lane.collect(mut lane: Lane) -> Replies {
+    let part = move lane.replies
+    lane.replies = Replies {}
+    part
+}
+
+priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: Vec<Lane>, stage: S, horizon: u64, order: [u64], fence: blood_core.PublishFence, domains: StageDomains, tasks: [Claim], groups: [QueryGroup], width: u64, reconcile: bool, profile: bool) -> Round {
+    let count = if width < 2 { 1u64 } else if width > tasks.len { tasks.len } else { width }
+    let next = std.sync.Atomic.new<u32>(count.to_u32())
+    if lanes.len() < count {
+        let add = count - lanes.len()
+        lanes.reserve(add)
+        for _ in 0..add { lanes.push(Lane {}) }
+    }
+    let lane_count = lanes.len()
+    let job = FrontierJob { lane: 0, lane_count, width, reconcile, profile, stage, next: std.rt.atomic_addr(next), order, horizon, fence, domains, tasks, groups }
+    if count == 1 { frontier_worker(job, mut lanes[0]) } else {
+        let batch = std.buf.slice_mut<Lane>(mut lanes.items, 0, count)
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_for_chunks_mut<Lane>(mut batch, 1, |lane: u64, mut chunk: [Lane]| {
+                frontier_worker(FrontierJob<S> { lane, ..job }, mut chunk[0])
+            })
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move next)
+    let round = Round { slots: [.None for _ in 0..tasks.len] }
+    for k in 0..count {
+        let part = lanes[k].collect()
+        if part.tickets.len() != 0 { round.active += 1 }
+        round.timing.add_work(part.timing)
+        for pid in part.warm_programs { if !round.warm_programs.contains(pid) { round.warm_programs.push(pid) } }
+        loop {
+            let t = part.tickets.pop() ?? break
+            let i = t.index
+            if i >= tasks.len || round.slots[i] is .Some(_) { round.invalid = true; break }
+            round.slots[i] = .Some(move t)
+        }
+    }
+    for k in count..lane_count { lanes[k].trim(lane_count, reconcile) }
+    round
+}
+
+/// Lend `horizon` to every worker of one round through a `Shared` handle and take it back once
+/// they have all joined. Workers borrow `raw` uncounted under this handle, so a trapped worker
+/// strands no reference. `.None` when a clone is still held; the handle is released either way.
+priv fn with_shared_horizon(move horizon: Horizon, run: |u64| -> Round) -> Option<(Round, Horizon)> {
+    let sh = std.sync.Shared.new<Horizon>(move horizon)
+    let out = run(std.rt.shared_raw_ptr<Horizon>(sh))
+    match std.sync.Shared.try_unwrap<Horizon>(move sh) {
+        std.Result.Ok { value: back } => .Some((out, back))
+        std.Result.Err { error: held } => {
+            std.sync.Shared.release<Horizon>(move held)
+            .None
+        }
+    }
+}
+
+/// The start order key of one claim, smallest first: discovery claims, then each producer by the
+/// size of the settled input it lowers, so the largest bodies, instances and units start first
+/// instead of stalling the tail.
+priv fn claim_cost(wave: Wave, p: blood_core.Product) -> u64 {
+    if p.phase is .Expand | .Behavior | .Bake { return 0 }
+    let (input, facet) = match p.phase {
+        .Access => (blood_core.Product { phase: .Check, ..p }, blood_core.Facet.TypedCore)
+        .Check => (blood_core.Product { phase: .Contract, ..p }, blood_core.Facet.Signature)
+        .Instance => (
+            blood_core.Product { phase: .Access, specialization: .None, ..p },
+            blood_core.Facet.CheckedUnit,
+        )
+        .Unit | .CountedUnit => (
+            blood_core.Product { phase: .Instance, ..p }, blood_core.Facet.Body,
+        )
+        _ => return std.u64.MAX
+    }
+    let size: u64 = 0
+    if !wave_computed_with(wave, input, |rows: [blood_core.Output]| {
+        for row in rows { if row.facet == facet { size += answer_len(row.answer) } }
+    }) { return std.u64.MAX }
+    std.u64.MAX - size
+}
+
+/// Cost-based claiming may vary with width; the extent, horizon and
+/// admission order of the round do not. Always recover the owner's view
+/// before interpreting a fault (including a disposable-cache retry).
+/// `groups` are the sinks whose heads are the last `groups.len` claims.
+priv fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut owner: blood.store_v2.Session, mut wave: Wave, mut f: ReadyFrontier, stage: S,
+    tasks: [Claim], groups: [QueryGroup], width: u64,
+) -> Round fails { QueryFault } {
+    let fence = owner.view().fence()
+    let domains = wave.domains
+    let order = [i for i in 0..tasks.len]
+    if groups.len > tasks.len { fail QueryFault.Invalid }
+    let split = tasks.len - groups.len
+    if groups.len != 0 {
+        // A sink is the round's long pole: start the largest first, then any single claims.
+        order.sort_by_key(|i: u64| -> u64 { if i < split { std.u64.MAX } else { std.u64.MAX - groups[i - split].members.len() } })
+    } else if width > 1 && tasks.len > width {
+        order.sort_by_key(|i: u64| -> u64 { claim_cost(wave, tasks[i].product) })
+    }
+    wave.obs.finish_round()
+    seal_param_digests(mut wave.memo.param_digests, mut wave.memo.param_sealed, wave.parameters)
+    let param_sealed = wave.memo.param_sealed
+    let share_front = wave.gap is .None && wave.issues.len() == 0
+    let snapshot = Horizon {
+        store: owner.swap_view(blood.store_v2.Store.new(0, "")), parameters: move wave.parameters
+        computed: move wave.computed, cold_blobs: move wave.cold_blobs, digests: move wave.memo.digests
+        admitted: move wave.admitted, saved: move f.saved
+        param_digests: move wave.memo.param_digests
+        obs: move wave.obs
+        front_raw: wave.front_raw
+    }
+    if share_front {
+        snapshot.shared_front = move wave.shared_front
+        snapshot.decoded_programs = move wave.decoded_programs
+    }
+    wave.shared_front = SharedFrontCache {}
+    wave.parameters = Map.new()
+    wave.computed = Map.new()
+    wave.cold_blobs = Map.new()
+    wave.memo.digests = Map.new()
+    wave.memo.param_digests = Map.new()
+    wave.memo.param_sealed = 0
+    wave.obs = ObsTables {}
+    wave.admitted = Map.new()
+    wave.decoded_programs = DecodedProgramStore {}
+    f.saved = Map.new()
+    // Pre-decode newly settled derivers only right before an Expand batch runs, deduplicated by
+    // digest, so all worker lanes share one decoded module on the very first round (no 18x stampede).
+    if share_front && wave.pending_programs.len() != 0 {
+        let has_expand = for t in tasks { if t.product.phase is .Expand { break true } } else { false }
+        if has_expand {
+            let pend = move wave.pending_programs
+            wave.pending_programs = []
+            for pid in pend { let _ = horizon_warm_program(mut snapshot, fence.head, pid) }
+        }
+    }
+    // Drop retained lanes on gapped or failing waves before workers launch (matching the
+    // post-round drop below) so stale lane decodes never enter a dirty batch. On clean warm
+    // waves, ticket acceptance runs between batches and updates `wave.produced`; expire retained
+    // lane decodes only when a settlement happened since the previous round so 0-settlement
+    // rounds keep their lanes warm.
+    if !share_front {
+        f.lanes.clear()
+        f.last_produced = wave.produced.len()
+    } else if !wave.reconcile && wave.produced.len() != f.last_produced {
+        for i in 0..f.lanes.len() { f.lanes[i].expire() }
+        f.last_produced = wave.produced.len()
+    }
+    let lanes = move f.lanes
+    f.lanes = []
+    let reconcile = wave.reconcile
+    let profile = wave.profile
+    let (round, back) = with_shared_horizon(move snapshot, |raw: u64| -> Round {
+        frontier_share(mut lanes, stage, raw, order.view_of(), fence, domains, tasks, groups, width, reconcile, profile)
+    }) ?? fail QueryFault.SchedulerFault
+    // Promote any deriver first demanded in this round into the single shared Horizon cache and
+    // drop per-lane duplicate copies of it so 18 lanes share one decoded module.
+    if share_front && round.warm_programs.len() != 0 {
+        let promoted = false
+        for pid in round.warm_programs {
+            if horizon_warm_program(mut back, fence.head, pid) { promoted = true }
+        }
+        if promoted {
+            for lane in mut lanes {
+                for pid in round.warm_programs {
+                    if back.decoded_programs.by_id.contains(pid) {
+                        if lane.memo.programs.remove(pid) is .Some(old) && old.index < lane.programs.len() {
+                            lane.programs[old.index] = []
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Pool front decodes verified this round, in lane order, so lanes stop re-decoding them.
+    if share_front {
+        for lane in mut lanes { promote_shared_front(mut back.shared_front, mut lane.memo) }
+    }
+    let _ = owner.swap_view(move back.store)
+    wave.parameters = move back.parameters
+    wave.computed = move back.computed
+    wave.cold_blobs = move back.cold_blobs
+    wave.memo.digests = move back.digests
+    wave.memo.param_digests = move back.param_digests
+    wave.memo.param_sealed = param_sealed
+    wave.obs = move back.obs
+    wave.admitted = move back.admitted
+    f.saved = move back.saved
+    // Retain shared front decodes and decoded deriver programs across clean rounds.
+    // `frontier_ticket` runs after `promote_shared_front` and evicts any re-settled
+    // member via `accept_ticket` before the next batch launches.
+    if wave.gap is .None && wave.issues.len() == 0 {
+        if share_front {
+            wave.decoded_programs = move back.decoded_programs
+            wave.shared_front = move back.shared_front
+        }
+        f.lanes = move lanes
+    } else {
+        wave.pending_programs = []
+    }
+    if round.invalid || round.timing.calls != tasks.len { fail QueryFault.SchedulerFault }
+    round
+}

@@ -1,0 +1,2065 @@
+namespace backend.opt
+
+// Loop vectorizer IR emission: invariant materialization, trip/alias guards,
+// vector preheader, vector loop body, and horizontal-reduction exit.
+
+priv fn lv_materialize_inv(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    inst_in_body: [u32],
+    init_args: [backend.ir.Val],
+    v: backend.ir.Val,
+) -> backend.ir.Val {
+    let cur = f.resolve(v)
+    let depth: u64 = 0
+    while depth < 16 {
+        if !lv_def_in_body(f, body, inst_in_body, cur) { return cur }
+        let d = f.val_def[cur.idx()]
+        if d.kind == .Param {
+            return init_args[d.idx.to_u64()]
+        }
+        let inst = f.insts[d.owner.to_u64()]
+        match inst.op {
+            .Iconst => return f.iconst(blk, inst.ty, inst.imm64()),
+            .Fconst => return f.fconst(blk, inst.ty, inst.imm64()),
+            .StackAddr => return f.stack_addr(blk, backend.ir.SlotId { id: inst.a }, inst.b.to_i32()),
+            .GlobalAddr => return f.global_addr(blk, backend.ir.GlobalId { id: inst.a }, inst.b.to_i32()),
+            .FuncAddr => return f.func_addr(blk, backend.ir.FuncId { id: inst.a }),
+            .TlsAddr => return f.tls_addr(blk, backend.ir.GlobalId { id: inst.a }, inst.b.to_i32()),
+            .Copy => {
+                cur = f.resolve(backend.ir.Val { id: inst.a })
+                depth += 1
+            }
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+priv fn lv_emit_vconst_fill(mut f: backend.ir.Func, blk: backend.ir.BlockId, vty: backend.ir.Ty, byte: u8) -> backend.ir.Val {
+    let n = vty.bytes().to_u64()
+    let bs: Vec<u8> = []
+    backend.ir.fill_u8(mut bs, n, byte)
+    let cid = f.add_const(move bs)
+    f.vconst(blk, vty, cid)
+}
+
+@overflow(wrap)
+priv fn lv_emit_vconst_splat_u64(mut f: backend.ir.Func, blk: backend.ir.BlockId, vty: backend.ir.Ty, val: u64) -> backend.ir.Val {
+    let lanes = vty.lanes().to_u64()
+    let eb = vty.lane_ty().bytes().to_u64()
+    let bs: Vec<u8> = Vec.with_capacity<u8>(lanes * eb)
+    for _ in 0..lanes {
+        for b in 0..eb {
+            bs.push(((val >> (b * 8)) & 0xFF).to_u8())
+        }
+    }
+    let cid = f.add_const(move bs)
+    f.vconst(blk, vty, cid)
+}
+
+priv fn lv_signed_min_bits(ty: backend.ir.Ty) -> u64 {
+    match ty {
+        .I8 => 0x80,
+        .I16 => 0x8000,
+        .I32 => 0x8000_0000,
+        _ => 0x8000_0000_0000_0000,
+    }
+}
+
+priv fn lv_signed_max_bits(ty: backend.ir.Ty) -> u64 {
+    match ty {
+        .I8 => 0x7F,
+        .I16 => 0x7FFF,
+        .I32 => 0x7FFF_FFFF,
+        _ => 0x7FFF_FFFF_FFFF_FFFF,
+    }
+}
+
+priv fn lv_red_uses_signed_bias(plan: LvPlan, r: LvRed) -> bool {
+    !plan.is_a64 && r.ty == .I64 && (r.op == .UMin || r.op == .UMax)
+}
+
+priv fn lv_red_uses_cmp_blend(plan: LvPlan, r: LvRed) -> bool {
+    !plan.is_a64 && r.ty == .I64 &&
+        (r.op == .UMin || r.op == .UMax || r.op == .SMin || r.op == .SMax)
+}
+
+priv fn lv_emit_red_init(mut f: backend.ir.Func, blk: backend.ir.BlockId, plan: LvPlan, r: LvRed, rvty: backend.ir.Ty) -> backend.ir.Val {
+    if lv_red_uses_signed_bias(plan, r) {
+        let bits: u64 = if r.op == .UMin { 0x7FFF_FFFF_FFFF_FFFF } else { 0x8000_0000_0000_0000 }
+        return lv_emit_vconst_splat_u64(mut f, blk, rvty, bits)
+    }
+    match r.op {
+        .And | .UMin => lv_emit_vconst_fill(mut f, blk, rvty, 0xFF),
+        .SMin => lv_emit_vconst_splat_u64(mut f, blk, rvty, lv_signed_max_bits(r.ty)),
+        .SMax => lv_emit_vconst_splat_u64(mut f, blk, rvty, lv_signed_min_bits(r.ty)),
+        _ => lv_emit_vconst_fill(mut f, blk, rvty, 0),
+    }
+}
+
+priv fn lv_emit_red_horiz(mut f: backend.ir.Func, blk: backend.ir.BlockId, plan: LvPlan, r: LvRed, vacc: backend.ir.Val) -> backend.ir.Val {
+    if r.op == .IAdd { return f.unary(blk, .VReduceAdd, r.ty, vacc) }
+    if r.op == .Xor { return f.unary(blk, .VReduceXor, r.ty, vacc) }
+    if r.op == .Or { return f.unary(blk, .VReduceOr, r.ty, vacc) }
+    if r.op == .And { return f.unary(blk, .VReduceAnd, r.ty, vacc) }
+    if r.ty != .I64 {
+        if r.op == .SMin || r.op == .SMax {
+            let rop: backend.ir.Op = if r.op == .SMin { .VReduceMin } else { .VReduceMax }
+            return f.unary(blk, rop, r.ty, vacc)
+        }
+        // IR VReduceMin/VReduceMax are signed-only; flip the sign bit around
+        // the horizontal reduction to get exact unsigned min/max in 3 ops.
+        let sbit = lv_signed_min_bits(r.ty)
+        let rvty = f.ty_of(vacc)
+        let sv = lv_emit_vconst_splat_u64(mut f, blk, rvty, sbit)
+        let bx = f.bin(blk, .Xor, rvty, vacc, sv)
+        let rop: backend.ir.Op = if r.op == .UMin { .VReduceMin } else { .VReduceMax }
+        let rs = f.unary(blk, rop, r.ty, bx)
+        let sc = f.iconst(blk, r.ty, sbit)
+        return f.bin(blk, .Xor, r.ty, rs, sc)
+    }
+    // Neither AVX2 nor NEON has a horizontal I64 min/max; extract 2 or 4 lanes
+    // in vec_exit and unbias once for x64 signed-biased UMin/UMax.
+    let biased = lv_red_uses_signed_bias(plan, r)
+    let sop: backend.ir.Op = if biased {
+        if r.op == .UMin { .SMin } else { .SMax }
+    } else {
+        r.op
+    }
+    let lanes = plan.vf.to_u64()
+    let acc = backend.ir.emit1(mut f, blk, .VExtractLane, r.ty, 0, 0, vacc.id, backend.ir.NONE, backend.ir.NONE)
+    for li in 1..lanes {
+        let lv = backend.ir.emit1(mut f, blk, .VExtractLane, r.ty, 0, li.to_u8(), vacc.id, backend.ir.NONE, backend.ir.NONE)
+        acc = f.bin(blk, sop, r.ty, acc, lv)
+    }
+    if biased {
+        let sign = f.iconst(blk, .I64, 0x8000_0000_0000_0000)
+        acc = f.bin(blk, .Xor, .I64, acc, sign)
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn lv_emit_vconst_ramp(mut f: backend.ir.Func, blk: backend.ir.BlockId, vty: backend.ir.Ty, start_lane: u64, step: u64) -> backend.ir.Val {
+    let lanes = vty.lanes().to_u64()
+    let eb = vty.lane_ty().bytes().to_u64()
+    let bs: Vec<u8> = Vec.with_capacity<u8>(lanes * eb)
+    for i in 0..lanes {
+        let val = (start_lane + i) * step
+        for b in 0..eb {
+            bs.push(((val >> (b * 8)) & 0xFF).to_u8())
+        }
+    }
+    let cid = f.add_const(move bs)
+    f.vconst(blk, vty, cid)
+}
+
+priv fn lv_emit_add_inv_term(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    inst_in_body: [u32],
+    init_args: [backend.ir.Val],
+    ptr: backend.ir.Val,
+    inv_val: backend.ir.Val,
+    inv_scale: i64,
+    inv_ext: LvExt,
+) -> backend.ir.Val {
+    if inv_val.is_none() || inv_scale == 0 { return ptr }
+    let dyn0 = lv_materialize_inv(mut f, blk, body, inst_in_body, init_args, inv_val)
+    let dyn64 = match inv_ext {
+        .Signed => f.unary(blk, .SExt, .I64, dyn0),
+        .Unsigned => f.unary(blk, .ZExt, .I64, dyn0),
+        .Plain => dyn0,
+    }
+    let off_v = if inv_scale == 1 {
+        dyn64
+    } else if lv_is_pow2_pos(inv_scale) is .Some(sh) {
+        let sc = f.iconst(blk, .I64, sh.to_u64())
+        f.bin(blk, .Shl, .I64, dyn64, sc)
+    } else {
+        let sc = f.iconst(blk, .I64, inv_scale.to_u64())
+        f.bin(blk, .IMul, .I64, dyn64, sc)
+    }
+    f.ptr_add(blk, ptr, off_v, 0)
+}
+
+priv fn lv_emit_start_ptr(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    bg: u64,
+) -> backend.ir.Val {
+    let key = plan.base_keys[bg]
+    let stride_kind = plan.base_stride[bg]
+    let elem_log2 = plan.base_elem_log2[bg]
+    let inst_in_body = sh.inst_in_body.view_of()
+    let init_args = info.init_args.view_of()
+    let base_v = lv_materialize_inv(mut f, blk, sh.body, inst_in_body, init_args, key.base)
+    let row_ptr = lv_emit_add_inv_term(
+        mut f, blk, sh.body, inst_in_body, init_args, base_v,
+        key.inv_val, key.inv_scale, key.inv_ext,
+    )
+    row_ptr = lv_emit_add_inv_term(
+        mut f, blk, sh.body, inst_in_body, init_args, row_ptr,
+        key.inv_val2, key.inv_scale2, key.inv_ext2,
+    )
+    if stride_kind == .Invariant || (key.iv_slot == 0 && sh.ptr_step != 0) { return row_ptr }
+    let use_ty = sh.iv_ty
+    let use_init = info.init_v
+    if key.iv_slot != 0 {
+        let s = plan.sec_ivs[key.iv_slot.to_u64() - 1]
+        if s.ty == .Ptr { return row_ptr }
+        use_ty = s.ty
+        use_init = info.init_args[s.param_idx]
+    }
+    if f.as_iconst(use_init) == .Some(0) { return row_ptr }
+    let init64 = if use_ty == .I64 {
+        use_init
+    } else if key.ext_kind == .Signed {
+        f.unary(blk, .SExt, .I64, use_init)
+    } else {
+        f.unary(blk, .ZExt, .I64, use_init)
+    }
+    let init_bytes = if elem_log2 == 0 {
+        init64
+    } else {
+        let sh_v = f.iconst(blk, .I64, elem_log2.to_u64())
+        f.bin(blk, .Shl, .I64, init64, sh_v)
+    }
+    if lv_stride_is_rev(stride_kind) {
+        init_bytes = f.unary(blk, .INeg, .I64, init_bytes)
+    }
+    f.ptr_add(blk, row_ptr, init_bytes, 0)
+}
+
+priv fn lv_get_splat(
+    mut f: backend.ir.Func,
+    inst_in_body: [u32],
+    init_args: [backend.ir.Val],
+    mut cache: LvSplatCache,
+    req: LvSplatKey,
+) -> backend.ir.Val {
+    let key = LvSplatKey { scalar: f.resolve(req.scalar), vty: req.vty, mode: req.mode }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == key { return cache.entries[i].vec }
+    }
+    let vec_ph = cache.vec_ph
+    let sv = lv_materialize_inv(mut f, vec_ph, cache.body, inst_in_body, init_args, key.scalar)
+    let src = if key.mode == .Mask {
+        let lty = key.vty.lane_ty()
+        let ones = f.iconst(vec_ph, lty, 0xFFFF_FFFF_FFFF_FFFF)
+        let zero = f.iconst(vec_ph, lty, 0)
+        f.select(vec_ph, sv, ones, zero)
+    } else {
+        sv
+    }
+    let vv = f.unary(vec_ph, .VSplat, key.vty, src)
+    cache.entries.push(LvSplatEntry { key, vec: vv })
+    vv
+}
+
+priv fn lv_get_vec_operand(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    v: backend.ir.Val,
+    u: u64,
+) -> backend.ir.Val {
+    let rv = f.resolve(v)
+    let inst_in_body = sh.inst_in_body.view_of()
+    let uf = plan.uf.to_u64()
+    if lv_def_in_body(f, sh.body, inst_in_body, rv) {
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Param {
+            let got = maps.param_vmap[d.idx.to_u64() * uf + u]
+            if got.is_some() { return got }
+        } else if d.kind == .Inst {
+            let pos = inst_in_body[d.owner.to_u64()]
+            if pos != backend.ir.NONE {
+                let got = maps.vmap[pos.to_u64() * uf + u]
+                if got.is_some() { return got }
+            }
+        }
+    }
+    let vty = lv_require_vec_ty_vf(f.ty_of(rv), plan.vf, plan.wbits)
+    let key = LvSplatKey { scalar: rv, vty, mode: .Value }
+    lv_get_splat(mut f, inst_in_body, info.init_args.view_of(), mut maps.splat_cache, key)
+}
+
+priv fn lv_get_wide_operand(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    wbits: u32,
+    v: backend.ir.Val,
+) -> (backend.ir.Val, backend.ir.Val) {
+    let rv = f.resolve(v)
+    let inst_in_body = sh.inst_in_body.view_of()
+    if lv_def_in_body(f, sh.body, inst_in_body, rv) {
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Param {
+            let pi = d.idx.to_u64()
+            if pi < maps.param64_lo.len() && maps.param64_lo[pi].is_some() {
+                return (maps.param64_lo[pi], maps.param64_hi[pi])
+            }
+        } else if d.kind == .Inst {
+            let pos = inst_in_body[d.owner.to_u64()]
+            if pos != backend.ir.NONE {
+                let pi = pos.to_u64()
+                if maps.wide_lo[pi].is_some() {
+                    return (maps.wide_lo[pi], maps.wide_hi[pi])
+                }
+            }
+        }
+    }
+    let vty = lv_require_vec_ty(f.ty_of(rv), wbits)
+    let key = LvSplatKey { scalar: rv, vty, mode: .Value }
+    let sv = lv_get_splat(mut f, inst_in_body, info.init_args.view_of(), mut maps.splat_cache, key)
+    (sv, sv)
+}
+
+priv fn lv_place_blocks_before(mut f: backend.ir.Func, anchor: backend.ir.BlockId, new_blks: [backend.ir.BlockId]) {
+    let k = new_blks.len()
+    for _ in 0..k {
+        let _ = f.emit_order.try_pop()
+    }
+    let pos = f.emit_order.len()
+    for i in 0..f.emit_order.len() {
+        if f.emit_order[i] == anchor {
+            pos = i
+            break
+        }
+    }
+    let old_len = f.emit_order.len()
+    for i in 0..k {
+        f.emit_order.push(new_blks[i])
+    }
+    if pos < old_len {
+        let idx = old_len
+        while idx > pos {
+            idx -= 1
+            f.emit_order[idx + k] = f.emit_order[idx]
+        }
+        for i in 0..k {
+            f.emit_order[pos + i] = new_blks[i]
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LvEntryKind {
+    Straight,
+    Guarded,
+    GuardedAlias,
+}
+
+@derive(Copy)
+priv struct LvVecBlocks {
+    priv vec_guard: backend.ir.BlockId,
+    priv alias_blk: backend.ir.BlockId,
+    priv vec_ph: backend.ir.BlockId,
+    priv vec_loop: backend.ir.BlockId,
+    priv vec_exit: backend.ir.BlockId,
+}
+
+@derive(Copy)
+priv struct LvLoopSite {
+    priv body: backend.ir.BlockId,
+    priv ph: backend.ir.BlockId,
+    priv e_exit: backend.ir.EdgeId,
+    priv exit_blk: backend.ir.BlockId,
+}
+
+priv fn lv_edge_args(f: backend.ir.Func, edge: backend.ir.EdgeId) -> Vec<backend.ir.Val> {
+    let n = f.edges[edge.idx()].args_len.to_u64()
+    let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(n)
+    for i in 0..n { out.push(f.resolve(f.edge_arg(edge, i))) }
+    out
+}
+
+priv fn lv_body_insts(f: backend.ir.Func, body: backend.ir.BlockId, ni: u64) -> Vec<backend.ir.InstId> {
+    let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni - 1)
+    for ii in 0..(ni - 1) { out.push(f.blocks[body.idx()].insts[ii]) }
+    out
+}
+
+// Ensure a single-jump preheader for `body`, returning `(ph, ph_term_id, ph_edge)`.
+priv fn lv_prepare_preheader(mut f: backend.ir.Func, body: backend.ir.BlockId) -> Option<(backend.ir.BlockId, backend.ir.InstId, backend.ir.EdgeId)> {
+    let loop_blks: Vec<backend.ir.BlockId> = [body]
+    let ph = backend.ir.ensure_preheader(mut f, body, loop_blks.view_of())
+    if ph.is_none() { return .None }
+    let .Some(ph_term_id) = f.block_term(ph) else { return .None }
+    let ph_term = f.insts[ph_term_id.idx()]
+    if ph_term.op != .Jump { return .None }
+    .Some((ph, ph_term_id, backend.ir.EdgeId { id: ph_term.a }))
+}
+
+// Create vector blocks right before `body` and redirect `ph_term_id` via a fresh EdgeId.
+priv fn lv_install_vec_blocks(mut f: backend.ir.Func, body: backend.ir.BlockId, ph_term_id: backend.ir.InstId, entry: LvEntryKind) -> LvVecBlocks {
+    let vec_guard = if entry != .Straight { f.add_block() } else { backend.ir.BlockId.none() }
+    let alias_blk = if entry == .GuardedAlias { f.add_block() } else { backend.ir.BlockId.none() }
+    let vec_ph = f.add_block()
+    let vec_loop = f.add_block()
+    let vec_exit = f.add_block()
+    let new_blks: Vec<backend.ir.BlockId> = Vec.with_capacity<backend.ir.BlockId>(5)
+    if !vec_guard.is_none() { new_blks.push(vec_guard) }
+    if !alias_blk.is_none() { new_blks.push(alias_blk) }
+    new_blks.push(vec_ph)
+    new_blks.push(vec_loop)
+    new_blks.push(vec_exit)
+    lv_place_blocks_before(mut f, body, new_blks.view_of())
+    let new_ph_edge = f.add_edge(new_blks[0], [])
+    f.insts[ph_term_id.idx()].a = new_ph_edge.id
+    LvVecBlocks { vec_guard, alias_blk, vec_ph, vec_loop, vec_exit }
+}
+
+// Trip-count and vector-IV scalar values fixed by guard and preheader emission.
+@derive(Copy)
+priv struct LvEmitTrip {
+    priv limit_excl: backend.ir.Val,
+    priv trip_iv: backend.ir.Val,
+    priv vec_trip_iv: backend.ir.Val,
+    priv vec_trip64: backend.ir.Val,
+    priv vec_end: backend.ir.Val,
+    priv step64: backend.ir.Val,
+    priv v_k: backend.ir.Val,
+}
+
+// Read-only block, input-snapshot, and trip metadata for a single vectorized loop.
+priv struct LvEmitInfo {
+    priv has_rt: bool,
+    priv blks: LvVecBlocks,
+    priv init_args: Vec<backend.ir.Val>,
+    priv orig_insts: Vec<backend.ir.InstId>,
+    priv orig_exit_args: Vec<backend.ir.Val>,
+    priv init_v: backend.ir.Val,
+    priv trip: LvEmitTrip,
+}
+
+// Mutable value maps, loop-carried vector state, and per-loop emission caches.
+priv struct LvEmitMaps {
+    priv start_ptrs: Vec<backend.ir.Val>,
+    priv vmap: Vec<backend.ir.Val>,
+    priv param_vmap: Vec<backend.ir.Val>,
+    priv wide_lo: Vec<backend.ir.Val>,
+    priv wide_hi: Vec<backend.ir.Val>,
+    priv param64_lo: Vec<backend.ir.Val>,
+    priv param64_hi: Vec<backend.ir.Val>,
+    priv mem_by_pos: Vec<u32>,
+    priv ph_loop_args: Vec<backend.ir.Val>,
+    priv v_accs: Vec<backend.ir.Val>,
+    priv v_acc_next: Vec<backend.ir.Val>,
+    priv sec_loop_params: Vec<backend.ir.Val>,
+    priv sec_loop_steps: Vec<backend.ir.Val>,
+    priv sec_loop_vtys: Vec<backend.ir.Ty>,
+    priv splat_cache: LvSplatCache,
+    priv s2_masks: Vec<backend.ir.ConstId>,
+}
+
+// Thread any body-defined values used outside body: materialize loop-invariant
+// constants/addresses/params directly in the preheader so downstream loops
+// still see them as constants, and thread only varying values via exit_blk params.
+// Returns the resolved final arguments of `site.e_exit`.
+priv fn lv_thread_out_vals(
+    mut f: backend.ir.Func,
+    site: LvLoopSite,
+    inst_in_body: [u32],
+    inv_params: [bool],
+    out_vals: [backend.ir.Val],
+    init_args: [backend.ir.Val],
+) -> Vec<backend.ir.Val> {
+    let ee_args = lv_edge_args(f, site.e_exit)
+    if out_vals.is_empty() { return ee_args }
+    let cur_ee_len = ee_args.len()
+    let repls: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(out_vals.len())
+    let popped_term = f.blocks[site.ph.idx()].insts.try_pop()
+    for oi in 0..out_vals.len() {
+        let ov = out_vals[oi]
+        if lv_is_inv(f, site.body, inst_in_body, inv_params, ov) {
+            repls.push(lv_materialize_inv(mut f, site.ph, site.body, inst_in_body, init_args, ov))
+        } else {
+            let mp = f.add_param(site.exit_blk, f.ty_of(ov))
+            ee_args.push(f.resolve(ov))
+            repls.push(mp)
+        }
+    }
+    if popped_term is .Some(pt) { f.blocks[site.ph.idx()].insts.push(pt) }
+    f.replace_vals_outside(site.body, out_vals, repls.view_of())
+    if ee_args.len() > cur_ee_len { f.set_edge_args(site.e_exit, ee_args.view_of()) }
+    ee_args
+}
+
+// Compute `(lo, hi, no_wrap)` for a half-open touched byte range `[lo, hi)`.
+// For a reversed load with `p0 = addr(init)` and `len = trip * eb` (`trip >= 1`),
+// the touched range is `[addr(init + trip - 1), addr(init) + eb) = [hi - len, p0 + eb)`.
+priv fn lv_emit_mem_range(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    p0: backend.ir.Val,
+    len: backend.ir.Val,
+    elem_bytes: u32,
+    is_rev: bool,
+) -> (backend.ir.Val, backend.ir.Val, backend.ir.Val) {
+    if !is_rev {
+        let hi = f.bin(blk, .IAdd, .I64, p0, len)
+        let nw = f.icmp(blk, .Uge, hi, p0)
+        return (p0, hi, nw)
+    }
+    let eb_v = f.iconst(blk, .I64, elem_bytes.to_u64())
+    let hi = f.bin(blk, .IAdd, .I64, p0, eb_v)
+    let lo = f.bin(blk, .ISub, .I64, hi, len)
+    let nw_hi = f.icmp(blk, .Uge, hi, p0)
+    let nw_lo = f.icmp(blk, .Ule, lo, hi)
+    let nw = f.bin(blk, .And, .I1, nw_hi, nw_lo)
+    (lo, hi, nw)
+}
+
+priv fn lv_emit_alias_checks(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    trip_iv: backend.ir.Val,
+) {
+    let alias_blk = info.blks.alias_blk
+    let body = sh.body
+    let iv_ty = sh.iv_ty
+    let max_elem_bytes = plan.max_elem_bits / 8
+    let max_stride_bytes = max_elem_bytes << plan.max_stride_shift
+    let empty_args: Vec<backend.ir.Val> = []
+    let alias_ok = backend.ir.Val.none()
+    let trip64 = if iv_ty == .I32 { f.unary(alias_blk, .ZExt, .I64, trip_iv) } else { trip_iv }
+    if max_stride_bytes > 1 {
+        let max_t = f.iconst(alias_blk, .I64, 0xFFFF_FFFF_FFFF_FFFF / max_stride_bytes.to_u64())
+        alias_ok = f.icmp(alias_blk, .Ule, trip64, max_t)
+    }
+    let spans: Vec<backend.ir.Val> = [backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none()]
+    for ci in 0..plan.rt_checks.len() {
+        let si = plan.rt_checks[ci].s_idx
+        let xi = plan.rt_checks[ci].x_idx
+        let s_bg = plan.mem_ops[si].base_group
+        let x_bg = plan.mem_ops[xi].base_group
+        let s_off = plan.mem_ops[si].addr.lin.const_off
+        let x_off = plan.mem_ops[xi].addr.lin.const_off
+        let s_bytes = plan.mem_ops[si].ty.bytes()
+        let x_bytes = plan.mem_ops[xi].ty.bytes()
+        if maps.start_ptrs[s_bg].is_none() {
+            let sp0 = lv_emit_start_ptr(mut f, alias_blk, sh, plan, info, s_bg)
+            maps.start_ptrs[s_bg] = sp0
+        }
+        if maps.start_ptrs[x_bg].is_none() {
+            let xp0 = lv_emit_start_ptr(mut f, alias_blk, sh, plan, info, x_bg)
+            maps.start_ptrs[x_bg] = xp0
+        }
+        let sp = if s_off == 0 {
+            maps.start_ptrs[s_bg]
+        } else {
+            f.ptr_add(alias_blk, maps.start_ptrs[s_bg], backend.ir.Val.none(), s_off.to_i32())
+        }
+        let xp = if x_off == 0 {
+            maps.start_ptrs[x_bg]
+        } else {
+            f.ptr_add(alias_blk, maps.start_ptrs[x_bg], backend.ir.Val.none(), x_off.to_i32())
+        }
+        let s_p0 = f.unary(alias_blk, .PtrToInt, .I64, sp)
+        let x_p0 = f.unary(alias_blk, .PtrToInt, .I64, xp)
+        let s_sk = plan.mem_ops[si].stride
+        let x_sk = plan.mem_ops[xi].stride
+        let s_len = lv_emit_span_len(mut f, alias_blk, mut spans, trip64, s_bytes, s_sk)
+        let x_len = lv_emit_span_len(mut f, alias_blk, mut spans, trip64, x_bytes, x_sk)
+        let (s_lo, s_hi, s_nw) = lv_emit_mem_range(mut f, alias_blk, s_p0, s_len, s_bytes << lv_stride_shift(s_sk), lv_stride_is_rev(s_sk))
+        let (x_lo, x_hi, x_nw) = lv_emit_mem_range(mut f, alias_blk, x_p0, x_len, x_bytes << lv_stride_shift(x_sk), lv_stride_is_rev(x_sk))
+        let nw = f.bin(alias_blk, .And, .I1, s_nw, x_nw)
+        let d1 = f.icmp(alias_blk, .Ule, s_hi, x_lo)
+        let d2 = f.icmp(alias_blk, .Ule, x_hi, s_lo)
+        let disj = f.bin(alias_blk, .Or, .I1, d1, d2)
+        let pair_ok = f.bin(alias_blk, .And, .I1, nw, disj)
+        alias_ok = if alias_ok.is_none() { pair_ok } else { f.bin(alias_blk, .And, .I1, alias_ok, pair_ok) }
+    }
+    let _ = f.br_if(alias_blk, alias_ok, info.blks.vec_ph, empty_args.view_of(), body, info.init_args.view_of())
+}
+
+priv fn lv_emit_span_len(mut f: backend.ir.Func, blk: backend.ir.BlockId, mut spans: Vec<backend.ir.Val>, trip64: backend.ir.Val, eb: u32, sk: LvStrideKind) -> backend.ir.Val {
+    if sk == .Invariant { return f.iconst(blk, .I64, eb.to_u64()) }
+    let lg = lv_stride_byte_log2(sk, eb).to_u64()
+    if spans[lg].is_none() {
+        spans[lg] = if lg == 0 { trip64 } else {
+            let sh_v = f.iconst(blk, .I64, lg)
+            f.bin(blk, .Shl, .I64, trip64, sh_v)
+        }
+    }
+    spans[lg]
+}
+
+// Exact, wrap-free `(ok_cond, trip_i64)` guard for a primary power-of-2 `.Ptr` IV.
+priv fn lv_emit_ptr_iv_guard(mut f: backend.ir.Func, blk: backend.ir.BlockId, sh: LvLoopShape, init_p: backend.ir.Val, limit_p: backend.ir.Val) -> (backend.ir.Val, backend.ir.Val) {
+    let p0 = f.unary(blk, .PtrToInt, .I64, init_p)
+    let pe = f.unary(blk, .PtrToInt, .I64, limit_p)
+    let fwd = sh.ptr_step > 0
+    let abs_u: u64 = if fwd { sh.ptr_step.to_u64() } else { (0 - sh.ptr_step).to_u64() }
+    let lg = std.u64.trailing_zeros(abs_u)
+    let diff = if fwd { f.bin(blk, .ISub, .I64, pe, p0) } else { f.bin(blk, .ISub, .I64, p0, pe) }
+    let ok = backend.ir.Val.none()
+    let num = diff
+    if sh.pred == .Ne {
+        let ord_c: backend.ir.ICond = if fwd { .Ult } else { .Ugt }
+        ok = f.icmp(blk, ord_c, p0, pe)
+        if abs_u > 1 {
+            let mv = f.iconst(blk, .I64, abs_u - 1)
+            let rem = f.bin(blk, .And, .I64, diff, mv)
+            let z = f.iconst(blk, .I64, 0)
+            let al = f.icmp(blk, .Eq, rem, z)
+            ok = f.bin(blk, .And, .I1, ok, al)
+        }
+    } else if fwd {
+        let c1 = f.icmp(blk, .Ult, p0, pe)
+        let cap = f.iconst(blk, .I64, 0xFFFF_FFFF_FFFF_FFFF - abs_u)
+        let c2 = f.icmp(blk, .Ule, pe, cap)
+        ok = f.bin(blk, .And, .I1, c1, c2)
+        if lg > 0 {
+            let bias = f.iconst(blk, .I64, abs_u - 1)
+            num = f.bin(blk, .IAdd, .I64, diff, bias)
+        }
+    } else {
+        // Backward `.Uge`: guard `pe >=u abs_u && p0 >=u pe` so `p - abs_u` cannot underflow.
+        let fl = f.iconst(blk, .I64, abs_u)
+        let c1 = f.icmp(blk, .Uge, pe, fl)
+        let c2 = f.icmp(blk, .Uge, p0, pe)
+        ok = f.bin(blk, .And, .I1, c1, c2)
+    }
+    let q = if lg == 0 { num } else {
+        let sv = f.iconst(blk, .I64, lg)
+        f.bin(blk, .LShr, .I64, num, sv)
+    }
+    if sh.pred == .Uge {
+        let one = f.iconst(blk, .I64, 1)
+        return (ok, f.bin(blk, .IAdd, .I64, q, one))
+    }
+    (ok, q)
+}
+
+priv fn lv_emit_guards(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+) -> (backend.ir.Val, backend.ir.Val) {
+    let iv_ty = sh.iv_ty
+    let pred = sh.pred
+    if plan.straight is .Some(st) {
+        let lim = f.iconst(info.blks.vec_ph, iv_ty, st.limit_raw & iv_ty.mask64())
+        let trip = f.iconst(info.blks.vec_ph, iv_ty, st.trip)
+        return (lim, trip)
+    }
+    // Emit vec_guard: trip-count and wrap guards only (runtime alias checks are
+    // split into alias_blk so short trips branch straight to the scalar loop).
+    let vec_guard = info.blks.vec_guard
+    let body = sh.body
+    let init_v = info.init_v
+    let empty_args: Vec<backend.ir.Val> = []
+    let limit_v = lv_materialize_inv(mut f, vec_guard, body, sh.inst_in_body.view_of(), info.init_args.view_of(), sh.limit)
+    let limit_excl = limit_v
+    let ok_cond = backend.ir.Val.none()
+    let trip_iv = backend.ir.Val.none()
+    if sh.ptr_step != 0 {
+        let (pok, ptrip) = lv_emit_ptr_iv_guard(mut f, vec_guard, sh, init_v, limit_v)
+        ok_cond = pok
+        trip_iv = ptrip
+    } else if sh.limit_bias.is_some() {
+        let bias_v = lv_materialize_inv(mut f, vec_guard, body, sh.inst_in_body.view_of(), info.init_args.view_of(), sh.limit_bias)
+        limit_excl = f.bin(vec_guard, .ISub, iv_ty, limit_v, bias_v)
+        if pred == .Slt {
+            let z = f.iconst(vec_guard, iv_ty, 0)
+            let b_nn = f.icmp(vec_guard, .Sge, bias_v, z)
+            let b_lt = f.icmp(vec_guard, .Slt, bias_v, limit_v)
+            let i_nn = f.icmp(vec_guard, .Sge, init_v, z)
+            let i_lt = f.icmp(vec_guard, .Slt, init_v, limit_excl)
+            let c0 = f.bin(vec_guard, .And, .I1, b_nn, b_lt)
+            let c1 = f.bin(vec_guard, .And, .I1, i_nn, i_lt)
+            ok_cond = f.bin(vec_guard, .And, .I1, c0, c1)
+        } else {
+            let b_lt = f.icmp(vec_guard, .Ult, bias_v, limit_v)
+            let i_lt = f.icmp(vec_guard, .Ult, init_v, limit_excl)
+            ok_cond = f.bin(vec_guard, .And, .I1, b_lt, i_lt)
+        }
+    } else {
+        match pred {
+            .Slt => ok_cond = f.icmp(vec_guard, .Slt, init_v, limit_v),
+            .Ult => ok_cond = f.icmp(vec_guard, .Ult, init_v, limit_v),
+            .Ne => ok_cond = f.icmp(vec_guard, .Ne, init_v, limit_v),
+            .Sle => {
+                let smax_u: u64 = if iv_ty == .I32 { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF }
+                let smax = f.iconst(vec_guard, iv_ty, smax_u)
+                let c1 = f.icmp(vec_guard, .Slt, limit_v, smax)
+                let c2 = f.icmp(vec_guard, .Sle, init_v, limit_v)
+                ok_cond = f.bin(vec_guard, .And, .I1, c1, c2)
+                let one = f.iconst(vec_guard, iv_ty, 1)
+                limit_excl = f.bin(vec_guard, .IAdd, iv_ty, limit_v, one)
+            }
+            _ => {
+                let umax_u: u64 = if iv_ty == .I32 { 0xFFFF_FFFF } else { 0xFFFF_FFFF_FFFF_FFFF }
+                let umax = f.iconst(vec_guard, iv_ty, umax_u)
+                let c1 = f.icmp(vec_guard, .Ult, limit_v, umax)
+                let c2 = f.icmp(vec_guard, .Ule, init_v, limit_v)
+                ok_cond = f.bin(vec_guard, .And, .I1, c1, c2)
+                let one = f.iconst(vec_guard, iv_ty, 1)
+                limit_excl = f.bin(vec_guard, .IAdd, iv_ty, limit_v, one)
+            }
+        }
+    }
+    if iv_ty == .I32 {
+        if plan.uses_sext_iv && pred != .Slt && pred != .Sle {
+            let cs = f.icmp(vec_guard, .Slt, init_v, limit_excl)
+            ok_cond = f.bin(vec_guard, .And, .I1, ok_cond, cs)
+        }
+        if plan.uses_zext_iv && pred != .Ult && pred != .Ule {
+            let cu = f.icmp(vec_guard, .Ult, init_v, limit_excl)
+            ok_cond = f.bin(vec_guard, .And, .I1, ok_cond, cu)
+        }
+    }
+    if trip_iv.is_none() {
+        trip_iv = if f.as_iconst(init_v) == .Some(0) {
+            limit_excl
+        } else {
+            f.bin(vec_guard, .ISub, iv_ty, limit_excl, init_v)
+        }
+    }
+    let min_trip = if plan.has_stride_gap { plan.step_u + 1 } else { plan.step_u }
+    let step_iv = f.iconst(vec_guard, iv_ty, min_trip)
+    let enough = f.icmp(vec_guard, .Uge, trip_iv, step_iv)
+    ok_cond = f.bin(vec_guard, .And, .I1, ok_cond, enough)
+    // Guard I32 step-1 secondary IVs used in SExt/ZExt addresses against 32-bit wrap.
+    let g_trip64 = backend.ir.Val.none()
+    for si in 0..plan.sec_addr_ext.len() {
+        let ext = plan.sec_addr_ext[si]
+        if ext == 0 { continue }
+        if g_trip64.is_none() {
+            g_trip64 = if iv_ty == .I32 { f.unary(vec_guard, .ZExt, .I64, trip_iv) } else { trip_iv }
+        }
+        let s_init = info.init_args[plan.sec_ivs[si].param_idx]
+        if (ext & LV_SEC_EXT_SIGNED) != 0 {
+            let s64 = f.unary(vec_guard, .SExt, .I64, s_init)
+            let cap_s = f.iconst(vec_guard, .I64, 0x8000_0000)
+            let room = f.bin(vec_guard, .ISub, .I64, cap_s, s64)
+            let ok_s = f.icmp(vec_guard, .Ule, g_trip64, room)
+            ok_cond = f.bin(vec_guard, .And, .I1, ok_cond, ok_s)
+        }
+        if (ext & LV_SEC_EXT_UNSIGNED) != 0 {
+            let s64 = f.unary(vec_guard, .ZExt, .I64, s_init)
+            let cap_u = f.iconst(vec_guard, .I64, 0x1_0000_0000)
+            let room = f.bin(vec_guard, .ISub, .I64, cap_u, s64)
+            let ok_u = f.icmp(vec_guard, .Ule, g_trip64, room)
+            ok_cond = f.bin(vec_guard, .And, .I1, ok_cond, ok_u)
+        }
+    }
+    if info.has_rt {
+        let _ = f.br_if(vec_guard, ok_cond, info.blks.alias_blk, empty_args.view_of(), body, info.init_args.view_of())
+        lv_emit_alias_checks(mut f, sh, plan, info, mut maps, trip_iv)
+    } else {
+        let _ = f.br_if(vec_guard, ok_cond, info.blks.vec_ph, empty_args.view_of(), body, info.init_args.view_of())
+    }
+    (limit_excl, trip_iv)
+}
+
+// Emit vec_ph setup (terminator is added AFTER vec_loop so VSplats can be appended).
+priv fn lv_emit_preheader(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+) -> LvEmitTrip {
+    let vec_ph = info.blks.vec_ph
+    let vec_loop = info.blks.vec_loop
+    let iv_ty = sh.iv_ty
+    let ni = sh.ni
+    let nparams = sh.nparams
+    let vf = plan.vf
+    let wbits = plan.wbits
+    let step_u = plan.step_u
+    let straight = plan.straight is .Some(_)
+    let init_v = info.init_v
+
+    let limit_excl = info.trip.limit_excl
+    let trip_iv = info.trip.trip_iv
+    let vec_trip_iv = trip_iv
+    if !plan.trip_multiple {
+        let usable = if plan.has_stride_gap {
+            let one = f.iconst(vec_ph, iv_ty, 1)
+            f.bin(vec_ph, .ISub, iv_ty, trip_iv, one)
+        } else {
+            trip_iv
+        }
+        let align_mask = (step_u - 1) ^ 0xFFFF_FFFF_FFFF_FFFF
+        let mask_v = f.iconst(vec_ph, iv_ty, align_mask)
+        vec_trip_iv = f.bin(vec_ph, .And, iv_ty, usable, mask_v)
+    }
+    let vec_trip64 = if straight { backend.ir.Val.none() } else if iv_ty == .I32 {
+        f.unary(vec_ph, .ZExt, .I64, vec_trip_iv)
+    } else { vec_trip_iv }
+    let vec_end = if sh.ptr_step != 0 {
+        let sc = f.iconst(vec_ph, .I64, sh.ptr_step.to_u64())
+        let delta = f.bin(vec_ph, .IMul, .I64, vec_trip_iv, sc)
+        f.ptr_add(vec_ph, init_v, delta, 0)
+    } else if plan.trip_multiple {
+        limit_excl
+    } else {
+        f.bin(vec_ph, .IAdd, iv_ty, init_v, vec_trip_iv)
+    }
+    let k0 = if straight { backend.ir.Val.none() } else { f.iconst(vec_ph, .I64, 0) }
+    let step64 = if straight { backend.ir.Val.none() } else { f.iconst(vec_ph, .I64, step_u) }
+
+    for gi in 0..plan.base_keys.len() {
+        if maps.start_ptrs[gi].is_none() {
+            let sp0 = lv_emit_start_ptr(mut f, vec_ph, sh, plan, info, gi)
+            maps.start_ptrs[gi] = sp0
+        }
+    }
+
+    let uf64 = plan.uf.to_u64()
+    let vmap: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(ni * uf64)
+    for _ in 0..(ni * uf64) { vmap.push(backend.ir.Val.none()) }
+    let param_vmap: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(nparams * uf64)
+    for _ in 0..(nparams * uf64) { param_vmap.push(backend.ir.Val.none()) }
+    maps.param_vmap = move param_vmap
+    let uses_wide64 = plan.wide_mode == .Wide64ToI32 || plan.wide_mode == .Wide64ToI8
+    if plan.wide_mode != .Plain {
+        for _ in 0..ni {
+            maps.wide_lo.push(backend.ir.Val.none())
+            maps.wide_hi.push(backend.ir.Val.none())
+        }
+    }
+    if uses_wide64 {
+        for _ in 0..nparams {
+            maps.param64_lo.push(backend.ir.Val.none())
+            maps.param64_hi.push(backend.ir.Val.none())
+        }
+    }
+
+    // Hoist loop-invariant loads into vec_ph and splat them.
+    backend.ir.fill_u32(mut maps.mem_by_pos, ni, backend.ir.NONE)
+    for mi in 0..plan.mem_ops.len() {
+        let mo_pos = plan.mem_ops[mi].inst_pos
+        maps.mem_by_pos[mo_pos] = mi.to_u32()
+        if plan.mem_ops[mi].stride == .Invariant {
+            let mo_ty = plan.mem_ops[mi].ty
+            let fl = plan.mem_ops[mi].flags & (backend.ir.MEM_VOLATILE ^ 0xFF)
+            let lv = f.load(vec_ph, mo_ty, maps.start_ptrs[plan.mem_ops[mi].base_group], plan.mem_ops[mi].addr.lin.const_off.to_i32(), fl, plan.mem_ops[mi].align_log2)
+            if plan.wide_mode == .Wide32ToI16 && mo_ty.bits() == 32 {
+                let hvty = lv_require_vec_ty(mo_ty, wbits)
+                let sv = f.unary(vec_ph, .VSplat, hvty, lv)
+                maps.wide_lo[mo_pos] = sv
+                maps.wide_hi[mo_pos] = sv
+            } else {
+                let vty = lv_require_vec_ty_vf(mo_ty, vf, wbits)
+                let sv = f.unary(vec_ph, .VSplat, vty, lv)
+                for u in 0..uf64 {
+                    vmap[mo_pos * uf64 + u] = sv
+                }
+            }
+        }
+    }
+
+    let v_k = backend.ir.Val.none()
+    if !straight {
+        maps.ph_loop_args.push(k0)
+        v_k = f.add_param(vec_loop, .I64)
+    }
+    for ri in 0..plan.reds.len() {
+        let r = plan.reds[ri]
+        let rvty = lv_require_vec_ty_vf(r.ty, vf, wbits)
+        let id_v = lv_emit_red_init(mut f, vec_ph, plan, r, rvty)
+        maps.ph_loop_args.push(id_v)
+        let ap = f.add_param(vec_loop, rvty)
+        maps.v_accs.push(ap)
+        maps.v_acc_next.push(ap)
+    }
+
+    // Initialize vector params and per-iteration step vectors for used linear IVs.
+    if plan.iv_used {
+        lv_init_linear_iv_vec(mut f, plan, info.blks, mut maps, sh.iv_idx, iv_ty, init_v, 1)
+    }
+    for si in 0..plan.sec_ivs.len() {
+        if !plan.sec_used[si] { continue }
+        let s = plan.sec_ivs[si]
+        let s_init = info.init_args[s.param_idx]
+        let smask = s.ty.mask64()
+        if uses_wide64 && s.ty == .I64 {
+            let s_splat = f.unary(vec_ph, .VSplat, .I64x4, s_init)
+            let ramp_lo = lv_emit_vconst_ramp(mut f, vec_ph, .I64x4, 0, s.step)
+            let ramp_hi = lv_emit_vconst_ramp(mut f, vec_ph, .I64x4, 4, s.step)
+            let init_lo = f.bin(vec_ph, .IAdd, .I64x4, s_splat, ramp_lo)
+            let init_hi = f.bin(vec_ph, .IAdd, .I64x4, s_splat, ramp_hi)
+            if straight {
+                maps.param64_lo[s.param_idx] = init_lo
+                maps.param64_hi[s.param_idx] = init_hi
+            } else {
+                let step_raw = lv_wrap_mul_u64(step_u, s.step) & smask
+                let step_sc = f.iconst(vec_ph, .I64, step_raw)
+                let step_v = f.unary(vec_ph, .VSplat, .I64x4, step_sc)
+                maps.ph_loop_args.push(init_lo)
+                maps.ph_loop_args.push(init_hi)
+                let p_lo = f.add_param(vec_loop, .I64x4)
+                let p_hi = f.add_param(vec_loop, .I64x4)
+                maps.param64_lo[s.param_idx] = p_lo
+                maps.param64_hi[s.param_idx] = p_hi
+                maps.sec_loop_params.push(p_lo)
+                maps.sec_loop_steps.push(step_v)
+                maps.sec_loop_vtys.push(.I64x4)
+                maps.sec_loop_params.push(p_hi)
+                maps.sec_loop_steps.push(step_v)
+                maps.sec_loop_vtys.push(.I64x4)
+            }
+        } else {
+            lv_init_linear_iv_vec(mut f, plan, info.blks, mut maps, s.param_idx, s.ty, s_init, s.step)
+        }
+    }
+    maps.vmap = move vmap
+    LvEmitTrip { limit_excl, trip_iv, vec_trip_iv, vec_trip64, vec_end, step64, v_k }
+}
+
+priv fn lv_init_linear_iv_vec(
+    mut f: backend.ir.Func,
+    plan: LvPlan,
+    blks: LvVecBlocks,
+    mut maps: LvEmitMaps,
+    param_idx: u64,
+    ty: backend.ir.Ty,
+    s_init: backend.ir.Val,
+    step: u64,
+) {
+    let vec_ph = blks.vec_ph
+    let vec_loop = blks.vec_loop
+    let vf = plan.vf
+    let uf64 = plan.uf.to_u64()
+    let smask = ty.mask64()
+    let svty = lv_require_vec_ty_vf(ty, vf, plan.wbits)
+    let s_splat = f.unary(vec_ph, .VSplat, svty, s_init)
+    let ramp = lv_emit_vconst_ramp(mut f, vec_ph, svty, 0, step)
+    let init_v0 = f.bin(vec_ph, .IAdd, svty, s_splat, ramp)
+    let base_sv = init_v0
+    if plan.straight is .None {
+        let step_raw = lv_wrap_mul_u64(plan.step_u, step) & smask
+        let step_sc = f.iconst(vec_ph, ty, step_raw)
+        let step_v = f.unary(vec_ph, .VSplat, svty, step_sc)
+        maps.ph_loop_args.push(init_v0)
+        base_sv = f.add_param(vec_loop, svty)
+        maps.sec_loop_params.push(base_sv)
+        maps.sec_loop_steps.push(step_v)
+        maps.sec_loop_vtys.push(svty)
+    }
+    maps.param_vmap[param_idx * uf64] = base_sv
+    for u in 1..uf64 {
+        let u_raw = lv_wrap_mul_u64(u * vf.to_u64(), step) & smask
+        let u_sc = f.iconst(vec_ph, ty, u_raw)
+        let u_sv = f.unary(vec_ph, .VSplat, svty, u_sc)
+        maps.param_vmap[param_idx * uf64 + u] = f.bin(vec_loop, .IAdd, svty, base_sv, u_sv)
+    }
+}
+
+priv fn lv_emit_vec_udivrem_i32(
+    mut f: backend.ir.Func,
+    vec_ph: backend.ir.BlockId,
+    vec_loop: backend.ir.BlockId,
+    op: backend.ir.Op,
+    vty: backend.ir.Ty,
+    va: backend.ir.Val,
+    d: u64,
+) -> backend.ir.Val {
+    if d == 1 {
+        if op == .UDiv { return va }
+        return lv_emit_vconst_fill(mut f, vec_ph, vty, 0)
+    }
+    if (d & (d - 1)) == 0 {
+        if op == .UDiv {
+            let tz = std.u64.trailing_zeros(d)
+            let sc = f.iconst(vec_ph, .I32, tz)
+            let sv = f.unary(vec_ph, .VSplat, vty, sc)
+            return f.bin(vec_loop, .LShr, vty, va, sv)
+        }
+        let mc = f.iconst(vec_ph, .I32, d - 1)
+        let mv = f.unary(vec_ph, .VSplat, vty, mc)
+        return f.bin(vec_loop, .And, vty, va, mv)
+    }
+    let (m_val, add, s) = magic_u(32, d)
+    assert !add && s < 32
+    assert vty == .I32x4 || vty == .I32x8
+    let wty: backend.ir.Ty = if vty == .I32x8 { .I64x4 } else { .I64x2 }
+    let mc = f.iconst(vec_ph, .I64, m_val)
+    let mv = f.unary(vec_ph, .VSplat, wty, mc)
+    let shc = f.iconst(vec_ph, .I64, (32 + s).to_u64())
+    let shv = f.unary(vec_ph, .VSplat, wty, shc)
+    let lo = backend.ir.emit1(mut f, vec_loop, .VWidenLo, wty, 0, 0, va.id, backend.ir.NONE, backend.ir.NONE)
+    let hi = backend.ir.emit1(mut f, vec_loop, .VWidenHi, wty, 0, 0, va.id, backend.ir.NONE, backend.ir.NONE)
+    let mlo = f.bin(vec_loop, .IMul, wty, lo, mv)
+    let mhi = f.bin(vec_loop, .IMul, wty, hi, mv)
+    let qlo = f.bin(vec_loop, .LShr, wty, mlo, shv)
+    let qhi = f.bin(vec_loop, .LShr, wty, mhi, shv)
+    let q = f.bin(vec_loop, .VNarrow, vty, qlo, qhi)
+    if op == .UDiv { return q }
+    let dc = f.iconst(vec_ph, .I32, d)
+    let dv = f.unary(vec_ph, .VSplat, vty, dc)
+    let qd = f.bin(vec_loop, .IMul, vty, q, dv)
+    f.bin(vec_loop, .ISub, vty, va, qd)
+}
+
+priv fn lv_emit_wide32_narrow_i16(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    inst: backend.ir.Inst,
+    ii: u64,
+) {
+    let vec_ph = info.blks.vec_ph
+    let vec_loop = info.blks.vec_loop
+    let wbits = plan.wbits
+    let (alo, ahi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.a })
+    let dst_vty = lv_require_vec_ty(.I16, wbits)
+    if inst.op == .Trunc {
+        maps.vmap[ii] = f.bin(vec_loop, .VNarrow, dst_vty, alo, ahi)
+        return
+    }
+    let ivty = lv_require_vec_ty(.I32, wbits)
+    if inst.op == .FPToSISat {
+        let min_s = f.iconst(vec_ph, .I32, 0xFFFF_8000)
+        let min_v = f.unary(vec_ph, .VSplat, ivty, min_s)
+        let max_s = f.iconst(vec_ph, .I32, 32767)
+        let max_v = f.unary(vec_ph, .VSplat, ivty, max_s)
+        let ilo = f.unary(vec_loop, .FPToSISat, ivty, alo)
+        let ihi = f.unary(vec_loop, .FPToSISat, ivty, ahi)
+        let lo1 = f.bin(vec_loop, .SMax, ivty, ilo, min_v)
+        let hi1 = f.bin(vec_loop, .SMax, ivty, ihi, min_v)
+        let clo = f.bin(vec_loop, .SMin, ivty, lo1, max_v)
+        let chi = f.bin(vec_loop, .SMin, ivty, hi1, max_v)
+        maps.vmap[ii] = f.bin(vec_loop, .VNarrow, dst_vty, clo, chi)
+    } else {
+        let max_s = f.iconst(vec_ph, .I32, 65535)
+        let max_v = f.unary(vec_ph, .VSplat, ivty, max_s)
+        let ilo = f.unary(vec_loop, .FPToUISat, ivty, alo)
+        let ihi = f.unary(vec_loop, .FPToUISat, ivty, ahi)
+        let clo = f.bin(vec_loop, .UMin, ivty, ilo, max_v)
+        let chi = f.bin(vec_loop, .UMin, ivty, ihi, max_v)
+        maps.vmap[ii] = f.bin(vec_loop, .VNarrow, dst_vty, clo, chi)
+    }
+}
+
+priv fn lv_emit_wide_inst(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    ii: u64,
+) {
+    let inst = f.insts[info.orig_insts[ii].idx()]
+    let vec_loop = info.blks.vec_loop
+    let body = sh.body
+    let wbits = plan.wbits
+    let kind = lv_op_kind(inst.op)
+    if kind == .Select {
+        let scv = f.resolve(backend.ir.Val { id: inst.a })
+        let mlo = backend.ir.Val.none()
+        let mhi = backend.ir.Val.none()
+        if lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), scv) {
+            let mask_vty = lv_require_vec_ty(lv_int_lane_of(inst.ty), wbits)
+            let key = LvSplatKey { scalar: scv, vty: mask_vty, mode: .Mask }
+            let mv = lv_get_splat(mut f, sh.inst_in_body.view_of(), info.init_args.view_of(), mut maps.splat_cache, key)
+            mlo = mv
+            mhi = mv
+        } else {
+            let scd = f.val_def[scv.idx()]
+            let cpos = sh.inst_in_body[scd.owner.to_u64()].to_u64()
+            mlo = maps.wide_lo[cpos]
+            mhi = maps.wide_hi[cpos]
+        }
+        let (tlo, thi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.b })
+        let (flo, fhi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.c })
+        maps.wide_lo[ii] = f.select(vec_loop, mlo, tlo, flo)
+        maps.wide_hi[ii] = f.select(vec_loop, mhi, thi, fhi)
+        return
+    }
+    let (alo, ahi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.a })
+    if kind == .Copy {
+        maps.wide_lo[ii] = alo
+        maps.wide_hi[ii] = ahi
+        return
+    }
+    if kind == .IntUnary || kind == .Unary {
+        let vty = lv_require_vec_ty(inst.ty, wbits)
+        let uop: backend.ir.Op = if inst.op == .UIToFP && plan.wide_mode == .Wide32ToI16 { .SIToFP } else { inst.op }
+        maps.wide_lo[ii] = f.unary(vec_loop, uop, vty, alo)
+        maps.wide_hi[ii] = f.unary(vec_loop, uop, vty, ahi)
+        return
+    }
+    let (blo, bhi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.b })
+    match kind {
+        .Cmp => {
+            if inst.op == .ICmp {
+                let .Some(ic) = backend.ir.ICond.decode(inst.flags) else {
+                    assert false
+                    return
+                }
+                maps.wide_lo[ii] = f.icmp(vec_loop, ic, alo, blo)
+                maps.wide_hi[ii] = f.icmp(vec_loop, ic, ahi, bhi)
+            } else {
+                let .Some(fc) = backend.ir.FCond.decode(inst.flags) else {
+                    assert false
+                    return
+                }
+                maps.wide_lo[ii] = f.fcmp(vec_loop, fc, alo, blo)
+                maps.wide_hi[ii] = f.fcmp(vec_loop, fc, ahi, bhi)
+            }
+        }
+        .Fma => {
+            let vty = lv_require_vec_ty(inst.ty, wbits)
+            let (clo, chi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.c })
+            maps.wide_lo[ii] = backend.ir.emit1(mut f, vec_loop, .FFma, vty, 0, 0, alo.id, blo.id, clo.id)
+            maps.wide_hi[ii] = backend.ir.emit1(mut f, vec_loop, .FFma, vty, 0, 0, ahi.id, bhi.id, chi.id)
+        }
+        .IntBinary | .FpBinary => {
+            let vty = lv_require_vec_ty(inst.ty, wbits)
+            maps.wide_lo[ii] = f.bin(vec_loop, inst.op, vty, alo, blo)
+            maps.wide_hi[ii] = f.bin(vec_loop, inst.op, vty, ahi, bhi)
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn lv_emit_wide64_i8_store(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    cp: backend.ir.Val,
+    mo_off: i64,
+    mo_flags: u8,
+    sval: backend.ir.Val,
+) {
+    let vec_ph = info.blks.vec_ph
+    let vec_loop = info.blks.vec_loop
+    let .Some(src64) = lv_peel_trunc_i64_to_i8(f, sh.body, sh.inst_in_body.view_of(), sval) else {
+        assert false
+        return
+    }
+    let (alo, ahi) = lv_get_wide_operand(mut f, sh, info, mut maps, 256, src64)
+    let v32 = f.bin(vec_loop, .VNarrow, .I32x8, alo, ahi)
+    let z32 = lv_emit_vconst_fill(mut f, vec_ph, .I32x8, 0)
+    let v16 = f.bin(vec_loop, .VNarrow, .I16x16, v32, z32)
+    let z16 = lv_emit_vconst_fill(mut f, vec_ph, .I16x16, 0)
+    let v8 = f.bin(vec_loop, .VNarrow, .I8x32, v16, z16)
+    let v64 = f.unary(vec_loop, .Bitcast, .I64x4, v8)
+    let packed = backend.ir.emit1(mut f, vec_loop, .VExtractLane, .I64, 0, 0, v64.id, backend.ir.NONE, backend.ir.NONE)
+    let _ = f.store(vec_loop, cp, packed, mo_off.to_i32(), mo_flags, 0)
+}
+
+priv fn lv_emit_vec_inst(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    ii: u64,
+) {
+    let inst = f.insts[info.orig_insts[ii].idx()]
+    let vec_ph = info.blks.vec_ph
+    let vec_loop = info.blks.vec_loop
+    let body = sh.body
+    let vf = plan.vf
+    let wbits = plan.wbits
+    let uf64 = plan.uf.to_u64()
+    if lv_is_wide32_narrow_i16(plan, inst, ii) {
+        lv_emit_wide32_narrow_i16(mut f, sh, plan, info, mut maps, inst, ii)
+        return
+    }
+    match lv_op_kind(inst.op) {
+        .Trunc => {
+            if plan.aff_truncs[ii] is .Some(aff) {
+                let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+                let init_v = info.init_v
+                let init_zero = f.as_iconst(init_v) == .Some(0)
+                let base0_v = backend.ir.Val.none()
+                if !(aff.kind == .Plain && init_zero) {
+                    let base0_iv = init_v
+                    match aff.kind {
+                        .Plain => {}
+                        .AddInv => {
+                            let inv_m = lv_materialize_inv(mut f, vec_ph, body, sh.inst_in_body.view_of(), info.init_args.view_of(), aff.inv)
+                            base0_iv = if init_zero { inv_m } else { f.bin(vec_ph, .IAdd, sh.iv_ty, init_v, inv_m) }
+                        }
+                        .SubInv => {
+                            let inv_m = lv_materialize_inv(mut f, vec_ph, body, sh.inst_in_body.view_of(), info.init_args.view_of(), aff.inv)
+                            base0_iv = f.bin(vec_ph, .ISub, sh.iv_ty, init_v, inv_m)
+                        }
+                    }
+                    let base0_s = f.unary(vec_ph, .Trunc, inst.ty, base0_iv)
+                    base0_v = f.unary(vec_ph, .VSplat, vty, base0_s)
+                }
+                let k_v = backend.ir.Val.none()
+                if plan.straight is .None {
+                    let k_s = f.unary(vec_loop, .Trunc, inst.ty, info.trip.v_k)
+                    k_v = f.unary(vec_loop, .VSplat, vty, k_s)
+                }
+                for u in 0..uf64 {
+                    let ramp_u = lv_emit_vconst_ramp(mut f, vec_ph, vty, u * vf.to_u64(), 1)
+                    let off_u = if base0_v.is_none() { ramp_u } else { f.bin(vec_ph, .IAdd, vty, base0_v, ramp_u) }
+                    if plan.straight is .Some(_) {
+                        maps.vmap[ii * uf64 + u] = off_u
+                    } else {
+                        maps.vmap[ii * uf64 + u] = f.bin(vec_loop, .IAdd, vty, k_v, off_u)
+                    }
+                }
+            } else {
+                let (alo, ahi) = lv_get_wide_operand(mut f, sh, info, mut maps, wbits, backend.ir.Val { id: inst.a })
+                maps.vmap[ii * uf64] = f.bin(vec_loop, .VNarrow, .I32x8, alo, ahi)
+            }
+        }
+        .Widen => {
+            let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+            let wflags: u8 = if inst.op == .SExt { backend.ir.VWIDEN_SIGNED } else { 0 }
+            let av = backend.ir.Val { id: inst.a }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                maps.vmap[ii * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VWidenLo, vty, wflags, 0, va.id, backend.ir.NONE, backend.ir.NONE)
+            }
+        }
+        .Cmp => {
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                let vb = lv_get_vec_operand(mut f, sh, plan, info, mut maps, bv, u)
+                if inst.op == .ICmp {
+                    let .Some(ic) = backend.ir.ICond.decode(inst.flags) else {
+                        assert false
+                        return
+                    }
+                    maps.vmap[ii * uf64 + u] = f.icmp(vec_loop, ic, va, vb)
+                } else {
+                    let .Some(fc) = backend.ir.FCond.decode(inst.flags) else {
+                        assert false
+                        return
+                    }
+                    maps.vmap[ii * uf64 + u] = f.fcmp(vec_loop, fc, va, vb)
+                }
+            }
+        }
+        .UDivRem => {
+            let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+            let av = backend.ir.Val { id: inst.a }
+            let .Some(raw_d) = f.as_iconst(backend.ir.Val { id: inst.b }) else {
+                assert false
+                return
+            }
+            let d = raw_d & 0xFFFF_FFFF
+            assert d != 0
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                maps.vmap[ii * uf64 + u] = lv_emit_vec_udivrem_i32(mut f, vec_ph, vec_loop, inst.op, vty, va, d)
+            }
+        }
+        .Copy => {
+            let av = backend.ir.Val { id: inst.a }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                maps.vmap[ii * uf64 + u] = va
+            }
+        }
+        .IntUnary | .Unary => {
+            let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+            let av = backend.ir.Val { id: inst.a }
+            let uop: backend.ir.Op = if inst.op == .UIToFP { .SIToFP } else { inst.op }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                maps.vmap[ii * uf64 + u] = f.unary(vec_loop, uop, vty, va)
+            }
+        }
+        .Select => {
+            let scv = f.resolve(backend.ir.Val { id: inst.a })
+            let cond_inv = lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), scv)
+            let inv_mv = backend.ir.Val.none()
+            let cpos: u64 = 0
+            if cond_inv {
+                let mask_vty = lv_require_vec_ty_vf(lv_int_lane_of(inst.ty), vf, wbits)
+                let key = LvSplatKey { scalar: scv, vty: mask_vty, mode: .Mask }
+                inv_mv = lv_get_splat(mut f, sh.inst_in_body.view_of(), info.init_args.view_of(), mut maps.splat_cache, key)
+            } else {
+                let scd = f.val_def[scv.idx()]
+                cpos = sh.inst_in_body[scd.owner.to_u64()].to_u64()
+            }
+            let bv = backend.ir.Val { id: inst.b }
+            let cv = backend.ir.Val { id: inst.c }
+            for u in 0..uf64 {
+                let mv = if cond_inv { inv_mv } else { maps.vmap[cpos * uf64 + u] }
+                let vt = lv_get_vec_operand(mut f, sh, plan, info, mut maps, bv, u)
+                let vf_v = lv_get_vec_operand(mut f, sh, plan, info, mut maps, cv, u)
+                maps.vmap[ii * uf64 + u] = f.select(vec_loop, mv, vt, vf_v)
+            }
+        }
+        .Fma => {
+            let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            let cv = backend.ir.Val { id: inst.c }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                let vb = lv_get_vec_operand(mut f, sh, plan, info, mut maps, bv, u)
+                let vc = lv_get_vec_operand(mut f, sh, plan, info, mut maps, cv, u)
+                maps.vmap[ii * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .FFma, vty, 0, 0, va.id, vb.id, vc.id)
+            }
+        }
+        .IntBinary | .FpBinary => {
+            let vty = lv_require_vec_ty_vf(inst.ty, vf, wbits)
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            for u in 0..uf64 {
+                let va = lv_get_vec_operand(mut f, sh, plan, info, mut maps, av, u)
+                let vb = lv_get_vec_operand(mut f, sh, plan, info, mut maps, bv, u)
+                maps.vmap[ii * uf64 + u] = f.bin(vec_loop, inst.op, vty, va, vb)
+            }
+        }
+        .Unsupported => { assert false }
+    }
+}
+
+priv fn lv_add_rev_mask(mut f: backend.ir.Func, vf: u32) -> backend.ir.ConstId {
+    let n = vf.to_u64()
+    let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        bs.push((n - 1 - i).to_u8())
+    }
+    f.add_const(move bs)
+}
+
+// True when all vector lanes feed only commutative/associative reductions from
+// stride-2 I64 (or invariant) loads with no stores or IV-dependent lanes, so
+// I64x4 deinterleave may use in-lane [0, 4, 2, 6] / [1, 5, 3, 7] (one AVX2
+// vpunpckl/hqdq) instead of cross-lane [0, 2, 4, 6] (which x64 scalarizes).
+priv fn lv_s2_inlane_i64x4(plan: LvPlan) -> bool {
+    if plan.is_a64 || plan.wbits != 256 || plan.vf != 4 { return false }
+    if plan.reds.is_empty() || plan.iv_used || plan.is_mixed_width || plan.wide_mode != .Plain {
+        return false
+    }
+    for si in 0..plan.sec_used.len() {
+        if plan.sec_used[si] { return false }
+    }
+    for mi in 0..plan.mem_ops.len() {
+        if plan.mem_ops[mi].is_store { return false }
+        let sk = plan.mem_ops[mi].stride
+        if sk != .Invariant && (sk != .Stride2 || plan.mem_ops[mi].ty != .I64) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum LvShuffleKind {
+    DeintEven,
+    DeintOdd,
+    IntLo,
+    IntHi,
+    RevDeintEven,
+    RevDeintOdd,
+    RevIntLo,
+    RevIntHi,
+}
+
+priv const LV_SHUFFLE_KIND_COUNT: u64 = 8
+
+@inline(always)
+priv fn lv_shuffle_slot(kind: LvShuffleKind) -> u64 {
+    match kind {
+        .DeintEven => 0,
+        .DeintOdd => 1,
+        .IntLo => 2,
+        .IntHi => 3,
+        .RevDeintEven => 4,
+        .RevDeintOdd => 5,
+        .RevIntLo => 6,
+        .RevIntHi => 7,
+    }
+}
+
+priv fn lv_get_shuffle_mask(mut f: backend.ir.Func, mut cache: Vec<backend.ir.ConstId>, vf: u32, kind: LvShuffleKind, inlane_i64x4: bool) -> backend.ir.ConstId {
+    let slot = lv_shuffle_slot(kind)
+    if cache[slot].id != backend.ir.NONE { return cache[slot] }
+    let n = vf.to_u64()
+    let half = n / 2
+    let is_rev = match kind {
+        .RevDeintEven | .RevDeintOdd | .RevIntLo | .RevIntHi => true,
+        _ => false,
+    }
+    let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+    match kind {
+        .DeintEven | .DeintOdd | .RevDeintEven | .RevDeintOdd => {
+            let odd: u64 = if kind == .DeintOdd || kind == .RevDeintOdd { 1 } else { 0 }
+            if inlane_i64x4 && !is_rev && n == 4 {
+                bs.push(odd.to_u8())
+                bs.push((4 + odd).to_u8())
+                bs.push((2 + odd).to_u8())
+                bs.push((6 + odd).to_u8())
+            } else {
+                for i in 0..n {
+                    let idx = if is_rev { n - 1 - i } else { i }
+                    bs.push((2 * idx + odd).to_u8())
+                }
+            }
+        }
+        .IntLo | .IntHi | .RevIntLo | .RevIntHi => {
+            let base = if kind == .IntLo || kind == .RevIntLo { 0 } else { half }
+            for i in 0..half {
+                let idx = if is_rev { n - 1 - (base + i) } else { base + i }
+                bs.push(idx.to_u8())
+                bs.push((n + idx).to_u8())
+            }
+        }
+    }
+    let cid = f.add_const(move bs)
+    cache[slot] = cid
+    cid
+}
+
+priv fn lv_emit_s2_mem_op(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+    mi: u64,
+    cp: backend.ir.Val,
+) {
+    let ii = plan.mem_ops[mi].inst_pos
+    let vec_loop = info.blks.vec_loop
+    let vf = plan.vf
+    let wbits = plan.wbits
+    let uf64 = plan.uf.to_u64()
+    let mo_ty = plan.mem_ops[mi].ty
+    let vty = lv_require_vec_ty_vf(mo_ty, vf, wbits)
+    let eb = mo_ty.bytes().to_i64()
+    let chunk = (vf * mo_ty.bytes()).to_i64()
+    let elem_al = lv_elem_log2(mo_ty.bytes()).to_u8()
+    let sk = plan.mem_ops[mi].stride
+    let is_rev = lv_stride_is_rev(sk)
+    let s2_rev_shift = 2 * (vf - 1).to_i64() * eb
+    let mate_u = plan.mem_ops[mi].pair_mate
+    if plan.mem_ops[mi].is_store {
+        let mate = mate_u.to_u64()
+        if plan.mem_ops[mate].inst_pos > ii { return }
+        let even_mi = if plan.mem_ops[mi].pair_is_odd { mate } else { mi }
+        let odd_mi = if plan.mem_ops[mi].pair_is_odd { mi } else { mate }
+        let base_off = plan.mem_ops[even_mi].addr.lin.const_off
+        let ae = plan.mem_ops[even_mi].align_log2
+        let ao = plan.mem_ops[odd_mi].align_log2
+        let amin = if ae < ao { ae } else { ao }
+        let val_al: u8 = if amin < elem_al { amin } else { elem_al }
+        let st_fl = opt_merge_mem_flags(f.insts[plan.mem_ops[even_mi].inst_id.idx()], f.insts[plan.mem_ops[odd_mi].inst_id.idx()])
+        let sval_e = backend.ir.Val { id: f.insts[plan.mem_ops[even_mi].inst_id.idx()].b }
+        let sval_o = backend.ir.Val { id: f.insts[plan.mem_ops[odd_mi].inst_id.idx()].b }
+        let lo_k: LvShuffleKind = if is_rev { .RevIntLo } else { .IntLo }
+        let hi_k: LvShuffleKind = if is_rev { .RevIntHi } else { .IntHi }
+        let ilo = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, lo_k, false)
+        let ihi = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, hi_k, false)
+        for u in 0..uf64 {
+            let ve = lv_get_vec_operand(mut f, sh, plan, info, mut maps, sval_e, u)
+            let vo = lv_get_vec_operand(mut f, sh, plan, info, mut maps, sval_o, u)
+            let lo = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, ve.id, vo.id, ilo.id)
+            let hi = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, ve.id, vo.id, ihi.id)
+            let o0 = if is_rev { base_off - (2 * u.to_i64()) * chunk - s2_rev_shift } else { base_off + (2 * u.to_i64()) * chunk }
+            let _ = f.store(vec_loop, cp, lo, o0.to_i32(), st_fl, val_al)
+            let _ = f.store(vec_loop, cp, hi, (o0 + chunk).to_i32(), st_fl, val_al)
+        }
+        return
+    }
+    if mate_u == backend.ir.NONE {
+        let mo_al = plan.mem_ops[mi].align_log2
+        let val_al: u8 = if mo_al < elem_al { mo_al } else { elem_al }
+        // Gapped stride-2 loads also read the skipped odd lanes (kept inside the
+        // loop's span via `has_stride_gap`), so preserve `MEM_DROPPABLE` only and
+        // never propagate `MEM_NOTRAP` onto unaccessed gap bytes.
+        let gap_fl: u8 = if opt_vec_mem_flags(plan.mem_ops[mi].flags) != 0 { backend.ir.MEM_DROPPABLE } else { 0 }
+        let base_off = plan.mem_ops[mi].addr.lin.const_off
+        let inlane = lv_s2_inlane_i64x4(plan)
+        let ev_cid = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, .DeintEven, inlane)
+        for u in 0..uf64 {
+            let off0 = (base_off + (2 * u.to_i64()) * chunk).to_i32()
+            let off1 = (base_off + (2 * u.to_i64() + 1) * chunk).to_i32()
+            let v0 = f.load(vec_loop, vty, cp, off0, gap_fl, val_al)
+            let v1 = f.load(vec_loop, vty, cp, off1, gap_fl, val_al)
+            maps.vmap[ii * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, v0.id, v1.id, ev_cid.id)
+        }
+        return
+    }
+    let mate = mate_u.to_u64()
+    if plan.mem_ops[mate].inst_pos < ii { return }
+    let even_mi = if plan.mem_ops[mi].pair_is_odd { mate } else { mi }
+    let odd_mi = if plan.mem_ops[mi].pair_is_odd { mi } else { mate }
+    let even_pos = plan.mem_ops[even_mi].inst_pos
+    let odd_pos = plan.mem_ops[odd_mi].inst_pos
+    let base_off = plan.mem_ops[even_mi].addr.lin.const_off
+    let ae = plan.mem_ops[even_mi].align_log2
+    let ao = plan.mem_ops[odd_mi].align_log2
+    let amin = if ae < ao { ae } else { ao }
+    let val_al: u8 = if amin < elem_al { amin } else { elem_al }
+    let ld_fl = opt_merge_mem_flags(f.insts[plan.mem_ops[even_mi].inst_id.idx()], f.insts[plan.mem_ops[odd_mi].inst_id.idx()])
+    let ev_k: LvShuffleKind = if is_rev { .RevDeintEven } else { .DeintEven }
+    let od_k: LvShuffleKind = if is_rev { .RevDeintOdd } else { .DeintOdd }
+    if lv_stride_is_s4(sk) {
+        // Gapped stride-4 pair `(off, off + 2*eb)`: reverse shifts down by `eb` so
+        // the 4-vector window ends at `off + 3*eb` and stays inside the scalar span
+        // via `has_stride_gap`. Keep `MEM_DROPPABLE` only, never `MEM_NOTRAP`.
+        let gap_fl: u8 = if opt_vec_mem_flags(ld_fl) != 0 { backend.ir.MEM_DROPPABLE } else { 0 }
+        let st1_k: LvShuffleKind = if is_rev { .DeintOdd } else { .DeintEven }
+        let st1 = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, st1_k, false)
+        let ev_cid = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, ev_k, false)
+        let od_cid = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, od_k, false)
+        let s4_rev_shift = 2 * s2_rev_shift + eb
+        for u in 0..uf64 {
+            let o0 = if is_rev { base_off - (4 * u.to_i64()) * chunk - s4_rev_shift } else { base_off + (4 * u.to_i64()) * chunk }
+            let v0 = f.load(vec_loop, vty, cp, o0.to_i32(), gap_fl, val_al)
+            let v1 = f.load(vec_loop, vty, cp, (o0 + chunk).to_i32(), gap_fl, val_al)
+            let v2 = f.load(vec_loop, vty, cp, (o0 + 2 * chunk).to_i32(), gap_fl, val_al)
+            let v3 = f.load(vec_loop, vty, cp, (o0 + 3 * chunk).to_i32(), gap_fl, val_al)
+            let t01 = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, v0.id, v1.id, st1.id)
+            let t23 = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, v2.id, v3.id, st1.id)
+            maps.vmap[even_pos * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, t01.id, t23.id, ev_cid.id)
+            maps.vmap[odd_pos * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, t01.id, t23.id, od_cid.id)
+        }
+        return
+    }
+    let inlane = lv_s2_inlane_i64x4(plan)
+    let ev_cid = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, ev_k, inlane)
+    let od_cid = lv_get_shuffle_mask(mut f, mut maps.s2_masks, vf, od_k, inlane)
+    for u in 0..uf64 {
+        let o0 = if is_rev { base_off - (2 * u.to_i64()) * chunk - s2_rev_shift } else { base_off + (2 * u.to_i64()) * chunk }
+        let v0 = f.load(vec_loop, vty, cp, o0.to_i32(), ld_fl, val_al)
+        let v1 = f.load(vec_loop, vty, cp, (o0 + chunk).to_i32(), ld_fl, val_al)
+        maps.vmap[even_pos * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, v0.id, v1.id, ev_cid.id)
+        maps.vmap[odd_pos * uf64 + u] = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, v0.id, v1.id, od_cid.id)
+    }
+}
+
+priv fn lv_emit_loop_body(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    mut maps: LvEmitMaps,
+) {
+    let vec_ph = info.blks.vec_ph
+    let vec_loop = info.blks.vec_loop
+    let vf = plan.vf
+    let wbits = plan.wbits
+    let uf64 = plan.uf.to_u64()
+    let straight = plan.straight is .Some(_)
+
+    let byte_offs: Vec<backend.ir.Val> = [backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none()]
+    let neg_byte_offs: Vec<backend.ir.Val> = [backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none(), backend.ir.Val.none()]
+    let cur_ptrs: Vec<backend.ir.Val> = []
+    for gi in 0..plan.base_keys.len() {
+        let sk = plan.base_stride[gi]
+        if sk != .Invariant && !straight {
+            let lg = plan.base_elem_log2[gi].to_u64()
+            if byte_offs[lg].is_none() {
+                if lg == 0 {
+                    byte_offs[lg] = info.trip.v_k
+                } else {
+                    let sh_v = f.iconst(vec_ph, .I64, lg)
+                    byte_offs[lg] = f.bin(vec_loop, .Shl, .I64, info.trip.v_k, sh_v)
+                }
+            }
+            let off_v = if lv_stride_is_rev(sk) {
+                if neg_byte_offs[lg].is_none() {
+                    neg_byte_offs[lg] = f.unary(vec_loop, .INeg, .I64, byte_offs[lg])
+                }
+                neg_byte_offs[lg]
+            } else {
+                byte_offs[lg]
+            }
+            cur_ptrs.push(f.ptr_add(vec_loop, maps.start_ptrs[gi], off_v, 0))
+        } else {
+            cur_ptrs.push(maps.start_ptrs[gi])
+        }
+    }
+    let rev_cid = backend.ir.ConstId.none()
+    let i64_sign_v = backend.ir.Val.none()
+    let norig = info.orig_insts.len()
+    for ii in 0..norig {
+        if !sh.is_live[ii] { continue }
+        let iid = info.orig_insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume { continue }
+        let mi_u = maps.mem_by_pos[ii]
+        if mi_u != backend.ir.NONE {
+            let mi = mi_u.to_u64()
+            let mo_sk = plan.mem_ops[mi].stride
+            if mo_sk == .Invariant { continue }
+            let mo_ty = plan.mem_ops[mi].ty
+            let mo_al = plan.mem_ops[mi].align_log2
+            let mo_off = plan.mem_ops[mi].addr.lin.const_off
+            let mo_chunk_bytes = (vf * mo_ty.bytes()).to_i64()
+            let elem_al = lv_elem_log2(mo_ty.bytes()).to_u8()
+            let val_al: u8 = if mo_al < elem_al { mo_al } else { elem_al }
+            let cp = cur_ptrs[plan.mem_ops[mi].base_group]
+            if lv_stride_shift(mo_sk) != 0 {
+                lv_emit_s2_mem_op(mut f, sh, plan, info, mut maps, mi, cp)
+                continue
+            }
+            let mo_fl = opt_vec_mem_flags(plan.mem_ops[mi].flags)
+            if plan.mem_ops[mi].is_store {
+                let sval = backend.ir.Val { id: inst.b }
+                if plan.wide_mode == .Wide64ToI8 {
+                    lv_emit_wide64_i8_store(mut f, sh, info, mut maps, cp, mo_off, mo_fl, sval)
+                } else {
+                    for u in 0..uf64 {
+                        let vv = lv_get_vec_operand(mut f, sh, plan, info, mut maps, sval, u)
+                        let off_u = (mo_off + u.to_i64() * mo_chunk_bytes).to_i32()
+                        let _ = f.store(vec_loop, cp, vv, off_u, mo_fl, val_al)
+                    }
+                }
+            } else if plan.wide_mode == .Wide32ToI16 && mo_ty.bits() == 32 {
+                let hvty = lv_require_vec_ty(mo_ty, wbits)
+                let half_bytes = (wbits / 8).to_i64()
+                maps.wide_lo[ii] = f.load(vec_loop, hvty, cp, mo_off.to_i32(), mo_fl, val_al)
+                maps.wide_hi[ii] = f.load(vec_loop, hvty, cp, (mo_off + half_bytes).to_i32(), mo_fl, val_al)
+            } else if mo_sk == .Reverse {
+                let vty = lv_require_vec_ty_vf(mo_ty, vf, wbits)
+                if rev_cid.id == backend.ir.NONE {
+                    rev_cid = lv_add_rev_mask(mut f, vf)
+                }
+                let tail_bytes = ((vf - 1) * mo_ty.bytes()).to_i64()
+                // Emit all unrolled reverse loads before their shuffles so
+                // adjacent chunks stay simultaneously live and pair into ldp.
+                for u in 0..uf64 {
+                    let off_u = (mo_off - u.to_i64() * mo_chunk_bytes - tail_bytes).to_i32()
+                    maps.vmap[ii * uf64 + u] = f.load(vec_loop, vty, cp, off_u, mo_fl, val_al)
+                }
+                for u in 0..uf64 {
+                    let lv = maps.vmap[ii * uf64 + u]
+                    let rv = backend.ir.emit1(mut f, vec_loop, .VShuffle, vty, 0, 0, lv.id, lv.id, rev_cid.id)
+                    maps.vmap[ii * uf64 + u] = rv
+                }
+            } else {
+                let vty = lv_require_vec_ty_vf(mo_ty, vf, wbits)
+                for u in 0..uf64 {
+                    let off_u = (mo_off + u.to_i64() * mo_chunk_bytes).to_i32()
+                    let lv = f.load(vec_loop, vty, cp, off_u, mo_fl, val_al)
+                    maps.vmap[ii * uf64 + u] = lv
+                }
+            }
+            continue
+        }
+        if lv_find_red_by_inst(plan.reds.view_of(), iid) is .Some(ri) {
+            let r = plan.reds[ri]
+            let rvty = lv_require_vec_ty_vf(r.ty, vf, wbits)
+            let use_blend = lv_red_uses_cmp_blend(plan, r)
+            let biased = lv_red_uses_signed_bias(plan, r)
+            if biased && i64_sign_v.is_none() {
+                i64_sign_v = lv_emit_vconst_splat_u64(mut f, vec_ph, rvty, 0x8000_0000_0000_0000)
+            }
+            let is_min = r.op == .UMin || r.op == .SMin
+            let acc = maps.v_accs[ri]
+            for u in 0..uf64 {
+                let rv = lv_get_vec_operand(mut f, sh, plan, info, mut maps, r.rhs_val, u)
+                if use_blend {
+                    let rhs = if biased { f.bin(vec_loop, .Xor, rvty, rv, i64_sign_v) } else { rv }
+                    let cmp = if is_min {
+                        f.icmp(vec_loop, .Sgt, acc, rhs)
+                    } else {
+                        f.icmp(vec_loop, .Sgt, rhs, acc)
+                    }
+                    acc = backend.ir.emit1(mut f, vec_loop, .VBlend, rvty, 0, 0, cmp.id, rhs.id, acc.id)
+                } else {
+                    acc = f.bin(vec_loop, r.op, rvty, acc, rv)
+                }
+            }
+            maps.v_acc_next[ri] = acc
+            continue
+        }
+        if plan.wide_mode != .Plain && plan.need_wide[ii] {
+            lv_emit_wide_inst(mut f, sh, plan, info, mut maps, ii)
+            continue
+        }
+        if !plan.need_vec[ii] { continue }
+        lv_emit_vec_inst(mut f, sh, plan, info, mut maps, ii)
+    }
+
+    let empty_args: Vec<backend.ir.Val> = []
+    if straight {
+        let _ = f.jump(vec_loop, info.blks.vec_exit, empty_args.view_of())
+    } else {
+        let v_k_next = f.bin(vec_loop, .IAdd, .I64, info.trip.v_k, info.trip.step64)
+        let v_cond = f.icmp(vec_loop, .Ult, v_k_next, info.trip.vec_trip64)
+        let v_back_args: Vec<backend.ir.Val> = [v_k_next]
+        for ri in 0..plan.reds.len() { v_back_args.push(maps.v_acc_next[ri]) }
+        for si in 0..maps.sec_loop_params.len() {
+            let sn = f.bin(vec_loop, .IAdd, maps.sec_loop_vtys[si], maps.sec_loop_params[si], maps.sec_loop_steps[si])
+            v_back_args.push(sn)
+        }
+        let _ = f.br_if(vec_loop, v_cond, vec_loop, v_back_args.view_of(), info.blks.vec_exit, empty_args.view_of())
+    }
+
+    // Terminate vec_ph now that all hoisted splats are in place.
+    let _ = f.jump(vec_ph, vec_loop, maps.ph_loop_args.view_of())
+}
+
+// Emit vec_exit: horizontal integer reductions, secondary IV exit values, and branch.
+priv fn lv_emit_exit(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+    info: LvEmitInfo,
+    maps: LvEmitMaps,
+) {
+    let vec_exit = info.blks.vec_exit
+    let final_reds: Vec<backend.ir.Val> = []
+    for ri in 0..plan.reds.len() {
+        let r = plan.reds[ri]
+        let rs = lv_emit_red_horiz(mut f, vec_exit, plan, r, maps.v_acc_next[ri])
+        let comb = f.bin(vec_exit, r.op, r.ty, info.init_args[r.param_idx], rs)
+        final_reds.push(comb)
+    }
+
+    let final_secs: Vec<backend.ir.Val> = []
+    for si in 0..plan.sec_ivs.len() {
+        let s = plan.sec_ivs[si]
+        let n_ty: backend.ir.Ty = if s.ty == .Ptr { .I64 } else { s.ty }
+        let n_vec_s = if n_ty == sh.iv_ty {
+            info.trip.vec_trip_iv
+        } else if n_ty == .I32 {
+            f.unary(vec_exit, .Trunc, .I32, info.trip.vec_trip_iv)
+        } else {
+            f.unary(vec_exit, .ZExt, .I64, info.trip.vec_trip_iv)
+        }
+        let step_c = f.iconst(vec_exit, n_ty, s.step)
+        let delta = f.bin(vec_exit, .IMul, n_ty, n_vec_s, step_c)
+        let s_after = if s.ty == .Ptr {
+            f.ptr_add(vec_exit, info.init_args[s.param_idx], delta, 0)
+        } else {
+            f.bin(vec_exit, .IAdd, s.ty, info.init_args[s.param_idx], delta)
+        }
+        final_secs.push(s_after)
+    }
+
+    let exit_args: Vec<backend.ir.Val> = []
+    for i in 0..info.orig_exit_args.len() {
+        let rv = f.resolve(info.orig_exit_args[i])
+        let mv = if rv == sh.iv_next {
+            info.trip.vec_end
+        } else if rv == sh.iv {
+            if sh.ptr_step != 0 {
+                f.ptr_add(vec_exit, info.trip.vec_end, backend.ir.Val.none(), (0 - sh.ptr_step).to_i32())
+            } else {
+                let one = f.iconst(vec_exit, sh.iv_ty, 1)
+                f.bin(vec_exit, .ISub, sh.iv_ty, info.trip.vec_end, one)
+            }
+        } else if lv_find_red_by_next(plan.reds.view_of(), rv) is .Some(ri) {
+            final_reds[ri]
+        } else if lv_find_sec_by_next(plan.sec_ivs.view_of(), rv) is .Some(si) {
+            final_secs[si]
+        } else if lv_find_sec_by_param(plan.sec_ivs.view_of(), rv) is .Some(si) {
+            let s = plan.sec_ivs[si]
+            if s.ty == .Ptr {
+                let sc = f.iconst(vec_exit, .I64, s.step)
+                let nsc = f.unary(vec_exit, .INeg, .I64, sc)
+                f.ptr_add(vec_exit, final_secs[si], nsc, 0)
+            } else {
+                let sc = f.iconst(vec_exit, s.ty, s.step)
+                f.bin(vec_exit, .ISub, s.ty, final_secs[si], sc)
+            }
+        } else {
+            lv_materialize_inv(mut f, vec_exit, sh.body, sh.inst_in_body.view_of(), info.init_args.view_of(), rv)
+        }
+        exit_args.push(mv)
+    }
+    let rem_args: Vec<backend.ir.Val> = []
+    for pi in 0..sh.nparams {
+        if pi == sh.iv_idx {
+            rem_args.push(info.trip.vec_end)
+        } else if lv_find_red_by_param_idx(plan.reds.view_of(), pi) is .Some(ri) {
+            rem_args.push(final_reds[ri])
+        } else if lv_find_sec_by_param_idx(plan.sec_ivs.view_of(), pi) is .Some(si) {
+            rem_args.push(final_secs[si])
+        } else {
+            rem_args.push(info.init_args[pi])
+        }
+    }
+    if plan.trip_multiple {
+        let _ = f.jump(vec_exit, sh.exit_blk, exit_args.view_of())
+    } else {
+        let done_c = if sh.ptr_step != 0 {
+            f.icmp(vec_exit, .Eq, info.trip.vec_trip_iv, info.trip.trip_iv)
+        } else {
+            f.icmp(vec_exit, .Eq, info.trip.vec_end, info.trip.limit_excl)
+        }
+        let _ = f.br_if(vec_exit, done_c, sh.exit_blk, exit_args.view_of(), sh.body, rem_args.view_of())
+    }
+}
+
+// Return a pre-validated vector type; `lv_validate_emit_types` must have
+// succeeded before `lv_emit_vector_loop` mutates `f`.
+priv fn lv_require_vec_ty(elem: backend.ir.Ty, wbits: u32) -> backend.ir.Ty {
+    if lv_vec_ty(elem, wbits) is .Some(vty) { return vty }
+    assert false
+    .Void
+}
+
+priv fn lv_require_vec_ty_vf(elem: backend.ir.Ty, vf: u32, wbits: u32) -> backend.ir.Ty {
+    if lv_vec_ty_vf(elem, vf, wbits) is .Some(vty) { return vty }
+    assert false
+    .Void
+}
+
+priv fn lv_is_wide32_narrow_i16(plan: LvPlan, inst: backend.ir.Inst, ii: u64) -> bool {
+    plan.wide_mode == .Wide32ToI16 && inst.ty == .I16 &&
+        (inst.op == .FPToSISat || inst.op == .FPToUISat || (inst.op == .Trunc && (plan.aff_truncs[ii] is .None)))
+}
+
+// `vf == 0` selects a full-width `wbits` vector (wide-pair operands).
+priv fn lv_has_elem_vty(elem: backend.ir.Ty, vf: u32, wbits: u32) -> bool {
+    if vf == 0 { lv_vec_ty(elem, wbits) is .Some(_) } else { lv_vec_ty_vf(elem, vf, wbits) is .Some(_) }
+}
+
+priv fn lv_has_vec_operand_ty(f: backend.ir.Func, v: backend.ir.Val, vf: u32, wbits: u32) -> bool {
+    let rv = f.resolve(v)
+    !rv.is_none() && lv_has_elem_vty(f.ty_of(rv), vf, wbits)
+}
+
+priv fn lv_validate_mem_op_types(f: backend.ir.Func, sh: LvLoopShape, plan: LvPlan, mi: u64) -> bool {
+    let vf = plan.vf
+    let wbits = plan.wbits
+    let mo_ty = plan.mem_ops[mi].ty
+    let mo_sk = plan.mem_ops[mi].stride
+    if mo_sk == .Invariant {
+        if plan.wide_mode == .Wide32ToI16 && mo_ty.bits() == 32 {
+            return lv_vec_ty(mo_ty, wbits) is .Some(_)
+        }
+        return lv_vec_ty_vf(mo_ty, vf, wbits) is .Some(_)
+    }
+    if lv_stride_shift(mo_sk) != 0 {
+        if lv_vec_ty_vf(mo_ty, vf, wbits) is .None { return false }
+        let mate_u = plan.mem_ops[mi].pair_mate
+        if lv_stride_is_s4(mo_sk) && (plan.mem_ops[mi].is_store || mate_u == backend.ir.NONE || mate_u.to_u64() >= plan.mem_ops.len()) {
+            return false
+        }
+        if plan.mem_ops[mi].is_store {
+            if mate_u == backend.ir.NONE || mate_u.to_u64() >= plan.mem_ops.len() { return false }
+            let sval = backend.ir.Val { id: f.insts[plan.mem_ops[mi].inst_id.idx()].b }
+            return lv_has_vec_operand_ty(f, sval, vf, wbits)
+        }
+        return true
+    }
+    if plan.mem_ops[mi].is_store {
+        let sval = backend.ir.Val { id: f.insts[plan.mem_ops[mi].inst_id.idx()].b }
+        if plan.wide_mode == .Wide64ToI8 {
+            if wbits != 256 { return false }
+            let .Some(src64) = lv_peel_trunc_i64_to_i8(f, sh.body, sh.inst_in_body.view_of(), sval) else {
+                return false
+            }
+            let rsrc = f.resolve(src64)
+            if rsrc.is_none() || f.ty_of(rsrc) != .I64 { return false }
+            return lv_has_vec_operand_ty(f, rsrc, 0, 256)
+        }
+        return lv_has_vec_operand_ty(f, sval, vf, wbits)
+    }
+    if plan.wide_mode == .Wide32ToI16 && mo_ty.bits() == 32 {
+        return lv_vec_ty(mo_ty, wbits) is .Some(_)
+    }
+    lv_vec_ty_vf(mo_ty, vf, wbits) is .Some(_)
+}
+
+priv fn lv_validate_kind_types(f: backend.ir.Func, sh: LvLoopShape, inst: backend.ir.Inst, vf: u32, wbits: u32) -> bool {
+    match lv_op_kind(inst.op) {
+        .Copy => lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits),
+        .IntUnary | .Unary | .Widen => {
+            lv_has_elem_vty(inst.ty, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits)
+        }
+        .UDivRem => {
+            let .Some(vty) = lv_vec_ty_vf(inst.ty, vf, wbits) else { return false }
+            (vty == .I32x4 || vty == .I32x8) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits)
+        }
+        .Cmp => {
+            let pred_ok = if inst.op == .ICmp {
+                backend.ir.ICond.decode(inst.flags) is .Some(_)
+            } else {
+                inst.op == .FCmp && (backend.ir.FCond.decode(inst.flags) is .Some(_))
+            }
+            pred_ok &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.b }, vf, wbits)
+        }
+        .IntBinary | .FpBinary => {
+            lv_has_elem_vty(inst.ty, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.b }, vf, wbits)
+        }
+        .Select => {
+            let scv = f.resolve(backend.ir.Val { id: inst.a })
+            if lv_is_inv(f, sh.body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), scv) {
+                if !lv_has_elem_vty(lv_int_lane_of(inst.ty), vf, wbits) { return false }
+            }
+            lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.b }, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.c }, vf, wbits)
+        }
+        .Fma => {
+            lv_has_elem_vty(inst.ty, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.b }, vf, wbits) &&
+                lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.c }, vf, wbits)
+        }
+        .Trunc | .Unsupported => false,
+    }
+}
+
+priv fn lv_validate_vec_inst_types(f: backend.ir.Func, sh: LvLoopShape, plan: LvPlan, inst: backend.ir.Inst, ii: u64) -> bool {
+    let vf = plan.vf
+    let wbits = plan.wbits
+    if lv_is_wide32_narrow_i16(plan, inst, ii) {
+        return lv_has_vec_operand_ty(f, backend.ir.Val { id: inst.a }, 0, wbits) &&
+            (lv_vec_ty(.I16, wbits) is .Some(_)) &&
+            (inst.op == .Trunc || (lv_vec_ty(.I32, wbits) is .Some(_)))
+    }
+    if inst.op == .Trunc {
+        if plan.aff_truncs[ii] is .Some(_) {
+            return lv_vec_ty_vf(inst.ty, vf, wbits) is .Some(_)
+        }
+        let src = f.resolve(backend.ir.Val { id: inst.a })
+        return !src.is_none() && f.ty_of(src) == .I64 &&
+            plan.wide_mode == .Wide64ToI32 && wbits == 256 && vf == 8 && inst.ty == .I32 &&
+            lv_has_vec_operand_ty(f, src, 0, wbits)
+    }
+    lv_validate_kind_types(f, sh, inst, vf, wbits)
+}
+
+// Fail closed before mutating `f` if any vector type needed during emission
+// cannot be constructed for `plan`.
+priv fn lv_validate_emit_types(f: backend.ir.Func, sh: LvLoopShape, plan: LvPlan) -> bool {
+    let vf = plan.vf
+    let wbits = plan.wbits
+    if sh.ni == 0 || vf == 0 || (wbits != 128 && wbits != 256) { return false }
+    let uses_wide64 = plan.wide_mode == .Wide64ToI32 || plan.wide_mode == .Wide64ToI8
+    if uses_wide64 && wbits != 256 { return false }
+    let is_mem: Vec<bool> = []
+    backend.ir.fill_bool(mut is_mem, sh.ni, false)
+    for mi in 0..plan.mem_ops.len() {
+        let mo_pos = plan.mem_ops[mi].inst_pos
+        if mo_pos >= sh.ni { return false }
+        is_mem[mo_pos] = true
+        if !lv_validate_mem_op_types(f, sh, plan, mi) { return false }
+    }
+    for ri in 0..plan.reds.len() {
+        let r = plan.reds[ri]
+        if lv_vec_ty_vf(r.ty, vf, wbits) is .None { return false }
+        if !lv_has_vec_operand_ty(f, r.rhs_val, vf, wbits) { return false }
+    }
+    if plan.iv_used && (lv_vec_ty_vf(sh.iv_ty, vf, wbits) is .None) { return false }
+    for si in 0..plan.sec_ivs.len() {
+        if !plan.sec_used[si] { continue }
+        let s = plan.sec_ivs[si]
+        if uses_wide64 && s.ty == .I64 { continue }
+        if lv_vec_ty_vf(s.ty, vf, wbits) is .None { return false }
+    }
+    let bi = sh.body.idx()
+    for ii in 0..(sh.ni - 1) {
+        if !sh.is_live[ii] || is_mem[ii] { continue }
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume { continue }
+        if lv_find_red_by_inst(plan.reds.view_of(), iid) is .Some(_) { continue }
+        if plan.wide_mode != .Plain && plan.need_wide[ii] {
+            let ww: u32 = if plan.wide_mode == .Wide32ToI16 { wbits } else { 256 }
+            if plan.wide_mode != .Wide32ToI16 && inst.ty != .I64 { return false }
+            if !lv_validate_kind_types(f, sh, inst, 0, ww) { return false }
+            continue
+        }
+        if !plan.need_vec[ii] { continue }
+        if !lv_validate_vec_inst_types(f, sh, plan, inst, ii) { return false }
+    }
+    true
+}
+
+priv fn lv_emit_vector_loop(
+    mut f: backend.ir.Func,
+    sh: LvLoopShape,
+    plan: LvPlan,
+) -> Option<backend.ir.BlockId> {
+    if !lv_validate_emit_types(f, sh, plan) { return .None }
+    let body = sh.body
+    let .Some(ph_info) = lv_prepare_preheader(mut f, body) else { return .None }
+    let (ph, ph_term_id, ph_edge) = ph_info
+    let init_args = lv_edge_args(f, ph_edge)
+
+    let site = LvLoopSite { body, ph, e_exit: sh.e_exit, exit_blk: sh.exit_blk }
+    let orig_exit_args = lv_thread_out_vals(mut f, site, sh.inst_in_body.view_of(), sh.inv_params.view_of(), sh.out_vals.view_of(), init_args.view_of())
+    let orig_insts = lv_body_insts(f, body, sh.ni)
+
+    let straight = plan.straight is .Some(_)
+    let has_rt = !straight && !plan.rt_checks.is_empty()
+    let entry: LvEntryKind = if straight { .Straight } else if has_rt { .GuardedAlias } else { .Guarded }
+    let blks = lv_install_vec_blocks(mut f, body, ph_term_id, entry)
+
+    let init_v = init_args[sh.iv_idx]
+    let start_ptrs: Vec<backend.ir.Val> = []
+    for _ in 0..plan.base_keys.len() { start_ptrs.push(backend.ir.Val.none()) }
+    let s2_masks: Vec<backend.ir.ConstId> = Vec.with_capacity<backend.ir.ConstId>(LV_SHUFFLE_KIND_COUNT)
+    for _ in 0..LV_SHUFFLE_KIND_COUNT { s2_masks.push(backend.ir.ConstId.none()) }
+
+    let info = LvEmitInfo {
+        has_rt,
+        blks,
+        init_args: move init_args,
+        orig_insts: move orig_insts,
+        orig_exit_args: move orig_exit_args,
+        init_v,
+        trip: LvEmitTrip {
+            limit_excl: backend.ir.Val.none(),
+            trip_iv: backend.ir.Val.none(),
+            vec_trip_iv: backend.ir.Val.none(),
+            vec_trip64: backend.ir.Val.none(),
+            vec_end: backend.ir.Val.none(),
+            step64: backend.ir.Val.none(),
+            v_k: backend.ir.Val.none(),
+        },
+    }
+    let maps = LvEmitMaps {
+        start_ptrs: move start_ptrs,
+        vmap: [],
+        param_vmap: [],
+        wide_lo: [],
+        wide_hi: [],
+        param64_lo: [],
+        param64_hi: [],
+        mem_by_pos: [],
+        ph_loop_args: [],
+        v_accs: [],
+        v_acc_next: [],
+        sec_loop_params: [],
+        sec_loop_steps: [],
+        sec_loop_vtys: [],
+        splat_cache: LvSplatCache { vec_ph: blks.vec_ph, body, entries: [] },
+        s2_masks: move s2_masks,
+    }
+    let (limit_excl, trip_iv) = lv_emit_guards(mut f, sh, plan, info, mut maps)
+    info.trip.limit_excl = limit_excl
+    info.trip.trip_iv = trip_iv
+    let trip = lv_emit_preheader(mut f, sh, plan, info, mut maps)
+    info.trip = trip
+    lv_emit_loop_body(mut f, sh, plan, info, mut maps)
+    lv_emit_exit(mut f, sh, plan, info, maps)
+
+    f.bump_flow()
+    .Some(blks.vec_loop)
+}

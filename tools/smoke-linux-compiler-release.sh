@@ -8,7 +8,7 @@
 # THIRD-PARTY-NOTICES.md, UNICODE-LICENSE.txt. Both packaged binaries run with a clean environment (no BLOOD_STD_STORE
 # override), print their --version line (and blood-dev also runs --help), and the script fails
 # closed when the layout, exit status or version is wrong.
-# --compile-run also requires Clang 16+ and ld.lld on PATH, tests and builds a scaffolded hello
+# --compile-run also requires Clang 16+ (18+ on arm64) and ld.lld on PATH, tests and builds a hello
 # project with the packaged compiler, and runs the resulting binary, checking its output.
 set -eu
 LC_ALL=C
@@ -161,18 +161,22 @@ sh "$(dirname "$0")/check-packaged-std.sh" "$work/blood" || die "packaged standa
 
 if [ "$compile_run" = 1 ]; then
     path=$PATH
+    min_clang_major=16
+    case $(uname -m) in
+        aarch64|arm64) min_clang_major=18 ;;
+    esac
     clang_cmd=
     for c in clang clang-16 clang-17 clang-18 clang-19 clang-20 clang-21 clang-22 clang-23; do
         command -v "$c" >/dev/null 2>&1 || continue
         v=$("$c" --version 2>/dev/null | head -n 1 || true)
         major=$(printf '%s\n' "$v" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
-        if [ -n "$major" ] && [ "$major" -ge 16 ]; then
+        if [ -n "$major" ] && [ "$major" -ge "$min_clang_major" ]; then
             clang_cmd=$c
             clang_version=$v
             break
         fi
     done
-    [ -n "$clang_cmd" ] || die "--compile-run needs Clang 16+ on PATH"
+    [ -n "$clang_cmd" ] || die "--compile-run needs Clang ${min_clang_major}+ on PATH"
     lld_cmd=
     for c in ld.lld ld.lld-16 ld.lld-17 ld.lld-18 ld.lld-19 ld.lld-20 ld.lld-21 ld.lld-22 ld.lld-23; do
         if command -v "$c" >/dev/null 2>&1; then

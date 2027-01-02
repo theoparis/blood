@@ -1,0 +1,1168 @@
+namespace linker.core
+
+// Deterministic, HashDoS-safe exact deduplication and piece-level GC for
+// `SHF_MERGE` sections (both NUL-terminated `SHF_STRINGS` and fixed-`ent_size`
+// constant pools).
+//
+// Soundness rules:
+// - An `SHF_MERGE` atom referenced via an `STT_SECTION` symbol by a non-absolute
+//   relocation (e.g. x86-64 RIP-relative `PC32`, whose addend folds in the
+//   instruction-end delta `-4`/`-5`) or with an out-of-range addend is kept
+//   intact (unmerged).
+// - An atom containing a non-section symbol whose `[value, value + size)` spans
+//   across a piece boundary (or points at `atom.size`) is kept intact.
+// - Sections bounded by `__start_`/`__stop_` are kept intact.
+// - When `gc_mode` is `.Sections` (`--gc-sections`), only pieces referenced by a
+//   live atom's relocation, a live/exported/kept global, an `ATOM_RETAIN`
+//   section, or a multi-atom section group are interned and emitted.
+// - Non-section symbols in live pieces are rewritten directly onto `(canon, off)`
+//   so emission and `.symtab` avoid repeated binary searches; symbols in dead
+//   pieces stay on the `ATOM_MERGED_OUT` atom and are omitted from `.symtab`.
+
+priv const MAX_MERGE_PIECES: u64 = 4_000_000
+priv const MAX_MERGE_BUCKETS: u64 = 1_024
+priv const DEAD_PIECE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const MSLOT_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000
+priv const MSLOT_ID_MASK: u64 = 0x0000_0000_FFFF_FFFF
+
+@derive(Copy, Eq)
+priv struct PieceMap {
+    in_off: u64,
+    in_len: u64,
+    out_off: u64,
+}
+
+@derive(Copy, Eq)
+priv struct AtomMergeRange {
+    canon_atom: AtomId,
+    start: u32,
+    len: u32,
+    /// Non-zero for fixed-size (non-string) sections so `find_piece` is O(1).
+    fixed_ent: u32,
+    merged: bool,
+}
+
+/// Translation table produced by `merge_sections`.
+pub struct MergeTable {
+    priv by_atom: Vec<AtomMergeRange>,
+    priv pieces: Vec<PieceMap>,
+    pub bytes_saved: u64,
+}
+
+pub fn MergeTable.empty() -> MergeTable {
+    MergeTable { by_atom: [], pieces: [], bytes_saved: 0 }
+}
+
+@inline
+pub fn MergeTable.is_merged(mt: MergeTable, atom: AtomId) -> bool {
+    !atom.is_nil() && atom.idx() < mt.by_atom.len() && mt.by_atom[atom.idx()].merged
+}
+
+@inline(always)
+priv fn find_piece(pieces: [PieceMap], rng: AtomMergeRange, in_off: u64) -> u64 {
+    if rng.fixed_ent != 0 {
+        let idx = in_off / rng.fixed_ent.to_u64()
+        return if idx < rng.len.to_u64() { rng.start.to_u64() + idx } else { std.u64.MAX }
+    }
+    let lo = rng.start.to_u64()
+    let hi = lo + rng.len.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = pieces[mid]
+        if in_off < p.in_off {
+            hi = mid
+        } else if in_off >= p.in_off + p.in_len {
+            lo = mid + 1
+        } else {
+            return mid
+        }
+    }
+    std.u64.MAX
+}
+
+/// Translate `(atom, in_off)` inside a merged atom to `(canon_atom, canon_off)`.
+/// Returns `.None` if `atom` is not merged, `in_off` is out of range, or the
+/// containing piece was dropped by piece-level GC.
+pub fn MergeTable.translate(mt: MergeTable, atom: AtomId, in_off: u64) -> Option<(AtomId, u64)> {
+    if !mt.is_merged(atom) {
+        return .None
+    }
+    let rng = mt.by_atom[atom.idx()]
+    if rng.canon_atom.is_nil() {
+        return .None
+    }
+    let pi = find_piece(mt.pieces.view_of(), rng, in_off)
+    if pi == std.u64.MAX {
+        return .None
+    }
+    let p = mt.pieces[pi]
+    if p.out_off == DEAD_PIECE {
+        return .None
+    }
+    .Some((rng.canon_atom, p.out_off + (in_off - p.in_off)))
+}
+
+priv struct MergeBucket {
+    kind: AtomKind,
+    name: NameId,
+    ent_size: u32,
+    is_strings: bool,
+    align: u64,
+    data: Vec<u8>,
+    entry_offs: Vec<u64>,
+    entry_lens: Vec<u64>,
+    entry_hashes: Vec<u64>,
+    slots: Vec<u64>,
+    canon_atom: AtomId,
+    input_bytes: u64,
+}
+
+@inline
+priv fn bucket_key_hash(seed: u64, kind: AtomKind, name: NameId, ent_size: u32, is_strings: bool, align: u64) -> u64 {
+    let kind_tag: u64 = if kind == .CustomRo { 1 } else { 0 }
+    let str_tag: u64 = if is_strings { 2 } else { 0 }
+    let h0 = std.hash.mix64(seed ^ kind_tag ^ str_tag)
+    let h1 = std.hash.mix64(h0 ^ name.raw.to_u64())
+    let h2 = std.hash.mix64(h1 ^ ent_size.to_u64())
+    std.hash.mix64(h2 ^ align)
+}
+
+priv fn bucket_new(kind: AtomKind, name: NameId, ent_size: u32, is_strings: bool, align: u64) -> MergeBucket {
+    MergeBucket {
+        kind,
+        name,
+        ent_size,
+        is_strings,
+        align,
+        data: [],
+        entry_offs: [],
+        entry_lens: [],
+        entry_hashes: [],
+        slots: Vec.filled(64, 0),
+        canon_atom: AtomId.nil(),
+        input_bytes: 0,
+    }
+}
+
+priv fn bucket_presize(mut b: MergeBucket, live_cnt: u64, live_bytes: u64, mut rem_res: u64) {
+    if live_cnt <= 32 || !b.entry_offs.is_empty() {
+        return
+    }
+    let need = (std.num.min(live_cnt, MAX_MERGE_PIECES) + 1) * 2
+    let cap: u64 = 64
+    while cap < need {
+        cap <<= 1
+    }
+    if cap > b.slots.len() {
+        b.slots = Vec.filled(cap, 0)
+    }
+    let er = std.num.min(live_cnt, 262_144u64)
+    b.entry_offs.reserve(er)
+    b.entry_lens.reserve(er)
+    b.entry_hashes.reserve(er)
+    let res_b = std.num.min(live_bytes, std.num.min(rem_res, 8 * 1024 * 1024))
+    rem_res -= res_b
+    b.data.reserve(res_b)
+}
+
+priv fn bucket_grow(mut b: MergeBucket) {
+    let ncap = b.slots.len() * 2
+    let mask = ncap - 1
+    let fresh: Vec<u64> = Vec.filled(ncap, 0)
+    for i in 0..b.entry_offs.len() {
+        let h = b.entry_hashes[i]
+        let pos = h & mask
+        while fresh[pos] != 0 {
+            pos = (pos + 1) & mask
+        }
+        fresh[pos] = (h & MSLOT_TAG_MASK) | (i + 1)
+    }
+    b.slots = move fresh
+}
+
+/// Compute `(aligned_off, next_len)` for a new merged piece and charge the
+/// growth against `rem_out`. Shared by serial and parallel finalization so
+/// alignment and budget errors fire in identical `(atom, piece)` order.
+@inline(always)
+priv fn merge_alloc_piece(cur: u64, align: u64, plen: u64, mut rem_out: u64) -> (u64, u64) fails { Error } {
+    let off = if align == 1 {
+        cur
+    } else {
+        let .Some(ao) = align_up(cur, align) else {
+            fail Error.limit("merge", "merged section alignment overflow")
+        }
+        ao
+    }
+    let .Some(nxt) = checked_add(off, plen) else {
+        fail Error.limit("merge", "merged section bytes exceed max_output_bytes")
+    }
+    let add = nxt - cur
+    if add > rem_out {
+        fail Error.limit("merge", "merged section bytes exceed max_output_bytes")
+    }
+    rem_out -= add
+    (off, nxt)
+}
+
+priv fn bucket_intern(mut b: MergeBucket, k0: u64, k1: u64, piece: [u8], mut rem_out: u64) -> u64 fails { Error } {
+    if (b.entry_offs.len() + 1) * 2 > b.slots.len() {
+        bucket_grow(mut b)
+    }
+    let h = std.crypto.siphash13(k0, k1, piece)
+    let tag = h & MSLOT_TAG_MASK
+    let mask = b.slots.len() - 1
+    let pos = h & mask
+    while true {
+        let slot = b.slots[pos]
+        if slot == 0 {
+            break
+        }
+        if (slot & MSLOT_TAG_MASK) == tag {
+            let idx = (slot & MSLOT_ID_MASK) - 1
+            if b.entry_lens[idx] == piece.len() {
+                let eo = b.entry_offs[idx]
+                if std.bytes.eq(b.data[eo..eo + piece.len()], piece) {
+                    return eo
+                }
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    let cur = b.data.len()
+    let (aligned, _) = merge_alloc_piece(cur, b.align, piece.len(), mut rem_out)?
+    if aligned > cur {
+        b.data.resize_u8(aligned, 0)
+    }
+    b.data.push_bytes(piece)
+    let id = b.entry_offs.len()
+    b.entry_offs.push(aligned)
+    b.entry_lens.push(piece.len())
+    b.entry_hashes.push(h)
+    b.slots[pos] = tag | (id + 1)
+    aligned
+}
+
+@inline(always)
+priv fn is_zero_unit(raw: [u8], off: u64, unit: u64) -> bool {
+    for i in 0..unit {
+        if raw[off + i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn resolve_eff_sym_id(g: Graph, sid: SymId) -> (u64, Symbol) {
+    let sy = g.symbols[sid.idx()]
+    if sy.bind != .Local && !sy.global.is_nil() {
+        let def = g.globals[sy.global.idx()].def
+        if !def.is_nil() {
+            return (def.idx(), g.symbols[def.idx()])
+        }
+    }
+    (sid.idx(), sy)
+}
+
+priv fn merge_atom_label(g: Graph, file: FileId) -> str {
+    if !file.is_nil() && file.idx() < g.files.len() {
+        g.files[file.idx()].label.clone()
+    } else {
+        "input"
+    }
+}
+
+/// Validate a live merge-candidate atom's `ent_size`, size multiple, and
+/// trailing NUL unit. Returns `true` iff `aid` is a valid merge candidate
+/// (before alignment/reference filtering), `false` if not a merge candidate.
+priv fn check_merge_candidate(g: Graph, aid: AtomId) -> bool fails { Error } {
+    if aid.is_nil() || aid.idx() >= g.atoms.len() {
+        return false
+    }
+    let a = g.atoms[aid.idx()]
+    if (a.flags & ATOM_LIVE) == 0 || (a.flags & (ATOM_DISCARDED | ATOM_WRITE | ATOM_EXEC | ATOM_TLS | ATOM_NOBITS)) != 0 {
+        return false
+    }
+    if (a.flags & ATOM_MERGE) == 0 || a.rel_len != 0 || a.size == 0 || (a.kind != .ReadOnly && a.kind != .CustomRo) {
+        return false
+    }
+    if a.ent_size == 0 {
+        fail Error.of(.MalformedMergeSection, merge_atom_label(g, a.file), "SHF_MERGE section has sh_entsize == 0")
+    }
+    let ent = a.ent_size.to_u64()
+    if (a.size % ent) != 0 {
+        fail Error.of(.MalformedMergeSection, merge_atom_label(g, a.file), "SHF_MERGE section size is not a multiple of sh_entsize")
+    }
+    if (a.flags & ATOM_STRINGS) != 0 {
+        let raw = g.atom_bytes(aid)
+        if raw.len() < a.size {
+            fail Error.of(.MalformedMergeSection, merge_atom_label(g, a.file), "SHF_MERGE|SHF_STRINGS section payload is truncated")
+        }
+        if !is_zero_unit(raw, a.size - ent, ent) {
+            fail Error.of(.MalformedMergeSection, merge_atom_label(g, a.file), "SHF_MERGE|SHF_STRINGS section missing trailing NUL")
+        }
+    }
+    true
+}
+
+/// Validate a live merge-candidate atom's `ent_size`, size multiple, and
+/// trailing NUL unit. Non-candidate atoms succeed without error.
+pub fn validate_merge_atom(g: Graph, aid: AtomId) -> () fails { Error } {
+    let _ = check_merge_candidate(g, aid)?
+}
+
+priv struct MergePrep {
+    n_orig: u64,
+    sw: u64,
+    eligible: Vec<bool>,
+    elig_atoms: Vec<u32>,
+    sym_elig: Vec<u64>,
+    elig_syms: Vec<u32>,
+    global_elig: Vec<u64>,
+    elig_globals: Vec<u32>,
+    any_named_elig: bool,
+    any_global_in_elig: bool,
+    any_sec_in_elig: bool,
+}
+
+priv fn merge_collect_elig(g: Graph) -> Option<MergePrep> fails { Error } {
+    let n_orig = g.atoms.len()
+    let eligible: Vec<bool> = []
+    let elig_atoms: Vec<u32> = []
+    let any_named_elig = false
+    for ai in 0..n_orig {
+        if (g.atoms[ai].flags & ATOM_MERGE) == 0 {
+            continue
+        }
+        let aid = AtomId { raw: ai.to_u32() }
+        if !check_merge_candidate(g, aid)? {
+            continue
+        }
+        // Only merge reasonably aligned sections (avoid inflating padding on huge align).
+        if g.atoms[ai].align <= 64 {
+            if eligible.is_empty() {
+                eligible = Vec.filled(n_orig, false)
+            }
+            eligible[ai] = true
+            elig_atoms.push(ai.to_u32())
+            if !g.atoms[ai].name.is_empty() {
+                any_named_elig = true
+            }
+        }
+    }
+    if elig_atoms.is_empty() {
+        return .None
+    }
+
+    // Disqualify any atom with a non-zero STT_SECTION symbol or a symbol pointing
+    // at/past `atom.size`, and index eligible symbols once so Phase 2 avoids a
+    // second full `g.symbols` scan and the reloc scan stays in L2 bitsets.
+    let n_syms = g.symbols.len()
+    let sw = bitset_words(n_syms)
+    let sym_elig: Vec<u64> = Vec.filled(sw, 0)
+    let elig_syms: Vec<u32> = []
+    let global_elig: Vec<u64> = []
+    let elig_globals: Vec<u32> = []
+    let any_global_in_elig = false
+    let any_sec_in_elig = false
+    for si in 0..n_syms {
+        let sy = g.symbols[si]
+        if sy.place == .Atom && sy.atom.idx() < n_orig && eligible[sy.atom.idx()] {
+            if sy.kind == .Section {
+                if sy.value != 0 {
+                    eligible[sy.atom.idx()] = false
+                } else {
+                    any_sec_in_elig = true
+                    bitset_set(mut sym_elig, si)
+                    if sy.bind != .Local && !sy.global.is_nil() {
+                        any_global_in_elig = true
+                        if global_elig.is_empty() { global_elig = Vec.filled(bitset_words(g.globals.len()), 0) }
+                        if !bitset_test_set(mut global_elig, sy.global.idx()) { elig_globals.push(sy.global.raw) }
+                    }
+                }
+            } else if sy.value >= g.atoms[sy.atom.idx()].size {
+                eligible[sy.atom.idx()] = false
+            } else {
+                elig_syms.push(si.to_u32())
+                bitset_set(mut sym_elig, si)
+                if sy.bind != .Local && !sy.global.is_nil() {
+                    any_global_in_elig = true
+                    if global_elig.is_empty() { global_elig = Vec.filled(bitset_words(g.globals.len()), 0) }
+                    if !bitset_test_set(mut global_elig, sy.global.idx()) { elig_globals.push(sy.global.raw) }
+                }
+            }
+        }
+    }
+    .Some(MergePrep {
+        n_orig, sw, eligible, elig_atoms, sym_elig, elig_syms,
+        global_elig, elig_globals, any_named_elig, any_global_in_elig, any_sec_in_elig,
+    })
+}
+
+/// Deduplicate eligible live `SHF_MERGE` atoms, and drop unreferenced pieces
+/// when `gc_mode` is `.Sections`. `is_abs_reloc(code)` returns `true` iff `r_addend`
+/// directly names an offset from an `STT_SECTION` symbol (no folded PC-rel bias).
+pub fn merge_sections(
+    mut g: Graph,
+    is_abs_reloc: fn(u32) -> bool,
+    gc_mode: GcMode,
+    keep_gids: [GlobalId],
+) -> MergeTable fails { Error } {
+    let gc_pieces = gc_mode == .Sections
+    let .Some(mp) = merge_collect_elig(g)? else {
+        return MergeTable.empty()
+    }
+    let MergePrep {
+        n_orig, sw, eligible, elig_atoms, sym_elig, elig_syms,
+        global_elig, elig_globals, any_named_elig, any_global_in_elig, any_sec_in_elig,
+    } = move mp
+    // Single pass over live relocs: disqualify STT_SECTION with non-abs/OOB addend,
+    // and (when gc_pieces) record live-referenced symbol IDs and STT_SECTION offsets.
+    let sym_live: Vec<u64> = if gc_pieces { Vec.filled(sw, 0) } else { [] }
+    let sec_refs: Vec<(u32, u64)> = []
+    if gc_pieces || any_sec_in_elig {
+        if !any_global_in_elig {
+            // Every symbol in an eligible atom is STB_LOCAL, so `sym_elig` alone
+            // filters all non-eligible relocations without touching `g.symbols`.
+            for ai in 0..n_orig {
+                let a = g.atoms[ai]
+                if a.rel_len == 0 || (a.flags & ATOM_LIVE) == 0 || (a.flags & ATOM_DISCARDED) != 0 {
+                    continue
+                }
+                let rs = a.rel_start.to_u64()
+                let re = rs + a.rel_len.to_u64()
+                for ri in rs..re {
+                    let r = g.relocs[ri]
+                    if r.code == 0 { continue }
+                    let si = r.sym.idx()
+                    if bitset_test(sym_elig.view_of(), si) {
+                        let eff = g.symbols[si]
+                        if eligible[eff.atom.idx()] {
+                            if eff.kind == .Section {
+                                let tsz = g.atoms[eff.atom.idx()].size
+                                if !is_abs_reloc(r.code) || r.addend < 0 || r.addend.to_u64() >= tsz {
+                                    eligible[eff.atom.idx()] = false
+                                    bitset_clear(mut sym_elig, si)
+                                } else if gc_pieces {
+                                    sec_refs.push((eff.atom.raw, r.addend.to_u64()))
+                                }
+                            } else {
+                                if gc_pieces { bitset_set(mut sym_live, si) }
+                                bitset_clear(mut sym_elig, si)
+                            }
+                        } else {
+                            bitset_clear(mut sym_elig, si)
+                        }
+                    }
+                    if !r.sub.is_nil() {
+                        let s2i = r.sub.idx()
+                        if bitset_test(sym_elig.view_of(), s2i) {
+                            let es = g.symbols[s2i]
+                            if eligible[es.atom.idx()] {
+                                if es.kind == .Section {
+                                    eligible[es.atom.idx()] = false
+                                } else if gc_pieces {
+                                    bitset_set(mut sym_live, s2i)
+                                }
+                            }
+                            bitset_clear(mut sym_elig, s2i)
+                        }
+                    }
+                }
+            }
+        } else {
+            let sym_done: Vec<u64> = Vec.filled(sw, 0)
+            for ai in 0..n_orig {
+                let a = g.atoms[ai]
+                if a.rel_len == 0 || (a.flags & ATOM_LIVE) == 0 || (a.flags & ATOM_DISCARDED) != 0 {
+                    continue
+                }
+                let rs = a.rel_start.to_u64()
+                let re = rs + a.rel_len.to_u64()
+                for ri in rs..re {
+                    let r = g.relocs[ri]
+                    if r.code == 0 { continue }
+                    let si = r.sym.idx()
+                    if !bitset_test(sym_done.view_of(), si) {
+                        let rsy = g.symbols[si]
+                        let may_hit = if rsy.bind == .Local {
+                            bitset_test(sym_elig.view_of(), si)
+                        } else {
+                            !rsy.global.is_nil() && bitset_test(global_elig.view_of(), rsy.global.idx())
+                        }
+                        if !may_hit {
+                            bitset_set(mut sym_done, si)
+                        } else {
+                        let (esid, eff) = resolve_eff_sym_id(g, r.sym)
+                        if eff.place == .Atom && eff.atom.idx() < n_orig && eligible[eff.atom.idx()] {
+                            if eff.kind == .Section {
+                                let tsz = g.atoms[eff.atom.idx()].size
+                                if !is_abs_reloc(r.code) || r.addend < 0 || r.addend.to_u64() >= tsz {
+                                    eligible[eff.atom.idx()] = false
+                                    bitset_set(mut sym_done, si)
+                                } else if gc_pieces {
+                                    sec_refs.push((eff.atom.raw, r.addend.to_u64()))
+                                }
+                            } else {
+                                if gc_pieces { bitset_set(mut sym_live, esid) }
+                                bitset_set(mut sym_done, si)
+                            }
+                        } else {
+                            bitset_set(mut sym_done, si)
+                        }
+                        }
+                    }
+                    if !r.sub.is_nil() {
+                        let s2i = r.sub.idx()
+                        if !bitset_test(sym_done.view_of(), s2i) {
+                            let (ssid, es) = resolve_eff_sym_id(g, r.sub)
+                            if es.place == .Atom && es.atom.idx() < n_orig && eligible[es.atom.idx()] {
+                                if es.kind == .Section {
+                                    eligible[es.atom.idx()] = false
+                                } else if gc_pieces {
+                                    bitset_set(mut sym_live, ssid)
+                                }
+                            }
+                            bitset_set(mut sym_done, s2i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let elig = MergeElig { atoms: elig_atoms, syms: elig_syms, globals: elig_globals }
+    let spec = MergeFinishSpec { n_orig, any_named_elig, any_global_in_elig, gc_pieces }
+    merge_finish(mut g, spec, move eligible, elig, move sym_live, sec_refs.view_of(), keep_gids)?
+}
+
+priv struct MergeRelChunk {
+    disq: Vec<u32>,
+    sec_refs: Vec<(u32, u64)>,
+    /// `STT_SECTION` relocations with `r.code >= 64` checked against `is_abs_reloc`
+    /// on the caller (Blood 0.0.23 does not treat `fn(u32) -> bool` as `Shareable`).
+    sec_hi: Vec<(u32, u32, u64)>,
+}
+
+@inline(always)
+priv fn merge_record_sec_rel(
+    mut out: MergeRelChunk,
+    sym_done: [std.sync.Atomic<u64>],
+    si: u64,
+    atom_raw: u32,
+    tsz: u64,
+    code: u32,
+    addend: i64,
+    abs_mask_lo: u64,
+    gc_pieces: bool,
+) {
+    if addend < 0 || addend.to_u64() >= tsz {
+        out.disq.push(atom_raw)
+        let _ = atomic_bitset_test_set(sym_done, si)
+        return
+    }
+    if code < 64 {
+        if ((abs_mask_lo >> code.to_u64()) & 1) == 0 {
+            out.disq.push(atom_raw)
+            let _ = atomic_bitset_test_set(sym_done, si)
+        } else if gc_pieces {
+            out.sec_refs.push((atom_raw, addend.to_u64()))
+        }
+    } else {
+        out.sec_hi.push((atom_raw, code, addend.to_u64()))
+    }
+}
+
+/// Atom index range and scalar policy for one parallel `SHF_MERGE` reloc scan (`<= 64` B).
+@derive(Copy)
+priv struct MergeScanRange {
+    priv lo: u64,
+    priv hi: u64,
+    priv n_orig: u64,
+    priv abs_mask_lo: u64,
+    priv any_global_in_elig: bool,
+    priv gc_pieces: bool,
+}
+
+priv fn merge_scan_relocs_range(
+    g: Graph,
+    scan: MergeScanRange,
+    eligible: [bool],
+    sym_elig: [u64],
+    global_elig: [u64],
+    sym_done: [std.sync.Atomic<u64>],
+    sym_live: [std.sync.Atomic<u64>],
+    mut out: MergeRelChunk,
+) {
+    let lo = scan.lo
+    let hi = scan.hi
+    let n_orig = scan.n_orig
+    let abs_mask_lo = scan.abs_mask_lo
+    let gc_pieces = scan.gc_pieces
+    if !scan.any_global_in_elig {
+        for ai in lo..hi {
+            let a = g.atoms[ai]
+            if a.rel_len == 0 || (a.flags & ATOM_LIVE) == 0 || (a.flags & ATOM_DISCARDED) != 0 {
+                continue
+            }
+            let rs = a.rel_start.to_u64()
+            let re = rs + a.rel_len.to_u64()
+            for ri in rs..re {
+                let r = g.relocs[ri]
+                if r.code == 0 { continue }
+                let si = r.sym.idx()
+                if bitset_test(sym_elig, si) && !atomic_bitset_test(sym_done, si) {
+                    let eff = g.symbols[si]
+                    if eligible[eff.atom.idx()] {
+                        if eff.kind == .Section {
+                            let tsz = g.atoms[eff.atom.idx()].size
+                            merge_record_sec_rel(mut out, sym_done, si, eff.atom.raw, tsz, r.code, r.addend, abs_mask_lo, gc_pieces)
+                        } else {
+                            if gc_pieces { let _ = atomic_bitset_test_set(sym_live, si) }
+                            let _ = atomic_bitset_test_set(sym_done, si)
+                        }
+                    } else {
+                        let _ = atomic_bitset_test_set(sym_done, si)
+                    }
+                }
+                if !r.sub.is_nil() {
+                    let s2i = r.sub.idx()
+                    if bitset_test(sym_elig, s2i) && !atomic_bitset_test(sym_done, s2i) {
+                        let es = g.symbols[s2i]
+                        if eligible[es.atom.idx()] {
+                            if es.kind == .Section {
+                                out.disq.push(es.atom.raw)
+                            } else if gc_pieces {
+                                let _ = atomic_bitset_test_set(sym_live, s2i)
+                            }
+                        }
+                        let _ = atomic_bitset_test_set(sym_done, s2i)
+                    }
+                }
+            }
+        }
+        return
+    }
+    for ai in lo..hi {
+        let a = g.atoms[ai]
+        if a.rel_len == 0 || (a.flags & ATOM_LIVE) == 0 || (a.flags & ATOM_DISCARDED) != 0 {
+            continue
+        }
+        let rs = a.rel_start.to_u64()
+        let re = rs + a.rel_len.to_u64()
+        for ri in rs..re {
+            let r = g.relocs[ri]
+            if r.code == 0 { continue }
+            let si = r.sym.idx()
+            if !atomic_bitset_test(sym_done, si) {
+                let rsy = g.symbols[si]
+                let may_hit = if rsy.bind == .Local {
+                    bitset_test(sym_elig, si)
+                } else {
+                    !rsy.global.is_nil() && bitset_test(global_elig, rsy.global.idx())
+                }
+                if !may_hit {
+                    let _ = atomic_bitset_test_set(sym_done, si)
+                } else {
+                    let (esid, eff) = resolve_eff_sym_id(g, r.sym)
+                    if eff.place == .Atom && eff.atom.idx() < n_orig && eligible[eff.atom.idx()] {
+                        if eff.kind == .Section {
+                            let tsz = g.atoms[eff.atom.idx()].size
+                            merge_record_sec_rel(mut out, sym_done, si, eff.atom.raw, tsz, r.code, r.addend, abs_mask_lo, gc_pieces)
+                        } else {
+                            if gc_pieces { let _ = atomic_bitset_test_set(sym_live, esid) }
+                            let _ = atomic_bitset_test_set(sym_done, si)
+                        }
+                    } else {
+                        let _ = atomic_bitset_test_set(sym_done, si)
+                    }
+                }
+            }
+            if !r.sub.is_nil() {
+                let s2i = r.sub.idx()
+                if !atomic_bitset_test(sym_done, s2i) {
+                    let (ssid, es) = resolve_eff_sym_id(g, r.sub)
+                    if es.place == .Atom && es.atom.idx() < n_orig && eligible[es.atom.idx()] {
+                        if es.kind == .Section {
+                            out.disq.push(es.atom.raw)
+                        } else if gc_pieces {
+                            let _ = atomic_bitset_test_set(sym_live, ssid)
+                        }
+                    }
+                    let _ = atomic_bitset_test_set(sym_done, s2i)
+                }
+            }
+        }
+    }
+}
+
+priv fn merge_run_reloc_workers(
+    g: Graph,
+    w: u64,
+    n_orig: u64,
+    eligible: [bool],
+    sym_elig: [u64],
+    global_elig: [u64],
+    any_global_in_elig: bool,
+    gc_mode: GcMode,
+    abs_mask_lo: u64,
+    sym_done: [std.sync.Atomic<u64>],
+    sym_live: [std.sync.Atomic<u64>],
+) -> Vec<MergeRelChunk> from {} needs { std.tasks.Tasks } {
+    let gc_pieces = gc_mode == .Sections
+    let step = std.num.max(16u64, std.num.min(1024u64, (n_orig - 1) / (w * 8) + 1))
+    let n_chunks = (n_orig - 1) / step + 1
+    let nw = std.num.min(w, n_chunks)
+    let cur = Vec.zeroed_atomic_u64(1)
+    let cur_v = cur.view_of()
+    std.tasks.run_workers<MergeRelChunk>(nw, |_: u64| -> MergeRelChunk {
+        let out = MergeRelChunk { disq: [], sec_refs: [], sec_hi: [] }
+        while true {
+            let ci = cur_v[0].fetch_add(1, .Relaxed)
+            if ci >= n_chunks { break }
+            let lo = ci * step
+            let hi = std.num.min(n_orig, lo + step)
+            let scan = MergeScanRange { lo, hi, n_orig, abs_mask_lo, any_global_in_elig, gc_pieces }
+            merge_scan_relocs_range(g, scan, eligible, sym_elig, global_elig, sym_done, sym_live, mut out)
+        }
+        out
+    })
+}
+
+/// Parallel variant of `merge_sections` across up to `threads` workers.
+/// Output is strictly identical to `merge_sections`.
+pub fn merge_sections_par(
+    mut g: Graph,
+    is_abs_reloc: fn(u32) -> bool,
+    gc_mode: GcMode,
+    keep_gids: [GlobalId],
+    threads: u32,
+) -> MergeTable needs { std.tasks.Tasks } fails { Error } {
+    if threads <= 1 || g.relocs.len() < 4096 || g.atoms.len() < 64 {
+        return merge_sections(mut g, is_abs_reloc, gc_mode, keep_gids)?
+    }
+    let gc_pieces = gc_mode == .Sections
+    let w = std.num.min(threads.to_u64(), 64u64)
+    let mp_opt = if g.atoms.len() >= 4096 || g.symbols.len() >= 8192 {
+        merge_collect_elig_par(g, w)?
+    } else {
+        merge_collect_elig(g)?
+    }
+    let .Some(mp) = move mp_opt else {
+        return MergeTable.empty()
+    }
+    let MergePrep {
+        n_orig, sw, eligible, elig_atoms, sym_elig, elig_syms,
+        global_elig, elig_globals, any_named_elig, any_global_in_elig, any_sec_in_elig,
+    } = move mp
+    let sl_a = Vec.zeroed_atomic_u64(if gc_pieces { sw } else { 0 })
+    let sec_refs: Vec<(u32, u64)> = []
+    if gc_pieces || any_sec_in_elig {
+        let sd_a = Vec.zeroed_atomic_u64(sw)
+        let abs_mask_lo: u64 = 0
+        for c in 0..64u64 {
+            if is_abs_reloc(c.to_u32()) {
+                abs_mask_lo |= 1u64 << c
+            }
+        }
+        let chunks = merge_run_reloc_workers(g, w, n_orig, eligible.view_of(), sym_elig.view_of(), global_elig.view_of(), any_global_in_elig, gc_mode, abs_mask_lo, sd_a.view_of(), sl_a.view_of())
+        let sr_n: u64 = 0
+        for ci in 0..chunks.len() {
+            for du in chunks[ci].disq.view_of() {
+                eligible[du.to_u64()] = false
+            }
+            sr_n += chunks[ci].sec_refs.len() + chunks[ci].sec_hi.len()
+        }
+        if sr_n > 0 {
+            if gc_pieces { sec_refs.reserve(sr_n) }
+            for ci in 0..chunks.len() {
+                for sr in chunks[ci].sec_refs.view_of() {
+                    sec_refs.push(sr)
+                }
+                for sh in chunks[ci].sec_hi.view_of() {
+                    if !is_abs_reloc(sh.1) {
+                        eligible[sh.0.to_u64()] = false
+                    } else if gc_pieces {
+                        sec_refs.push((sh.0, sh.2))
+                    }
+                }
+            }
+        }
+    }
+    let elig = MergeElig { atoms: elig_atoms, syms: elig_syms, globals: elig_globals }
+    let spec = MergeFinishSpec { n_orig, any_named_elig, any_global_in_elig, gc_pieces }
+    merge_finish_par(mut g, spec, move eligible, elig, sl_a.view_of(), sec_refs.view_of(), keep_gids, w)?
+}
+
+/// Eligible atom, symbol, and global index lists passed into `SHF_MERGE` finalization.
+priv struct MergeElig {
+    priv atoms: Vec<u32>,
+    priv syms: Vec<u32>,
+    priv globals: Vec<u32>,
+}
+
+/// Scalar bounds and mode flags shared by `merge_finish` and `merge_finish_par` (`<= 64` B).
+@derive(Copy)
+priv struct MergeFinishSpec {
+    priv n_orig: u64,
+    priv any_named_elig: bool,
+    priv any_global_in_elig: bool,
+    priv gc_pieces: bool,
+}
+
+priv fn merge_finish(
+    mut g: Graph,
+    spec: MergeFinishSpec,
+    move eligible_in: Vec<bool>,
+    elig: MergeElig,
+    move sym_live_in: Vec<u64>,
+    sec_refs: [(u32, u64)],
+    keep_gids: [GlobalId],
+) -> MergeTable fails { Error } {
+    let n_orig = spec.n_orig
+    let any_named_elig = spec.any_named_elig
+    let any_global_in_elig = spec.any_global_in_elig
+    let gc_pieces = spec.gc_pieces
+    let elig_atoms = elig.atoms.view_of()
+    let elig_syms = elig.syms.view_of()
+    let elig_globals = elig.globals.view_of()
+    let eligible = move eligible_in
+    let sym_live = move sym_live_in
+    // Keep sections bounded by __start_/__stop_ intact (only when a candidate is named).
+    if any_named_elig {
+        let nn = g.names.len()
+        let bounded_sec: Vec<u8> = []
+        for gl in g.globals.view_of() {
+            if gl.state == .Synth && (gl.synth == .SectionStart || gl.synth == .SectionStop) && !gl.synth_sec.is_nil() && gl.synth_sec.idx() < nn {
+                if bounded_sec.is_empty() { bounded_sec = Vec.filled(nn, 0) }
+                bounded_sec[gl.synth_sec.idx()] = 1
+            }
+        }
+        if !bounded_sec.is_empty() {
+            for ai_u in elig_atoms {
+                let ai = ai_u.to_u64()
+                if eligible[ai] && !g.atoms[ai].name.is_empty() && g.atoms[ai].name.idx() < nn && bounded_sec[g.atoms[ai].name.idx()] != 0 {
+                    eligible[ai] = false
+                }
+            }
+        }
+    }
+
+    // Phase 1: split eligible atoms into piece spans (without hashing dead pieces yet).
+    let ro_name = g.names.intern(b".rodata.merged")?
+    let bseed = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let buckets: Vec<MergeBucket> = []
+    let bmap: Vec<u32> = Vec.filled(32, NIL)
+    let by_atom: Vec<AtomMergeRange> = Vec.filled(n_orig, AtomMergeRange { canon_atom: AtomId { raw: 0 }, start: 0, len: 0, fixed_ent: 0, merged: false })
+    let pieces: Vec<PieceMap> = []
+    let merged_atoms: Vec<u64> = Vec.with_capacity(elig_atoms.len())
+    let merged_buckets: Vec<u32> = Vec.with_capacity(elig_atoms.len())
+
+    for ai_u in elig_atoms {
+        let ai = ai_u.to_u64()
+        if !eligible[ai] {
+            continue
+        }
+        let a = g.atoms[ai]
+        let is_str = (a.flags & ATOM_STRINGS) != 0
+        let bname = if a.kind == .CustomRo { a.name } else { ro_name }
+        let bh = bucket_key_hash(bseed, a.kind, bname, a.ent_size, is_str, a.align)
+        let bmask = bmap.len() - 1
+        let bpos = bh & bmask
+        let bi: u64 = buckets.len()
+        while bmap[bpos] != NIL {
+            let k = bmap[bpos].to_u64()
+            if buckets[k].kind == a.kind && buckets[k].name == bname && buckets[k].ent_size == a.ent_size && buckets[k].is_strings == is_str && buckets[k].align == a.align {
+                bi = k
+                break
+            }
+            bpos = (bpos + 1) & bmask
+        }
+        let ent = a.ent_size.to_u64()
+        if !is_str && a.size / ent > MAX_MERGE_PIECES - pieces.len() {
+            continue
+        }
+        if is_str && pieces.len() >= MAX_MERGE_PIECES {
+            continue
+        }
+        if bi == buckets.len() && (buckets.len() >= MAX_MERGE_BUCKETS || g.atoms.len() + buckets.len() >= g.limits.max_total_atoms) {
+            continue
+        }
+        let raw = g.atom_bytes(AtomId { raw: ai.to_u32() })
+        let p_start_u64 = pieces.len()
+        let cur: u64 = 0
+        if is_str {
+            let too_many = false
+            while cur < raw.len() {
+                if pieces.len() >= MAX_MERGE_PIECES {
+                    too_many = true
+                    break
+                }
+                let end = if ent == 1 {
+                    std.bytes.find_byte(raw, cur, raw.len(), 0)
+                } else {
+                    let e = cur
+                    while e < raw.len() && !is_zero_unit(raw, e, ent) {
+                        e += ent
+                    }
+                    e
+                }
+                let plen = (end - cur) + ent
+                pieces.push(PieceMap { in_off: cur, in_len: plen, out_off: DEAD_PIECE })
+                cur += plen
+            }
+            if too_many {
+                pieces.truncate(p_start_u64)
+                continue
+            }
+        } else {
+            while cur < raw.len() {
+                pieces.push(PieceMap { in_off: cur, in_len: ent, out_off: DEAD_PIECE })
+                cur += ent
+            }
+        }
+        if bi == buckets.len() {
+            if (buckets.len() + 1) * 2 > bmap.len() {
+                let ncap = bmap.len() * 2
+                let nmask = ncap - 1
+                let fresh: Vec<u32> = Vec.filled(ncap, NIL)
+                for k in 0..buckets.len() {
+                    let kh = bucket_key_hash(bseed, buckets[k].kind, buckets[k].name, buckets[k].ent_size, buckets[k].is_strings, buckets[k].align)
+                    let kp = kh & nmask
+                    while fresh[kp] != NIL {
+                        kp = (kp + 1) & nmask
+                    }
+                    fresh[kp] = k.to_u32()
+                }
+                bmap = move fresh
+                bpos = bh & nmask
+                while bmap[bpos] != NIL {
+                    bpos = (bpos + 1) & nmask
+                }
+            }
+            buckets.push(bucket_new(a.kind, bname, a.ent_size, is_str, a.align))
+            bmap[bpos] = bi.to_u32()
+        }
+        let p_start = p_start_u64.to_u32()
+        let p_len = (pieces.len() - p_start_u64).to_u32()
+        let fixed_ent: u32 = if is_str { 0 } else { a.ent_size }
+        by_atom[ai] = AtomMergeRange { canon_atom: AtomId.nil(), start: p_start, len: p_len, fixed_ent, merged: true }
+        merged_atoms.push(ai)
+        merged_buckets.push(bi.to_u32())
+    }
+
+    // Mark exported, entry, and kept globals in `sym_live` (only needed when a
+    // non-local symbol resides in an eligible atom).
+    if gc_pieces && any_global_in_elig {
+        for gi_u in elig_globals {
+            let gl = g.globals[gi_u.to_u64()]
+            if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && (gl.export_dyn || gl.live_strong_ref || gl.live_weak_ref) && !gl.def.is_nil() {
+                bitset_set(mut sym_live, gl.def.idx())
+            }
+        }
+        for kg in keep_gids {
+            if !kg.is_nil() && kg.idx() < g.globals.len() {
+                let gl = g.globals[kg.idx()]
+                if (gl.state == .DefGlobal || gl.state == .DefWeak || gl.state == .Common) && !gl.def.is_nil() {
+                    bitset_set(mut sym_live, gl.def.idx())
+                }
+            }
+        }
+    }
+
+    // Phase 2: single pass over `elig_syms`: locate each symbol's piece ONCE
+    // (cached in `sym_hits` for Phase 5), disqualify atoms with symbols spanning
+    // a piece boundary, and mark pieces of live symbols.
+    let init_live: u8 = if gc_pieces { 0 } else { 1 }
+    let piece_live: Vec<u8> = Vec.filled(pieces.len(), init_live)
+    let sym_hits: Vec<(u32, u32)> = Vec.with_capacity(elig_syms.len()) // (sym_idx, piece_idx)
+    let last_ai: u64 = std.u64.MAX
+    let last_pi: u64 = 0
+    for si_u in elig_syms {
+        let si = si_u.to_u64()
+        let sy = g.symbols[si]
+        let ai = sy.atom.idx()
+        let rng = by_atom[ai]
+        if !rng.merged {
+            continue
+        }
+        let pi: u64 = if rng.fixed_ent == 0 && ai == last_ai {
+            let pe = rng.start.to_u64() + rng.len.to_u64()
+            let nxt = last_pi + 1
+            if nxt < pe && sy.value >= pieces[nxt].in_off && sy.value < pieces[nxt].in_off + pieces[nxt].in_len {
+                nxt
+            } else if last_pi < pe && sy.value >= pieces[last_pi].in_off && sy.value < pieces[last_pi].in_off + pieces[last_pi].in_len {
+                last_pi
+            } else {
+                find_piece(pieces.view_of(), rng, sy.value)
+            }
+        } else {
+            find_piece(pieces.view_of(), rng, sy.value)
+        }
+        if pi != std.u64.MAX && rng.fixed_ent == 0 {
+            last_ai = ai
+            last_pi = pi
+        }
+        if pi == std.u64.MAX {
+            by_atom[ai].merged = false
+            continue
+        }
+        if sy.size > 0 {
+            let p = pieces[pi]
+            if sy.size > (p.in_off + p.in_len) - sy.value {
+                by_atom[ai].merged = false
+                continue
+            }
+        }
+        if gc_pieces && bitset_test(sym_live.view_of(), si) {
+            piece_live[pi] = 1
+        }
+        sym_hits.push((si_u, pi.to_u32()))
+    }
+    if gc_pieces {
+        for ai in merged_atoms.view_of() {
+            if !by_atom[ai].merged {
+                continue
+            }
+            let a = g.atoms[ai]
+            let in_grp = ai < g.atom_group.len() && g.atom_group[ai] != NIL
+            if (a.flags & ATOM_RETAIN) != 0 || in_grp {
+                let rng = by_atom[ai]
+                let ps = rng.start.to_u64()
+                let pe = ps + rng.len.to_u64()
+                for pi in ps..pe {
+                    piece_live[pi] = 1
+                }
+            }
+        }
+        for sr in sec_refs {
+            let ai = sr.0.to_u64()
+            let rng = by_atom[ai]
+            if rng.merged {
+                let pi = find_piece(pieces.view_of(), rng, sr.1)
+                if pi != std.u64.MAX {
+                    piece_live[pi] = 1
+                }
+            }
+        }
+    }
+
+    // Phase 3: intern only live pieces in deterministic (atom, piece) order.
+    let max_out = g.limits.max_output_bytes
+    if pieces.len() >= 256 && !buckets.is_empty() {
+        let b_cnt: Vec<u64> = Vec.filled(buckets.len(), 0)
+        let b_bytes: Vec<u64> = Vec.filled(buckets.len(), 0)
+        for mi in 0..merged_atoms.len() {
+            let ai = merged_atoms[mi]
+            if !by_atom[ai].merged { continue }
+            let bi = merged_buckets[mi].to_u64()
+            let rng = by_atom[ai]
+            let ps = rng.start.to_u64()
+            let pe = ps + rng.len.to_u64()
+            let c: u64 = 0
+            let by: u64 = 0
+            for pi in ps..pe {
+                if piece_live[pi] != 0 {
+                    c += 1
+                    let pl = pieces[pi].in_len
+                    by = if pl > std.u64.MAX - by { std.u64.MAX } else { by + pl }
+                }
+            }
+            b_cnt[bi] += c
+            b_bytes[bi] = if by > std.u64.MAX - b_bytes[bi] { std.u64.MAX } else { b_bytes[bi] + by }
+        }
+        let rem_res = max_out
+        for bi in 0..buckets.len() {
+            bucket_presize(mut buckets[bi], b_cnt[bi], b_bytes[bi], mut rem_res)
+        }
+    }
+    let k0 = std.bytes.load_u64_le(g.hash_seed[0..16], 0)
+    let k1 = std.bytes.load_u64_le(g.hash_seed[0..16], 8)
+    let rem_out = max_out
+    for mi in 0..merged_atoms.len() {
+        let ai = merged_atoms[mi]
+        if !by_atom[ai].merged {
+            continue
+        }
+        let bi = merged_buckets[mi].to_u64()
+        let raw = g.atom_bytes(AtomId { raw: ai.to_u32() })
+        let rng = by_atom[ai]
+        let ps = rng.start.to_u64()
+        let pe = ps + rng.len.to_u64()
+        for pi in ps..pe {
+            if piece_live[pi] == 0 {
+                continue
+            }
+            let p = pieces[pi]
+            let out_off = bucket_intern(mut buckets[bi], k0, k1, raw[p.in_off..p.in_off + p.in_len], mut rem_out)?
+            pieces[pi].out_off = out_off
+        }
+        buckets[bi].input_bytes += g.atoms[ai].size
+    }
+
+    // Phase 4: validate blob capacity, then materialize non-empty canonical merged atoms.
+    let non_empty: u64 = 0
+    for bi in 0..buckets.len() {
+        if !buckets[bi].data.is_empty() {
+            non_empty += 1
+        }
+    }
+    check_blob_room(g.blobs.len(), non_empty)?
+    let total_in: u64 = 0
+    let total_out = max_out - rem_out
+    for bi in 0..buckets.len() {
+        let data = std.mem.take(mut buckets[bi].data)
+        let dlen = data.len()
+        total_in += buckets[bi].input_bytes
+        if dlen == 0 {
+            continue
+        }
+        let blob = g.add_blob(move data)?
+        let aid = AtomId { raw: g.atoms.len().to_u32() }
+        g.atoms.push(Atom {
+            data_off: 0,
+            size: dlen,
+            align: buckets[bi].align,
+            file: FileId.nil(),
+            blob,
+            name: buckets[bi].name,
+            rel_start: 0,
+            rel_len: 0,
+            ent_size: 0,
+            flags: ATOM_ALLOC | ATOM_LIVE,
+            kind: buckets[bi].kind,
+        })
+        buckets[bi].canon_atom = aid
+    }
+    for mi in 0..merged_atoms.len() {
+        let ai = merged_atoms[mi]
+        if by_atom[ai].merged {
+            g.atoms[ai].flags |= ATOM_MERGED_OUT
+            by_atom[ai].canon_atom = buckets[merged_buckets[mi].to_u64()].canon_atom
+        }
+    }
+
+    // Phase 5: rewrite non-section symbols in live pieces straight to `(canon, off)`.
+    // Symbols in dead pieces remain on their `ATOM_MERGED_OUT` atom and are dropped
+    // from `.symtab` in O(1).
+    let saved = if total_in > total_out { total_in - total_out } else { 0 }
+    let mt = MergeTable { by_atom, pieces, bytes_saved: saved }
+    for hit in sym_hits.view_of() {
+        let si = hit.0.to_u64()
+        let pi = hit.1.to_u64()
+        let sy = g.symbols[si]
+        let rng = mt.by_atom[sy.atom.idx()]
+        if !rng.merged || rng.canon_atom.is_nil() {
+            continue
+        }
+        let p = mt.pieces[pi]
+        if p.out_off != DEAD_PIECE {
+            g.symbols[si].atom = rng.canon_atom
+            g.symbols[si].value = p.out_off + (sy.value - p.in_off)
+            if sy.bind != .Local && !sy.global.is_nil() && g.globals[sy.global.idx()].def.idx() == si {
+                g.globals[sy.global.idx()].def_atom = rng.canon_atom
+            }
+        }
+    }
+    mt
+}

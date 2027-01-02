@@ -1,0 +1,1086 @@
+namespace linker.core
+
+// Deterministic parallel sharded name interning and global symbol resolution
+// for the leading contiguous `ET_REL` run of an otherwise-empty `Graph`.
+//
+// Produces the exact same `NameId`s, `GlobalId`s, `NamePool` contents,
+// `Global` records, `global_by_name`, and `comdat_owner` as sequential
+// `NamePool.intern_hashed` + `Graph.claim_comdat` + `Graph.bind_symbol`
+// in strictly ascending `seq` order (`0..n_ref`).
+//
+// Bails out with `.None` (leaving `Graph` completely untouched) on any
+// duplicate strong definition, TLS mismatch, empty non-local symbol name,
+// `COMMON` alignment overflow, duplicate/empty COMDAT signature, or pool/
+// symbol limit violation, so the caller replays the serial path and preserves
+// exact 1T first-error and partial-state semantics.
+
+pub const BULK_SHARDS: u64 = 64
+priv const BULK_SHARD_SHIFT: u64 = 6
+priv const BULK_EMPTY_TAG: u64 = 0x8000_0000
+priv const BULK_MAX_REFS: u64 = 0x4000_0000
+priv const BULK_LOC_IDX_MASK: u64 = 0x00FF_FFFF
+priv const BULK_LOC_GRP_MASK: u64 = 63
+
+priv const BULK_KIND_GROUP: u16 = 0
+priv const BULK_KIND_SEC: u16 = 1
+priv const BULK_KIND_GLOBAL: u16 = 2
+
+// Packed `ShardEntry.g_flags` bits (mirrors `Global` fields modified by `ET_REL` binds).
+priv const GF_STATE_MASK: u32 = 7
+priv const GF_VIS_SHIFT: u32 = 3
+priv const GF_KIND_SHIFT: u32 = 5
+priv const GF_IS_ABS: u32 = 1 << 8
+priv const GF_HAD_STRONG: u32 = 1 << 9
+priv const GF_HAD_WEAK: u32 = 1 << 10
+priv const GF_HAD_MULTI: u32 = 1 << 11
+priv const GF_TLS_KNOWN: u32 = 1 << 12
+priv const GF_HAD_COMMON: u32 = 1 << 13
+
+// Compact `SymState` codes inside `GF_STATE_MASK` (only states reachable from `ET_REL`).
+priv const GS_UNDEF: u32 = 0
+priv const GS_UNDEF_WEAK: u32 = 1
+priv const GS_DEF_WEAK: u32 = 2
+priv const GS_COMMON: u32 = 3
+priv const GS_DEF_GLOBAL: u32 = 4
+
+/// One 32-byte pre-hashed name/symbol occurrence in deterministic `seq` order.
+@derive(Copy, Eq)
+pub struct BulkRef {
+    pub hash: NameHash,
+    pub seq: u32,
+    pub off: u32,
+    pub len: u32,
+    pub sym_id: u32,
+    pub atom_id: u32,
+    pub obj_k: u16,
+    pub meta: u16,
+}
+
+/// Allocate `n` all-zero `BulkRef` slots (eligible for zeroing allocation so
+/// parallel scatter workers fault pages in parallel without a serial fill).
+pub fn bulk_refs_zeroed(n: u64) -> Vec<BulkRef> {
+    Vec.filled(n, BulkRef {
+        hash: NameHash { raw: 0 }, seq: 0, off: 0, len: 0,
+        sym_id: 0, atom_id: 0, obj_k: 0, meta: 0,
+    })
+}
+
+/// Per-stripe shard directory into a single flat main-thread-allocated `[BulkRef]`.
+/// Shard `sh` occupies `flat_refs[base + offs[sh] .. base + offs[sh + 1]]`,
+/// strictly sorted by ascending `seq`.
+pub struct BulkStripeMeta {
+    pub base: u32,
+    pub offs: [u32; 65],
+    /// `(size, align)` pairs indexed by `BulkRef.atom_id` when `place == .Common`.
+    pub commons: Vec<(u64, u64)>,
+}
+
+/// Power-of-two `NamePool.slots` layout partitioned evenly across `BULK_SHARDS`.
+@derive(Copy, Eq)
+pub struct BulkSlotPlan {
+    priv slot_cap: u64,
+    priv sub_len: u64,
+    priv sub_bits: u64,
+}
+
+/// Choose a `NamePool.slots` capacity and 64-shard split for up to `n_ref`
+/// candidate name occurrences (plus `NameId(0) = b""`) at load factor `<= 0.5`.
+pub fn bulk_slot_plan(n_ref: u64) -> BulkSlotPlan {
+    let capped = if n_ref > MAX_NAMES { MAX_NAMES } else { n_ref }
+    let need = (capped + 2) * 2
+    let cap: u64 = 1024
+    while cap < need {
+        cap <<= 1
+    }
+    let sub_len = cap >> BULK_SHARD_SHIFT
+    let sub_bits = sub_len.trailing_zeros()
+    BulkSlotPlan { slot_cap: cap, sub_len, sub_bits }
+}
+
+@inline(always)
+pub fn BulkSlotPlan.shard_of(p: BulkSlotPlan, h: NameHash) -> u64 {
+    (h.raw & (p.slot_cap - 1)) >> p.sub_bits
+}
+
+@inline(always)
+pub fn bulk_meta_group(is_comdat: bool) -> u16 {
+    if is_comdat { BULK_KIND_GROUP | 4u16 } else { BULK_KIND_GROUP }
+}
+
+@inline(always)
+pub fn bulk_meta_sec() -> u16 {
+    BULK_KIND_SEC
+}
+
+@inline(always)
+pub fn bulk_meta_global(bind: Bind, vis: Vis, kind: SymKind, place: SymPlace) -> u16 {
+    let b: u16 = match bind { .Local => 0, .Global => 1, .Weak => 2 }
+    let v: u16 = match vis { .Default => 0, .Protected => 1, .Hidden => 2, .Internal => 3 }
+    let k: u16 = match kind {
+        .NoType => 0, .Data => 1, .Func => 2, .Section => 3, .Tls => 4, .File => 5,
+    }
+    let pl: u16 = match place {
+        .Undef => 0, .Atom => 1, .Abs => 2, .Common => 3, .Discarded => 4, .SigOnly => 5,
+    }
+    BULK_KIND_GLOBAL | (b << 3) | (v << 5) | (k << 7) | (pl << 10)
+}
+
+@inline(always)
+priv fn unpack_vis_u32(v: u32) -> Vis {
+    match v {
+        1 => .Protected,
+        2 => .Hidden,
+        3 => .Internal,
+        _ => .Default,
+    }
+}
+
+@inline(always)
+priv fn unpack_kind_u32(k: u32) -> SymKind {
+    match k {
+        1 => .Data,
+        2 => .Func,
+        3 => .Section,
+        4 => .Tls,
+        5 => .File,
+        _ => .NoType,
+    }
+}
+
+@inline(always)
+priv fn unpack_state_u32(s: u32) -> SymState {
+    match s {
+        1 => .UndefWeak,
+        2 => .DefWeak,
+        3 => .Common,
+        4 => .DefGlobal,
+        _ => .Undef,
+    }
+}
+
+/// Compact 48-byte combined unique-name + resolved-global record (replaces
+/// separate 40 B name + 64 B `Global` staging vectors, cutting worker heap and
+/// minor page faults more than 2x).
+@derive(Copy, Eq)
+priv struct ShardEntry {
+    hash: u64,
+    first_seq: u32,
+    slot_pos: u32, // offset within worker's `grp` slice, or NIL when spilled past shard `sub_len`
+    off: u32,
+    len: u32,
+    first_gseq: u32, // NIL until first non-local, non-SigOnly global symbol
+    g_def: u32,
+    g_def_atom: u32, // AtomId.raw, or index into `ShardGroupOut.commons` when state == GS_COMMON
+    g_first_ref: u32,
+    g_flags: u32,
+    obj_k: u16,
+    comdat: u16,
+}
+
+priv struct ShardGroupOut {
+    entries: Vec<ShardEntry>,
+    spills: Vec<u32>,
+    commons: Vec<(u64, u32)>,
+    prev_commons: Vec<(u32, u64, u32)>,
+}
+
+priv fn shard_group_empty() -> ShardGroupOut {
+    ShardGroupOut { entries: [], spills: [], commons: [], prev_commons: [] }
+}
+
+/// Owned, reference-free result of `bulk_resolve_initial`, ready to install
+/// into the matching empty `Graph` via `Graph.install_bulk_initial`.
+pub struct BulkResolved {
+    priv k0: u64,
+    priv k1: u64,
+    priv bytes: Vec<u8>,
+    priv spans: Vec<NameSpan>,
+    priv hashes: Vec<u64>,
+    priv slots: Vec<u64>,
+    priv globals: Vec<Global>,
+    priv global_by_name: Vec<u32>,
+    priv comdat_owner: Vec<u32>,
+    priv ref_res: Vec<std.sync.Atomic<u64>>,
+    priv seq_ids: Vec<std.sync.Atomic<u64>>,
+}
+
+/// Compact read-only `seq -> (NameId, GlobalId)` lookup table returned by
+/// `Graph.install_bulk_initial`.
+pub struct BulkResolve {
+    priv ref_res: Vec<std.sync.Atomic<u64>>,
+    priv seq_ids: Vec<std.sync.Atomic<u64>>,
+}
+
+@inline(always)
+pub fn BulkResolve.name_of(r: BulkResolve, seq: u64) -> NameId {
+    let rv = r.ref_res.view_of()
+    let fn_seq = rv[seq].load(.Relaxed) & SLOT_ID_MASK
+    if (fn_seq & BULK_EMPTY_TAG) != 0 {
+        return NameId.empty()
+    }
+    let sv = r.seq_ids.view_of()
+    NameId { raw: (sv[fn_seq].load(.Relaxed) & SLOT_ID_MASK).to_u32() }
+}
+
+@inline(always)
+pub fn BulkResolve.name_and_global_of(r: BulkResolve, seq: u64) -> (NameId, GlobalId) {
+    let rv = r.ref_res.view_of()
+    let sv = r.seq_ids.view_of()
+    let rr = rv[seq].load(.Relaxed)
+    let fn_seq = rr & SLOT_ID_MASK
+    let fg_seq = rr >> 32
+    let (nid, fn_word) = if (fn_seq & BULK_EMPTY_TAG) != 0 {
+        (NameId.empty(), 0u64)
+    } else {
+        let w = sv[fn_seq].load(.Relaxed)
+        (NameId { raw: (w & SLOT_ID_MASK).to_u32() }, w)
+    }
+    let gid = if fg_seq == NIL.to_u64() {
+        GlobalId.nil()
+    } else if fg_seq == fn_seq {
+        GlobalId { raw: (fn_word >> 32).to_u32() }
+    } else {
+        GlobalId { raw: (sv[fg_seq].load(.Relaxed) >> 32).to_u32() }
+    }
+    (nid, gid)
+}
+
+/// True iff `g` is in its fresh initial state eligible for `bulk_resolve_initial`
+/// (only `NameId(0) = b""` interned, no files/atoms/symbols/globals/groups/wraps/DSOs).
+pub fn Graph.can_bulk_commit_initial(g: Graph) -> bool {
+    g.names.spans.len() == 1
+        && g.names.bytes.is_empty()
+        && g.files.is_empty()
+        && g.atoms.is_empty()
+        && g.symbols.is_empty()
+        && g.relocs.is_empty()
+        && g.raw_relocs == 0
+        && g.globals.is_empty()
+        && g.dsos.is_empty()
+        && g.comdat_owner.is_empty()
+        && g.comdat_winners.is_empty()
+        && g.groups.is_empty()
+        && g.group_members.is_empty()
+        && g.extract_queue.is_empty()
+        && !g.has_wraps
+        && !g.two_level_dso
+}
+
+/// Install a `BulkResolved` table produced with `g.names.hasher()` into an empty `Graph`.
+pub fn Graph.install_bulk_initial(mut g: Graph, move br: BulkResolved) -> BulkResolve fails { Error } {
+    if !g.can_bulk_commit_initial() || br.k0 != g.names.k0 || br.k1 != g.names.k1 {
+        fail Error.of(.Internal, "graph", "install_bulk_initial requires matching empty Graph")
+    }
+    let BulkResolved {
+        k0, k1, bytes, spans, hashes, slots,
+        globals, global_by_name, comdat_owner, ref_res, seq_ids,
+    } = move br
+    g.names = NamePool { k0, k1, bytes, spans, hashes, slots }
+    g.globals = move globals
+    g.global_by_name = move global_by_name
+    g.comdat_owner = move comdat_owner
+    BulkResolve { ref_res, seq_ids }
+}
+
+@inline(always)
+priv fn entry_name_eq(slices: [[u8]], e: ShardEntry, needle: [u8]) -> bool {
+    if e.len.to_u64() != needle.len() {
+        return false
+    }
+    let lo = e.off.to_u64()
+    std.bytes.eq(slices[e.obj_k.to_u64()][lo..lo + needle.len()], needle)
+}
+
+@cold
+priv fn spill_ht_rebuild(entries: [ShardEntry], spills: [u32], cap: u64) -> Vec<u64> {
+    let mask = cap - 1
+    let ht: Vec<u64> = Vec.filled(cap, 0)
+    for ui in spills {
+        let h = entries[ui.to_u64()].hash
+        let p = h & mask
+        while ht[p] != 0 {
+            p = (p + 1) & mask
+        }
+        ht[p] = (h & SLOT_TAG_MASK) | (ui.to_u64() + 1)
+    }
+    ht
+}
+
+@cold
+priv fn spill_lookup(
+    slices: [[u8]],
+    entries: [ShardEntry],
+    spills: [u32],
+    spill_ht: [u64],
+    h: u64,
+    needle: [u8],
+) -> u32 {
+    if spill_ht.is_empty() {
+        for ui in spills {
+            let e = entries[ui.to_u64()]
+            if e.hash == h && entry_name_eq(slices, e, needle) {
+                return ui
+            }
+        }
+        return NIL
+    }
+    let tag = h & SLOT_TAG_MASK
+    let mask = spill_ht.len() - 1
+    let p = h & mask
+    while true {
+        let sl = spill_ht[p]
+        if sl == 0 { return NIL }
+        if (sl & SLOT_TAG_MASK) == tag {
+            let ui = ((sl & SLOT_ID_MASK) - 1).to_u32()
+            if entry_name_eq(slices, entries[ui.to_u64()], needle) {
+                return ui
+            }
+        }
+        p = (p + 1) & mask
+    }
+    NIL
+}
+
+@cold
+priv fn spill_record(entries: [ShardEntry], mut spills: Vec<u32>, mut spill_ht: Vec<u64>, h: u64, ui: u32) {
+    spills.push(ui)
+    if spills.len() < 16 {
+        return
+    }
+    if spill_ht.is_empty() {
+        spill_ht = spill_ht_rebuild(entries, spills.view_of(), 64)
+        return
+    }
+    if (spills.len() + 1) * 2 > spill_ht.len() {
+        spill_ht = spill_ht_rebuild(entries, spills.view_of(), spill_ht.len() * 2)
+        return
+    }
+    let mask = spill_ht.len() - 1
+    let p = h & mask
+    while spill_ht[p] != 0 {
+        p = (p + 1) & mask
+    }
+    spill_ht[p] = (h & SLOT_TAG_MASK) | (ui.to_u64() + 1)
+}
+
+@inline(always)
+priv fn entry_bind_global(
+    mut e: ShardEntry,
+    re: BulkRef,
+    b: u32,
+    v: u32,
+    k: u32,
+    pl: u32,
+    in_commons: [(u64, u64)],
+    mut out_commons: Vec<(u64, u32)>,
+    mut prev_commons: Vec<(u32, u64, u32)>,
+) -> bool {
+    // pl: 0=Undef, 1=Atom, 2=Abs, 3=Common, 4=Discarded; b: 1=Global, 2=Weak; k: 4=Tls
+    let file = re.obj_k.to_u32()
+    if e.first_gseq == NIL {
+        e.first_gseq = re.seq
+        e.g_first_ref = file
+        if pl == 0 || pl == 4 {
+            let is_weak = b == 2 || pl == 4
+            let st = if is_weak { GS_UNDEF_WEAK } else { GS_UNDEF }
+            let fl = st | (v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT)
+                | (if pl == 0 { GF_TLS_KNOWN } else { 0 })
+                | (if is_weak { GF_HAD_WEAK } else { GF_HAD_STRONG })
+            e.g_def = NIL
+            e.g_def_atom = NIL
+            e.g_flags = fl
+            return true
+        }
+        if pl == 3 {
+            let ci = re.atom_id.to_u64()
+            if ci >= in_commons.len() { return false }
+            let (csz, cval) = in_commons[ci]
+            if cval > std.u32.MAX.to_u64() { return false }
+            let oci = out_commons.len().to_u32()
+            out_commons.push((csz, cval.to_u32()))
+            e.g_def = re.sym_id
+            e.g_def_atom = oci
+            e.g_flags = GS_COMMON | (v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT) | GF_TLS_KNOWN
+            return true
+        }
+        let st = if b == 1 { GS_DEF_GLOBAL } else { GS_DEF_WEAK }
+        e.g_def = re.sym_id
+        e.g_def_atom = if pl == 1 { re.atom_id } else { NIL }
+        e.g_flags = st | (v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT) | GF_TLS_KNOWN | (if pl == 2 { GF_IS_ABS } else { 0 })
+        return true
+    }
+
+    let fl = e.g_flags
+    let cur_st = fl & GF_STATE_MASK
+    let cur_v = (fl >> GF_VIS_SHIFT) & 3
+    let cur_k = (fl >> GF_KIND_SHIFT) & 7
+    let new_v = if v > cur_v { v } else { cur_v }
+    let tls_known = (fl & GF_TLS_KNOWN) != 0
+    let keep_bits = fl & (GF_IS_ABS | GF_HAD_STRONG | GF_HAD_WEAK | GF_HAD_MULTI | GF_TLS_KNOWN | GF_HAD_COMMON)
+
+    if pl == 0 || pl == 4 {
+        let is_weak = b == 2 || pl == 4
+        let nk = cur_k
+        let nb = keep_bits
+        if pl == 0 {
+            if tls_known && (cur_k == 4) != (k == 4) { return false }
+            if !tls_known { nk = k; nb |= GF_TLS_KNOWN }
+        }
+        let nst = cur_st
+        if is_weak {
+            nb |= GF_HAD_WEAK
+        } else {
+            nb |= GF_HAD_STRONG
+            if cur_st == GS_UNDEF_WEAK {
+                nst = GS_UNDEF
+                e.g_first_ref = file
+            }
+        }
+        e.g_flags = nst | (new_v << GF_VIS_SHIFT) | (nk << GF_KIND_SHIFT) | nb
+        return true
+    }
+
+    if tls_known && (cur_k == 4) != (k == 4) { return false }
+    let nb = keep_bits | GF_TLS_KNOWN
+    if cur_st == GS_DEF_GLOBAL || cur_st == GS_DEF_WEAK || cur_st == GS_COMMON {
+        nb |= GF_HAD_MULTI
+    }
+    if pl == 3 {
+        let ci = re.atom_id.to_u64()
+        if ci >= in_commons.len() { return false }
+        let (csz, cval) = in_commons[ci]
+        if cval > std.u32.MAX.to_u64() { return false }
+        let cal32 = cval.to_u32()
+        if cur_st == GS_DEF_GLOBAL {
+            e.g_flags = cur_st | (new_v << GF_VIS_SHIFT) | (cur_k << GF_KIND_SHIFT) | nb
+        } else if cur_st == GS_COMMON {
+            let oci = e.g_def_atom.to_u64()
+            let (osz, oal) = out_commons[oci]
+            out_commons[oci] = (if csz > osz { csz } else { osz }, if cal32 > oal { cal32 } else { oal })
+            e.g_flags = cur_st | (new_v << GF_VIS_SHIFT) | (cur_k << GF_KIND_SHIFT) | nb
+        } else {
+            let oci = out_commons.len().to_u32()
+            out_commons.push((csz, cal32))
+            e.g_def = re.sym_id
+            e.g_def_atom = oci
+            e.g_flags = GS_COMMON | (new_v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT) | (nb & ~GF_IS_ABS)
+        }
+        return true
+    }
+
+    if b == 1 {
+        if cur_st == GS_DEF_GLOBAL { return false }
+        if cur_st == GS_COMMON {
+            let (osz, oal) = out_commons[e.g_def_atom.to_u64()]
+            prev_commons.push((e.first_gseq, osz, oal))
+            nb |= GF_HAD_COMMON
+        }
+        e.g_def = re.sym_id
+        e.g_def_atom = if pl == 1 { re.atom_id } else { NIL }
+        let ab = if pl == 2 { nb | GF_IS_ABS } else { nb & ~GF_IS_ABS }
+        e.g_flags = GS_DEF_GLOBAL | (new_v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT) | ab
+    } else if cur_st == GS_UNDEF || cur_st == GS_UNDEF_WEAK {
+        e.g_def = re.sym_id
+        e.g_def_atom = if pl == 1 { re.atom_id } else { NIL }
+        let ab = if pl == 2 { nb | GF_IS_ABS } else { nb & ~GF_IS_ABS }
+        e.g_flags = GS_DEF_WEAK | (new_v << GF_VIS_SHIFT) | (k << GF_KIND_SHIFT) | ab
+    } else {
+        e.g_flags = cur_st | (new_v << GF_VIS_SHIFT) | (cur_k << GF_KIND_SHIFT) | nb
+    }
+    true
+}
+
+@cold
+priv fn lookup_prev_common(prev_commons: [(u32, u64, u32)], key: u32) -> (u64, u32) {
+    if prev_commons.len() <= 16 {
+        return for pc in prev_commons { if pc.0 == key { break (pc.1, pc.2) } } else { (0u64, 1u32) }
+    }
+    let lo: u64 = 0
+    let hi = prev_commons.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mk = prev_commons[mid].0
+        if mk < key { lo = mid + 1 } else if mk > key { hi = mid } else { return (prev_commons[mid].1, prev_commons[mid].2) }
+    }
+    (0u64, 1u32)
+}
+
+@inline(always)
+priv fn entry_to_global(e: ShardEntry, nid: u32, commons: [(u64, u32)], prev_commons: [(u32, u64, u32)]) -> Global {
+    let fl = e.g_flags
+    let st_code = fl & GF_STATE_MASK
+    let (csz, cal, def_at) = if st_code == GS_COMMON {
+        let (sz, al) = commons[e.g_def_atom.to_u64()]
+        (sz, al, AtomId.nil())
+    } else if (fl & GF_HAD_COMMON) != 0 {
+        let (sz, al) = lookup_prev_common(prev_commons, e.first_gseq)
+        (sz, al, AtomId { raw: e.g_def_atom })
+    } else {
+        (0u64, 1u32, AtomId { raw: e.g_def_atom })
+    }
+    Global {
+        common_size: csz,
+        common_align: cal,
+        def_atom: def_at,
+        name: NameId { raw: nid },
+        def: SymId { raw: e.g_def },
+        first_ref: FileId { raw: e.g_first_ref },
+        dso: .None,
+        dso_ver_idx: NIL,
+        lazy_archive: .None,
+        lazy_member: NIL,
+        synth_sec: NameId.nil(),
+        synth: .EhdrStart,
+        state: unpack_state_u32(st_code),
+        vis: unpack_vis_u32((fl >> GF_VIS_SHIFT) & 3),
+        kind: unpack_kind_u32((fl >> GF_KIND_SHIFT) & 7),
+        is_abs: (fl & GF_IS_ABS) != 0,
+        live_strong_ref: false,
+        live_weak_ref: false,
+        had_strong_ref: (fl & GF_HAD_STRONG) != 0,
+        had_weak_ref: (fl & GF_HAD_WEAK) != 0,
+        had_archive: false,
+        had_multi_def: (fl & GF_HAD_MULTI) != 0,
+        had_dso: false,
+        tls_known: (fl & GF_TLS_KNOWN) != 0,
+        export_dyn: false,
+    }
+}
+
+/// Contiguous shard-group coordinates inside the bulk-ingest slot table (`<= 64` B).
+@derive(Copy)
+priv struct ShardGroupSpan {
+    priv ci: u64,
+    priv sh_lo: u64,
+    priv n_sh: u64,
+    priv sub_len: u64,
+}
+
+priv fn run_shard_group(
+    span: ShardGroupSpan,
+    mut grp: [u64],
+    slices: [[u8]],
+    flat_refs: [BulkRef],
+    stripes: [BulkStripeMeta],
+    n_ref: u64,
+    ref_res: [std.sync.Atomic<u64>],
+    new_loc: [std.sync.Atomic<u64>],
+    bail: [std.sync.Atomic<u64>],
+) -> Option<ShardGroupOut> {
+    let ci = span.ci
+    let sh_lo = span.sh_lo
+    let n_sh = span.n_sh
+    let sub_len = span.sub_len
+    let sub_mask = sub_len - 1
+    let grp_est: u64 = 0
+    for j in 0..n_sh {
+        let sh = sh_lo + j
+        for wi in 0..stripes.len() {
+            grp_est += (stripes[wi].offs[sh + 1] - stripes[wi].offs[sh]).to_u64()
+        }
+    }
+    // Single contiguous allocation per worker group (avoids per-shard glibc mprotect churn).
+    let entries: Vec<ShardEntry> = Vec.with_capacity(std.num.min(grp_est, MAX_NAMES))
+    let all_spills: Vec<u32> = []
+    let out_commons: Vec<(u64, u32)> = []
+    let prev_commons: Vec<(u32, u64, u32)> = []
+    let grp_bytes: u64 = 0
+    let nil_u = NIL.to_u64()
+    let ci_tag = ci << 24
+
+    for j in 0..n_sh {
+        if bail[0].load(.Relaxed) != 0 {
+            return .None
+        }
+        let sh = sh_lo + j
+        let grp_off = j * sub_len
+        let sh_spills: Vec<u32> = []
+        let spill_ht: Vec<u64> = []
+        for wi in 0..stripes.len() {
+            let sb = stripes[wi].base.to_u64()
+            let r_lo = sb + stripes[wi].offs[sh].to_u64()
+            let r_hi = sb + stripes[wi].offs[sh + 1].to_u64()
+            if r_lo >= r_hi { continue }
+            let in_commons = stripes[wi].commons.view_of()
+            for ri in r_lo..r_hi {
+                let re = flat_refs[ri]
+                let seq_u = re.seq.to_u64()
+                if seq_u >= n_ref || re.obj_k.to_u64() >= slices.len() {
+                    bail[0].store(1, .Relaxed)
+                    return .None
+                }
+                let m32 = re.meta.to_u32()
+                let rk = re.meta & 3
+                if rk > BULK_KIND_GLOBAL {
+                    bail[0].store(1, .Relaxed)
+                    return .None
+                }
+                let rlen = re.len.to_u64()
+                if rlen == 0 {
+                    if rk == BULK_KIND_GROUP && (re.meta & 4) != 0 {
+                        bail[0].store(1, .Relaxed)
+                        return .None
+                    }
+                    if rk == BULK_KIND_GLOBAL {
+                        let b = (m32 >> 3) & 3
+                        let pl = (m32 >> 10) & 7
+                        if b != 0 && pl != 5 {
+                            bail[0].store(1, .Relaxed)
+                            return .None
+                        }
+                    }
+                    ref_res[seq_u].store((nil_u << 32) | BULK_EMPTY_TAG, .Relaxed)
+                    continue
+                }
+                let raw = slices[re.obj_k.to_u64()]
+                let lo = re.off.to_u64()
+                if rlen > MAX_NAME_BYTES || !range_ok(raw.len(), lo, rlen) {
+                    bail[0].store(1, .Relaxed)
+                    return .None
+                }
+                let needle = raw[lo..lo + rlen]
+                let h = re.hash.raw
+                let tag = h & SLOT_TAG_MASK
+                let pos = h & sub_mask
+                let found_ui: u32 = NIL
+                let ins_pos: u32 = NIL
+                while pos < sub_len {
+                    let sl = grp[grp_off + pos]
+                    if sl == 0 {
+                        ins_pos = (grp_off + pos).to_u32()
+                        break
+                    }
+                    if (sl & SLOT_TAG_MASK) == tag {
+                        let cand = (sl & SLOT_ID_MASK) - 1
+                        if entry_name_eq(slices, entries[cand], needle) {
+                            found_ui = cand.to_u32()
+                            break
+                        }
+                    }
+                    pos += 1
+                }
+                if found_ui == NIL && ins_pos == NIL && !sh_spills.is_empty() {
+                    found_ui = spill_lookup(slices, entries.view_of(), sh_spills.view_of(), spill_ht.view_of(), h, needle)
+                }
+                let is_new_name = found_ui == NIL
+                let ui: u64 = if is_new_name {
+                    if entries.len() >= MAX_NAMES || entries.len() > BULK_LOC_IDX_MASK || rlen > MAX_POOL_BYTES - grp_bytes {
+                        bail[0].store(1, .Relaxed)
+                        return .None
+                    }
+                    grp_bytes += rlen
+                    let nu = entries.len().to_u32()
+                    entries.push(ShardEntry {
+                        hash: h,
+                        first_seq: re.seq,
+                        slot_pos: ins_pos,
+                        off: re.off,
+                        len: re.len,
+                        first_gseq: NIL,
+                        g_def: NIL,
+                        g_def_atom: NIL,
+                        g_first_ref: NIL,
+                        g_flags: 0,
+                        obj_k: re.obj_k,
+                        comdat: 0,
+                    })
+                    if ins_pos != NIL {
+                        grp[ins_pos.to_u64()] = tag | (nu.to_u64() + 1)
+                    } else {
+                        spill_record(entries.view_of(), mut sh_spills, mut spill_ht, h, nu)
+                    }
+                    nu.to_u64()
+                } else {
+                    found_ui.to_u64()
+                }
+
+                let is_new_glob = false
+                let gseq: u32 = NIL
+                if rk == BULK_KIND_GROUP {
+                    if (re.meta & 4) != 0 {
+                        if entries[ui].comdat != 0 {
+                            bail[0].store(1, .Relaxed)
+                            return .None
+                        }
+                        entries[ui].comdat = 1
+                    }
+                } else if rk == BULK_KIND_GLOBAL {
+                    let b = (m32 >> 3) & 3
+                    let pl = (m32 >> 10) & 7
+                    if b != 0 && pl != 5 {
+                        let v = (m32 >> 5) & 3
+                        let k = (m32 >> 7) & 7
+                        let e = entries[ui]
+                        let was_new = e.first_gseq == NIL
+                        if !entry_bind_global(mut e, re, b, v, k, pl, in_commons, mut out_commons, mut prev_commons) {
+                            bail[0].store(1, .Relaxed)
+                            return .None
+                        }
+                        entries[ui] = e
+                        is_new_glob = was_new
+                        gseq = e.first_gseq
+                    }
+                }
+                let fseq = entries[ui].first_seq.to_u64()
+                ref_res[seq_u].store((gseq.to_u64() << 32) | fseq, .Relaxed)
+                if is_new_name || is_new_glob {
+                    let nl_len = if is_new_name { rlen } else { 0u64 }
+                    new_loc[seq_u].store((nl_len << 32) | ci_tag | ui, .Relaxed)
+                }
+            }
+        }
+        if !sh_spills.is_empty() {
+            for su in sh_spills.view_of() { all_spills.push(su) }
+        }
+    }
+    if prev_commons.len() > 16 {
+        prev_commons.sort()
+    }
+    .Some(ShardGroupOut { entries, spills: all_spills, commons: out_commons, prev_commons })
+}
+
+@inline(always)
+priv fn par_chunk_len(n: u64, w_max: u64, min_cl: u64, align: u64) -> u64 {
+    let raw = (n - 1) / w_max + 1
+    let base = if raw < min_cl { min_cl } else { raw }
+    let mask = align - 1
+    (base + mask) & ~mask
+}
+
+priv fn find_name_at_byte_off(info: [std.sync.Atomic<u64>], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = info.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let bo = info[mid].load(.Relaxed) >> 32
+        if bo <= target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+/// Resolve and materialize `NamePool` and `Global` tables in parallel across
+/// at most `w_max` workers, returning `.None` on any error or fallback case.
+/// Caller guarantees `flat_refs` partitioned by `stripes` covers every `seq` in
+/// `0..n_ref` exactly once, routed to `plan.shard_of(hash)` in strictly
+/// ascending `(stripe, index)` order per shard and hashed with `hasher`
+/// (missing, duplicate, or misrouted `seq` entries are not checked at runtime).
+pub fn bulk_resolve_initial(
+    hasher: NameHasher,
+    max_globals: u64,
+    slices: [[u8]],
+    flat_refs: [BulkRef],
+    stripes: [BulkStripeMeta],
+    n_ref: u64,
+    plan: BulkSlotPlan,
+    has_comdat: bool,
+    w_max: u64,
+) -> Option<BulkResolved> from {} needs { std.tasks.Tasks } {
+    if n_ref == 0 || n_ref >= BULK_MAX_REFS || flat_refs.len() != n_ref || w_max <= 1
+        || plan.sub_len == 0 || !is_pow2(plan.slot_cap)
+        || plan.sub_len != (plan.slot_cap >> BULK_SHARD_SHIFT)
+        || plan.sub_bits != plan.sub_len.trailing_zeros() {
+        return .None
+    }
+    for wi in 0..stripes.len() {
+        let sb = stripes[wi].base.to_u64()
+        let end = stripes[wi].offs[BULK_SHARDS].to_u64()
+        if sb > n_ref || end > n_ref - sb { return .None }
+        for sh in 0..BULK_SHARDS {
+            if stripes[wi].offs[sh] > stripes[wi].offs[sh + 1] { return .None }
+        }
+    }
+    let w = std.num.min(w_max, 64u64)
+    let sub_len = plan.sub_len
+    let spc = (BULK_SHARDS + w - 1) / w
+    let n_grps = (BULK_SHARDS + spc - 1) / spc
+    let fresh_slots: Vec<u64> = Vec.filled(plan.slot_cap, 0)
+    let ref_res = Vec.zeroed_atomic_u64(n_ref)
+    let new_loc = Vec.zeroed_atomic_u64(n_ref)
+    let bail = Vec.zeroed_atomic_u64(1)
+    let rr_v = ref_res.view_of()
+    let nl_v = new_loc.view_of()
+    let bail_v = bail.view_of()
+
+    let init_grps: Vec<ShardGroupOut> = Vec.with_capacity(n_grps)
+    for _ in 0..n_grps { init_grps.push(shard_group_empty()) }
+    let grp_mu = std.sync.Mutex.new(move init_grps)
+    {
+        let sl = fresh_slots.slice_mut(0, plan.slot_cap)
+        std.tasks.par_for_chunks_mut<u64>(mut sl, spc * sub_len, |ci: u64, mut grp: [u64]| -> () {
+            let span = ShardGroupSpan { ci, sh_lo: ci * spc, n_sh: grp.len() / sub_len, sub_len }
+            let .Some(out) = run_shard_group(span, mut grp, slices, flat_refs, stripes, n_ref, rr_v, nl_v, bail_v) else {
+                return
+            }
+            let holder: Vec<ShardGroupOut> = [move out]
+            grp_mu.with(|mut all: Vec<ShardGroupOut>| -> () {
+                all[ci] = std.mem.replace(mut holder[0], shard_group_empty())
+            })
+        })
+    }
+    let grps = grp_mu.into_inner()
+    if bail_v[0].load(.Relaxed) != 0 {
+        return .None
+    }
+
+    // Step 3a: parallel count of new names, name bytes, and new globals per `seq` stripe.
+    let pw = std.num.min(w, std.num.max(1u64, n_ref / 1024))
+    let pbase = n_ref / pw
+    let prem = n_ref % pw
+    let counts = std.tasks.run_workers<(u64, u64, u64)>(pw, |wi: u64| -> (u64, u64, u64) {
+        let lo = wi * pbase + (if wi < prem { wi } else { prem })
+        let hi = lo + pbase + (if wi < prem { 1u64 } else { 0u64 })
+        let cn: u64 = 0
+        let cb: u64 = 0
+        let cg: u64 = 0
+        for s in lo..hi {
+            let rr = rr_v[s].load(.Relaxed)
+            if (rr & SLOT_ID_MASK) == s {
+                cn += 1
+                let bl = nl_v[s].load(.Relaxed) >> 32
+                cb = if bl > std.u64.MAX - cb { std.u64.MAX } else { cb + bl }
+            }
+            if (rr >> 32) == s {
+                cg += 1
+            }
+        }
+        (cn, cb, cg)
+    })
+
+    let n_offs: Vec<u64> = Vec.with_capacity(pw)
+    let b_offs: Vec<u64> = Vec.with_capacity(pw)
+    let g_offs: Vec<u64> = Vec.with_capacity(pw)
+    let tot_new_names: u64 = 0
+    let tot_new_bytes: u64 = 0
+    let tot_new_globals: u64 = 0
+    for wi in 0..pw {
+        let (cn, cb, cg) = counts[wi]
+        n_offs.push(tot_new_names)
+        b_offs.push(tot_new_bytes)
+        g_offs.push(tot_new_globals)
+        if cn > MAX_NAMES - 1 - tot_new_names { return .None }
+        tot_new_names += cn
+        if cb > MAX_POOL_BYTES - tot_new_bytes { return .None }
+        tot_new_bytes += cb
+        tot_new_globals += cg
+    }
+    let g_cap = std.num.min(max_globals, NIL.to_u64())
+    if tot_new_globals > g_cap { return .None }
+    let final_names = 1 + tot_new_names
+    if (final_names + 1) * 2 > plan.slot_cap { return .None }
+
+    // Step 3b: assign exact 1T `NameId`s (starting at 1), byte offsets, and
+    // `GlobalId`s (starting at 0), overwriting `new_loc[s]` with `(gid << 32) | nid`.
+    let g_slack = std.num.min(16_384u64, g_cap - tot_new_globals)
+    let new_name_info = Vec.zeroed_atomic_u64(tot_new_names)
+    // Store g_ui + 1 so 0 marks trailing g_slack capacity slots for par_map_dynamic.
+    let new_glob_info = Vec.zeroed_atomic_u32(if tot_new_globals > 0 { tot_new_globals + g_slack } else { 0 })
+    let nni_v = new_name_info.view_of()
+    let ngi_v = new_glob_info.view_of()
+    let no_v = n_offs.view_of()
+    let bo_v = b_offs.view_of()
+    let go_v = g_offs.view_of()
+    let nil_u = NIL.to_u64()
+    let _ = std.tasks.run_workers<()>(pw, |wi: u64| -> () {
+        let lo = wi * pbase + (if wi < prem { wi } else { prem })
+        let hi = lo + pbase + (if wi < prem { 1u64 } else { 0u64 })
+        let ni = no_v[wi]
+        let bi = bo_v[wi]
+        let gi = go_v[wi]
+        for s in lo..hi {
+            let rr = rr_v[s].load(.Relaxed)
+            let is_nn = (rr & SLOT_ID_MASK) == s
+            let is_ng = (rr >> 32) == s
+            if !is_nn && !is_ng { continue }
+            let loc = nl_v[s].load(.Relaxed)
+            let g_ui = loc & SLOT_ID_MASK
+            let nid_u = if is_nn {
+                let bl = loc >> 32
+                nni_v[ni].store((bi << 32) | g_ui, .Relaxed)
+                let id = ni + 1
+                ni += 1
+                bi += bl
+                id
+            } else {
+                nil_u
+            }
+            let gid_u = if is_ng {
+                ngi_v[gi].store((g_ui + 1).to_u32(), .Relaxed)
+                let id = gi
+                gi += 1
+                id
+            } else {
+                nil_u
+            }
+            nl_v[s].store((gid_u << 32) | nid_u, .Relaxed)
+        }
+    })
+
+    // Step 4: patch `fresh_slots` in-place to final `NameId`s, then materialize
+    // `bytes`, `spans`, `hashes`, `global_by_name`, `comdat_owner`, and `globals`.
+    let gv = grps.view_of()
+    {
+        let sl = fresh_slots.slice_mut(0, plan.slot_cap)
+        std.tasks.par_for_chunks_mut<u64>(mut sl, spc * sub_len, |ci: u64, mut grp: [u64]| -> () {
+            for e in gv[ci].entries.view_of() {
+                if e.slot_pos != NIL {
+                    let nid = (nl_v[e.first_seq.to_u64()].load(.Relaxed) & SLOT_ID_MASK).to_u32()
+                    grp[e.slot_pos.to_u64()] = pack_slot(e.hash, nid)
+                }
+            }
+        })
+    }
+    let h0 = std.crypto.siphash13(hasher.k0, hasher.k1, b"")
+    let smask = plan.slot_cap - 1
+    {
+        let p0 = h0 & smask
+        while fresh_slots[p0] != 0 { p0 = (p0 + 1) & smask }
+        fresh_slots[p0] = pack_slot(h0, 0)
+        for ci in 0..n_grps {
+            for ui in gv[ci].spills.view_of() {
+                let e = gv[ci].entries[ui.to_u64()]
+                let nid = (nl_v[e.first_seq.to_u64()].load(.Relaxed) & SLOT_ID_MASK).to_u32()
+                let p = e.hash & smask
+                while fresh_slots[p] != 0 { p = (p + 1) & smask }
+                fresh_slots[p] = pack_slot(e.hash, nid)
+            }
+        }
+    }
+
+    let b_slack = std.num.min(524_288u64, MAX_POOL_BYTES - tot_new_bytes)
+    let bytes: Vec<u8> = Vec.filled(tot_new_bytes + b_slack, 0)
+    if b_slack > 0 { bytes.truncate(tot_new_bytes) }
+    if tot_new_bytes > 0 {
+        let bcl = par_chunk_len(tot_new_bytes, w, 65_536, 4096)
+        let bsl = bytes.slice_mut(0, tot_new_bytes)
+        std.tasks.par_for_chunks_mut<u8>(mut bsl, bcl, |ci: u64, mut chunk: [u8]| -> () {
+            let clo = ci * bcl
+            let chi = clo + chunk.len()
+            let i = find_name_at_byte_off(nni_v, clo)
+            while i < tot_new_names {
+                let info = nni_v[i].load(.Relaxed)
+                let bo = info >> 32
+                if bo >= chi { break }
+                let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+                let ui = info & BULK_LOC_IDX_MASK
+                let e = gv[gidx].entries[ui]
+                let be = bo + e.len.to_u64()
+                if be > clo {
+                    let src = slices[e.obj_k.to_u64()]
+                    let s_lo = if bo < clo { clo - bo } else { 0 }
+                    let d_lo = if bo < clo { 0 } else { bo - clo }
+                    let cnt = std.num.min(be, chi) - std.num.max(bo, clo)
+                    let so = e.off.to_u64() + s_lo
+                    let _ = std.slice.copy_bytes(mut chunk[d_lo..d_lo + cnt], src[so..so + cnt])
+                }
+                i += 1
+            }
+        })
+    }
+
+    let n_slack = std.num.min(16_384u64, MAX_NAMES - final_names)
+    let spans: Vec<NameSpan> = Vec.filled(final_names + n_slack, NameSpan { off: 0, len: 0 })
+    if n_slack > 0 { spans.truncate(final_names) }
+    let hashes: Vec<u64> = Vec.filled(final_names + n_slack, 0)
+    if n_slack > 0 { hashes.truncate(final_names) }
+    hashes[0] = h0
+    let global_by_name: Vec<u32> = Vec.filled(final_names + n_slack, 0)
+    if n_slack > 0 { global_by_name.truncate(final_names) }
+    if tot_new_names > 0 {
+        let ncl = par_chunk_len(tot_new_names, w, 4096, 512)
+        {
+            let ssl = spans.slice_mut(1, final_names)
+            std.tasks.par_for_chunks_mut<NameSpan>(mut ssl, ncl, |ci: u64, mut chunk: [NameSpan]| -> () {
+                let base = ci * ncl
+                for j in 0..chunk.len() {
+                    let info = nni_v[base + j].load(.Relaxed)
+                    let bo = (info >> 32).to_u32()
+                    let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+                    let ui = info & BULK_LOC_IDX_MASK
+                    chunk[j] = NameSpan { off: bo, len: gv[gidx].entries[ui].len }
+                }
+            })
+        }
+        {
+            let hsl = hashes.slice_mut(1, final_names)
+            std.tasks.par_for_chunks_mut<u64>(mut hsl, ncl, |ci: u64, mut chunk: [u64]| -> () {
+                let base = ci * ncl
+                for j in 0..chunk.len() {
+                    let info = nni_v[base + j].load(.Relaxed)
+                    let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+                    let ui = info & BULK_LOC_IDX_MASK
+                    chunk[j] = gv[gidx].entries[ui].hash
+                }
+            })
+        }
+        {
+            let gsl = global_by_name.slice_mut(1, final_names)
+            std.tasks.par_for_chunks_mut<u32>(mut gsl, ncl, |ci: u64, mut chunk: [u32]| -> () {
+                let base = ci * ncl
+                for j in 0..chunk.len() {
+                    let info = nni_v[base + j].load(.Relaxed)
+                    let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+                    let ui = info & BULK_LOC_IDX_MASK
+                    let fg = gv[gidx].entries[ui].first_gseq
+                    if fg != NIL {
+                        let gid = (nl_v[fg.to_u64()].load(.Relaxed) >> 32).to_u32()
+                        chunk[j] = gid + 1
+                    }
+                }
+            })
+        }
+    }
+
+    let comdat_owner: Vec<u32> = if has_comdat && tot_new_names > 0 {
+        let co: Vec<u32> = Vec.filled(final_names, 0)
+        let ccl = par_chunk_len(tot_new_names, w, 4096, 1024)
+        let csl = co.slice_mut(1, final_names)
+        std.tasks.par_for_chunks_mut<u32>(mut csl, ccl, |ci: u64, mut chunk: [u32]| -> () {
+            let base = ci * ccl
+            for j in 0..chunk.len() {
+                let info = nni_v[base + j].load(.Relaxed)
+                let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+                let ui = info & BULK_LOC_IDX_MASK
+                if gv[gidx].entries[ui].comdat != 0 {
+                    chunk[j] = NIL
+                }
+            }
+        })
+        co
+    } else {
+        []
+    }
+
+    let zero_g = new_global(NameId.empty(), .Undef, FileId { raw: 0 }, .NoType, .Default)
+    let globals: Vec<Global> = if tot_new_globals > 0 {
+        let g_tot = tot_new_globals + g_slack
+        let gcl = par_chunk_len(g_tot, w, 2048, 64)
+        let gs = std.tasks.par_map_dynamic<std.sync.Atomic<u32>, Global>(ngi_v, gcl, |cell: std.sync.Atomic<u32>| -> Global {
+            let raw = cell.load(.Relaxed)
+            if raw == 0 { return zero_g }
+            let info = (raw - 1).to_u64()
+            let gidx = (info >> 24) & BULK_LOC_GRP_MASK
+            let ui = info & BULK_LOC_IDX_MASK
+            let e = gv[gidx].entries[ui]
+            let nid = (nl_v[e.first_seq.to_u64()].load(.Relaxed) & SLOT_ID_MASK).to_u32()
+            entry_to_global(e, nid, gv[gidx].commons.view_of(), gv[gidx].prev_commons.view_of())
+        })
+        if g_slack > 0 { gs.truncate(tot_new_globals) }
+        gs
+    } else {
+        []
+    }
+
+    .Some(BulkResolved {
+        k0: hasher.k0,
+        k1: hasher.k1,
+        bytes,
+        spans,
+        hashes,
+        slots: fresh_slots,
+        globals,
+        global_by_name,
+        comdat_owner,
+        ref_res,
+        seq_ids: new_loc,
+    })
+}

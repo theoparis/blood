@@ -36,7 +36,8 @@ Run `blood test pkg/ui/window/wayland_tests.blood` with `DISPLAY` unset and `WAY
 `protocols/` contains unmodified `wayland-scanner` 1.23.1 output from [wlr-protocols](https://github.com/swaywm/wlr-protocols/blob/b010a03648b88d143236de193bddbfea0c08bc84/unstable/wlr-layer-shell-unstable-v1.xml). Regenerate with `client-header` and `private-code` as for xdg-shell. `wayland_linux.c` includes both files inside the optional desktop-header guard so the standalone Linux smoke build and the package link the same protocol.
 
 ## Traps
+- Windowed-only runs release the shared wgpu instance at last close. A successful headless open keeps one instance reference until normal process exit so sequential captures avoid reloading Vulkan drivers and exhausting static TLS. Each window still releases its adapter, device, queue and rendering resources on close.
 - `shaders_wgsl.h` embeds `shaders.wgsl.inc` directly with C23 `#embed`. Keep the `.inc` suffix: the native object cache tracks it as a header dependency.
-- `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
+- `third_party/` is `wayland-scanner` output (1.22.0 for xdg-shell, xdg-decoration-unstable-v1, viewporter, fractional-scale-v1, and text-input-unstable-v3 from wayland-protocols 1.45; 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
 - WGSL storage carries no f16: each `f16x4` is `vec2<u32>` read by `unpack2x16float`; `meta` is `info` (reserved word).
 - App-specific desktop host pieces (icons, SVG, dictionary, media, notifications, tabs, file watching, daemon socket) stay in each app's own host layer.

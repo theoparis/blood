@@ -188,7 +188,33 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
-static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
+static inline bool is_scroll_end(HostEvent ev) {
+    return ev.kind == EV_SCROLL && ui_inbox_is_terminal_scroll(ev.mods);
+}
+
+static void latch_scroll_end_locked(LinuxShell *s, uint32_t mods, uint64_t ts) {
+    if (s->scroll_end_pending) return;
+    s->scroll_end_pending = true;
+    s->scroll_end_mods = mods;
+    s->scroll_end_ns = ts;
+}
+
+// Re-latches an evicted terminal EV_SCROLL when no other terminal scroll remains queued.
+// Because ui_inbox_evict_rank places terminal scrolls at rank 4, eviction happens only when every
+// other slot is rank 0 (or another terminal scroll), so the re-latched close is intentionally
+// delivered after the never-drop event(s) that evicted it and ahead of latched UI_EV_HIDDEN/EV_QUIT.
+static void relatch_scroll_end_locked(LinuxShell *s, HostEvent evicted) {
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
+        if (is_scroll_end(s->inbox[i])) return;
+    }
+    latch_scroll_end_locked(s, evicted.mods, evicted.t_ns);
+}
+
+static bool flush_scroll_end_locked(LinuxShell *s);
+
+static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev,
+                             HostEvent *evicted_out) {
+    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (head != *tail) {
         HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
@@ -197,10 +223,11 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             prev->t_ns = ev.t_ns;
             return true;
         }
-        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE && prev->mods == ev.mods) {
-            prev->a = ev.a;
-            prev->b = ev.b;
-            prev->t_ns = ev.t_ns;
+        // Keep distinct-modifier moves separate while room remains; once full, replace the
+        // trailing move so a newer position (e.g. re-entry after releasing Shift) is not dropped.
+        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE
+            && (prev->mods == ev.mods || next == head)) {
+            *prev = ev;
             return true;
         }
         if (ev.kind == EV_TICK
@@ -209,11 +236,10 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             return true;
         }
     }
-    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        if (!ui_inbox_evict_one_out(ring, INBOX_CAP, head, tail, evicted_out)) return false;
         next = (*tail + 1u) % INBOX_CAP;
     }
     ring[*tail] = ev;
@@ -222,8 +248,10 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
 }
 
 static bool push_core_locked(LinuxShell *s, HostEvent ev) {
-    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
+    HostEvent evicted = { 0 };
+    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev, &evicted);
 #if UI_LINUX_HAS_SHELL
+    if (is_scroll_end(evicted)) relatch_scroll_end_locked(s, evicted);
     if (ev.kind == EV_RESIZE) {
         // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
@@ -235,6 +263,10 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
+#if UI_LINUX_HAS_SHELL
+    // Guarded like push_core_locked so standalone slice tests compile without scroll-latch fields.
+    if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
+#endif
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
@@ -246,6 +278,25 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
         return true;
     }
+#if UI_LINUX_HAS_SHELL
+    if (s->scroll_end_pending) {
+        // Never let a newer scroll or coalescing move overtake a latched terminal scroll;
+        // retain the latest move (such as pointer leave) to flush right behind it.
+        if (ev.kind == EV_SCROLL) return is_scroll_end(ev);
+        if (ev.kind == EV_MOVE) {
+            s->scroll_end_move = ev;
+            s->scroll_end_move_pending = true;
+            return true;
+        }
+    } else if (s->scroll_end_move_pending && ev.kind == EV_MOVE) {
+        s->scroll_end_move = ev;
+        return true;
+    }
+    if (is_scroll_end(ev)) {
+        if (!push_core_locked(s, ev)) latch_scroll_end_locked(s, ev.mods, ev.t_ns);
+        return true;
+    }
+#endif
     return push_core_locked(s, ev);
 }
 
@@ -258,6 +309,22 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static bool flush_scroll_end_locked(LinuxShell *s) {
+    if (s->scroll_end_pending) {
+        HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
+        if (!push_core_locked(s, ev)) return false;
+        s->scroll_end_pending = false;
+        s->scroll_end_mods = 0u;
+        s->scroll_end_ns = 0uLL;
+    }
+    if (s->scroll_end_move_pending) {
+        if (!push_core_locked(s, s->scroll_end_move)) return false;
+        s->scroll_end_move_pending = false;
+        s->scroll_end_move = (HostEvent){ 0 };
+    }
+    return true;
 }
 
 static void flush_hidden_locked(LinuxShell *s) {
@@ -296,7 +363,8 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->ev_hidden_pending || s->repaint_pending) return;
+    if (s->head != s->tail || s->scroll_end_pending || s->scroll_end_move_pending || s->ev_hidden_pending
+        || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
@@ -304,7 +372,7 @@ static void sync_post_lead_locked(LinuxShell *s) {
 // A quit latches only while the ring is full, so the next pop always has room to queue it.
 static bool post_locked(LinuxShell *s, HostEvent ev) {
     LinuxPosts *p = &s->posts;
-    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
+    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev, NULL)) {
         if (ev.kind != EV_QUIT) return false;
         ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
     } else if (ev.kind == EV_RESIZE) {
@@ -322,7 +390,7 @@ static HostEvent pop_post_locked(LinuxShell *s) {
     if (p->lead > 0u) p->lead--;
     if (p->quit_pending) {
         (void)push_ring_locked(p->ring, p->head, &p->tail, (HostEvent){
-            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns });
+            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns }, NULL);
         p->quit_pending = false;
     }
     return ev;
@@ -340,10 +408,11 @@ static void drop_posts_locked(LinuxShell *s) {
     p->lead = 0u;
 }
 
-static void push(LinuxShell *s, HostEvent ev) {
+static bool push(LinuxShell *s, HostEvent ev) {
     pthread_mutex_lock(&s->mu);
-    (void)push_locked(s, ev);
+    bool ok = push_locked(s, ev);
     pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
 static void signal_wake(LinuxShell *s) {
@@ -423,77 +492,168 @@ UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
 
 UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
     float bs = (s && s->scale > 0.0f) ? s->scale : 1.0f;
+    if (s && s->kind == UI_SURFACE_WAYLAND) {
+        if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+            bs = s->wl_render_scale > 0.0f
+                ? s->wl_render_scale
+                : (float)s->wl_frac_scale_120 / 120.0f;
+        } else if (s->wl_buffer_scale >= 1) {
+            bs = (float)s->wl_buffer_scale;
+        }
+    }
     return bs * ui_scale_of(s);
 }
 
-static uint32_t gpu_px_for_pt(uint32_t pt, float es, uint32_t max_dim) {
-    float f = roundf((float)pt * es);
-    if (!(f >= 1.0f)) return 1u;
-    if (f > (float)max_dim) return max_dim;
-    return (uint32_t)f;
-}
-
-// Snap a logical extent so wgpu's roundf(pt * es) pixel count stays divisible by Wayland's
-// integer wl_surface buffer_scale (preventing fatal WL_SURFACE_ERROR_INVALID_SIZE).
-static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs, uint32_t max_dim) {
-    if (pt < 1u) pt = 1u;
-    if (pt > 16384u) pt = 16384u;
-    if (bs <= 1u || gpu_px_for_pt(pt, es, max_dim) % bs == 0u) return pt;
-    for (uint32_t d = 1u; d <= bs * 4u; d++) {
-        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es, max_dim) % bs == 0u) return pt + d;
-        if (pt > d && gpu_px_for_pt(pt - d, es, max_dim) % bs == 0u) return pt - d;
+// Computes an exact buffer_scale-aligned physical pixel extent for one Wayland axis, preventing
+// WL_SURFACE_ERROR_INVALID_SIZE without ever dropping `ui_scale`. When `cap_surf > 0`, the
+// surface-local extent never exceeds `cap_surf`; when `exact` is also true, it matches `cap_surf`
+// verbatim (up to `max_dim / bs`) so maximized and full-tile surfaces obey compositor geometry.
+static uint32_t wayland_axis_px(
+    uint32_t pt, float ui_sc, uint32_t bs, uint32_t max_dim, uint32_t cap_surf, bool exact
+) {
+    uint32_t max_surf = max_dim / bs;
+    if (max_surf < 1u) max_surf = 1u;
+    uint32_t surf = 1u;
+    if (cap_surf > 0u && exact) {
+        surf = cap_surf > max_surf ? max_surf : cap_surf;
+    } else {
+        double raw = round((double)pt * (double)ui_sc);
+        if (!(raw >= 1.0)) surf = 1u;
+        else if (raw >= (double)max_surf) surf = max_surf;
+        else surf = (uint32_t)raw;
+        if (cap_surf > 0u && surf > cap_surf) surf = cap_surf;
     }
-    return pt;
+    return surf * bs;
 }
 
-static void compute_wayland_gpu_dims(
-    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale, uint32_t max_dim,
-    uint32_t *gw_out, uint32_t *gh_out, float *es_out, int32_t *bs_out
+// Picks the largest integer buffer_scale in [1, out_scale] that fits both exact axes within
+// `max_dim`. Returns false when an exact axis exceeds `max_dim` even at buffer_scale 1.
+static bool compute_wayland_gpu_dims(
+    uint32_t w_pt, uint32_t h_pt, float ui_scale, uint32_t comp_ver, float out_scale,
+    uint32_t max_dim, uint32_t cap_w, uint32_t cap_h, bool exact_w, bool exact_h,
+    uint32_t *pw_out, uint32_t *ph_out, int32_t *bs_out
 ) {
     uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
     uint32_t gh = h_pt < 1u ? 1u : (h_pt > 16384u ? 16384u : h_pt);
-    float out_es = es;
-    float px_scale = (isfinite(es) && es >= 0.25f) ? es : 1.0f;
-    int32_t want_bs = (comp_ver >= 3u && out_scale >= 1.0f) ? (int32_t)out_scale : 1;
-    if (want_bs < 1) want_bs = 1;
-    if (want_bs > 4) want_bs = 4;
-    if (want_bs > 1) {
-        uint32_t ubs = (uint32_t)want_bs;
-        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs, max_dim);
-        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs, max_dim);
-        if (gpu_px_for_pt(gw, px_scale, max_dim) % ubs != 0u || gpu_px_for_pt(gh, px_scale, max_dim) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or max_dim % 3 != 0 can lack a nearby
-            // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
-            // by want_bs without resizing the Wayland surface by 2x.
-            uint32_t max_pt = max_dim / ubs;
-            gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
-            gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
-            out_es = (float)want_bs;
-        }
+    float ui_sc = (isfinite(ui_scale) && ui_scale >= 0.25f) ? ui_scale : 1.0f;
+    int32_t want_bs = 1;
+    if (comp_ver >= 3u && out_scale >= 1.0f) {
+        want_bs = out_scale >= 4.0f ? 4 : (int32_t)out_scale;
     }
-    *gw_out = gw;
-    *gh_out = gh;
-    *es_out = out_es;
+    while (want_bs > 1) {
+        uint32_t lim = max_dim / (uint32_t)want_bs;
+        if ((!exact_w || cap_w <= lim) && (!exact_h || cap_h <= lim)) break;
+        want_bs--;
+    }
+    uint32_t ubs = (uint32_t)want_bs;
+    *pw_out = wayland_axis_px(gw, ui_sc, ubs, max_dim, cap_w, exact_w);
+    *ph_out = wayland_axis_px(gh, ui_sc, ubs, max_dim, cap_h, exact_h);
     *bs_out = want_bs;
+    return (!exact_w || cap_w <= max_dim) && (!exact_h || cap_h <= max_dim);
 }
 
-static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
-    int32_t want_bs = 1;
-    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu), gw_out, gh_out, es_out, &want_bs);
-    if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
-        wl_surface_set_buffer_scale(s->wl_surf, want_bs);
-        s->wl_buffer_scale = want_bs;
-        s->wl_scale_pending = true;
+// Rounds surf * (scale_120 / 120) halfway away from zero (fractional-scale-v1) without overflow.
+static uint64_t wayland_frac_px(uint32_t surf, uint32_t scale_120) {
+    return ((uint64_t)surf * (uint64_t)scale_120 + 60uLL) / 120uLL;
+}
+
+// Computes surface-local (sw, sh) and buffer pixel (pw, ph) extents for wp_fractional_scale_v1 +
+// wp_viewport. Steps eff_120 down toward 120 when either axis exceeds max_dim at scale_120,
+// preserving logical surface geometry; returns false when an exact axis exceeds max_dim at 1x.
+static bool compute_wayland_frac_dims(
+    uint32_t w_pt, uint32_t h_pt, float ui_scale, uint32_t scale_120,
+    uint32_t max_dim, uint32_t cap_w, uint32_t cap_h, bool exact_w, bool exact_h,
+    uint32_t *sw_out, uint32_t *sh_out, uint32_t *pw_out, uint32_t *ph_out,
+    uint32_t *eff_120_out
+) {
+    uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
+    uint32_t gh = h_pt < 1u ? 1u : (h_pt > 16384u ? 16384u : h_pt);
+    float ui_sc = (isfinite(ui_scale) && ui_scale >= 0.25f) ? ui_scale : 1.0f;
+    uint32_t eff_120 = scale_120 < 120u ? 120u : (scale_120 > 480u ? 480u : scale_120);
+    uint32_t lim = max_dim < 1u ? 1u : (max_dim > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : max_dim);
+    bool fits = (!exact_w || cap_w <= lim) && (!exact_h || cap_h <= lim);
+    uint32_t sw = wayland_axis_px(gw, ui_sc, 1u, lim, cap_w, exact_w);
+    uint32_t sh = wayland_axis_px(gh, ui_sc, 1u, lim, cap_h, exact_h);
+    uint32_t max_surf = sw > sh ? sw : sh;
+    if (!fits) {
+        eff_120 = 120u;
+    } else if (wayland_frac_px(max_surf, eff_120) > (uint64_t)lim) {
+        // Since 1 <= max_surf <= lim and max_surf * eff_120 >= lim * 120 + 60,
+        // cand = floor(lim * 120 / max_surf) satisfies 120 <= cand < eff_120 and
+        // (max_surf * cand + 60) / 120 <= lim.
+        eff_120 = (uint32_t)(((uint64_t)lim * 120uLL) / (uint64_t)max_surf);
     }
+    uint64_t pw = wayland_frac_px(sw, eff_120);
+    uint64_t ph = wayland_frac_px(sh, eff_120);
+    *sw_out = sw;
+    *sh_out = sh;
+    *pw_out = pw < 1uLL ? 1u : (pw > (uint64_t)lim ? lim : (uint32_t)pw);
+    *ph_out = ph < 1uLL ? 1u : (ph > (uint64_t)lim ? lim : (uint32_t)ph);
+    *eff_120_out = eff_120;
+    return fits;
+}
+
+static bool wayland_gpu_dims(LinuxShell *s, uint32_t *pw_out, uint32_t *ph_out, float *rs_out) {
+    int32_t want_bs = 1;
+    uint32_t sw = 0u, sh = 0u, eff_120 = 0u;
+    bool bounded = s->configured && s->acked_fixed;
+    uint32_t cap_w = (bounded && s->acked_w > 0) ? (uint32_t)s->acked_w : 0u;
+    uint32_t cap_h = (bounded && s->acked_h > 0) ? (uint32_t)s->acked_h : 0u;
+    bool fill_w = cap_w > 0u && (s->acked_exact || s->w_pt >= wayland_points_for(s, cap_w, true));
+    bool fill_h = cap_h > 0u && (s->acked_exact || s->h_pt >= wayland_points_for(s, cap_h, true));
+    bool frac = s->wl_viewport != NULL && s->wl_frac_scale_120 > 0u;
+    bool fits = frac
+        ? compute_wayland_frac_dims(
+            s->w_pt, s->h_pt, ui_scale_of(s), s->wl_frac_scale_120, ui_gpu_max_dim(s->gpu),
+            cap_w, cap_h, fill_w, fill_h, &sw, &sh, pw_out, ph_out, &eff_120)
+        : compute_wayland_gpu_dims(
+            s->w_pt, s->h_pt, ui_scale_of(s), s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu),
+            cap_w, cap_h, fill_w, fill_h, pw_out, ph_out, &want_bs);
+    if (s->acked_exact && !fits) {
+        // No buffer <= max_dim can match this mandatory geometry at >= 1x; suppress both frame
+        // presents and bare min-size commits (via wl_scale_pending) until a fitting configure
+        // arrives so the compositor never raises invalid_surface_state.
+        s->wl_exact_oversize = true;
+        s->wl_scale_pending = true;
+        return false;
+    }
+    s->wl_exact_oversize = false;
+    if (s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
+        if (s->wl_surf) {
+            wl_surface_set_buffer_scale(s->wl_surf, want_bs);
+            s->wl_scale_pending = true;
+        }
+        s->wl_buffer_scale = want_bs;
+    }
+    if (frac) {
+        float rs = (float)eff_120 / 120.0f;
+        if (rs != s->wl_render_scale) s->wl_scale_pending = true;
+        s->wl_render_scale = rs;
+        if (sw >= 1u && sw <= (uint32_t)INT32_MAX && sh >= 1u && sh <= (uint32_t)INT32_MAX &&
+            ((int32_t)sw != s->wl_vp_w || (int32_t)sh != s->wl_vp_h)) {
+            wp_viewport_set_destination(s->wl_viewport, (int32_t)sw, (int32_t)sh);
+            s->wl_vp_w = (int32_t)sw;
+            s->wl_vp_h = (int32_t)sh;
+            s->wl_scale_pending = true;
+        }
+        *rs_out = rs;
+    } else {
+        s->wl_render_scale = 0.0f;
+        *rs_out = (float)want_bs;
+    }
+    return true;
 }
 
 UI_LINUX_INTERNAL void resize_gpu_for_shell(LinuxShell *s) {
     if (!s || !s->gpu) return;
-    float es = effective_scale(s);
-    uint32_t gw = s->w_pt;
-    uint32_t gh = s->h_pt;
-    if (s->kind == UI_SURFACE_WAYLAND) wayland_gpu_dims(s, es, &gw, &gh, &es);
-    ui_gpu_resize(s->gpu, gw, gh, es);
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        uint32_t pw = 0u, ph = 0u;
+        float rs = 1.0f;
+        if (!wayland_gpu_dims(s, &pw, &ph, &rs)) return;
+        ui_gpu_resize_px(s->gpu, s->w_pt, s->h_pt, pw, ph, rs * ui_scale_of(s));
+        return;
+    }
+    ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -502,8 +662,8 @@ UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
 }
 #endif
 
-UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
-    push(s, ev);
+UI_LINUX_INTERNAL bool ui_linux_push(LinuxShell *s, HostEvent ev) {
+    return push(s, ev);
 }
 
 UI_LINUX_INTERNAL void ui_linux_wake(LinuxShell *s) {
@@ -523,9 +683,6 @@ UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (wake) signal_wake(s);
 }
 
-UI_LINUX_INTERNAL void ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
-    wayland_gpu_dims(s, es, gw_out, gh_out, es_out);
-}
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
@@ -549,6 +706,7 @@ UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uin
 
 UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {
     s->ti_pending_preedit = false;
+    s->ti_preedit_failed = false;
     s->ti_preedit_pend_begin = 0;
     s->ti_preedit_pend_end = 0;
     ui_ime_buf_clear(&s->ti_preedit_pend);
@@ -1112,6 +1270,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
             } else {
                 s->custom_headless = true;
                 s->max_frames = s->live_frame_limit;
+                if (s->max_frames == 0) s->max_frames = 1;
             }
         }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0 ? 1.0f : 2.0f;
@@ -1415,6 +1574,7 @@ static inline uint64_t linux_finish_drain_repaint(
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
+    (void)flush_scroll_end_locked(s);
     flush_hidden_locked(s);
     (void)flush_quit_locked(s);
     while (written < ev_cap) {
@@ -1434,6 +1594,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             s->head = (s->head + 1u) % INBOX_CAP;
             s->posts.lead = 1u;
             if (s->repaint_turn > 1u) s->repaint_turn--;
+            if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
         } else {
             break;
         }
@@ -1499,7 +1660,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1509,7 +1671,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1531,7 +1694,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+        && !s->scroll_end_pending && !s->scroll_end_move_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -1991,9 +2155,11 @@ static uint64_t present_scene(
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {
+        if (s->wl_exact_oversize) return 0;
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core)
+            || s->wl_exact_oversize || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -2261,7 +2427,8 @@ uint64_t blood_ui_capabilities(void) {
     caps |= UI_CAP_A11Y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    caps |= UI_CAP_IME;
+    // Only the Wayland backend wires text-input-unstable-v3; X11 and headless have no IME.
+    if (wl && *wl) caps |= UI_CAP_IME;
 #endif
     return caps;
 #endif
@@ -2335,6 +2502,11 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending_ns = 0uLL;
     s->ev_hidden_pending = false;
     s->ev_hidden_pending_ns = 0uLL;
+    s->scroll_end_pending = false;
+    s->scroll_end_mods = 0u;
+    s->scroll_end_ns = 0uLL;
+    s->scroll_end_move_pending = false;
+    s->scroll_end_move = (HostEvent){ 0 };
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
@@ -2371,15 +2543,19 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_unlock(&g_linux_a11y_mu);
     if (old_a11y) ui_linux_a11y_destroy(old_a11y);
 #endif
+    bool ime_ok = true;
 #if UI_LINUX_HAS_TEXT_INPUT
-    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+        ime_ok = !atomic_load_explicit(&s->dead, memory_order_acquire);
+    }
 #endif
     bool cursor_ok = true;
     if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
     if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
     signal_wake(s);
-    return cursor_ok ? host : 0uLL;
+    return (ime_ok && cursor_ok) ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
 
@@ -2426,6 +2602,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (h_pt < min_h_u) h_pt = min_h_u;
     if (w_pt > 16384u) w_pt = 16384u;
     if (h_pt > 16384u) h_pt = 16384u;
+    clamp_wayland_logical_size(s, &w_pt, &h_pt);
     s->w_pt = w_pt;
     s->h_pt = h_pt;
     configure_x11_window_size(s);
@@ -2442,9 +2619,12 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     s->min_h_pt = !(min_h_pt > 0.0f) ? 0.0f : (min_h_pt > 16384.0f ? 16384.0f : min_h_pt);
     uint32_t min_w_u = s->min_w_pt > 0.0f ? (uint32_t)ceilf(s->min_w_pt) : 0u;
     uint32_t min_h_u = s->min_h_pt > 0.0f ? (uint32_t)ceilf(s->min_h_pt) : 0u;
-    if (min_w_u > s->w_pt || min_h_u > s->h_pt) {
-        if (min_w_u > s->w_pt) s->w_pt = min_w_u;
-        if (min_h_u > s->h_pt) s->h_pt = min_h_u;
+    uint32_t nw = min_w_u > s->w_pt ? min_w_u : s->w_pt;
+    uint32_t nh = min_h_u > s->h_pt ? min_h_u : s->h_pt;
+    clamp_wayland_logical_size(s, &nw, &nh);
+    if (nw != s->w_pt || nh != s->h_pt) {
+        s->w_pt = nw;
+        s->h_pt = nh;
         configure_x11_window_size(s);
         resize_gpu_for_shell(s);
         pthread_mutex_lock(&s->mu);
@@ -2606,15 +2786,21 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || scale_milli == 0uLL) return 0u;
-    if (scale_milli < 750uLL) scale_milli = 750uLL;
-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+    scale_milli = ui_clamp_scale_milli(scale_milli, s->is_panel);
     float next_ui = (float)scale_milli / 1000.0f;
     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
+    bool resized = sync_wayland_ui_scale(s);
+#if UI_LINUX_HAS_TEXT_INPUT
+    if (s->kind == UI_SURFACE_WAYLAND && s->ti_cursor.active != 0u) {
+        (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+        if (atomic_load_explicit(&s->dead, memory_order_acquire)) return 0u;
+    }
+#endif
     sync_x11_min_size(s);
     configure_x11_window_size(s);
-    resize_gpu_for_shell(s);
+    if (!resized) resize_gpu_for_shell(s);
     return 1u;
 }
 

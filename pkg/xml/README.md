@@ -99,6 +99,42 @@ normalization or §3.3.3 attribute-value whitespace normalization, or strip a le
 stay bounded by `max_buffer_bytes`; with `push`, the caller controls chunk size so the carry holds
 at most one chunk plus one pending token bounded by `max_token_bytes`.
 
+## Writing XML
+
+`Writer` emits bounded, strictly validated XML 1.0 into an owned `Vec<u8>`. Every failing write
+rolls back its partial bytes and leaves the open-element stack unchanged, except that `finish()` and
+`finish_bytes()` consume the writer, and `element()` skips rollback if its body calls `clear()` or
+replaces/swaps the writer (failing with `Writer.Error.UnexpectedState` on normal return, or
+propagating the body's error on failure).
+
+```blood
+let w = xml.Writer.new(xml.Writer.Options { indent: .Spaces(2) })
+w.declaration()?
+w.element("root", { mut w =>
+    w.attr("version", "1")?
+    w.text_element("key", "a & b")?
+    w.empty_element("flag")?
+})?
+let doc = w.finish()?
+```
+
+- `Writer.Options` configures `indent: Writer.Indent` (`Compact`, `Spaces(u8)` where `Spaces(0)`
+  matches `Compact`, or `Tab`), `empty_element: Writer.EmptyElement` (`SelfClose` vs `Expand`),
+  `root: Writer.RootMode` (`Document` enforces exactly one root element; `Fragment` allows zero or
+  more top-level nodes including text and CDATA), `max_depth` (default `128`), and `max_bytes`
+  (default 64 MiB). `Writer.with_capacity` clamps its reservation to `max_bytes`.
+- Unlike `escape_text` and `escape_attr` (which drop invalid scalars), `Writer` rejects invalid
+  UTF-8, disallowed C0 controls, and `U+FFFE`/`U+FFFF` with `Writer.Error.InvalidChar` across
+  `text`, `attr`, `cdata`, `comment`, and `pi` (and writes raw `\r` verbatim in `cdata`, `comment`,
+  and `pi`, unlike `text` and `attr`). It also validates XML 1.0 names (rejecting invalid UTF-8 in
+  names with `InvalidName`), rejects duplicate qualified attributes per start tag
+  (`DuplicateAttr`), and rejects `--`/trailing `-` in comments, `]]>` in CDATA, and ASCII
+  case-insensitive `xml` targets or `?>` in PIs.
+- `text_element` stays inline, and elements stay inline (including nested descendants) once `text`
+  or `cdata` has been written; a child element written *before* text in the same parent still gets
+  indented because `Writer` is single-pass. `finish()` returns an owned `str` without copying;
+  `finish_bytes()` returns `Vec<u8>`. `clear()` resets the writer while retaining capacity.
+
 Run `blood test pkg/xml/xml_tests.blood` for the focused suite, including real OOXML parts,
 qualified names, quoted `>`, comments, CDATA, numeric entities, escaping, chunk splits,
 truncation prefixes and bounds.

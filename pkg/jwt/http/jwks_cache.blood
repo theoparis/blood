@@ -1,0 +1,284 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Cached HTTP JWKS fetcher and `kid`-based key rotation over `http.Client`, `crypto.Crypto`, and
+/// `std.sys.Clock`. Never opens sockets directly; callers provide backend layers at the root.
+/// Tests: jwks_cache_tests.blood.
+namespace jwt.http
+
+/// Scheme policy enforced on [[Config.url]] by [[JwksCache.new]].
+@derive(Copy, Eq, Show)
+pub enum TlsPolicy {
+    /// Require an `https://` JWKS URL (default).
+    RequireHttps,
+    /// Permit plaintext `http://` JWKS URLs (for local or isolated testing only).
+    AllowHttp,
+}
+
+/// Configuration for [[JwksCache.new]].
+@derive(Eq, Show)
+pub struct Config {
+    /// JWKS endpoint URL. Do not embed secret query tokens here if formatting `Config` via `Show`.
+    pub url: str,
+    /// Allowed URL scheme policy (default: `.RequireHttps`).
+    pub tls: TlsPolicy = .RequireHttps,
+    /// Monotonic lifetime of a fetched JWKS starting once fetch and parse succeed (default: 300 s;
+    /// must be positive). If shorter than `min_refresh_interval`, expiry during the gap fails
+    /// closed with [[Error.RefreshCooldown]].
+    pub ttl: std.time.Duration = std.time.Duration { ns: 300_000_000_000 },
+    /// Minimum monotonic gap between refresh dispatches, including failed ones (default: 10 s;
+    /// must be non-negative; `0` disables cooldown).
+    pub min_refresh_interval: std.time.Duration = std.time.Duration { ns: 10_000_000_000 },
+    /// Per-phase HTTP timeouts forwarded to `http.Client`; `0` disables that phase's ceiling.
+    pub timeout: http.ClientTimeout = http.ClientTimeout {},
+    /// Bounds forwarded to `jwt.Jwks.parse` and used to cap the HTTP response body
+    /// (`max_bytes` must be positive).
+    pub jwks: jwt.Jwks.Options = jwt.Jwks.Options {},
+}
+
+/// Errors raised by [[JwksCache]] operations.
+///
+/// `InvalidConfig` and `Transport` carry only trusted local text; they never include raw URLs,
+/// query strings, redirect targets, headers, or server response bodies.
+@derive(Eq, Show)
+pub enum Error {
+    /// Configuration or request URL was invalid.
+    InvalidConfig { message: str },
+    /// The JWKS endpoint returned a non-200 HTTP status.
+    Http { status: u16 },
+    /// An HTTP transport, TLS, timeout, or response-framing failure occurred.
+    Transport { retryable: bool, message: str },
+    /// The JWKS response body exceeded `max` bytes.
+    BodyTooLarge { max: u64 },
+    /// A refresh was skipped because `min_refresh_interval` has not elapsed since the last attempt.
+    RefreshCooldown,
+    /// The fetched JWKS JSON failed `jwt.Jwks.parse`.
+    Parse(jwt.Jwks.Error),
+    /// Token pre-check or `jwt.Jwks` verification failed.
+    Jwt(jwt.Error),
+}
+
+/// Single-owner cached JWKS fetcher with monotonic TTL and refresh cooldown.
+///
+/// Wrap in `std.sync.Mutex` to share across tasks. TTL and cooldown assume a single monotonic
+/// `std.sys.Clock` origin for the lifetime of a cache instance.
+pub struct JwksCache {
+    priv url: str,
+    priv ttl_ns: u64,
+    priv min_refresh_ns: u64,
+    priv timeout: http.ClientTimeout,
+    priv jwks_options: jwt.Jwks.Options,
+    priv cached: Option<jwt.Jwks>,
+    priv expires_at_ns: u64,
+    priv last_attempt_ns: Option<u64>,
+}
+
+priv fn validate_url(url: str, tls: TlsPolicy) fails { Error } {
+    if !std.bytes.is_ascii(url) {
+        fail .InvalidConfig { message: "JWKS URL must be ASCII" }
+    }
+    if url.contains("#") {
+        fail .InvalidConfig { message: "JWKS URL must not contain a fragment" }
+    }
+    let parsed = try {
+        http.parse_url(url)?
+    } catch {
+        http.BadUrl { .. } => fail .InvalidConfig { message: "invalid JWKS URL" }
+    }
+    match parsed.scheme {
+        .Https => (),
+        .Http => if tls is .RequireHttps {
+            fail .InvalidConfig { message: "JWKS URL must use https" }
+        },
+    }
+}
+
+/// Validates `config` and constructs an empty [[JwksCache]] without performing any I/O.
+pub fn JwksCache.new(move config: Config) -> JwksCache fails { Error } {
+    let Config { url, tls, ttl, min_refresh_interval, timeout, jwks } = move config
+    validate_url(url, tls)?
+    if ttl.ns <= 0 {
+        fail .InvalidConfig { message: "ttl must be positive" }
+    }
+    if min_refresh_interval.ns < 0 {
+        fail .InvalidConfig { message: "min_refresh_interval must not be negative" }
+    }
+    if jwks.max_bytes == 0 {
+        fail .InvalidConfig { message: "jwks.max_bytes must be positive" }
+    }
+    JwksCache {
+        url,
+        ttl_ns: ttl.ns.to_u64(),
+        min_refresh_ns: min_refresh_interval.ns.to_u64(),
+        timeout,
+        jwks_options: jwks,
+        cached: .None,
+        expires_at_ns: 0,
+        last_attempt_ns: .None,
+    }
+}
+
+priv fn in_cooldown(last_attempt_ns: Option<u64>, now_ns: u64, min_refresh_ns: u64) -> bool {
+    let .Some(prev) = last_attempt_ns else { return false }
+    std.u64.saturating_sub(now_ns, prev) < min_refresh_ns
+}
+
+/// Maps `http.ClientError` to trusted local text without forwarding URLs, query strings, redirect
+/// targets, headers, or response bodies.
+priv fn map_http_error(err: http.ClientError) -> Error {
+    let retryable = err.is_retryable()
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl => .InvalidConfig { message: "invalid request URL" },
+            .InvalidHeader => .InvalidConfig { message: "invalid request header" },
+            .Insecure => .InvalidConfig { message: "plaintext HTTP rejected by HTTP client" },
+            .PrivateAddress => .InvalidConfig { message: "private address rejected by HTTP client" },
+            .Downgrade => .Transport { retryable, message: "HTTPS to HTTP redirect rejected" },
+            .BadRedirect => .Transport { retryable, message: "invalid redirect response" },
+            .TooManyRedirects { max } => .Transport { retryable, message: "exceeded ${max} redirects" },
+            .Connect => .Transport { retryable, message: "connection failed" },
+            .Dns => .Transport { retryable, message: "DNS lookup failed" },
+            .Tls { kind: tls_kind, .. } => .Transport { retryable, message: "TLS error: ${tls_kind}" },
+            .Timeout { phase } => .Transport {
+                retryable,
+                message: "request timed out during ${phase}",
+            },
+            .Cancelled => .Transport { retryable, message: "request cancelled" },
+            .Transport => .Transport { retryable, message: "HTTP transport failure" },
+            .BodyRead => .Transport { retryable, message: "failed to read response body" },
+            .BodyWrite => .Transport { retryable, message: "failed to write request body" },
+        },
+        .Response { status, kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => .BodyTooLarge { max },
+            .Status => .Http { status },
+            .Decode => .Transport { retryable, message: "failed to decode response body" },
+            .Malformed => .Transport { retryable, message: "malformed HTTP response" },
+        },
+    }
+}
+
+priv fn refresh_at(mut c: JwksCache, now_ns: u64) needs { http.Client, std.sys.Clock } fails { Error } {
+    if in_cooldown(c.last_attempt_ns, now_ns, c.min_refresh_ns) {
+        fail .RefreshCooldown
+    }
+    // Record before dispatching so failed fetches also enforce cooldown.
+    c.last_attempt_ns = .Some(now_ns)
+    let base_req = http.ClientRequest.get(c.url)
+    base_req.timeout = c.timeout
+    base_req.max_response_bytes = c.jwks_options.max_bytes
+    let req = try {
+        base_req.with_header("Accept", "application/jwk-set+json, application/json")?
+    } catch {
+        _ => fail .InvalidConfig { message: "invalid request header" }
+    }
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail map_http_error(err)
+    }
+    if opened.status != 200u16 {
+        let status = opened.status
+        http.OpenedResponse.close_quiet(move opened)
+        fail .Http { status }
+    }
+    let resp = try {
+        provide { http.Call.FromClient } {
+            http.Call.read_response(req, move opened)?
+        }
+    } catch {
+        err => fail map_http_error(err)
+    }
+    let http.ClientResponse { body: raw, .. } = move resp
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let parsed = try {
+        jwt.Jwks.parse(raw.view_of(), c.jwks_options)?
+    } catch {
+        err => fail .Parse(err)
+    }
+    let ready_ns = std.sys.Clock.now()
+    c.cached = .Some(move parsed)
+    c.expires_at_ns = std.u64.saturating_add(ready_ns, c.ttl_ns)
+}
+
+/// Fetches and installs a fresh JWKS, subject to `Config.min_refresh_interval`.
+///
+/// Fails with [[Error.RefreshCooldown]] without issuing an HTTP request when called inside the
+/// cooldown window. A non-200 response exceeding `jwks.max_bytes` fails closed with [[Error.Http]]
+/// when the client exposes the head first, or [[Error.BodyTooLarge]] when a buffering client
+/// enforces the cap before returning the head. On failure, any previously cached JWKS and its
+/// expiry are left unchanged.
+pub fn JwksCache.refresh(mut c: JwksCache) needs { http.Client, std.sys.Clock } fails { Error } {
+    refresh_at(mut c, std.sys.Clock.now())?
+}
+
+priv fn verify_cached<R>(
+    mut c: JwksCache,
+    token: str,
+    validation: jwt.Validation,
+    run: (jwt.Jwks, str, jwt.Validation) -> Result<R, jwt.Error>,
+) -> R needs { http.Client, std.sys.Clock } fails { Error } {
+    let unverified = try {
+        jwt.Jwks.peek_header(token, validation)?
+    } catch {
+        err => fail .Jwt(err)
+    }
+    let has_kid = unverified.kid is .Some(_)
+    let now_ns = std.sys.Clock.now()
+    let refreshed = false
+    if c.cached is .None || now_ns >= c.expires_at_ns {
+        refresh_at(mut c, now_ns)?
+        refreshed = true
+    }
+    let first: Result<R, jwt.Error> = match c.cached {
+        .Some(jwks) => run(jwks, token, validation),
+        .None => .Err(.KeyNotFound),
+    }
+    match move first {
+        .Ok(value) => value,
+        .Err(err) => {
+            if !(err is .KeyNotFound) || !has_kid || refreshed {
+                fail .Jwt(err)
+            }
+            let retry_now = std.sys.Clock.now()
+            if in_cooldown(c.last_attempt_ns, retry_now, c.min_refresh_ns) {
+                fail .Jwt(.KeyNotFound)
+            }
+            refresh_at(mut c, retry_now)?
+            let second: Result<R, jwt.Error> = match c.cached {
+                .Some(jwks) => run(jwks, token, validation),
+                .None => .Err(.KeyNotFound),
+            }
+            match move second {
+                .Ok(value) => value,
+                .Err(retry_err) => fail .Jwt(retry_err),
+            }
+        },
+    }
+}
+
+/// Verifies `token` against the cached JWKS, fetching when empty or expired and refreshing once on
+/// an unknown `kid` when outside the cooldown window.
+///
+/// Checks non-empty algorithm policy, compact framing, and the header and algorithm via
+/// `jwt.Jwks.peek_header` before any HTTP call; payload and signature decoding happen once a key
+/// set is available. Never serves an expired JWKS.
+pub fn JwksCache.verify(
+    mut c: JwksCache,
+    token: str,
+    validation: jwt.Validation,
+) -> jwt.Token needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    verify_cached<jwt.Token>(mut c, token, validation) { jwks, tok, val =>
+        try jwks.verify(tok, val)
+    }?
+}
+
+/// Verifies `token` like [[JwksCache.verify]] and decodes the verified payload into `T: std.Json`.
+pub fn JwksCache.verify_typed<T: std.Json>(
+    mut c: JwksCache,
+    token: str,
+    validation: jwt.Validation,
+) -> jwt.TypedToken<T> needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    verify_cached<jwt.TypedToken<T>>(mut c, token, validation) { jwks, tok, val =>
+        try jwks.verify_typed<T>(tok, val)
+    }?
+}

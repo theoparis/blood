@@ -1,0 +1,1940 @@
+namespace linker.wasm
+
+// Clean-room, deterministic WebAssembly 32-bit linker backend:
+// `target_features` validation/merge, synthetic symbols, GC root driving,
+// import/export synthesis, type deduplication, linear-memory layout,
+// `__indirect_function_table` + `ELEMENT` generation, `__wasm_call_ctors`,
+// fixed-width padded LEB128 relocation patching, `.debug_*` + `name` sections,
+// and always-on `verify_emitted`.
+
+@derive(Copy, Eq, Show)
+priv enum SynthSym {
+    Absent,
+    StackPointer,
+    DataEnd,
+    HeapBase,
+    GlobalBase,
+    StackLow,
+    StackHigh,
+    DsoHandle,
+    IndirectTable,
+    CallCtors,
+}
+
+priv fn classify_synth(nm: [u8]) -> SynthSym {
+    if std.bytes.eq(nm, b"__stack_pointer") { .StackPointer }
+    else if std.bytes.eq(nm, b"__data_end") { .DataEnd }
+    else if std.bytes.eq(nm, b"__heap_base") { .HeapBase }
+    else if std.bytes.eq(nm, b"__global_base") { .GlobalBase }
+    else if std.bytes.eq(nm, b"__stack_low") { .StackLow }
+    else if std.bytes.eq(nm, b"__stack_high") { .StackHigh }
+    else if std.bytes.eq(nm, b"__dso_handle") { .DsoHandle }
+    else if std.bytes.eq(nm, b"__indirect_function_table") { .IndirectTable }
+    else if std.bytes.eq(nm, b"__wasm_call_ctors") { .CallCtors }
+    else { .Absent }
+}
+
+priv fn synth_is_data(s: SynthSym) -> bool {
+    match s {
+        .DataEnd | .HeapBase | .GlobalBase | .StackLow | .StackHigh | .DsoHandle => true,
+        _ => false,
+    }
+}
+
+/// Per-`GlobalId` aggregated Wasm metadata (<= 64 B).
+@derive(Copy, Eq)
+priv struct GInfo {
+    synth: SynthSym,
+    /// First-seen `SYMTAB_*` kind (`0xFF` if none, e.g. demanded only via CLI).
+    wkind: u8,
+    valtype: u8,
+    mutable: bool,
+    explicit_name: bool,
+    has_imp_mod: bool,
+    no_strip: bool,
+    /// Canonical type ID for `SYMTAB_FUNCTION` (or `NIL`).
+    canon_type: u32,
+    imp_mod: linker.core.NameId,
+    imp_name: linker.core.NameId,
+    /// Assigned output import index (for func or global imports), or `NIL`.
+    imp_idx: u32,
+    /// Assigned synthetic `i32` global index when exported as a data symbol, or `NIL`.
+    data_exp_glob: u32,
+}
+
+priv fn ginfo_empty() -> GInfo {
+    GInfo {
+        synth: .Absent,
+        wkind: 0xFF,
+        valtype: 0,
+        mutable: false,
+        explicit_name: false,
+        has_imp_mod: false,
+        no_strip: false,
+        canon_type: linker.core.NIL,
+        imp_mod: linker.core.NameId.empty(),
+        imp_name: linker.core.NameId.empty(),
+        imp_idx: linker.core.NIL,
+        data_exp_glob: linker.core.NIL,
+    }
+}
+
+/// Resolved target of a function reference (for `__indirect_function_table` dedup).
+@derive(Copy, Eq)
+priv enum FuncRef {
+    Imp { idx: u32 },
+    Ctors,
+    Def { fi: u32 },
+}
+
+@derive(Copy, Eq)
+priv struct OutImpFunc {
+    gid: linker.core.GlobalId,
+    mod_name: linker.core.NameId,
+    field_name: linker.core.NameId,
+    canon_type: u32,
+}
+
+@derive(Copy, Eq)
+priv struct OutImpGlobal {
+    gid: linker.core.GlobalId,
+    mod_name: linker.core.NameId,
+    field_name: linker.core.NameId,
+    valtype: u8,
+    mutable: bool,
+}
+
+@derive(Copy, Eq)
+priv struct OutExport {
+    name: linker.core.NameId,
+    kind: u8,
+    idx: u32,
+}
+
+@derive(Copy, Eq)
+priv struct PendingExport {
+    name: linker.core.NameId,
+    /// Either a specific `SymId` (for `obj_exports`), a `GlobalId`, or a bare `SynthSym`.
+    sym: linker.core.SymId,
+    gid: linker.core.GlobalId,
+    synth: SynthSym,
+}
+
+@derive(Copy, Eq)
+priv struct DataExpGlobal {
+    addr: u32,
+}
+
+@derive(Copy, Eq)
+priv struct MemLayout {
+    global_base: u32,
+    data_end: u32,
+    stack_low: u32,
+    stack_high: u32,
+    heap_base: u32,
+    init_pages: u32,
+    max_pages: Option<u32>,
+}
+
+priv fn synth_data_addr(ml: MemLayout, s: SynthSym) -> u32 {
+    match s {
+        .DataEnd => ml.data_end,
+        .HeapBase => ml.heap_base,
+        .GlobalBase => ml.global_base,
+        .StackLow => ml.stack_low,
+        .StackHigh => ml.stack_high,
+        .DsoHandle => 0,
+        _ => 0,
+    }
+}
+
+priv struct OutDataRun {
+    va: u32,
+    bytes: Vec<u8>,
+}
+
+/// Completed Wasm32 emission result.
+pub struct EmitResult {
+    pub bytes: Vec<u8>,
+    pub atoms_live: u64,
+    pub relocs_applied: u64,
+}
+
+@inline
+priv fn is_atom_live(g: linker.core.Graph, aid: linker.core.AtomId) -> bool {
+    let fl = g.atoms[aid.idx()].flags
+    (fl & linker.core.ATOM_LIVE) != 0 && (fl & linker.core.ATOM_DISCARDED) == 0
+}
+
+@inline
+priv fn is_global_defined(gl: linker.core.Global) -> bool {
+    gl.state == .DefGlobal || gl.state == .DefWeak
+}
+
+priv fn check_out_budget(cur: u64, add: u64, max_bytes: u64) -> () fails { linker.core.Error } {
+    let .Some(nxt) = linker.core.checked_add(cur, add) else {
+        fail linker.core.Error.limit("output", "Wasm32 output size overflow")
+    }
+    if nxt > max_bytes || nxt > std.u32.MAX.to_u64() {
+        fail linker.core.Error.limit("output", "Wasm32 output exceeds max_output_bytes")
+    }
+}
+
+priv fn append_section_checked(mut out: Vec<u8>, id: u8, payload: [u8], max_bytes: u64) -> () fails { linker.core.Error } {
+    if payload.len() > std.u32.MAX.to_u64() {
+        fail linker.core.Error.limit("output", "Wasm32 section exceeds u32 size")
+    }
+    let add = 1 + uleb32_len(payload.len().to_u32()) + payload.len()
+    check_out_budget(out.len(), add, max_bytes)?
+    push_section(mut out, id, payload)
+}
+
+priv fn intern_out_type(mut out_types: Vec<u32>, mut type_map: Vec<u32>, canon: u32) -> u32 {
+    let cu = canon.to_u64()
+    if type_map[cu] != linker.core.NIL {
+        return type_map[cu]
+    }
+    let id = out_types.len().to_u32()
+    out_types.push(canon)
+    type_map[cu] = id
+    id
+}
+
+priv fn merge_features(g: linker.core.Graph, ctx: Context) -> (Vec<linker.core.NameId>, bool) fails { linker.core.Error } {
+    let kept: Vec<linker.core.NameId> = []
+    let has_bulk = false
+    for fs in ctx.features.view_of() {
+        let nm_b = g.names.bytes_of(fs.name)
+        if fs.disallowed && (fs.used || fs.required) {
+            fail linker.core.Error.of(.Unsupported, "target_features", "feature '${g.names.display(fs.name)}' is both used and disallowed")
+        }
+        if fs.required && fs.present_count.to_u64() < g.files.len() {
+            fail linker.core.Error.of(.Unsupported, "target_features", "required feature '${g.names.display(fs.name)}' is missing in one or more input objects")
+        }
+        if fs.used || fs.required {
+            if std.bytes.eq(nm_b, b"bulk-memory") { has_bulk = true }
+            kept.push(fs.name)
+        }
+    }
+    kept.sort_by { a, b => std.bytes.cmp(g.names.bytes_of(a), g.names.bytes_of(b)) }
+    (kept, has_bulk)
+}
+
+priv fn sort_init_funcs(mut list: Vec<InitFunc>) {
+    list.sort_by(|a: InitFunc, b: InitFunc| -> Ordering {
+        if a.priority < b.priority { .Less }
+        else if a.priority > b.priority { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    })
+}
+
+priv fn build_ginfo(g: linker.core.Graph, ctx: Context, void_ty: u32) -> Vec<GInfo> fails { linker.core.Error } {
+    let ng = g.globals.len()
+    let info: Vec<GInfo> = Vec.filled(ng, ginfo_empty())
+    // Populate defining metadata first (for defined globals), or synthetic tags.
+    for gi in 0..ng {
+        let gl = g.globals[gi]
+        if is_global_defined(gl) {
+            let dm = ctx.sym_meta[gl.def.idx()]
+            info[gi].wkind = dm.wkind
+            info[gi].valtype = dm.valtype
+            info[gi].mutable = dm.mutable
+            info[gi].canon_type = if dm.wkind == SYMTAB_FUNCTION { dm.aux0 } else { linker.core.NIL }
+        } else {
+            let syn = classify_synth(g.names.bytes_of(gl.name))
+            info[gi].synth = syn
+            match syn {
+                .StackPointer => { info[gi].wkind = SYMTAB_GLOBAL; info[gi].valtype = VAL_I32; info[gi].mutable = true }
+                .IndirectTable => { info[gi].wkind = SYMTAB_TABLE; info[gi].valtype = REF_FUNC }
+                .CallCtors => { info[gi].wkind = SYMTAB_FUNCTION; info[gi].canon_type = void_ty }
+                .Absent => {}
+                _ => { info[gi].wkind = SYMTAB_DATA }
+            }
+        }
+    }
+    // Propagate `WASM_SYM_NO_STRIP` from all non-local symbols (including undefs
+    // and overridden weak definitions) and merge undefined import metadata.
+    for si in 0..g.symbols.len() {
+        let sy = g.symbols[si]
+        if sy.bind == .Local || sy.global.is_nil() { continue }
+        if si >= ctx.sym_meta.len() { continue }
+        let m = ctx.sym_meta[si]
+        if m.wkind == 0xFF { continue }
+        let gi = sy.global.idx()
+        if m.no_strip && (sy.place != .Discarded || is_global_defined(g.globals[gi])) {
+            info[gi].no_strip = true
+        }
+        if sy.place != .Undef { continue }
+        if info[gi].wkind == 0xFF {
+            info[gi].wkind = m.wkind
+            info[gi].valtype = m.valtype
+            info[gi].mutable = m.mutable
+            info[gi].canon_type = if m.wkind == SYMTAB_FUNCTION { m.aux0 } else { linker.core.NIL }
+        }
+        // `SYMTAB_DATA` has no Wasm IMPORT entry.
+        if m.wkind == SYMTAB_DATA { continue }
+        // Under `--wrap=foo`, an undefined `foo` is rewritten to `__wrap_foo`
+        // (longer name), while `__real_foo` is rewritten to `foo` (shorter name).
+        // Attach import module/name attributes of `foo` to the pre-wrap global
+        // `foo` (skipping if absent), never to `__wrap_foo`.
+        let gname = g.globals[gi].name
+        let slen = g.names.bytes_of(sy.name).len()
+        let glen = g.names.bytes_of(gname).len()
+        let is_real_ref = sy.name != gname && slen > glen
+        let attr_gid = if sy.name != gname && glen > slen {
+            g.find_global(sy.name)
+        } else {
+            sy.global
+        }
+        if attr_gid.is_nil() { continue }
+        let ag = attr_gid.idx()
+        // Defined globals are never imported, so skip import-attribute merging.
+        if is_global_defined(g.globals[ag]) { continue }
+        // Skip a non-explicit `__real_foo` only when it carries the default
+        // `env` module, so it cannot collide with `foo`'s `import_module` (if
+        // all refs are plain `env` `__real_foo`, `has_imp_mod` stays false and
+        // defaults to `env`). Custom and empty modules on `__real_foo` still
+        // flow through module agreement below.
+        if is_real_ref && !m.explicit_name && std.bytes.eq(g.names.bytes_of(m.imp_mod), b"env") { continue }
+        // Enforce module agreement uniformly across explicit and non-explicit
+        // references so conflicts are independent of input order.
+        if !info[ag].has_imp_mod {
+            info[ag].has_imp_mod = true
+            info[ag].imp_mod = m.imp_mod
+        } else if info[ag].imp_mod != m.imp_mod {
+            let lbl = if sy.file.is_nil() { "wasm" } else { g.files[sy.file.idx()].label.clone() }
+            fail linker.core.Error.of(.MalformedObject, lbl, "conflicting import module for '${g.names.display(g.globals[ag].name)}'")
+        }
+        if m.explicit_name {
+            if !info[ag].explicit_name {
+                info[ag].explicit_name = true
+                info[ag].imp_name = m.imp_name
+            } else if info[ag].imp_name != m.imp_name {
+                let lbl = if sy.file.is_nil() { "wasm" } else { g.files[sy.file.idx()].label.clone() }
+                fail linker.core.Error.of(.MalformedObject, lbl, "conflicting explicit import name for '${g.names.display(g.globals[ag].name)}'")
+            }
+        }
+    }
+    info
+}
+
+priv fn check_sym_compat(g: linker.core.Graph, gi: GInfo, m: SymMeta, name: linker.core.NameId, file: linker.core.FileId) -> () fails { linker.core.Error } {
+    let lbl = if file.is_nil() { "wasm" } else { g.files[file.idx()].label.clone() }
+    let nm = g.names.display(name)
+    if gi.wkind != m.wkind {
+        fail linker.core.Error.of(.MalformedObject, lbl, "symbol kind mismatch for '$nm'")
+    }
+    if m.wkind == SYMTAB_FUNCTION && gi.canon_type != m.aux0 {
+        fail linker.core.Error.of(.Unsupported, lbl, "function signature mismatch for '$nm'")
+    }
+    if m.wkind == SYMTAB_GLOBAL && (gi.valtype != m.valtype || gi.mutable != m.mutable) {
+        fail linker.core.Error.of(.MalformedObject, lbl, "global type/mutability mismatch for '$nm'")
+    }
+    if m.wkind == SYMTAB_TABLE && gi.valtype != m.valtype {
+        fail linker.core.Error.of(.MalformedObject, lbl, "table element type mismatch for '$nm'")
+    }
+}
+
+priv fn check_reloc_sym_kind(code: u32, wkind: u8, lbl: str) -> () fails { linker.core.Error } {
+    let want: u8 = match code {
+        0 | 1 | 2 | 8 => SYMTAB_FUNCTION,
+        3 | 4 | 5 | 23 => SYMTAB_DATA,
+        7 | 13 => SYMTAB_GLOBAL,
+        9 => SYMTAB_SECTION,
+        20 => SYMTAB_TABLE,
+        _ => 0xFF,
+    }
+    if want == 0xFF {
+        fail linker.core.Error.of(.Unsupported, lbl, "unsupported Wasm relocation type $code")
+    }
+    if wkind != want {
+        if (code == R_WASM_GLOBAL_INDEX_LEB || code == R_WASM_GLOBAL_INDEX_I32)
+            && (wkind == SYMTAB_FUNCTION || wkind == SYMTAB_DATA) {
+            fail linker.core.Error.of(.Unsupported, lbl, "PIC GOT global relocation (type $code) against function/data symbol is not supported")
+        }
+        fail linker.core.Error.of(.MalformedObject, lbl, "relocation type $code targets wrong Wasm symbol kind $wkind")
+    }
+}
+
+priv fn add_ift_entry(
+    mut ift: Vec<FuncRef>,
+    mut ift_def: Vec<u32>,
+    mut ift_imp: Vec<u32>,
+    mut ift_ctors: u32,
+    fr: FuncRef,
+) -> u32 fails { linker.core.Error } {
+    match fr {
+        .Def { fi } => {
+            let cur = ift_def[fi.to_u64()]
+            if cur != 0 { return cur }
+            if ift.len() >= (std.u32.MAX - 1).to_u64() {
+                fail linker.core.Error.limit("table", "__indirect_function_table overflow")
+            }
+            let slot = (ift.len() + 1).to_u32()
+            ift.push(fr)
+            ift_def[fi.to_u64()] = slot
+            slot
+        }
+        .Imp { idx } => {
+            let iu = idx.to_u64()
+            if ift_imp.len() <= iu {
+                ift_imp.reserve(iu + 1 - ift_imp.len())
+                while ift_imp.len() <= iu { ift_imp.push(0) }
+            }
+            let cur = ift_imp[iu]
+            if cur != 0 { return cur }
+            if ift.len() >= (std.u32.MAX - 1).to_u64() {
+                fail linker.core.Error.limit("table", "__indirect_function_table overflow")
+            }
+            let slot = (ift.len() + 1).to_u32()
+            ift.push(fr)
+            ift_imp[iu] = slot
+            slot
+        }
+        .Ctors => {
+            if ift_ctors != 0 { return ift_ctors }
+            if ift.len() >= (std.u32.MAX - 1).to_u64() {
+                fail linker.core.Error.limit("table", "__indirect_function_table overflow")
+            }
+            let slot = (ift.len() + 1).to_u32()
+            ift.push(fr)
+            ift_ctors = slot
+            slot
+        }
+    }
+}
+
+priv fn push_unique_export(
+    mut out: Vec<OutExport>,
+    mut seen_pool: linker.core.NamePool,
+    mut seen_idx: Vec<u32>,
+    mut saw_empty: u32,
+    g: linker.core.Graph,
+    name: linker.core.NameId,
+    kind: u8,
+    idx: u32,
+) -> () fails { linker.core.Error } {
+    let nb = g.names.bytes_of(name)
+    if nb.is_empty() {
+        if saw_empty != linker.core.NIL {
+            let prev = out[saw_empty.to_u64()]
+            if prev.kind == kind && prev.idx == idx { return }
+            fail linker.core.Error.of(.DuplicateSymbol, "", "conflicting duplicate empty Wasm export name")
+        }
+        saw_empty = out.len().to_u32()
+        out.push(OutExport { name, kind, idx })
+        return
+    }
+    let found = seen_pool.find(nb)
+    if !found.is_nil() {
+        let prev = out[seen_idx[found.idx()].to_u64()]
+        if prev.kind == kind && prev.idx == idx { return }
+        fail linker.core.Error.of(.DuplicateSymbol, g.names.display(name), "conflicting duplicate Wasm export name")
+    }
+    let pid = seen_pool.intern(nb)?
+    while seen_idx.len() <= pid.idx() { seen_idx.push(linker.core.NIL) }
+    seen_idx[pid.idx()] = out.len().to_u32()
+    out.push(OutExport { name, kind, idx })
+}
+
+priv struct ResolveState {
+    imp_funcs: Vec<OutImpFunc>,
+    imp_globals: Vec<OutImpGlobal>,
+    weak_stubs: Vec<u32>,
+    /// `canon_type -> index in weak_stubs` (or `NIL`).
+    weak_stub_map: Vec<u32>,
+    ift: Vec<FuncRef>,
+    ift_def: Vec<u32>,
+    ift_imp: Vec<u32>,
+    ift_ctors: u32,
+    need_sp: bool,
+    need_ift: bool,
+    need_ctors: bool,
+    env_name: linker.core.NameId,
+}
+
+priv fn ensure_imp_func(mut rs: ResolveState, mut ginfo: Vec<GInfo>, g: linker.core.Graph, gid: linker.core.GlobalId) -> u32 {
+    let gu = gid.idx()
+    if ginfo[gu].imp_idx != linker.core.NIL {
+        return ginfo[gu].imp_idx
+    }
+    let idx = rs.imp_funcs.len().to_u32()
+    let mn = if ginfo[gu].has_imp_mod { ginfo[gu].imp_mod } else { rs.env_name }
+    let fnm = if ginfo[gu].explicit_name { ginfo[gu].imp_name } else { g.globals[gu].name }
+    rs.imp_funcs.push(OutImpFunc { gid, mod_name: mn, field_name: fnm, canon_type: ginfo[gu].canon_type })
+    ginfo[gu].imp_idx = idx
+    idx
+}
+
+priv fn ensure_imp_global(mut rs: ResolveState, mut ginfo: Vec<GInfo>, g: linker.core.Graph, gid: linker.core.GlobalId) -> u32 {
+    let gu = gid.idx()
+    if ginfo[gu].imp_idx != linker.core.NIL {
+        return ginfo[gu].imp_idx
+    }
+    let idx = rs.imp_globals.len().to_u32()
+    let mn = if ginfo[gu].has_imp_mod { ginfo[gu].imp_mod } else { rs.env_name }
+    let fnm = if ginfo[gu].explicit_name { ginfo[gu].imp_name } else { g.globals[gu].name }
+    rs.imp_globals.push(OutImpGlobal { gid, mod_name: mn, field_name: fnm, valtype: ginfo[gu].valtype, mutable: ginfo[gu].mutable })
+    ginfo[gu].imp_idx = idx
+    idx
+}
+
+priv fn scan_live_sym_ref(
+    g: linker.core.Graph,
+    ctx: Context,
+    mut ginfo: Vec<GInfo>,
+    mut rs: ResolveState,
+    sid: linker.core.SymId,
+    code: u32,
+    allow_undef: bool,
+    owner_file: linker.core.FileId,
+) -> () fails { linker.core.Error } {
+    let lbl = g.files[owner_file.idx()].label.clone()
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    check_reloc_sym_kind(code, m.wkind, lbl)?
+    let is_tbl_idx = code == R_WASM_TABLE_INDEX_SLEB || code == R_WASM_TABLE_INDEX_I32
+
+    if sy.bind == .Local {
+        if sy.place == .Discarded {
+            fail linker.core.Error.of(.DiscardedSectionRef, lbl, "live relocation references discarded local symbol '${g.names.display(sy.name)}'")
+        }
+        if is_tbl_idx {
+            rs.need_ift = true
+            let _ = add_ift_entry(mut rs.ift, mut rs.ift_def, mut rs.ift_imp, mut rs.ift_ctors, .Def { fi: m.def_idx })?
+        }
+        return
+    }
+
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    let gi = ginfo[gid.idx()]
+    if is_global_defined(gl) {
+        check_sym_compat(g, gi, m, gl.name, owner_file)?
+        if is_tbl_idx {
+            let dm = ctx.sym_meta[gl.def.idx()]
+            rs.need_ift = true
+            let _ = add_ift_entry(mut rs.ift, mut rs.ift_def, mut rs.ift_imp, mut rs.ift_ctors, .Def { fi: dm.def_idx })?
+        }
+        return
+    }
+    if gi.synth != .Absent {
+        check_sym_compat(g, gi, m, gl.name, owner_file)?
+        match gi.synth {
+            .StackPointer => rs.need_sp = true,
+            .IndirectTable => rs.need_ift = true,
+            .CallCtors => {
+                rs.need_ctors = true
+                if is_tbl_idx {
+                    rs.need_ift = true
+                    let _ = add_ift_entry(mut rs.ift, mut rs.ift_def, mut rs.ift_imp, mut rs.ift_ctors, .Ctors)?
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if (gl.state == .UndefWeak || gl.state == .Lazy) && linker.core.is_weak_undef_ref(sy) {
+        if code == R_WASM_FUNCTION_INDEX_LEB {
+            let ct = m.aux0.to_u64()
+            if rs.weak_stub_map[ct] == linker.core.NIL {
+                rs.weak_stub_map[ct] = rs.weak_stubs.len().to_u32()
+                rs.weak_stubs.push(m.aux0)
+            }
+        } else if code == R_WASM_GLOBAL_INDEX_LEB || code == R_WASM_GLOBAL_INDEX_I32 || code == R_WASM_TABLE_NUMBER_LEB {
+            fail linker.core.Error.of(.Unsupported, lbl, "unresolved weak Wasm global/table symbol '${g.names.display(gl.name)}'")
+        }
+        // Weak `TABLE_INDEX_*` and `MEMORY_ADDR_*` resolve to 0.
+        return
+    }
+    // Strong undefined symbol (a `.Discarded` COMDAT definition with no surviving
+    // winner is never turned into a weak stub or an implicit import).
+    if sy.place == .Undef && m.wkind == SYMTAB_FUNCTION && (gi.explicit_name || allow_undef) {
+        check_sym_compat(g, gi, m, gl.name, owner_file)?
+        let ii = ensure_imp_func(mut rs, mut ginfo, g, gid)
+        if is_tbl_idx {
+            rs.need_ift = true
+            let _ = add_ift_entry(mut rs.ift, mut rs.ift_def, mut rs.ift_imp, mut rs.ift_ctors, .Imp { idx: ii })?
+        }
+        return
+    }
+    if sy.place == .Undef && m.wkind == SYMTAB_GLOBAL && (gi.explicit_name || allow_undef) {
+        check_sym_compat(g, gi, m, gl.name, owner_file)?
+        let _ = ensure_imp_global(mut rs, mut ginfo, g, gid)
+        return
+    }
+    fail linker.core.Error.of(.UndefinedSymbol, lbl, "undefined symbol: ${g.names.display(gl.name)}")
+}
+
+/// Section class for validating relocation encodings during atom scanning (1 B).
+@derive(Copy, Eq)
+priv enum RelocSection {
+    Code,
+    NonCode,
+}
+
+priv fn scan_atom_relocs(
+    g: linker.core.Graph,
+    ctx: Context,
+    mut ginfo: Vec<GInfo>,
+    mut rs: ResolveState,
+    aid: linker.core.AtomId,
+    allow_undef: bool,
+    sec: RelocSection,
+) -> () fails { linker.core.Error } {
+    let a = g.atoms[aid.idx()]
+    let lo = a.rel_start.to_u64()
+    let hi = lo + a.rel_len.to_u64()
+    for ri in lo..hi {
+        let r = g.relocs[ri]
+        if r.code == 0 { continue }
+        let rtype = unpack_reloc_code(r.code)
+        if sec == .Code && !reloc_is_leb5(rtype) {
+            let lbl = g.files[a.file.idx()].label.clone()
+            fail linker.core.Error.of(.Unsupported, lbl, "non-LEB128 relocation type $rtype in CODE section")
+        }
+        scan_live_sym_ref(g, ctx, mut ginfo, mut rs, r.sym, rtype, allow_undef, a.file)?
+    }
+}
+
+priv fn live_refs_ctors(g: linker.core.Graph, ginfo: [GInfo]) -> bool {
+    for ai in 0..g.atoms.len() {
+        let a = g.atoms[ai]
+        if (a.flags & linker.core.ATOM_LIVE) == 0 || (a.flags & linker.core.ATOM_DISCARDED) != 0 { continue }
+        let lo = a.rel_start.to_u64()
+        let hi = lo + a.rel_len.to_u64()
+        for ri in lo..hi {
+            let r = g.relocs[ri]
+            if r.code == 0 { continue }
+            let rtype = unpack_reloc_code(r.code)
+            if rtype != R_WASM_FUNCTION_INDEX_LEB
+                && rtype != R_WASM_TABLE_INDEX_SLEB
+                && rtype != R_WASM_TABLE_INDEX_I32 {
+                continue
+            }
+            let sy = g.symbols[r.sym.idx()]
+            if sy.bind != .Local && !sy.global.is_nil() && ginfo[sy.global.idx()].synth == .CallCtors {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn eval_addr_u32(base: u32, addend: i64, allow_neg_wrap: bool, lbl: str) -> u32 fails { linker.core.Error } {
+    let d = linker.core.WideDelta.eval(base.to_u64(), addend, 0)
+    if d.to_u32() is .Some(v) {
+        return v
+    }
+    if allow_neg_wrap {
+        if d.to_i32_bits() is .Some(bits) {
+            return bits
+        }
+    }
+    fail linker.core.Error.of(.RelocOverflow, lbl, "Wasm32 address relocation overflow")
+}
+
+priv struct PatchEnv {
+    func_out: Vec<u32>,
+    func_code_off: Vec<u32>,
+    glob_out: Vec<u32>,
+    tbl_out: Vec<u32>,
+    data_va: Vec<u32>,
+    stub_base: u32,
+    ctors_idx: u32,
+    ctors_code_off: u32,
+    ctors_body_len: u64,
+    sp_idx: u32,
+    ift_idx: u32,
+    ml: MemLayout,
+}
+
+priv fn resolve_func_out_idx(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    rs: ResolveState,
+    pe: PatchEnv,
+    sid: linker.core.SymId,
+) -> u32 {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        return pe.func_out[m.def_idx.to_u64()]
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        return pe.func_out[ctx.sym_meta[gl.def.idx()].def_idx.to_u64()]
+    }
+    let gi = ginfo[gid.idx()]
+    if gi.synth == .CallCtors { return pe.ctors_idx }
+    if gi.imp_idx != linker.core.NIL { return gi.imp_idx }
+    // Unresolved weak function -> stub.
+    pe.stub_base + rs.weak_stub_map[m.aux0.to_u64()]
+}
+
+priv fn resolve_table_slot(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    rs: ResolveState,
+    sid: linker.core.SymId,
+) -> u32 {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        return rs.ift_def[m.def_idx.to_u64()]
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        return rs.ift_def[ctx.sym_meta[gl.def.idx()].def_idx.to_u64()]
+    }
+    let gi = ginfo[gid.idx()]
+    if gi.synth == .CallCtors { return rs.ift_ctors }
+    if gi.imp_idx != linker.core.NIL {
+        let iu = gi.imp_idx.to_u64()
+        return if iu < rs.ift_imp.len() { rs.ift_imp[iu] } else { 0 }
+    }
+    0 // Unresolved weak function pointer -> NULL (slot 0).
+}
+
+@derive(Copy, Eq)
+priv enum DataAddr {
+    Defined { addr: u32 },
+    /// Unresolved weak data symbol: Linking.md requires relocating to 0 (ignoring addend and `- P`).
+    UndefWeak,
+    Dead,
+}
+
+priv fn resolve_data_addr(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    pe: PatchEnv,
+    sid: linker.core.SymId,
+) -> DataAddr {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        if sy.place == .Discarded { return .Dead }
+        let base = pe.data_va[m.def_idx.to_u64()]
+        if base == linker.core.NIL { return .Dead }
+        return .Defined { addr: base + sy.value.to_u32() }
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        let dsy = g.symbols[gl.def.idx()]
+        let dm = ctx.sym_meta[gl.def.idx()]
+        let base = pe.data_va[dm.def_idx.to_u64()]
+        if base == linker.core.NIL { return .Dead }
+        return .Defined { addr: base + dsy.value.to_u32() }
+    }
+    let gi = ginfo[gid.idx()]
+    if synth_is_data(gi.synth) {
+        return .Defined { addr: synth_data_addr(pe.ml, gi.synth) }
+    }
+    .UndefWeak
+}
+
+priv fn resolve_global_out_idx(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    pe: PatchEnv,
+    sid: linker.core.SymId,
+) -> u32 {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        return pe.glob_out[m.def_idx.to_u64()]
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        return pe.glob_out[ctx.sym_meta[gl.def.idx()].def_idx.to_u64()]
+    }
+    let gi = ginfo[gid.idx()]
+    if gi.synth == .StackPointer { return pe.sp_idx }
+    gi.imp_idx
+}
+
+priv fn resolve_table_out_idx(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    pe: PatchEnv,
+    sid: linker.core.SymId,
+) -> u32 {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        return pe.tbl_out[m.def_idx.to_u64()]
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        return pe.tbl_out[ctx.sym_meta[gl.def.idx()].def_idx.to_u64()]
+    }
+    let gi = ginfo[gid.idx()]
+    if gi.synth == .IndirectTable { return pe.ift_idx }
+    linker.core.NIL
+}
+
+priv fn resolve_func_code_span(
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    pe: PatchEnv,
+    sid: linker.core.SymId,
+) -> Option<(u32, u64)> {
+    let sy = g.symbols[sid.idx()]
+    let m = ctx.sym_meta[sid.idx()]
+    if sy.bind == .Local {
+        if sy.place == .Discarded { return .None }
+        let fi = m.def_idx.to_u64()
+        let co = pe.func_code_off[fi]
+        return if co == linker.core.NIL { .None } else { .Some((co, g.atoms[ctx.funcs[fi].atom.idx()].size)) }
+    }
+    let gid = sy.global
+    let gl = g.globals[gid.idx()]
+    if is_global_defined(gl) {
+        let fi = ctx.sym_meta[gl.def.idx()].def_idx.to_u64()
+        let co = pe.func_code_off[fi]
+        return if co == linker.core.NIL { .None } else { .Some((co, g.atoms[ctx.funcs[fi].atom.idx()].size)) }
+    }
+    if ginfo[gid.idx()].synth == .CallCtors && pe.ctors_code_off != linker.core.NIL {
+        return .Some((pe.ctors_code_off, pe.ctors_body_len))
+    }
+    .None
+}
+
+priv fn eval_bounded_offset(base: u32, addend: i64, span_len: u64, lbl: str, what: str) -> u32 fails { linker.core.Error } {
+    if addend < 0 || addend.to_u64() > span_len {
+        fail linker.core.Error.of(.RelocOverflow, lbl, "$what addend $addend outside target bounds [0, $span_len]")
+    }
+    eval_addr_u32(base, addend, false, lbl)?
+}
+
+priv fn apply_atom_relocs(
+    mut buf: Vec<u8>,
+    buf_base: u64,
+    atom_va: Option<u32>,
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    rs: ResolveState,
+    pe: PatchEnv,
+    aid: linker.core.AtomId,
+    mut applied: u64,
+) -> () fails { linker.core.Error } {
+    let a = g.atoms[aid.idx()]
+    let lbl = g.files[a.file.idx()].label.clone()
+    let lo = a.rel_start.to_u64()
+    let hi = lo + a.rel_len.to_u64()
+    for ri in lo..hi {
+        let r = g.relocs[ri]
+        if r.code == 0 { continue }
+        let rtype = unpack_reloc_code(r.code)
+        let dst = buf_base + r.offset
+        match rtype {
+            0 => {
+                let fi = resolve_func_out_idx(g, ctx, ginfo, rs, pe, r.sym)
+                if fi == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, lbl, "unresolved FUNCTION_INDEX_LEB target")
+                }
+                write_uleb32_fixed5(mut buf, dst, fi)
+            }
+            1 => {
+                let sl = resolve_table_slot(g, ctx, ginfo, rs, r.sym)
+                write_sleb32_fixed5(mut buf, dst, sl)
+            }
+            2 => {
+                let sl = resolve_table_slot(g, ctx, ginfo, rs, r.sym)
+                write_u32_le(mut buf, dst, sl)
+            }
+            3 => {
+                let v = match resolve_data_addr(g, ctx, ginfo, pe, r.sym) {
+                    .Defined { addr } => eval_addr_u32(addr, r.addend, false, lbl)?,
+                    .UndefWeak => 0,
+                    .Dead => fail linker.core.Error.of(.DiscardedSectionRef, lbl, "MEMORY_ADDR_LEB targets dead data segment"),
+                }
+                write_uleb32_fixed5(mut buf, dst, v)
+            }
+            4 => {
+                let v = match resolve_data_addr(g, ctx, ginfo, pe, r.sym) {
+                    .Defined { addr } => eval_addr_u32(addr, r.addend, true, lbl)?,
+                    .UndefWeak => 0,
+                    .Dead => fail linker.core.Error.of(.DiscardedSectionRef, lbl, "MEMORY_ADDR_SLEB targets dead data segment"),
+                }
+                write_sleb32_fixed5(mut buf, dst, v)
+            }
+            5 => {
+                let v = match resolve_data_addr(g, ctx, ginfo, pe, r.sym) {
+                    .Defined { addr } => eval_addr_u32(addr, r.addend, true, lbl)?,
+                    .UndefWeak => 0,
+                    .Dead => fail linker.core.Error.of(.DiscardedSectionRef, lbl, "MEMORY_ADDR_I32 targets dead data segment"),
+                }
+                write_u32_le(mut buf, dst, v)
+            }
+            7 => {
+                let gi = resolve_global_out_idx(g, ctx, ginfo, pe, r.sym)
+                if gi == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, lbl, "unresolved GLOBAL_INDEX_LEB target")
+                }
+                write_uleb32_fixed5(mut buf, dst, gi)
+            }
+            8 => {
+                let .Some((co, blen)) = resolve_func_code_span(g, ctx, ginfo, pe, r.sym) else {
+                    fail linker.core.Error.of(.Unsupported, lbl, "FUNCTION_OFFSET_I32 targets non-defined function")
+                }
+                let v = eval_bounded_offset(co, r.addend, blen, lbl, "FUNCTION_OFFSET_I32")?
+                write_u32_le(mut buf, dst, v)
+            }
+            13 => {
+                let gi = resolve_global_out_idx(g, ctx, ginfo, pe, r.sym)
+                if gi == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, lbl, "unresolved GLOBAL_INDEX_I32 target")
+                }
+                write_u32_le(mut buf, dst, gi)
+            }
+            20 => {
+                let ti = resolve_table_out_idx(g, ctx, ginfo, pe, r.sym)
+                if ti == linker.core.NIL {
+                    fail linker.core.Error.of(.Internal, lbl, "unresolved TABLE_NUMBER_LEB target")
+                }
+                write_uleb32_fixed5(mut buf, dst, ti)
+            }
+            23 => {
+                let .Some(ava) = atom_va else {
+                    fail linker.core.Error.of(.Unsupported, lbl, "R_WASM_MEMORY_ADDR_LOCREL_I32 is only valid in DATA section")
+                }
+                let bits = match resolve_data_addr(g, ctx, ginfo, pe, r.sym) {
+                    .Defined { addr } => {
+                        let site_va = ava.to_u64() + r.offset
+                        let .Some(b) = linker.core.pcrel_i32_bits(addr.to_u64(), r.addend, site_va) else {
+                            fail linker.core.Error.of(.RelocOverflow, lbl, "R_WASM_MEMORY_ADDR_LOCREL_I32 overflow")
+                        }
+                        b
+                    }
+                    .UndefWeak => 0,
+                    .Dead => fail linker.core.Error.of(.DiscardedSectionRef, lbl, "MEMORY_ADDR_LOCREL_I32 targets dead data segment"),
+                }
+                write_u32_le(mut buf, dst, bits)
+            }
+            _ => fail linker.core.Error.of(.Unsupported, lbl, "unsupported Wasm relocation type $rtype"),
+        }
+        applied += 1
+    }
+}
+
+/// Finalize resolution, run GC, lay out linear memory, and emit a verified Wasm32 module.
+pub fn emit_wasm(
+    mut g: linker.core.Graph,
+    mut ctx: Context,
+    entry_gid: linker.core.GlobalId,
+    keep_gids: [linker.core.GlobalId],
+    options: linker.core.Options,
+) -> EmitResult fails { linker.core.Error } {
+    validate_options(options)?
+    let wo = options.wasm
+    let max_out = options.limits.max_output_bytes
+
+    // 1. Validate and merge `target_features`.
+    let (merged_feats, has_bulk_mem) = merge_features(g, ctx)?
+
+    // Ensure canonical `() -> ()` type and `"env"` name exist.
+    let void_ty = ctx.intern_type([TYPE_FUNC, 0, 0], "wasm")?
+    let env_name = g.names.intern(b"env")?
+
+    // 2. Build per-GlobalId Wasm summary.
+    let ginfo = build_ginfo(g, ctx, void_ty)?
+
+    // 3. Collect requested exports and GC roots.
+    let roots: Vec<linker.core.GlobalId> = Vec.with_capacity(keep_gids.len() + wo.exports.len() + 4)
+    for kg in keep_gids { roots.push(kg) }
+    let pending_exps: Vec<PendingExport> = []
+    let want_ctors = false
+    let ctors_callable = false
+    let want_sp = false
+    let want_ift = wo.export_table || ctx.needs_ift
+
+    // Entry point (when enabled).
+    if !wo.no_entry && !entry_gid.is_nil() {
+        let egl = g.globals[entry_gid.idx()]
+        let egi = ginfo[entry_gid.idx()]
+        if is_global_defined(egl) {
+            if egi.wkind != SYMTAB_FUNCTION {
+                fail linker.core.Error.of(.BadOptions, "entry", "entry symbol '${g.names.display(egl.name)}' is not a function")
+            }
+            pending_exps.push(PendingExport { name: egl.name, sym: linker.core.SymId.nil(), gid: entry_gid, synth: .Absent })
+        } else if egi.synth == .CallCtors {
+            want_ctors = true
+            ctors_callable = true
+            pending_exps.push(PendingExport { name: egl.name, sym: linker.core.SymId.nil(), gid: linker.core.GlobalId.nil(), synth: .CallCtors })
+        } else {
+            fail linker.core.Error.of(.UndefinedSymbol, "entry", "entry symbol not defined (pass --no-entry to suppress): ${g.names.display(egl.name)}")
+        }
+    }
+
+    // Object-level `WASM_SYM_EXPORTED` / `EXPORT` section entries.
+    // Skip local symbols (never exported per Linking.md) and definitions that
+    // lost resolution (e.g. overridden weak).
+    for oe in ctx.obj_exports.view_of() {
+        let sy = g.symbols[oe.sym.idx()]
+        if sy.bind == .Local || sy.global.is_nil() { continue }
+        let gl = g.globals[sy.global.idx()]
+        if !is_global_defined(gl) || gl.def != oe.sym { continue }
+        roots.push(sy.global)
+        pending_exps.push(PendingExport { name: oe.export_name, sym: oe.sym, gid: linker.core.GlobalId.nil(), synth: .Absent })
+    }
+
+    // `--export=<sym>` (must be defined or synthetic).
+    for ex in wo.exports.view_of() {
+        let eb = std.bytes.of_str(ex)
+        let nid = g.names.intern(eb.view_of())?
+        let gid = g.find_global(nid)
+        if !gid.is_nil() && is_global_defined(g.globals[gid.idx()]) {
+            roots.push(gid)
+            pending_exps.push(PendingExport { name: nid, sym: linker.core.SymId.nil(), gid, synth: .Absent })
+        } else {
+            let syn = classify_synth(eb.view_of())
+            if syn == .Absent {
+                fail linker.core.Error.of(.UndefinedSymbol, "--export", "symbol exported via --export not found: $ex")
+            }
+            if syn == .CallCtors { want_ctors = true; ctors_callable = true }
+            if syn == .StackPointer { want_sp = true }
+            if syn == .IndirectTable { want_ift = true }
+            pending_exps.push(PendingExport { name: nid, sym: linker.core.SymId.nil(), gid: linker.core.GlobalId.nil(), synth: syn })
+        }
+    }
+
+    // `--export-if-defined=<sym>` (defined or synthetic).
+    for ex in wo.exports_if_defined.view_of() {
+        let eb = std.bytes.of_str(ex)
+        let nid = g.names.find(eb.view_of())
+        let gid = if nid.is_nil() { linker.core.GlobalId.nil() } else { g.find_global(nid) }
+        if !gid.is_nil() && is_global_defined(g.globals[gid.idx()]) {
+            roots.push(gid)
+            pending_exps.push(PendingExport { name: nid, sym: linker.core.SymId.nil(), gid, synth: .Absent })
+        } else {
+            let syn = classify_synth(eb.view_of())
+            if syn != .Absent {
+                let snid = g.names.intern(eb.view_of())?
+                if syn == .CallCtors { want_ctors = true; ctors_callable = true }
+                if syn == .StackPointer { want_sp = true }
+                if syn == .IndirectTable { want_ift = true }
+                pending_exps.push(PendingExport { name: snid, sym: linker.core.SymId.nil(), gid: linker.core.GlobalId.nil(), synth: syn })
+            }
+        }
+    }
+
+    // `--export-all`: every defined non-local symbol (including hidden, matching wasm-ld).
+    // `--export-dynamic`: every defined non-local symbol with default visibility.
+    if wo.export_all || options.export_dynamic {
+        for gi in 0..g.globals.len() {
+            let gl = g.globals[gi]
+            if is_global_defined(gl) && (wo.export_all || gl.vis == .Default) {
+                let gid = linker.core.GlobalId { raw: gi.to_u32() }
+                roots.push(gid)
+                pending_exps.push(PendingExport { name: gl.name, sym: linker.core.SymId.nil(), gid, synth: .Absent })
+            }
+        }
+    }
+
+    // Propagate non-local `WASM_SYM_NO_STRIP` to the resolved global GC root
+    // (covers undefined NO_STRIP refs and weak definitions overridden by strong).
+    for gi in 0..g.globals.len() {
+        if ginfo[gi].no_strip {
+            roots.push(linker.core.GlobalId { raw: gi.to_u32() })
+            match ginfo[gi].synth {
+                .CallCtors => want_ctors = true,
+                .StackPointer => want_sp = true,
+                .IndirectTable => want_ift = true,
+                _ => {}
+            }
+        }
+    }
+
+    // Also check if `-u __wasm_call_ctors` / `__stack_pointer` / `__indirect_function_table`
+    // was passed. Note: `-u __wasm_call_ctors` retains the symbol without making it callable
+    // (it does NOT set `ctors_callable`).
+    for kg in keep_gids {
+        match ginfo[kg.idx()].synth {
+            .CallCtors => want_ctors = true,
+            .StackPointer => want_sp = true,
+            .IndirectTable => want_ift = true,
+            _ => {}
+        }
+    }
+
+    // Run GC (and if `__wasm_call_ctors` is callable, pull in all `WASM_INIT_FUNCS` and re-run once).
+    let eff_entry = if wo.no_entry { linker.core.GlobalId.nil() } else { entry_gid }
+    let atoms_live = linker.core.mark_live(mut g, eff_entry, roots.view_of(), [], options.gc)
+    if !ctors_callable && live_refs_ctors(g, ginfo.view_of()) {
+        want_ctors = true
+        ctors_callable = true
+    }
+    if !ctors_callable && !ctx.init_funcs.is_empty() {
+        for inf in ctx.init_funcs.view_of() {
+            let sy = g.symbols[inf.sym.idx()]
+            if sy.place != .Discarded {
+                let lbl = g.files[sy.file.idx()].label.clone()
+                fail linker.core.Error.of(.Unsupported, lbl, "WASM_INIT_FUNCS present without referencing or exporting __wasm_call_ctors (pass --export-if-defined=__wasm_call_ctors)")
+            }
+        }
+    }
+    let sorted_inits: Vec<InitFunc> = []
+    if want_ctors && !ctx.init_funcs.is_empty() {
+        for inf in ctx.init_funcs.view_of() {
+            let sy = g.symbols[inf.sym.idx()]
+            let m = ctx.sym_meta[inf.sym.idx()]
+            if m.aux0 != void_ty {
+                let lbl = g.files[sy.file.idx()].label.clone()
+                fail linker.core.Error.of(.MalformedObject, lbl, "WASM_INIT_FUNCS entry '${g.names.display(sy.name)}' must have signature () -> ()")
+            }
+            if sy.bind == .Local {
+                if sy.place == .Atom {
+                    g.atoms[sy.atom.idx()].flags |= linker.core.ATOM_RETAIN
+                    sorted_inits.push(inf)
+                }
+            } else if !sy.global.is_nil() {
+                roots.push(sy.global)
+                sorted_inits.push(inf)
+            }
+        }
+        sort_init_funcs(mut sorted_inits)
+        if options.gc == .Sections {
+            atoms_live = linker.core.mark_live(mut g, eff_entry, roots.view_of(), [], options.gc)
+        }
+    }
+
+    // 4. Scan all live relocations (and init funcs) to resolve imports, weak stubs, and IFT.
+    let rs = ResolveState {
+        imp_funcs: [],
+        imp_globals: [],
+        weak_stubs: [],
+        weak_stub_map: Vec.filled(ctx.types.len(), linker.core.NIL),
+        ift: [],
+        ift_def: Vec.filled(ctx.funcs.len(), 0),
+        ift_imp: [],
+        ift_ctors: 0,
+        need_sp: want_sp,
+        need_ift: want_ift,
+        need_ctors: want_ctors,
+        env_name,
+    }
+    // Resolve any unresolved undefined `WASM_SYM_NO_STRIP` references explicitly.
+    for si in 0..g.symbols.len() {
+        if si >= ctx.sym_meta.len() { break }
+        let sy = g.symbols[si]
+        let m = ctx.sym_meta[si]
+        if sy.bind == .Local || sy.global.is_nil() || sy.place != .Undef || !m.no_strip { continue }
+        let gl = g.globals[sy.global.idx()]
+        if is_global_defined(gl) || ginfo[sy.global.idx()].synth != .Absent { continue }
+        let sid = linker.core.SymId { raw: si.to_u32() }
+        if m.wkind == SYMTAB_FUNCTION {
+            scan_live_sym_ref(g, ctx, mut ginfo, mut rs, sid, R_WASM_FUNCTION_INDEX_LEB, wo.allow_undefined, sy.file)?
+        } else if m.wkind == SYMTAB_GLOBAL {
+            scan_live_sym_ref(g, ctx, mut ginfo, mut rs, sid, R_WASM_GLOBAL_INDEX_LEB, wo.allow_undefined, sy.file)?
+        } else if m.wkind == SYMTAB_TABLE {
+            scan_live_sym_ref(g, ctx, mut ginfo, mut rs, sid, R_WASM_TABLE_NUMBER_LEB, wo.allow_undefined, sy.file)?
+        } else if m.wkind == SYMTAB_DATA && !linker.core.is_weak_undef_ref(sy) {
+            let lbl = g.files[sy.file.idx()].label.clone()
+            fail linker.core.Error.of(.UndefinedSymbol, lbl, "undefined symbol: ${g.names.display(gl.name)}")
+        }
+    }
+    for inf in sorted_inits.view_of() {
+        let sy = g.symbols[inf.sym.idx()]
+        scan_live_sym_ref(g, ctx, mut ginfo, mut rs, inf.sym, R_WASM_FUNCTION_INDEX_LEB, wo.allow_undefined, sy.file)?
+    }
+    for fd in ctx.funcs.view_of() {
+        if !fd.discarded && is_atom_live(g, fd.atom) {
+            scan_atom_relocs(g, ctx, mut ginfo, mut rs, fd.atom, wo.allow_undefined, .Code)?
+        }
+    }
+    for ds in ctx.data_segs.view_of() {
+        if !ds.discarded && is_atom_live(g, ds.atom) {
+            scan_atom_relocs(g, ctx, mut ginfo, mut rs, ds.atom, wo.allow_undefined, .NonCode)?
+        }
+    }
+    for gd in ctx.globals.view_of() {
+        if !gd.discarded && is_atom_live(g, gd.atom) {
+            scan_atom_relocs(g, ctx, mut ginfo, mut rs, gd.atom, wo.allow_undefined, .NonCode)?
+        }
+    }
+
+    // 5. Assign output index spaces (strictly deterministic).
+    let out_types: Vec<u32> = []
+    let type_map: Vec<u32> = Vec.filled(ctx.types.len(), linker.core.NIL)
+    for im in rs.imp_funcs.view_of() {
+        let _ = intern_out_type(mut out_types, mut type_map, im.canon_type)
+    }
+    let ctors_out_ty: u32 = if rs.need_ctors { intern_out_type(mut out_types, mut type_map, void_ty) } else { linker.core.NIL }
+
+    let n_imp_funcs = rs.imp_funcs.len().to_u32()
+    let next_func = n_imp_funcs
+    let ctors_idx: u32 = linker.core.NIL
+    if rs.need_ctors {
+        ctors_idx = next_func
+        next_func += 1
+    }
+    let func_out: Vec<u32> = Vec.filled(ctx.funcs.len(), linker.core.NIL)
+    let live_funcs: Vec<u32> = []
+    for fi in 0..ctx.funcs.len() {
+        let fd = ctx.funcs[fi]
+        if !fd.discarded && is_atom_live(g, fd.atom) {
+            let _ = intern_out_type(mut out_types, mut type_map, fd.canon_type)
+            let tlo = fd.trel_start.to_u64()
+            let thi = tlo + fd.trel_len.to_u64()
+            for ti in tlo..thi {
+                let _ = intern_out_type(mut out_types, mut type_map, ctx.type_relocs[ti].canon_type)
+            }
+            func_out[fi] = next_func
+            next_func += 1
+            live_funcs.push(fi.to_u32())
+        }
+    }
+    let stub_base = next_func
+    for st_ty in rs.weak_stubs.view_of() {
+        let _ = intern_out_type(mut out_types, mut type_map, st_ty)
+        next_func += 1
+    }
+    let n_def_funcs = next_func - n_imp_funcs
+
+    // Tables.
+    let next_tbl: u32 = 0
+    let ift_idx: u32 = linker.core.NIL
+    if rs.need_ift {
+        ift_idx = 0
+        next_tbl = 1
+    }
+    let tbl_out: Vec<u32> = Vec.filled(ctx.tables.len(), linker.core.NIL)
+    let live_tables: Vec<u32> = []
+    for ti in 0..ctx.tables.len() {
+        let td = ctx.tables[ti]
+        if !td.discarded && is_atom_live(g, td.atom) {
+            tbl_out[ti] = next_tbl
+            next_tbl += 1
+            live_tables.push(ti.to_u32())
+        }
+    }
+
+    // 6. Linear memory layout (`.rodata*`, then `.data*`, then `.bss*`).
+    let .Some(stack_sz) = linker.core.align_up(wo.stack_size, WASM_STACK_ALIGN) else {
+        fail linker.core.Error.of(.BadOptions, "stack_size", "stack_size alignment overflow")
+    }
+    let data_start: u64 = if wo.stack_first {
+        stack_sz
+    } else {
+        wo.global_base ?? WASM_DEFAULT_GLOBAL_BASE
+    }
+    let cursor = data_start
+    let data_va: Vec<u32> = Vec.filled(ctx.data_segs.len(), linker.core.NIL)
+    let placed_data: Vec<u32> = []
+    let total_bss: u64 = 0
+    for pass in 0u8..3 {
+        for di in 0..ctx.data_segs.len() {
+            let ds = ctx.data_segs[di]
+            if ds.discarded || !is_atom_live(g, ds.atom) { continue }
+            let want = match pass {
+                0 => ds.is_ro && !ds.is_bss,
+                1 => !ds.is_ro && !ds.is_bss,
+                _ => ds.is_bss,
+            }
+            if !want { continue }
+            let a = g.atoms[ds.atom.idx()]
+            let .Some(va) = linker.core.align_up(cursor, a.align) else {
+                fail linker.core.Error.limit("memory", "Wasm32 linear memory alignment overflow")
+            }
+            let .Some(end) = linker.core.checked_add(va, a.size) else {
+                fail linker.core.Error.limit("memory", "Wasm32 linear memory size overflow")
+            }
+            if end >= 0xFFFF_FFFF {
+                fail linker.core.Error.limit("memory", "Wasm32 static data exceeds 4 GiB address space")
+            }
+            if ds.is_bss {
+                let .Some(nb) = linker.core.checked_add(total_bss, a.size) else {
+                    fail linker.core.Error.limit("memory", "BSS size overflow")
+                }
+                if nb > options.limits.max_bss_bytes {
+                    fail linker.core.Error.limit("memory", "Wasm32 BSS exceeds max_bss_bytes")
+                }
+                total_bss = nb
+            }
+            data_va[di] = va.to_u32()
+            // Under `--import-memory`, the host-supplied memory may contain
+            // non-zero bytes, so emit active zero segments for live `.bss`.
+            if (!ds.is_bss || wo.import_memory) && a.size > 0 {
+                placed_data.push(di.to_u32())
+            }
+            cursor = end
+        }
+    }
+    let data_end = cursor
+    let (stack_low, stack_high, heap_base) = if wo.stack_first {
+        let .Some(hb) = linker.core.align_up(data_end, WASM_STACK_ALIGN) else {
+            fail linker.core.Error.limit("memory", "heap_base alignment overflow")
+        }
+        (0u64, stack_sz, hb)
+    } else {
+        let .Some(sl) = linker.core.align_up(data_end, WASM_STACK_ALIGN) else {
+            fail linker.core.Error.limit("memory", "stack_low alignment overflow")
+        }
+        let .Some(sh) = linker.core.checked_add(sl, stack_sz) else {
+            fail linker.core.Error.limit("memory", "stack_high overflow")
+        }
+        (sl, sh, sh)
+    }
+    if stack_high > 0xFFFF_FFFF || heap_base > 0xFFFF_FFFF {
+        fail linker.core.Error.limit("memory", "Wasm32 stack/heap base exceeds u32 address space")
+    }
+    let .Some(min_mem_bytes) = linker.core.align_up(heap_base, WASM_PAGE_SIZE) else {
+        fail linker.core.Error.limit("memory", "memory page rounding overflow")
+    }
+    if min_mem_bytes > WASM_MAX_MEMORY_BYTES {
+        fail linker.core.Error.limit("memory", "Wasm32 memory exceeds 65536 pages (4 GiB)")
+    }
+    let init_bytes = match wo.initial_memory {
+        .Some(im) => {
+            if im < min_mem_bytes {
+                fail linker.core.Error.of(.BadOptions, "initial_memory", "initial-memory ($im) is too small; need at least $min_mem_bytes bytes")
+            }
+            im
+        }
+        .None => min_mem_bytes,
+    }
+    let max_pages: Option<u32> = match wo.max_memory {
+        .Some(mm) => {
+            if mm < init_bytes {
+                fail linker.core.Error.of(.BadOptions, "max_memory", "max-memory ($mm) is smaller than initial memory ($init_bytes)")
+            }
+            .Some((mm / WASM_PAGE_SIZE).to_u32())
+        }
+        .None => .None,
+    }
+    let ml = MemLayout {
+        global_base: data_start.to_u32(),
+        data_end: data_end.to_u32(),
+        stack_low: stack_low.to_u32(),
+        stack_high: stack_high.to_u32(),
+        heap_base: heap_base.to_u32(),
+        init_pages: (init_bytes / WASM_PAGE_SIZE).to_u32(),
+        max_pages,
+    }
+
+    // Globals (imports, `__stack_pointer`, live defined globals, then exported data globals).
+    let next_glob = rs.imp_globals.len().to_u32()
+    let sp_idx: u32 = linker.core.NIL
+    if rs.need_sp {
+        sp_idx = next_glob
+        next_glob += 1
+    }
+    let glob_out: Vec<u32> = Vec.filled(ctx.globals.len(), linker.core.NIL)
+    let live_globals: Vec<u32> = []
+    for gi in 0..ctx.globals.len() {
+        let gd = ctx.globals[gi]
+        if !gd.discarded && is_atom_live(g, gd.atom) {
+            glob_out[gi] = next_glob
+            next_glob += 1
+            live_globals.push(gi.to_u32())
+        }
+    }
+
+    // 7. Build final deduplicated `EXPORT` list (allocating immutable `i32` globals for data exports).
+    let out_exports: Vec<OutExport> = []
+    let exp_seen = linker.core.NamePool.with_seed(options.hash_seed, 32)
+    let exp_seen_idx: Vec<u32> = []
+    let exp_saw_empty: u32 = linker.core.NIL
+    let data_exp_globals: Vec<DataExpGlobal> = []
+    let synth_data_glob: [u32; 6] = [linker.core.NIL, linker.core.NIL, linker.core.NIL, linker.core.NIL, linker.core.NIL, linker.core.NIL]
+
+    if !wo.import_memory || wo.export_memory {
+        let mname = if wo.export_memory_name.is_empty() {
+            g.names.intern(b"memory")?
+        } else {
+            g.names.intern_str(wo.export_memory_name)?
+        }
+        push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, mname, EXT_MEM, 0)?
+    }
+    if wo.export_table {
+        let tname = g.names.intern(b"__indirect_function_table")?
+        push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, tname, EXT_TABLE, ift_idx)?
+    }
+    for pe_item in pending_exps.view_of() {
+        if pe_item.synth != .Absent {
+            match pe_item.synth {
+                .CallCtors => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_FUNC, ctors_idx)?,
+                .StackPointer => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_GLOBAL, sp_idx)?,
+                .IndirectTable => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_TABLE, ift_idx)?,
+                _ => {
+                    let slot: u64 = match pe_item.synth {
+                        .DataEnd => 0, .HeapBase => 1, .GlobalBase => 2,
+                        .StackLow => 3, .StackHigh => 4, _ => 5,
+                    }
+                    let gidx = if synth_data_glob[slot] != linker.core.NIL {
+                        synth_data_glob[slot]
+                    } else {
+                        let id = next_glob
+                        next_glob += 1
+                        data_exp_globals.push(DataExpGlobal { addr: synth_data_addr(ml, pe_item.synth) })
+                        synth_data_glob[slot] = id
+                        id
+                    }
+                    push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_GLOBAL, gidx)?
+                }
+            }
+            continue
+        }
+        let dsid = if !pe_item.sym.is_nil() {
+            let sy = g.symbols[pe_item.sym.idx()]
+            if sy.bind == .Local || sy.global.is_nil() { continue }
+            let gl = g.globals[sy.global.idx()]
+            if !is_global_defined(gl) || gl.def != pe_item.sym { continue }
+            gl.def
+        } else {
+            g.globals[pe_item.gid.idx()].def
+        }
+        let dsy = g.symbols[dsid.idx()]
+        let dm = ctx.sym_meta[dsid.idx()]
+        match dm.wkind {
+            0 => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_FUNC, func_out[dm.def_idx.to_u64()])?,
+            2 => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_GLOBAL, glob_out[dm.def_idx.to_u64()])?,
+            5 => push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_TABLE, tbl_out[dm.def_idx.to_u64()])?,
+            1 => {
+                let addr = data_va[dm.def_idx.to_u64()] + dsy.value.to_u32()
+                let gidx = if dsy.bind != .Local && !dsy.global.is_nil() && ginfo[dsy.global.idx()].data_exp_glob != linker.core.NIL {
+                    ginfo[dsy.global.idx()].data_exp_glob
+                } else {
+                    let id = next_glob
+                    next_glob += 1
+                    data_exp_globals.push(DataExpGlobal { addr })
+                    if dsy.bind != .Local && !dsy.global.is_nil() {
+                        ginfo[dsy.global.idx()].data_exp_glob = id
+                    }
+                    id
+                }
+                push_unique_export(mut out_exports, mut exp_seen, mut exp_seen_idx, mut exp_saw_empty, g, pe_item.name, EXT_GLOBAL, gidx)?
+            }
+            _ => {}
+        }
+    }
+
+    // 8. Build `PatchEnv` and `CODE` section payload (also recording `func_code_off`).
+    let pe = PatchEnv {
+        func_out,
+        func_code_off: Vec.filled(ctx.funcs.len(), linker.core.NIL),
+        glob_out,
+        tbl_out,
+        data_va,
+        stub_base,
+        ctors_idx,
+        ctors_code_off: linker.core.NIL,
+        ctors_body_len: 0,
+        sp_idx,
+        ift_idx,
+        ml,
+    }
+
+    // Pre-build `__wasm_call_ctors` body if needed.
+    let ctors_body: Vec<u8> = []
+    if rs.need_ctors {
+        ctors_body.push(0x00) // 0 local decls
+        for inf in sorted_inits.view_of() {
+            let fi = resolve_func_out_idx(g, ctx, ginfo.view_of(), rs, pe, inf.sym)
+            ctors_body.push(0x10) // call
+            push_uleb32(mut ctors_body, fi)
+        }
+        ctors_body.push(0x0B) // end
+    }
+
+    let relocs_applied: u64 = 0
+    let code_pay: Vec<u8> = []
+    if n_def_funcs > 0 {
+        push_uleb32(mut code_pay, n_def_funcs)
+        if rs.need_ctors {
+            let bl = ctors_body.len().to_u32()
+            check_out_budget(code_pay.len(), uleb32_len(bl) + ctors_body.len(), max_out)?
+            push_uleb32(mut code_pay, bl)
+            pe.ctors_code_off = code_pay.len().to_u32()
+            pe.ctors_body_len = ctors_body.len()
+            code_pay.push_bytes(ctors_body.view_of())
+        }
+        for fi_u32 in live_funcs.view_of() {
+            let fi = fi_u32.to_u64()
+            let fd = ctx.funcs[fi]
+            let src = g.atom_bytes(fd.atom)
+            let bl = src.len().to_u32()
+            check_out_budget(code_pay.len(), uleb32_len(bl) + src.len(), max_out)?
+            push_uleb32(mut code_pay, bl)
+            let body_base = code_pay.len()
+            // `R_WASM_FUNCTION_OFFSET_I32` measures from start of CODE section payload
+            // to the start of the function body (immediately after `body_size` LEB).
+            pe.func_code_off[fi] = body_base.to_u32()
+            code_pay.push_bytes(src)
+            apply_atom_relocs(mut code_pay, body_base, .None, g, ctx, ginfo.view_of(), rs, pe, fd.atom, mut relocs_applied)?
+            let tlo = fd.trel_start.to_u64()
+            let thi = tlo + fd.trel_len.to_u64()
+            for ti in tlo..thi {
+                let tr = ctx.type_relocs[ti]
+                let out_ti = type_map[tr.canon_type.to_u64()]
+                write_uleb32_fixed5(mut code_pay, body_base + tr.offset.to_u64(), out_ti)
+                relocs_applied += 1
+            }
+        }
+        for _ in 0..rs.weak_stubs.len() {
+            check_out_budget(code_pay.len(), 4, max_out)?
+            code_pay.push(3)    // body_size = 3
+            code_pay.push(0x00) // 0 locals
+            code_pay.push(0x00) // unreachable
+            code_pay.push(0x0B) // end
+        }
+    }
+
+    // Build coalesced active `DATA` runs (and apply `DATA` relocations).
+    let data_runs: Vec<OutDataRun> = []
+    let data_run_bytes: u64 = 0
+    for di_u32 in placed_data.view_of() {
+        let di = di_u32.to_u64()
+        let ds = ctx.data_segs[di]
+        let va = pe.data_va[di]
+        let src = g.atom_bytes(ds.atom)
+        let merged = false
+        if !data_runs.is_empty() {
+            let last_i = data_runs.len() - 1
+            let prev_end = data_runs[last_i].va.to_u64() + data_runs[last_i].bytes.len()
+            let gap = va.to_u64() - prev_end
+            if gap <= MAX_DATA_MERGE_GAP {
+                check_out_budget(data_run_bytes, gap + src.len(), max_out)?
+                for _ in 0..gap { data_runs[last_i].bytes.push(0) }
+                let bbase = data_runs[last_i].bytes.len()
+                data_runs[last_i].bytes.push_bytes(src)
+                apply_atom_relocs(mut data_runs[last_i].bytes, bbase, .Some(va), g, ctx, ginfo.view_of(), rs, pe, ds.atom, mut relocs_applied)?
+                data_run_bytes += gap + src.len()
+                merged = true
+            }
+        }
+        if !merged {
+            check_out_budget(data_run_bytes, src.len(), max_out)?
+            let buf: Vec<u8> = Vec.with_capacity(src.len())
+            buf.push_bytes(src)
+            apply_atom_relocs(mut buf, 0, .Some(va), g, ctx, ginfo.view_of(), rs, pe, ds.atom, mut relocs_applied)?
+            data_run_bytes += src.len()
+            data_runs.push(OutDataRun { va, bytes: move buf })
+        }
+    }
+
+    // 9. Assemble final Wasm32 binary in strict Core Spec 2.0 section order.
+    let out: Vec<u8> = Vec.with_capacity(64 + code_pay.len() + data_run_bytes)
+    out.push_bytes([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+
+    // SEC_TYPE (1)
+    if !out_types.is_empty() {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, out_types.len().to_u32())
+        for cid in out_types.view_of() {
+            pay.push_bytes(ctx.type_slice(cid))
+        }
+        append_section_checked(mut out, SEC_TYPE, pay.view_of(), max_out)?
+    }
+
+    // SEC_IMPORT (2)
+    let n_imports = (if wo.import_memory { 1u64 } else { 0 }) + rs.imp_funcs.len() + rs.imp_globals.len()
+    if n_imports > 0 {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, n_imports.to_u32())
+        if wo.import_memory {
+            push_wasm_name(mut pay, b"env")
+            push_wasm_name(mut pay, b"memory")
+            pay.push(EXT_MEM)
+            push_limits(mut pay, ml.init_pages, ml.max_pages)
+        }
+        for im in rs.imp_funcs.view_of() {
+            push_wasm_name(mut pay, g.names.bytes_of(im.mod_name))
+            push_wasm_name(mut pay, g.names.bytes_of(im.field_name))
+            pay.push(EXT_FUNC)
+            push_uleb32(mut pay, type_map[im.canon_type.to_u64()])
+        }
+        for im in rs.imp_globals.view_of() {
+            push_wasm_name(mut pay, g.names.bytes_of(im.mod_name))
+            push_wasm_name(mut pay, g.names.bytes_of(im.field_name))
+            pay.push(EXT_GLOBAL)
+            pay.push(im.valtype)
+            pay.push(if im.mutable { 1 } else { 0 })
+        }
+        append_section_checked(mut out, SEC_IMPORT, pay.view_of(), max_out)?
+    }
+
+    // SEC_FUNCTION (3)
+    if n_def_funcs > 0 {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, n_def_funcs)
+        if rs.need_ctors { push_uleb32(mut pay, ctors_out_ty) }
+        for fi_u32 in live_funcs.view_of() {
+            push_uleb32(mut pay, type_map[ctx.funcs[fi_u32.to_u64()].canon_type.to_u64()])
+        }
+        for st_ty in rs.weak_stubs.view_of() {
+            push_uleb32(mut pay, type_map[st_ty.to_u64()])
+        }
+        append_section_checked(mut out, SEC_FUNCTION, pay.view_of(), max_out)?
+    }
+
+    // SEC_TABLE (4)
+    if next_tbl > 0 {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, next_tbl)
+        if rs.need_ift {
+            let tsz = (1 + rs.ift.len()).to_u32()
+            pay.push(REF_FUNC)
+            push_limits(mut pay, tsz, .Some(tsz))
+        }
+        for ti_u32 in live_tables.view_of() {
+            let td = ctx.tables[ti_u32.to_u64()]
+            pay.push(td.reftype)
+            push_limits(mut pay, td.min_len, if td.has_max { .Some(td.max_len) } else { .None })
+        }
+        append_section_checked(mut out, SEC_TABLE, pay.view_of(), max_out)?
+    }
+
+    // SEC_MEMORY (5)
+    if !wo.import_memory {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, 1)
+        push_limits(mut pay, ml.init_pages, ml.max_pages)
+        append_section_checked(mut out, SEC_MEMORY, pay.view_of(), max_out)?
+    }
+
+    // SEC_GLOBAL (6)
+    let n_def_globals = (if rs.need_sp { 1u64 } else { 0 }) + live_globals.len() + data_exp_globals.len()
+    if n_def_globals > 0 {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, n_def_globals.to_u32())
+        if rs.need_sp {
+            pay.push(VAL_I32)
+            pay.push(1) // mutable
+            pay.push(0x41) // i32.const
+            push_sleb32(mut pay, ml.stack_high)
+            pay.push(0x0B)
+        }
+        for gi_u32 in live_globals.view_of() {
+            let gd = ctx.globals[gi_u32.to_u64()]
+            pay.push(gd.valtype)
+            pay.push(if gd.mutable { 1 } else { 0 })
+            let src = g.atom_bytes(gd.atom)
+            let ibase = pay.len()
+            pay.push_bytes(src)
+            apply_atom_relocs(mut pay, ibase, .None, g, ctx, ginfo.view_of(), rs, pe, gd.atom, mut relocs_applied)?
+        }
+        for deg in data_exp_globals.view_of() {
+            pay.push(VAL_I32)
+            pay.push(0) // immutable
+            pay.push(0x41)
+            push_sleb32(mut pay, deg.addr)
+            pay.push(0x0B)
+        }
+        append_section_checked(mut out, SEC_GLOBAL, pay.view_of(), max_out)?
+    }
+
+    // SEC_EXPORT (7)
+    if !out_exports.is_empty() {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, out_exports.len().to_u32())
+        for oe in out_exports.view_of() {
+            push_wasm_name(mut pay, g.names.bytes_of(oe.name))
+            pay.push(oe.kind)
+            push_uleb32(mut pay, oe.idx)
+        }
+        append_section_checked(mut out, SEC_EXPORT, pay.view_of(), max_out)?
+    }
+
+    // SEC_ELEMENT (9)
+    if !rs.ift.is_empty() {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, 1)
+        pay.push(0x00) // active, table 0
+        pay.push(0x41) // i32.const 1 (slot 0 is reserved for NULL)
+        push_sleb32(mut pay, 1)
+        pay.push(0x0B)
+        push_uleb32(mut pay, rs.ift.len().to_u32())
+        for fr in rs.ift.view_of() {
+            let fi = match fr {
+                .Imp { idx } => idx,
+                .Ctors => ctors_idx,
+                .Def { fi: dfi } => pe.func_out[dfi.to_u64()],
+            }
+            push_uleb32(mut pay, fi)
+        }
+        append_section_checked(mut out, SEC_ELEMENT, pay.view_of(), max_out)?
+    }
+
+    // SEC_DATA_COUNT (12) - precedes CODE in Wasm 2.0.
+    if ctx.saw_data_count || (has_bulk_mem && !data_runs.is_empty()) {
+        let pay: Vec<u8> = []
+        push_uleb32(mut pay, data_runs.len().to_u32())
+        append_section_checked(mut out, SEC_DATA_COUNT, pay.view_of(), max_out)?
+    }
+
+    // SEC_CODE (10)
+    if n_def_funcs > 0 {
+        append_section_checked(mut out, SEC_CODE, code_pay.view_of(), max_out)?
+    }
+
+    // SEC_DATA (11)
+    if !data_runs.is_empty() {
+        let pay: Vec<u8> = Vec.with_capacity(data_run_bytes + data_runs.len() * 12 + 5)
+        push_uleb32(mut pay, data_runs.len().to_u32())
+        for dr in data_runs.view_of() {
+            pay.push(0x00) // active, mem 0
+            pay.push(0x41) // i32.const
+            push_sleb32(mut pay, dr.va)
+            pay.push(0x0B)
+            push_uleb32(mut pay, dr.bytes.len().to_u32())
+            pay.push_bytes(dr.bytes.view_of())
+        }
+        append_section_checked(mut out, SEC_DATA, pay.view_of(), max_out)?
+    }
+
+    // Custom `.debug_*` sections (when unstripped).
+    if options.strip != .All && !options.strip_debug && !ctx.debug_secs.is_empty() {
+        emit_debug_sections(mut out, g, ctx, ginfo.view_of(), rs, pe, options.hash_seed, max_out, mut relocs_applied)?
+    }
+
+    // Custom `name` section (when unstripped).
+    if options.strip != .All && !options.strip_debug {
+        emit_name_section(mut out, g, ctx, rs, live_funcs.view_of(), ctors_idx, wo.module_name, options.strip == .Locals, max_out)?
+    }
+
+    // Custom `target_features` section (when non-empty).
+    if !merged_feats.is_empty() {
+        let pay: Vec<u8> = []
+        push_wasm_name(mut pay, b"target_features")
+        push_uleb32(mut pay, merged_feats.len().to_u32())
+        for fnm in merged_feats.view_of() {
+            pay.push(FEAT_USED)
+            push_wasm_name(mut pay, g.names.bytes_of(fnm))
+        }
+        append_section_checked(mut out, SEC_CUSTOM, pay.view_of(), max_out)?
+    }
+
+    // Always-on independent post-emit structural verifier.
+    verify_emitted(out.view_of(), options.hash_seed)?
+
+    EmitResult { bytes: move out, atoms_live, relocs_applied }
+}
+
+priv fn emit_name_section(
+    mut out: Vec<u8>,
+    g: linker.core.Graph,
+    ctx: Context,
+    rs: ResolveState,
+    live_funcs: [u32],
+    ctors_idx: u32,
+    module_name: str,
+    strip_locals: bool,
+    max_out: u64,
+) -> () fails { linker.core.Error } {
+    let body: Vec<u8> = []
+    if !module_name.is_empty() {
+        let mb = std.bytes.of_str(module_name)
+        let sub: Vec<u8> = []
+        push_wasm_name(mut sub, mb.view_of())
+        body.push(NAME_SUB_MODULE)
+        push_uleb32(mut body, sub.len().to_u32())
+        body.push_bytes(sub.view_of())
+    }
+    // Function names in strictly ascending output function index order.
+    let entries: Vec<u8> = []
+    let cnt: u32 = 0
+    for i in 0..rs.imp_funcs.len() {
+        let nm = g.names.bytes_of(g.globals[rs.imp_funcs[i].gid.idx()].name)
+        if !nm.is_empty() {
+            push_uleb32(mut entries, i.to_u32())
+            push_wasm_name(mut entries, nm)
+            cnt += 1
+        }
+    }
+    if rs.need_ctors {
+        push_uleb32(mut entries, ctors_idx)
+        push_wasm_name(mut entries, b"__wasm_call_ctors")
+        cnt += 1
+    }
+    let fidx = rs.imp_funcs.len().to_u32() + (if rs.need_ctors { 1 } else { 0 })
+    for fi_u32 in live_funcs {
+        let fd = ctx.funcs[fi_u32.to_u64()]
+        if !fd.name.is_empty() && !(strip_locals && fd.is_local) {
+            push_uleb32(mut entries, fidx)
+            push_wasm_name(mut entries, g.names.bytes_of(fd.name))
+            cnt += 1
+        }
+        fidx += 1
+    }
+    if cnt > 0 {
+        let sub: Vec<u8> = Vec.with_capacity(entries.len() + 5)
+        push_uleb32(mut sub, cnt)
+        sub.push_bytes(entries.view_of())
+        body.push(NAME_SUB_FUNCTION)
+        push_uleb32(mut body, sub.len().to_u32())
+        body.push_bytes(sub.view_of())
+    }
+    if body.is_empty() { return }
+    let pay: Vec<u8> = Vec.with_capacity(5 + body.len())
+    push_wasm_name(mut pay, b"name")
+    pay.push_bytes(body.view_of())
+    append_section_checked(mut out, SEC_CUSTOM, pay.view_of(), max_out)?
+}
+
+priv fn emit_debug_sections(
+    mut out: Vec<u8>,
+    g: linker.core.Graph,
+    ctx: Context,
+    ginfo: [GInfo],
+    rs: ResolveState,
+    pe: PatchEnv,
+    seed: [u8; 16],
+    max_out: u64,
+    mut relocs_applied: u64,
+) -> () fails { linker.core.Error } {
+    // Group retained `.debug_*` sections by name in O(n) using a seeded
+    // `NamePool` and flat per-group singly-linked lists preserving first-seen order.
+    let n_secs = ctx.debug_secs.len()
+    let name_map = linker.core.NamePool.with_seed(seed, if n_secs > 64 { 64 } else { n_secs })
+    let pool_to_group: Vec<u32> = []
+    let group_names: Vec<linker.core.NameId> = []
+    let group_sizes: Vec<u64> = []
+    let group_head: Vec<u32> = []
+    let group_tail: Vec<u32> = []
+    let sec_next: Vec<u32> = Vec.filled(n_secs, linker.core.NIL)
+    let sec_off: Vec<u32> = Vec.filled(n_secs, linker.core.NIL)
+    for i in 0..n_secs {
+        let ds = ctx.debug_secs[i]
+        let nb = g.names.bytes_of(ds.name)
+        let pid = name_map.intern(nb)?
+        let pu = pid.idx()
+        if pool_to_group.len() <= pu {
+            pool_to_group.reserve(pu + 1 - pool_to_group.len())
+            while pool_to_group.len() <= pu { pool_to_group.push(linker.core.NIL) }
+        }
+        let gi = pool_to_group[pu]
+        if gi == linker.core.NIL {
+            gi = group_names.len().to_u32()
+            pool_to_group[pu] = gi
+            group_names.push(ds.name)
+            group_sizes.push(0)
+            group_head.push(linker.core.NIL)
+            group_tail.push(linker.core.NIL)
+        }
+        let gu = gi.to_u64()
+        let cur = group_sizes[gu]
+        let .Some(nxt) = linker.core.checked_add(cur, ds.size) else {
+            fail linker.core.Error.limit("debug", "merged .debug_* section size overflow")
+        }
+        if nxt > std.u32.MAX.to_u64() || nxt > max_out {
+            fail linker.core.Error.limit("debug", "merged .debug_* section exceeds limit")
+        }
+        let iu = i.to_u32()
+        if group_head[gu] == linker.core.NIL {
+            group_head[gu] = iu
+        } else {
+            sec_next[group_tail[gu].to_u64()] = iu
+        }
+        group_tail[gu] = iu
+        sec_off[i] = cur.to_u32()
+        group_sizes[gu] = nxt
+    }
+
+    for k in 0..group_names.len() {
+        let nm = g.names.bytes_of(group_names[k])
+        let is_range_or_loc = std.bytes.eq(nm, b".debug_ranges") || std.bytes.eq(nm, b".debug_loc")
+        let tombstone: u32 = if is_range_or_loc { 0xFFFF_FFFE } else { 0xFFFF_FFFF }
+        let pay: Vec<u8> = Vec.with_capacity(uleb32_len(nm.len().to_u32()) + nm.len() + group_sizes[k])
+        push_wasm_name(mut pay, nm)
+        let body_start = pay.len()
+        let cur_idx = group_head[k]
+        while cur_idx != linker.core.NIL {
+            let i = cur_idx.to_u64()
+            cur_idx = sec_next[i]
+            let ds = ctx.debug_secs[i]
+            let raw = g.blob_bytes(ds.blob)
+            let dst_base = body_start + sec_off[i].to_u64()
+            pay.push_bytes(raw[ds.data_off..ds.data_off + ds.size])
+            let lbl = g.files[ds.file.idx()].label.clone()
+            let rlo = ds.rel_start.to_u64()
+            let rhi = rlo + ds.rel_len.to_u64()
+            for ri in rlo..rhi {
+                let r = ctx.debug_relocs[ri]
+                let dst = dst_base + r.offset.to_u64()
+                let sy = g.symbols[r.sym.idx()]
+                let m = ctx.sym_meta[r.sym.idx()]
+                if !reloc_allowed_in_debug(r.code) {
+                    fail linker.core.Error.of(.Unsupported, lbl, "unsupported debug relocation type ${r.code}")
+                }
+                check_reloc_sym_kind(r.code, m.wkind, lbl)?
+                // Tombstone references to losing COMDAT copies instead of
+                // redirecting them to the winning copy (avoids overlapping CU ranges).
+                if sy.place == .Discarded {
+                    write_u32_le(mut pay, dst, tombstone)
+                    relocs_applied += 1
+                    continue
+                }
+                if sy.bind != .Local && !sy.global.is_nil() {
+                    let gl = g.globals[sy.global.idx()]
+                    let gi = ginfo[sy.global.idx()]
+                    // Tombstone references to overridden non-COMDAT weak definitions
+                    // so compile-unit ranges do not overlap the winning definition.
+                    if sy.place == .Atom && is_global_defined(gl) && gl.def != r.sym {
+                        write_u32_le(mut pay, dst, tombstone)
+                        relocs_applied += 1
+                        continue
+                    }
+                    if is_global_defined(gl) || gi.synth != .Absent {
+                        if gi.wkind != m.wkind {
+                            fail linker.core.Error.of(.MalformedObject, lbl, "symbol kind mismatch for '${g.names.display(gl.name)}'")
+                        }
+                        // Debug-only signature/type mismatch: tombstone instead of failing the link.
+                        let ty_mismatch = (m.wkind == SYMTAB_FUNCTION && gi.canon_type != m.aux0)
+                            || (m.wkind == SYMTAB_GLOBAL && (gi.valtype != m.valtype || gi.mutable != m.mutable))
+                            || (m.wkind == SYMTAB_TABLE && gi.valtype != m.valtype)
+                        if ty_mismatch {
+                            write_u32_le(mut pay, dst, tombstone)
+                            relocs_applied += 1
+                            continue
+                        }
+                    }
+                }
+                let val: u32 = match r.code {
+                    8 => match resolve_func_code_span(g, ctx, ginfo, pe, r.sym) {
+                        .Some((co, blen)) => eval_bounded_offset(co, r.addend.to_i64(), blen, lbl, "FUNCTION_OFFSET_I32")?,
+                        .None => tombstone,
+                    },
+                    9 => {
+                        let tdid = m.aux0
+                        if tdid == linker.core.NIL || sec_off[tdid.to_u64()] == linker.core.NIL {
+                            tombstone
+                        } else {
+                            let tu = tdid.to_u64()
+                            eval_bounded_offset(sec_off[tu], r.addend.to_i64(), ctx.debug_secs[tu].size, lbl, "SECTION_OFFSET_I32")?
+                        }
+                    }
+                    5 => match resolve_data_addr(g, ctx, ginfo, pe, r.sym) {
+                        .Defined { addr } => eval_addr_u32(addr, r.addend.to_i64(), true, lbl)?,
+                        .UndefWeak => 0,
+                        .Dead => tombstone,
+                    },
+                    2 => resolve_table_slot(g, ctx, ginfo, rs, r.sym),
+                    13 => {
+                        let gv = resolve_global_out_idx(g, ctx, ginfo, pe, r.sym)
+                        if gv == linker.core.NIL { tombstone } else { gv }
+                    }
+                    _ => fail linker.core.Error.of(.Unsupported, lbl, "unsupported debug relocation type ${r.code}"),
+                }
+                write_u32_le(mut pay, dst, val)
+                relocs_applied += 1
+            }
+        }
+        append_section_checked(mut out, SEC_CUSTOM, pay.view_of(), max_out)?
+    }
+}

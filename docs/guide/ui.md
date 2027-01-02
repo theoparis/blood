@@ -1,25 +1,20 @@
-# Native UI and Terminal UI
+# Native UI
 
-`pkg/ui` builds desktop/iOS/Wasm windows; `pkg/tui` is a cell terminal UI over slab-free `pkg/terminal`; both share `pkg/ui/tokens`.
+`pkg/ui` builds desktop, iOS, Android and Wasm windows; shares `pkg/ui/tokens` and `pkg/ui/doc` with `pkg/tui` (terminal UIs: `blood guide tui`).
 
 | Target | Entry |
 |---|---|
-| Desktop | `ui.app.run` (1 window), `ui.app.Runner` (multi-window); low-level `ui.Scene`, `ui.Window` |
-| iOS / Web | `ui.App<Msg>` via `ui.ios.Surface<Msg>` / `ui.web.Surface<Msg>` |
-| UI kit | `ui.kit` (`switch`, `segments`, `field`, `rolling_number`); `ui.desktop.Host` (`.Live`/`.Memory`) |
-| Terminal | `pkg/tui` + `tui.Runtime` over `pkg/terminal` |
+| Desktop | `ui.app.run` (1 window), `ui.app.Runner` (multi-window); `ui.Scene`, `ui.Window` |
+| iOS / Android / Web | `ui.App<Msg>` via `ui.ios.Surface<Msg>`, `ui.android.Surface<Msg>`, `ui.web.Surface<Msg>` |
+| Kit / OS / Pane | `ui.kit`; `ui.desktop.{Host,CredentialHost}` (`.Live`/`.Memory`); `ui.terminal` |
 
-## The app
+## App, groups, and leaves
 
-`ui.app.run` (`pkg/ui/app`): `draw: (S, mut ui.View<Msg>) -> ()`, `on: (mut S, move Msg, mut ui.Cmds<Msg>) -> ()` (inline closure or bare `fn`; use an inline closure when calling a `needs` function, as callback types cannot write `needs`). iOS/Web/manual loops use `ui.App<Msg>` + `ui.dispatch(mut w, mut app, msg)`; outside `on`, call `w.invalidate()`.
+`ui.app.run` (`pkg/ui/app`): `draw: (S, mut ui.View<Msg>) -> ()`, `on: (mut S, move Msg, mut ui.Cmds<Msg>) -> ()` (closure or bare `fn`; use inline closure for `needs` calls, as callback types cannot write `needs`). iOS/Android/Web/manual loops: `ui.App<Msg>` + `ui.dispatch(mut w, mut app, msg)`.
 
-Groups (`defer`-scoped blocks): `v.col`/`row`/`stack`/`scroll(key, ui.Box{..}) { mut v => ... }`, indexed `row_ix`/`col_ix`, auto-keyed `vstack`/`hstack`/`zstack` (`_box`), borrowed-context `*_ctx`, `grid`, `list`, memoized `col_rev`/`row_rev` (skips capture around `v.canvas` or live text fields); keep manual `open_*`/`end(move g)` in primitives with immediate `defer` and direct `body(mut v)`.
+Groups (`defer`-scoped): `v.col`/`row`/`stack`/`scroll(key, ui.Box{..}) { v => ... }`, `row_ix`/`col_ix`/`stack_ix`, `vstack`/`hstack`/`zstack` (`*_box`), `*_ctx`, `grid`, `list`, memoized `col_rev`/`row_rev` (`v.memo`). Keep manual `open_*`/`end(move g)` in primitives with immediate `defer` and direct `body(mut v)`.
 
-Leaves: `v.text`, `button`, `label`, `toggle`, `field`/`text_field`, `editor`, `image`, `canvas`, `rect` (unstyled leaves have `*_styled` except `field`/`text_field`/`editor`); `v.on_click(move msg)`, `v.key(key, mods, msg)`, `ui.key("a").child("b")`.
-
-`ui.Box` is layout-only (`w`, `h = .Hug`, `gap`, `align`, `justify`, `pad = ui.Insets.unset()`, `style`; `with_pad{,_all,_xy}`; set `Box.pad` overrides `Style.pad`); `h: .Fill` fills vertically. `ui.Style` (`@derive(Eq, Hash, Copy)`) owns `pad`, `bg`, `hover_bg`, `pressed_bg`, `border`, `color`, `font`, `radius`, `corners`, `opacity`, `clip_children`, `transition`, overlays.
-
-`ui.Box` defaults to `w: .Fill, h: .Hug` (contrast `tui.Box` below). `pressed_bg` wins when pressed or keyboard-focus-visible (else `hover_bg`); explicit `bg: .Some(c)` disables auto-tinting; no `hover_color`/`hover_border`. Derive via `with_*` or `ui.Style { ..., ..base }`; inline `style: v.style(...)` for one use, hoist `let st = v.style(...)` outside loops when reused, and never cache a `StyleId` across frames (no post-hoc setters; use `Scene.intern_style` outside `draw`). `ui.Color` stores linear RGBA: blend in encoded sRGB with `Color.over_srgb`/`mix_srgb` (plus `with_alpha`/`scale_alpha`) (not linear). `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
+Leaves: `v.text`, `text_box`, `label`, `button`, `button_box`, `action`, `toggle`, `field`/`text_field`, `editor`, `image`, `icon`, `canvas`/`canvas_static`, `rect`, `spacer`/`space`, `surface` (unstyled leaves add `*_styled`, except `text`/`*_box`/`rect`/`space`/`field`/`text_field`/`editor`). `v.on_click(move msg)`, `on_right_click`, `on_drag`, `on_input`, `v.key(key, mods, msg)`, `ui.key("a").child("b")`.
 
 Minimal app (below `namespace app`):
 
@@ -27,35 +22,49 @@ Minimal app (below `namespace app`):
 @derive(Copy, Eq) pub enum Msg { Flip }
 @derive(Copy) pub struct Prefs { checked: bool = false }
 fn draw(s: Prefs, mut v: ui.View<Msg>) {
-    v.col("s", ui.Box { gap: 8.0 }) { mut v => ui.kit.switch(mut v, "s", "On", s.checked, Msg.Flip, .Dark) }
+    v.col("s", ui.Box { gap: 8.0 }) { v => ui.kit.switch(mut v, "s", "On", s.checked, Msg.Flip, .Dark) }
 }
 fn on(mut s: Prefs, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { match move msg { Msg.Flip => s.checked = !s.checked } }
 pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200.0, Prefs {}, draw, on) } }
 ```
 
-`ui.Cmds`: `push`, `send`, `after`, `focus`, `animate`, `quit`, `fullscreen`. Motion: `Style.animate`, `transition`, `fade_enter`/`exit`, `snap_children`, `v.spring_size()`, `v.spring(name, target, token)` (animated value), `slide_text`, `shared(tag)`; `w.prefer(.Full|.Reduced|.Instant)`.
+`ui.Cmds`: `push`, `send`, `after`, `focus`, `animate`, `quit`, `fullscreen`, `scope`, `set_enabled`, `revoke`, `retire`. Motion: `Style.animate`, `transition`, `fade_enter`/`fade_exit`, `snap_children`, `v.spring_size()`, `v.spring(name, target, token)`, `slide_text`, `shared(tag)`; `w.prefer(.Full|.Reduced|.Instant)`.
+
+## Layout, style, and responsive sizing
+
+`ui.Box` (layout-only): `w: .Fill, h: .Hug, gap: 0.0, align: .Start, justify: .Start, pad: ui.Insets.unset()`, `min_w`/`max_w`/`min_h`/`max_h`, `style` (`Box.fill`/`hug`, `with_pad{,_all,_xy}`). Set `Box.pad` overrides `Style.pad`; `h: .Fill` fills vertically (contrast `tui.Box`: `.Hug`/`.Hug`/`.Stretch`).
+
+`ui.Style` (`@derive(Eq, Hash, Copy)`): `pad`, `bg`/`hover_bg`/`pressed_bg`, `border_w`, `border`/`hover_border`/`pressed_border`, `color`/`hover_color`/`pressed_color`, `font`, `radius`/`radii`/`corners`, `opacity`/`hover_opacity`/`pressed_opacity`, `inherit_hover`, `clip_children`, `transition`, `overlay`/`blocks_input`. Paint-only: `pressed_*` wins when pressed or keyboard-focused, else `hover_*`; explicit `bg: .Some(c)` disables auto-tinting. Derive via `with_*` or `ui.Style { ..., ..base }`; inline `v.style(...)` once, hoist out of loops (no post-hoc setters; `Scene.intern_style` outside `draw`).
+
+`ui.Color` is linear RGBA: blend in sRGB via `Color.over_srgb`/`mix_srgb` (`with_alpha`/`scale_alpha`). `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
+
+Responsive: prefer `ui.Sizing` (`.Fill`, `.Hug`, `.Fixed`), `min_*`/`max_*`, `v.flex`, and `grid` `ui.GridTrack` (`.Fr`, `.Fixed`, `.Auto`). Avoid `v.width()`/`v.height()` in `draw` except breakpoints: they (and `v.list()`) set `Scene.reads_viewport()`, disabling live resize and tripping `LayoutRule.ViewportRead` (with `check_viewport_read: true`).
 
 ## Text fields
 
-- Simple: `v.field(key, label, value, spec, send)` (`ui.FieldSpec`; keyed by `ui.Id`). Full: `ui.TextField`, `v.text_field(key, label, f, spec, send)`, `f.apply_change(change)`.
-- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; routes keys/clip & `edit_field` (no OS IME/caret paint/Up/Down/hit); `Scene.{edit,mark,reconcile}_document`.
+- `v.field(key, label, value, spec, send)` (`ui.FieldSpec`, keyed by `ui.Id`); full: `ui.TextField`, `v.text_field(key, label, f, spec, send)`, `f.apply_change(change)`.
+- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; keys/clip/IME and `edit_field`, 2D chrome/Up-Down/hit (no `PageUp`/`PageDown` or wheel); `Scene.{edit,mark,reconcile}_document`.
 
-## Window loop and tests
+## `ui.kit` (26 public files, `namespace ui.kit`)
 
-`ui.app.run(title, w, h, move state, draw, on) -> u8` (`0` clean, `2` open failed; dark standard window). Multi-window: `ui.app.Runner.open<WinId, Msg>()`, `defer r.close()`, `r.next(mut state, shell, draw, update) -> bool`. Manifest: `Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }`, `Dep { name: "ui.app", source: .Blood, allow_ffi: true }` (`.Dark` skips `ui.tokens`). Low-level: `ui.Scene.open`, `ui.Window.open`, `sh.run_app`, `poll_inputs`/`step_host`.
+- **Actions/inputs:** `button`/`icon_button`, `checkbox`, `switch`/`switch_compact`, `radio_row`/`radio_group`, `slider`/`range_slider`, `segments`/`field`, `segments_of`, `select`/`menu`, `NumberInput`/`number_field`/`number_scrub`.
+- **Surfaces/nav:** `card`/`panel`/`section_heading`/`divider_h`/`divider_v`, `card_toned`/`card_titled`, `divider_oriented`, `tabs`, `AccordionState`/`accordion_section`, `skeleton`/`skeleton_lines`/`accordion`.
+- **Overlays/feedback/display:** `dialog`, `drawer`, `PopoverState`/`popover`, `MenuState`/`menu_with`, `TooltipState`/`tooltip_with`, `callout`/`toast`/`empty_state`/`tooltip`, `ToastQueue`/`toast_stack`, `progress_bar`/`meter`/`spinner`, `badge`/`kbd`, `avatar_initials`/`avatar_image`, `rolling_number`/`NumberType`.
 
-Tests: `ui.FakeShell {}`, `ui.Window.headless(.Dark)`, `ui.OutlineText {}`; warm twice + `invalidate()` before `std.perf.heap_allocs() == before`.
+## Draw-purity and redraw traps
 
-Never write `Window.core.fb`/`sh.a11y_*`; measure via `v.measure_text`/`measure_bytes`; `Style.overlay: true` defaults `blocks_input: true`.
+- `draw` replays on event probes and `v.measure_text`/`measure_bytes` misses (up to `ui.engine.MAX_MEASURE_PASSES` = 4): no I/O, mutation or RNG; `return` exits only the block.
+- Never cache `StyleId` across frames. `v.hovered()`/`is_hovered`/`hover_within` rebuild `draw` instead of paint-only `hover_*`.
+- `col_rev`/`row_rev` skip capture around `v.canvas` (use `canvas_static` if pure), `v.spring` and live fields/`v.editor`; `rev` must cover `b`, style and children.
+- Outside `on`, call `w.invalidate()` (`Runner.invalidate`/`invalidate_all`). `Style.overlay: true` defaults `blocks_input: true`.
+- `Input.Down` blurs before `Input.Up` fires `on_click` (keep an outer draft for cancel). Never write `Window.core.fb`/`sh.a11y_*`.
 
-## Terminal UIs
+## Loop, tests, and `pkg/ui/inspect`
 
-`pkg/tui` gives retained-frame terminal UIs (whole-cell integer layout, focus, widgets, `View<Msg>`, `TestApp`), zero C, no `pkg/ui` desktop/GPU dependency.
+`ui.app.run(title, w, h, move state, draw, on) -> u8` (`0` clean, `2` open failed; dark window). Multi-window: `ui.app.Runner.open<WinId, Msg>()` (`open_headless`), `defer r.close()`, `r.next(mut state, shell, draw, update) -> bool`. Manifest: `Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }`, `Dep { name: "ui.app", source: .Blood, allow_ffi: true }` (`.Dark` skips `ui.tokens`). Low-level: `ui.Scene.open`, `ui.Window.open`, `sh.run_app`, `sh.poll_inputs`, `w.step_host`.
 
-- Builders: `defer`-scoped trailing blocks `v.col`/`v.row`/`v.box`/`v.scroll`/`v.overlay`/`v.rich` with `{ v => ... }`, plus `v.keyed`/`v.indexed`. `tui.Box` defaults to `width: .Hug, height: .Hug, align: .Stretch` with defaulted flat `Copy` options (omit empty `tui.Box {}`). Layout containers need no key. Without one, `focusable: true` or `hover_background` gives a container an `Id` from its position: use `*_keyed` if containers like it can come and go before it (`to_scroll`/`to_overlay` drop `hover_background`). `v.scope_hovered()` returns `false` directly under `keyed`/`indexed` (use `v.is_hovered(v.child_id(k))` or `is_hovered_exact`). Stateful leaves (`v.scroll`, `v.overlay`, `v.button`, `v.canvas`) require `key: str`.
-- Leaves: `text`, `text_untrusted`, `span`, `button`, `canvas`, `input_box`, `tui.text_input`; always `v.text_untrusted` for external strings. `v.span` inside `v.rich` inherits foreground/background and ORs attributes; containers skip filling unset matching `bg`, so keep explicit `background:` only when a child can overlap an earlier sibling or overflowing `Row`. `v.on_click`, `v.on_hover`, and `v.on_backdrop_click` (overlay-only) attach inside/after a block.
-- Runtime: `tui.Runtime.new<Msg>(cols, rows, theme, caps, cfg)`; loop `tui.run(mut rt, mut state, config, wch, rx_ch, draw, on, on_event)`. Custom: `rt.poll_host`, `rt.step_bytes`, `rt.route_event`, `rt.keys.wait_deadline`; keep `draw` repeatable. Render `rt.render(now_ns, draw)` + `rt.flush(mut h)`.
-- Lists/text: `tui.VList.new(cap)` (`push`, `prepend`, `set_height`), `visible_range(viewport_h, overscan)` -> `first..end`, `offset_y`, mount in `v.scroll` with `vr.offset_y - vr.first_y`. `terminal.has_term_hazard(s)`, `terminal.sanitize(s)`; `s.str_width()`, `ui.tokens.fit(s, w, .Middle)`, `ui.tokens.wrap_break(...) -> { end, next, cols }`.
-- `pkg/terminal`: `terminal.Screen.new(look, cols, rows)`; `u.keys_from_start()` before each read; drain `u.read_event(input)` until `terminal.Event.None`; `u.wait_deadline(app_deadline)`. `u.present(rev)` fills `u.out` and returns its byte count (`0` if nothing changed); pass that to `h.show(mut u, bytes)` every turn.
+Tests (`namespace ui`): `FakeShell {}`, `Window.headless(.Dark)`, `OutlineText {}`/`TestText`, `Tape.run`/`run_with`; warm twice + `invalidate()` before `std.perf.heap_allocs() == before`.
 
-See also: `pkg/ui/README.md`, `pkg/tui/README.md`, `pkg/tui/INTERFACE.md`, `blood guide std`, `blood guide style`
+Lints (`namespace ui`): `lint_layout`/`lint_layout_frame` (`LayoutLintConfig.strict()`, 18 `LayoutRule`s incl. `TinyHitTarget`, `ClipSlice`, `SiblingOverlap`, `DuplicateSiblingKey`, `ViewportRead`, `LowContrast`, `HoverLayoutShift`, `AuditDefect`), `lint_viewport_read`, `lint_contrast`/`lint_contrast_pixels`, `snapshot_rects` + `lint_layout_invariance`, `audit_frame_panes` (9 `AuditKind`s).
+
+See also: `pkg/ui/README.md`, `blood guide tui`, `blood guide std`, `blood guide style`

@@ -1,0 +1,2517 @@
+namespace backend.opt
+
+// Dead Store Elimination: store-back forwarding elimination, block-local backward
+// dead-store scanning (with later-overwrite coverage and lifetime ends), and
+// cross-block live-bitset dead stack-slot store elimination.
+
+@derive(Copy, Show)
+priv struct DseLoadEntry {
+    loc: MemLoc,
+    val: backend.ir.Val,
+    tbaa_filtered: bool,
+}
+
+@derive(Copy, Show)
+priv struct DseLater {
+    loc: MemLoc,
+    read_start: u32,
+    trap_count: u32,
+    obs_write_count: u32,
+    iid: backend.ir.InstId,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DseByteVal {
+    Const(u32),
+    ByteOf { src: u32, src_ty: backend.ir.Ty, byte_idx: u8 },
+    LoadByte(backend.ir.InstId),
+    Opaque,
+}
+
+@derive(Copy, Show)
+priv struct DseByteStore {
+    iid: backend.ir.InstId,
+    pos: u32,
+    ptr: u32,
+    raw_off: u32,
+    addr: PeeledPtr,
+    val: DseByteVal,
+    flags: u8,
+    align_log2: u8,
+    width: u8,
+    lane: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DseMergeKind {
+    Unmerged,
+    Const(u64),
+    LittleEndian { src: u32, src_ty: backend.ir.Ty, b_lo: u8 },
+    BigEndian { src: u32, src_ty: backend.ir.Ty, b_lo: u8 },
+    LoadCopy { ptr: u32, raw_off: u32, ld_pos: u32, flags: u8, align_log2: u8, bswap: bool },
+}
+
+@derive(Copy, Show)
+priv struct DseInsert {
+    before_pos: u32,
+    iid: backend.ir.InstId,
+}
+
+@derive(Copy)
+priv struct DseTrim {
+    bi: u32,
+    iid: backend.ir.InstId,
+    lead: u32,
+    new_len: u32,
+}
+
+@inline(always)
+priv fn dse_resolve_op(f: backend.ir.Func, v: backend.ir.Val, has_alias: bool) -> backend.ir.Val {
+    if has_alias { f.resolve(v) } else { v }
+}
+
+@inline(always)
+priv fn dse_val_slot(ai: AliasInfo, f: backend.ir.Func, v: backend.ir.Val, has_alias: bool) -> backend.ir.SlotId {
+    if has_alias { return aa_val_slot(ai, f, v) }
+    if v.is_none() { return backend.ir.SlotId.none() }
+    match aa_val_base(ai, v) {
+        .Slot(s) => s,
+        _ => backend.ir.SlotId.none(),
+    }
+}
+
+// Conservative pre-AA filter for `AliasInfo.query_addr == .MustAlias`.
+// Returns false only when the two pointers are guaranteed to have distinct
+// `AliasBase`s or the same `AliasBase` at distinct exact offsets.
+priv fn dse_may_must_alias(f: backend.ir.Func, pa: u32, oa: i32, pb: u32, ob: i32) -> bool {
+    if pa == pb { return oa == ob }
+    let .Some(ra) = opt_peel_ptr(f, backend.ir.Val { id: pa }, oa, .Root) else { return true }
+    let .Some(rb) = opt_peel_ptr(f, backend.ir.Val { id: pb }, ob, .Root) else { return true }
+    if ra.base != rb.base { return false }
+    if ra.exact && rb.exact && ra.off != rb.off { return false }
+    true
+}
+
+priv fn dse_range_covers(outer_off: i64, outer_size: u64, inner_off: i64, inner_size: u64) -> bool {
+    if outer_size == 0 || inner_size == 0 { return false }
+    if outer_off > inner_off { return false }
+    let .Some(oe) = aa_end(outer_off, outer_size) else { return false }
+    let .Some(ie) = aa_end(inner_off, inner_size) else { return false }
+    oe >= ie
+}
+
+// True when `opt_peel_ptr` (`.Addr`) cannot peel past `b` (excludes `.Unknown` and
+// `.Ptr(v)` anchored on a `PtrAdd`/`Copy` whose input had `.Unknown` base).
+@inline(always)
+priv fn dse_base_is_peel_root(f: backend.ir.Func, b: AliasBase) -> bool {
+    match b {
+        .Slot(_) | .Global(_) | .Tls(_) | .NoAliasParam(_) | .FreshAlloc(_) => true,
+        .Ptr(v) => {
+            let vi = v.idx()
+            if vi >= f.val_def.len() { return false }
+            let d = f.val_def[vi]
+            if d.kind == .Param { return true }
+            if d.kind != .Inst { return false }
+            let oi = d.owner.to_u64()
+            if oi >= f.insts.len() { return false }
+            let op = f.insts[oi].op
+            op != .PtrAdd && op != .Copy
+        }
+        .Unknown => false,
+    }
+}
+
+// Like AliasInfo.covers, plus matching dynamic-index pointers (e.g. two
+// stores through PtrAdd(base, idx, off) where AliasInfo marks exact == false)
+// and identical peeled SSA pointer bases (e.g. 2+ dynamic indices).
+priv fn dse_covers(ai: AliasInfo, f: backend.ir.Func, cand: DseLater, inner: MemLoc, inner_inst: backend.ir.Inst) -> bool {
+    let outer = cand.loc
+    if !aa_mem_as_equal(outer, inner) { return false }
+    if outer.size == 0 || inner.size == 0 || outer.size < inner.size { return false }
+    if ai.covers(outer, inner) { return true }
+    if outer.base != inner.base {
+        if dse_base_is_peel_root(f, outer.base) && dse_base_is_peel_root(f, inner.base) {
+            return false
+        }
+    } else if outer.base != .Unknown &&
+        (outer.exact || outer.has_dyn) && (inner.exact || inner.has_dyn) &&
+        !(outer.has_dyn && inner.has_dyn && outer.dyn_ptr != inner.dyn_ptr &&
+            aa_is_ptr_anchor(f, outer.dyn_ptr) && aa_is_ptr_anchor(f, inner.dyn_ptr)) {
+        return false
+    }
+    if cand.iid.is_none() || cand.iid.idx() >= f.insts.len() { return false }
+    let ci = f.insts[cand.iid.idx()]
+    let coff: i32 = if ci.op == .Store { ci.c.to_i32() } else { 0 }
+    let ioff: i32 = if inner_inst.op == .Store { inner_inst.c.to_i32() } else { 0 }
+    let .Some(ca) = opt_peel_ptr(f, backend.ir.Val { id: ci.a }, coff, .Addr) else { return false }
+    let .Some(ia) = opt_peel_ptr(f, backend.ir.Val { id: inner_inst.a }, ioff, .Addr) else { return false }
+    if ca.base != ia.base || ca.dyn_idx != ia.dyn_idx { return false }
+    dse_range_covers(ca.off, outer.size, ia.off, inner.size)
+}
+
+@inline(always)
+priv fn dse_same_anchor(a: MemLoc, b: MemLoc) -> bool {
+    aa_mem_as_equal(a, b) && a.base == b.base && a.base != .Unknown &&
+        ((a.exact && b.exact) || (a.has_dyn && b.has_dyn && a.dyn_ptr == b.dyn_ptr))
+}
+
+// Relative byte overlap `[lo, hi)` of `outer` within `inner`, or `(0, 0)`.
+priv fn dse_overlap_rel(outer: MemLoc, inner: MemLoc) -> (u64, u64) {
+    if outer.size == 0 || inner.size == 0 || !dse_same_anchor(outer, inner) { return (0, 0) }
+    let .Some(oe) = aa_end(outer.off, outer.size) else { return (0, 0) }
+    let .Some(ie) = aa_end(inner.off, inner.size) else { return (0, 0) }
+    let lo = if outer.off > inner.off { outer.off } else { inner.off }
+    let hi = if oe < ie { oe } else { ie }
+    if lo >= hi { return (0, 0) }
+    ((lo - inner.off).to_u64(), (hi - inner.off).to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dse_cov_word_mask(w: u64, lo: u64, hi: u64) -> u64 {
+    let ws = w * 64
+    let we = ws + 64
+    if hi <= ws || lo >= we { return 0 }
+    let a = if lo > ws { lo - ws } else { 0 }
+    let b = if hi < we { hi - ws } else { 64 }
+    let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let n = b - a
+    if n == 64 { all64 } else { (all64 >> (64 - n)) << a }
+}
+
+@inline
+priv fn dse_cov_has_all(cov: [u64; 4], lo: u64, hi: u64) -> bool {
+    let w0 = lo >> 6
+    let w1 = (hi - 1) >> 6
+    for w in w0..(w1 + 1) {
+        let m = dse_cov_word_mask(w, lo, hi)
+        if (cov[w] & m) != m { return false }
+    }
+    true
+}
+
+// True when `rid` is a non-volatile Load on `sloc`'s exact anchor whose bytes
+// overlapping `sloc` are already covered by `cov` (so it cannot observe `sloc`).
+priv fn dse_read_covered(ai: AliasInfo, f: backend.ir.Func, rid: backend.ir.InstId, sloc: MemLoc, cov: [u64; 4]) -> bool {
+    let ri = rid.idx()
+    if rid.is_none() || ri >= f.insts.len() { return false }
+    let rinst = f.insts[ri]
+    if rinst.op != .Load || (rinst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+    let rsz = rinst.ty.bytes().to_u64()
+    if rsz == 0 { return false }
+    let rloc = ai.loc_inst(f, rid, backend.ir.Val { id: rinst.a }, rinst.b.to_i32(), rsz)
+    if !dse_same_anchor(rloc, sloc) { return false }
+    let .Some(re) = aa_end(rloc.off, rsz) else { return false }
+    let .Some(se) = aa_end(sloc.off, sloc.size) else { return false }
+    let lo = if rloc.off > sloc.off { rloc.off } else { sloc.off }
+    let hi = if re < se { re } else { se }
+    lo >= hi || dse_cov_has_all(cov, (lo - sloc.off).to_u64(), (hi - sloc.off).to_u64())
+}
+
+// Compute 8-byte-aligned `(lead, new_len)` trim for a partially covered Memset.
+priv fn dse_memset_trim(cov: [u64; 4], sz: u64) -> (u64, u64) {
+    let lead: u64 = 0
+    while lead + 8 < sz && dse_cov_has_all(cov, lead, lead + 8) { lead += 8 }
+    let trail: u64 = 0
+    while lead + trail + 8 < sz && dse_cov_has_all(cov, sz - trail - 8, sz - trail) { trail += 8 }
+    (lead, sz - lead - trail)
+}
+
+priv fn dse_push_later(mut later: Vec<DseLater>, entry: DseLater) {
+    if later.len() >= 64 {
+        let n = later.len()
+        for k in 1..n { later[k - 1] = later[k] }
+        later.truncate(n - 1)
+    }
+    later.push(entry)
+}
+
+priv fn dse_slot_in_bounds(f: backend.ir.Func, si: u64, loc: MemLoc) -> bool {
+    if !loc.exact || loc.off < 0 || si >= f.slots.len() { return false }
+    if f.slots[si].dead { return false }
+    let ssz = f.slots[si].size.to_u64()
+    let off = loc.off.to_u64()
+    loc.size <= ssz && off <= ssz - loc.size
+}
+
+priv fn dse_store_known_writable(ai: AliasInfo, m: backend.ir.Module, f: backend.ir.Func, inst: backend.ir.Inst, sloc: MemLoc, written: Vec<MemLoc>) -> bool {
+    if inst.is_mem_droppable() { return true }
+    if ai.is_writable_notrap(m, f, sloc) { return true }
+    let nw = written.len()
+    for i in 0..nw {
+        if ai.query_addr(written[i], sloc) == .MustAlias { return true }
+    }
+    false
+}
+
+priv fn dse_slot_loc(f: backend.ir.Func, si: u64) -> MemLoc {
+    MemLoc {
+        base: .Slot(backend.ir.SlotId.from_idx(si)),
+        off: 0,
+        size: f.slots[si].size.to_u64(),
+        exact: true,
+    }
+}
+
+priv fn dse_is_private_slot(ai: AliasInfo, loc: MemLoc) -> bool {
+    if loc.addr_space != 0 { return false }
+    if loc.base is .Slot(sid) {
+        return !ai.slot_is_untracked(sid)
+    }
+    false
+}
+
+priv fn dse_drop_escaped_dead_slots(ai: AliasInfo, mut dead_slots: Vec<bool>, mut dead_list: Vec<u64>, mut dead_escaped: u64) {
+    let li: u64 = 0
+    while li < dead_list.len() {
+        let si = dead_list[li]
+        if ai.slot_is_untracked(backend.ir.SlotId.from_idx(si)) {
+            dead_slots[si] = false
+            let last = dead_list.len() - 1
+            dead_list[li] = dead_list[last]
+            dead_list.truncate(last)
+        } else {
+            li += 1
+        }
+    }
+    dead_escaped = 0
+}
+
+priv fn dse_write_loc(ai: AliasInfo, f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst) -> Option<MemLoc> {
+    match aa_write_loc(ai, f, iid, inst) {
+        .Exact(loc) => .Some(loc),
+        .ZeroLen(dst) => .Some(ai.loc(f, dst, 0, 0)),
+        .UnknownLen(_) | .Atomic(_) | .Other | .NonWriter => .None,
+    }
+}
+
+// Classifies a non-volatile Store/Memset/Memcpy/Memmove for cross-block slot
+// DSE: `(is_cand_write, full_kill_slot)`. Non-droppable copies cannot be
+// deleted themselves, but still kill prior writes to a non-escaped slot.
+@inline
+priv fn dse_classify_slot_write(ai: AliasInfo, f: backend.ir.Func, inst: backend.ir.Inst, has_alias: bool) -> (bool, backend.ir.SlotId) {
+    if (inst.flags & (backend.ir.MEM_VOLATILE | backend.ir.MEM_AS_MASK)) != 0 { return (false, backend.ir.SlotId.none()) }
+    let is_cand = inst.op == .Store || inst.op == .Memset || inst.is_mem_droppable()
+    let dst = backend.ir.Val { id: inst.a }
+    let sid = dse_val_slot(ai, f, dst, has_alias)
+    if sid.is_none() { return (false, backend.ir.SlotId.none()) }
+    let si = sid.idx()
+    if si >= f.slots.len() || ai.slot_is_untracked(sid) {
+        return (false, backend.ir.SlotId.none())
+    }
+    let .Some(sloc) = dse_write_loc(ai, f, backend.ir.InstId.none(), inst) else {
+        return (false, backend.ir.SlotId.none())
+    }
+    if !dse_slot_in_bounds(f, si, sloc) {
+        return (false, backend.ir.SlotId.none())
+    }
+    if sloc.off == 0 && sloc.size > 0 && sloc.size == f.slots[si].size.to_u64() {
+        (is_cand, sid)
+    } else {
+        (is_cand, backend.ir.SlotId.none())
+    }
+}
+
+// Base stack slot read by a plain load/atomic/memcpy-source, if any. Non-slot
+// bases cannot alias non-escaped stack slots.
+@inline(always)
+priv fn dse_read_slot(ai: AliasInfo, f: backend.ir.Func, inst: backend.ir.Inst, has_alias: bool) -> backend.ir.SlotId {
+    if (inst.flags & backend.ir.MEM_AS_MASK) != 0 { return backend.ir.SlotId.none() }
+    match inst.op {
+        .Load | .AtomicLoad | .AtomicRmw | .AtomicCas => dse_val_slot(ai, f, backend.ir.Val { id: inst.a }, has_alias),
+        .Memcpy | .Memmove => dse_val_slot(ai, f, backend.ir.Val { id: inst.b }, has_alias),
+        _ => backend.ir.SlotId.none(),
+    }
+}
+
+priv fn dse_drop_dead_slot(mut dead_slots: Vec<bool>, mut dead_list: Vec<u64>, si: u64) {
+    dead_slots[si] = false
+    let n = dead_list.len()
+    let found = false
+    let pos: u64 = 0
+    for i in 0..n {
+        if !found && dead_list[i] == si {
+            pos = i
+            found = true
+        }
+    }
+    if found {
+        let last = n - 1
+        dead_list[pos] = dead_list[last]
+        dead_list.truncate(last)
+    }
+}
+
+// Forward pass: eliminate redundant store-back of a just-loaded value.
+// Skip i1 (load masks bit 0; store clears bits 1..7) and require the
+// destination to be known writable so a write fault is never dropped.
+priv const DSE_BF_LOAD_STORE: u8 = 1
+priv const DSE_BF_LT_END: u8 = 2
+priv const DSE_BF_TERM_DEAD: u8 = 4
+priv const DSE_BF_NARROW_ST: u8 = 8
+priv const DSE_BF_MAY_READ: u8 = 16
+priv const DSE_BF_NON_DROP_ST: u8 = 32
+priv const DSE_BF_BWD_CAND: u8 = 64
+priv const DSE_BF_DROP_ST: u8 = 128
+
+// Raw inst-count caps (Nops included) to keep every triangle scan O(1) in
+// physical instructions; Dse is intentionally not marked PASS_IDEMPOTENT.
+priv const DSE_TRI_ARM_MAX: u64 = 16
+priv const DSE_TRI_TAIL_MAX: u64 = 16
+priv const DSE_TRI_HEAD_MAX: u64 = 32
+
+@derive(Copy, Eq)
+priv enum DseScanKind {
+    Overwrite,
+    StoreBack,
+}
+
+@overflow(wrap)
+priv fn dse_forward_store_back(m: backend.ir.Module, mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo, blk_flags: Vec<u8>) -> bool {
+    let nb = f.blocks.len()
+    let nrpo = cfg.rpo.len()
+    let has_alias = f.has_pending_alias
+    let changed = false
+    let loads: Vec<DseLoadEntry> = []
+    let written: Vec<MemLoc> = []
+    for rk in 0..nrpo {
+        let blk = cfg.rpo[rk]
+        let bi = blk.idx()
+        if bi >= nb { continue }
+        let bf = blk_flags[bi]
+        if (bf & DSE_BF_LOAD_STORE) == 0 { continue }
+        let track_written = (bf & DSE_BF_NON_DROP_ST) != 0
+        let blen = f.blocks[bi].insts.len()
+        loads.clear()
+        written.clear()
+        for idx in 0..blen {
+            let iid = f.blocks[bi].insts[idx]
+            let ii = iid.idx()
+            if ii >= f.insts.len() { continue }
+            let inst = f.insts[ii]
+            if inst.op == .Nop || inst.op == .Assume { continue }
+            if inst.op == .Load {
+                if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                    loads.clear()
+                } else if inst.ty != .I1 && f.owns_val(iid, backend.ir.Val { id: inst.res }) {
+                    let loc = ai.loc_inst(f, iid, backend.ir.Val { id: inst.a }, inst.b.to_i32(), inst.ty.bytes().to_u64())
+                    if loads.len() >= 48 {
+                        let llen = loads.len()
+                        for k in 1..llen { loads[k - 1] = loads[k] }
+                        loads.truncate(llen - 1)
+                    }
+                    loads.push(DseLoadEntry { loc, val: backend.ir.Val { id: inst.res }, tbaa_filtered: false })
+                }
+                continue
+            }
+            if inst.op == .Store {
+                let volatile = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+                if loads.is_empty() && (volatile || !track_written) { continue }
+                let sloc = ai.loc_inst(f, iid, backend.ir.Val { id: inst.a }, inst.c.to_i32(), inst.ty.bytes().to_u64())
+                let redundant = false
+                if !volatile && inst.ty != .I1 && !loads.is_empty() {
+                    let sval = dse_resolve_op(f, backend.ir.Val { id: inst.b }, has_alias)
+                    let nl = loads.len()
+                    redundant = for k in 0..nl {
+                        let le = loads[k]
+                        if le.val.id != sval.id { continue }
+                        if le.tbaa_filtered && (sloc.tbaa == 0 || sloc.tbaa != le.loc.tbaa) {
+                            continue
+                        }
+                        if ai.query_addr(le.loc, sloc) == .MustAlias {
+                            if dse_store_known_writable(ai, m, f, inst, sloc, written) {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if redundant {
+                    f.kill_inst(iid)
+                    changed = true
+                    continue
+                }
+                if !volatile && track_written {
+                    if written.len() >= 48 {
+                        let wlen = written.len()
+                        for k in 1..wlen { written[k - 1] = written[k] }
+                        written.truncate(wlen - 1)
+                    }
+                    let wloc = sloc
+                    wloc.tbaa = 0
+                    written.push(wloc)
+                }
+                if !loads.is_empty() {
+                    let w: u64 = 0
+                    let nl2 = loads.len()
+                    for k in 0..nl2 {
+                        let le = loads[k]
+                        match ai.query_proof(m, le.loc, sloc) {
+                            .NoAlias => {
+                                loads[w] = le
+                                w += 1
+                            }
+                            .NoAliasTbaa => {
+                                le.tbaa_filtered = true
+                                loads[w] = le
+                                w += 1
+                            }
+                            .MayAlias | .MustAlias => {}
+                        }
+                    }
+                    loads.truncate(w)
+                }
+                continue
+            }
+            if loads.is_empty() && written.is_empty() { continue }
+            if inst.op == .AtomicLoad || inst.op == .LifetimeStart || inst.op == .LifetimeEnd {
+                loads.clear()
+                if inst.op != .LifetimeStart { written.clear() }
+                continue
+            }
+            if !written.is_empty() {
+                if inst.op == .Fence || inst.op == .CompilerBarrier ||
+                    inst.op == .AtomicStore || inst.op == .AtomicRmw || inst.op == .AtomicCas {
+                    written.clear()
+                } else if inst.op == .Call || inst.op == .CallIndirect {
+                    let ww: u64 = 0
+                    let nw = written.len()
+                    for k in 0..nw {
+                        if !aa_inst_may_clobber(ai, m, f, iid, written[k]) {
+                            written[ww] = written[k]
+                            ww += 1
+                        }
+                    }
+                    written.truncate(ww)
+                }
+            }
+            if !loads.is_empty() && inst.op.may_write_mem() {
+                if inst.is_atomic_sync() {
+                    loads.clear()
+                    continue
+                }
+                let w: u64 = 0
+                let nl = loads.len()
+                let has_tbaa = m.has_tbaa()
+                for k in 0..nl {
+                    let le = loads[k]
+                    if !aa_inst_may_clobber(ai, m, f, iid, le.loc) {
+                        if has_tbaa && le.loc.tbaa != 0 && m.tbaa_is_const(le.loc.tbaa) {
+                            le.tbaa_filtered = true
+                        }
+                        loads[w] = le
+                        w += 1
+                    }
+                }
+                loads.truncate(w)
+            }
+        }
+    }
+    changed
+}
+
+priv fn dse_backward_note_read(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, iid: backend.ir.InstId, inst: backend.ir.Inst, mut dead_slots: Vec<bool>, mut dead_list: Vec<u64>, mut dead_escaped: u64) {
+    let nslots = f.slots.len()
+    let need_scan = dead_escaped > 0 || inst.op == .Call || inst.op == .Fence ||
+        inst.op == .CompilerBarrier || inst.op == .VaStart || inst.op == .DynAlloca ||
+        inst.op == .CallIndirect || inst.is_atomic_sync()
+    if need_scan {
+        let li: u64 = 0
+        while li < dead_list.len() {
+            let si = dead_list[li]
+            if ai.inst_may_read(m, f, iid, dse_slot_loc(f, si)) {
+                let esc = ai.slot_is_untracked(backend.ir.SlotId.from_idx(si))
+                dead_slots[si] = false
+                let last = dead_list.len() - 1
+                dead_list[li] = dead_list[last]
+                dead_list.truncate(last)
+                if esc && dead_escaped > 0 { dead_escaped -= 1 }
+            } else {
+                li += 1
+            }
+        }
+    } else {
+        let rsid = dse_read_slot(ai, f, inst, f.has_pending_alias)
+        if !rsid.is_none() {
+            let si = rsid.idx()
+            if si < nslots && dead_slots[si] {
+                if ai.inst_may_read(m, f, iid, dse_slot_loc(f, si)) {
+                    dse_drop_dead_slot(mut dead_slots, mut dead_list, si)
+                }
+            }
+        }
+    }
+}
+
+priv struct DseBackwardScan {
+    dead_slots: Vec<bool>,
+    dead_list: Vec<u64>,
+    dead_escaped: u64,
+    later: Vec<DseLater>,
+    reads: Vec<backend.ir.InstId>,
+    trap_count: u64,
+    obs_write_count: u64,
+    bi: u32,
+}
+
+@overflow(wrap)
+priv fn dse_backward_write(m: backend.ir.Module, mut f: backend.ir.Func, ai: AliasInfo, iid: backend.ir.InstId, inst: backend.ir.Inst, keep_later: bool, mut st: DseBackwardScan, mut trims: Vec<DseTrim>) -> bool {
+    let sloc_opt = dse_write_loc(ai, f, iid, inst)
+    if sloc_opt is .Some(sloc) {
+        let kill = false
+        let killable = inst.op == .Store || inst.op == .Memset
+        let is_copy = inst.op == .Memcpy || inst.op == .Memmove
+        let droppable = inst.is_mem_droppable()
+        let mem_nt = inst.is_mem_notrap() || sloc.size == 0
+        let copy_src_notrap = is_copy && (droppable || mem_nt ||
+            ai.is_notrap(m, f, ai.loc(f, backend.ir.Val { id: inst.b }, 0, sloc.size)))
+        if killable || copy_src_notrap {
+            if sloc.addr_space == 0 && sloc.base is .Slot(sid) {
+                let si = sid.idx()
+                if si < st.dead_slots.len() && st.dead_slots[si] && dse_slot_in_bounds(f, si, sloc) {
+                    if killable || !ai.slot_is_untracked(sid) { kill = true }
+                }
+            }
+        }
+        if (killable || copy_src_notrap) && !kill && !st.later.is_empty() {
+            // Walk newest-first: closest later store has the fewest intervening
+            // reads, and `cand.trap_count` / `cand.obs_write_count` are
+            // monotonically non-decreasing.
+            let li = st.later.len()
+            let priv_state: u8 = 0
+            let nt_state: u8 = 0
+            let read_cursor = st.reads.len()
+            let track_cov = sloc.size >= 2 && sloc.size <= 256 &&
+                sloc.base != .Unknown && (sloc.exact || sloc.has_dyn)
+            let cov: [u64; 4] = [0, 0, 0, 0]
+            let has_cov = false
+            while li > 0 {
+                li -= 1
+                let cand = st.later[li]
+                if st.trap_count > cand.trap_count.to_u64() {
+                    if priv_state == 0 {
+                        let pok = dse_is_private_slot(ai, sloc) &&
+                            (mem_nt || ai.is_writable_notrap(m, f, sloc))
+                        priv_state = if pok { 2 } else { 1 }
+                    }
+                    if priv_state != 2 { break }
+                }
+                if st.obs_write_count > cand.obs_write_count.to_u64() {
+                    if nt_state == 0 {
+                        let nok = droppable || mem_nt || ai.is_writable_notrap(m, f, sloc)
+                        nt_state = if nok { 2 } else { 1 }
+                    }
+                    if nt_state != 2 { break }
+                }
+                let full = dse_covers(ai, f, cand, sloc, inst)
+                let z0: u64 = 0
+                let (ov_lo, ov_hi) = if !full && track_cov { dse_overlap_rel(cand.loc, sloc) } else { (z0, z0) }
+                if full || ov_hi > ov_lo {
+                    let rs = cand.read_start.to_u64()
+                    let blocked = false
+                    while read_cursor > rs {
+                        read_cursor -= 1
+                        let rid = st.reads[read_cursor]
+                        if has_cov && dse_read_covered(ai, f, rid, sloc, cov) { continue }
+                        if ai.inst_may_read(m, f, rid, sloc) {
+                            blocked = true
+                            break
+                        }
+                    }
+                    if blocked { break }
+                    if full {
+                        kill = true
+                        break
+                    }
+                    let w0 = ov_lo >> 6
+                    let w1 = (ov_hi - 1) >> 6
+                    for w in w0..(w1 + 1) {
+                        cov[w] = cov[w] | dse_cov_word_mask(w, ov_lo, ov_hi)
+                    }
+                    has_cov = true
+                    if dse_cov_has_all(cov, 0, sloc.size) {
+                        kill = true
+                        break
+                    }
+                }
+            }
+            if !kill && has_cov && inst.op == .Memset && sloc.size > 8 {
+                let can_trim = nt_state == 2 ||
+                    (nt_state == 0 && (droppable || mem_nt || ai.is_writable_notrap(m, f, sloc)))
+                if can_trim {
+                    let (lead, new_len) = dse_memset_trim(cov, sloc.size)
+                    if new_len < sloc.size {
+                        trims.push(DseTrim { bi: st.bi, iid, lead: lead.to_u32(), new_len: new_len.to_u32() })
+                    }
+                }
+            }
+        }
+        if kill {
+            f.kill_inst(iid)
+            return true
+        }
+        if !keep_later { return false }
+        let traps_here = inst.may_trap() && !droppable && !mem_nt &&
+            !((killable || copy_src_notrap) && ai.is_writable_notrap(m, f, sloc))
+        // Memcpy/Memmove may fault on its source before writing dst.
+        if killable && traps_here { st.trap_count += 1 }
+        if !dse_is_private_slot(ai, sloc) { st.obs_write_count += 1 }
+        let entry = DseLater {
+            loc: sloc,
+            read_start: st.reads.len().to_u32(),
+            trap_count: st.trap_count.to_u32(),
+            obs_write_count: st.obs_write_count.to_u32(),
+            iid,
+        }
+        dse_push_later(mut st.later, entry)
+        if !killable && traps_here { st.trap_count += 1 }
+    } else if keep_later {
+        st.obs_write_count += 1
+        if inst.may_trap() && !inst.is_mem_droppable() {
+            st.trap_count += 1
+        }
+    }
+    false
+}
+
+// True if a non-write instruction may observably trap at its current execution
+// point (or is a volatile load barrier) before a later store in the same block.
+// MEM_DROPPABLE forbids observable traps here only; it never permits hoisting.
+priv fn dse_inst_may_trap_here(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, inst: backend.ir.Inst) -> bool {
+    if inst.op == .Load {
+        if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return true }
+        if !inst.may_trap() || inst.is_mem_droppable() { return false }
+        let loc = ai.loc(f, backend.ir.Val { id: inst.a }, inst.b.to_i32(), inst.ty.bytes().to_u64())
+        return !ai.is_notrap(m, f, loc)
+    }
+    inst.may_trap()
+}
+
+// Block-local backward dead-store scan.
+@overflow(wrap)
+priv fn dse_backward_local(m: backend.ir.Module, mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo, blk_writes: Vec<u32>, blk_flags: Vec<u8>, has_live_slot: bool, mut trims: Vec<DseTrim>) -> bool {
+    let nb = f.blocks.len()
+    let nslots = f.slots.len()
+    let nrpo = cfg.rpo.len()
+    let changed = false
+    let st = DseBackwardScan { dead_slots: [], dead_list: [], dead_escaped: 0, later: [], reads: [], trap_count: 0, obs_write_count: 0, bi: 0 }
+    for rk in 0..nrpo {
+        let blk = cfg.rpo[rk]
+        let bi = blk.idx()
+        if bi >= nb { continue }
+        let bf = blk_flags[bi]
+        if (bf & DSE_BF_BWD_CAND) == 0 { continue }
+        let bw = blk_writes[bi]
+        if bw == 0 { continue }
+        let end_term_dead = false
+        if has_live_slot && (bf & DSE_BF_TERM_DEAD) != 0 {
+            let term_opt = f.block_term(blk)
+            if term_opt is .Some(tid) {
+                let ti = tid.idx()
+                if ti < f.insts.len() {
+                    let top = f.insts[ti].op
+                    if top == .Ret || top == .Trap || top == .Unreachable {
+                        end_term_dead = true
+                    }
+                }
+            }
+        }
+        if bw == 1 && !end_term_dead && (bf & DSE_BF_LT_END) == 0 { continue }
+        for di in 0..st.dead_list.len() {
+            let si = st.dead_list[di]
+            st.dead_slots[si] = false
+        }
+        st.dead_list.clear()
+        st.dead_escaped = 0
+        if has_live_slot && (end_term_dead || (bf & DSE_BF_LT_END) != 0) && st.dead_slots.len() < nslots {
+            backend.ir.fill_bool(mut st.dead_slots, nslots, false)
+        }
+        if end_term_dead {
+            for si in 0..nslots {
+                if !f.slots[si].dead && !ai.slot_is_untracked(backend.ir.SlotId.from_idx(si)) {
+                    st.dead_slots[si] = true
+                    st.dead_list.push(si)
+                }
+            }
+            if bw == 1 && st.dead_list.is_empty() && (bf & DSE_BF_LT_END) == 0 { continue }
+        }
+        st.later.clear()
+        st.reads.clear()
+        st.trap_count = 0
+        st.obs_write_count = 0
+        st.bi = bi.to_u32()
+        let rem_writes = bw
+        let ninst = f.insts.len()
+        let k = f.blocks[bi].insts.len()
+        while k > 0 {
+            k -= 1
+            let iid = f.blocks[bi].insts[k]
+            let ii = iid.idx()
+            if ii >= ninst { continue }
+            let op = f.insts[ii].op
+            if op == .Nop || op == .Assume { continue }
+            if op == .LifetimeEnd {
+                if has_live_slot {
+                    let sid = f.insts[ii].a.to_u64()
+                    if sid < nslots && !f.slots[sid].dead && !st.dead_slots[sid] {
+                        st.dead_slots[sid] = true
+                        st.dead_list.push(sid)
+                        if ai.slot_is_untracked(backend.ir.SlotId.from_idx(sid)) { st.dead_escaped += 1 }
+                    }
+                }
+                continue
+            }
+            let prev_traps = st.trap_count
+            if op == .Store || op == .Memset || op == .Memcpy || op == .Memmove {
+                let inst = f.insts[ii]
+                if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                    st.later.clear()
+                    if inst.may_trap() { st.trap_count += 1 }
+                    if op.may_read_mem() && !st.dead_list.is_empty() {
+                        dse_backward_note_read(m, f, ai, iid, inst, mut st.dead_slots, mut st.dead_list, mut st.dead_escaped)
+                    }
+                } else {
+                    let keep_later = rem_writes > 1
+                    if !keep_later && st.later.is_empty() && st.dead_list.is_empty() { break }
+                    if dse_backward_write(m, mut f, ai, iid, inst, keep_later, mut st, mut trims) {
+                        changed = true
+                    } else if keep_later && op.may_read_mem() {
+                        if !st.later.is_empty() { st.reads.push(iid) }
+                        if !st.dead_list.is_empty() {
+                            dse_backward_note_read(m, f, ai, iid, inst, mut st.dead_slots, mut st.dead_list, mut st.dead_escaped)
+                        }
+                    }
+                    rem_writes -= 1
+                    if rem_writes == 0 { break }
+                }
+            } else {
+                if (st.later.is_empty() && st.dead_list.is_empty()) || op == .Iconst || op.is_pure_notrap() { continue }
+                let inst = f.insts[ii]
+                if op.may_read_mem() {
+                    if !st.later.is_empty() {
+                        if inst.is_atomic_sync() || aa_call_returns_twice(m, inst) {
+                            st.later.clear()
+                        } else {
+                            st.reads.push(iid)
+                        }
+                    }
+                    if !st.dead_list.is_empty() {
+                        dse_backward_note_read(m, f, ai, iid, inst, mut st.dead_slots, mut st.dead_list, mut st.dead_escaped)
+                    }
+                }
+                if !st.later.is_empty() && op.may_write_mem() {
+                    st.obs_write_count += 1
+                }
+                if (!st.later.is_empty() || st.dead_escaped > 0) && dse_inst_may_trap_here(m, f, ai, inst) {
+                    st.trap_count += 1
+                }
+            }
+            if st.dead_escaped > 0 && st.trap_count > prev_traps {
+                dse_drop_escaped_dead_slots(ai, mut st.dead_slots, mut st.dead_list, mut st.dead_escaped)
+            }
+        }
+    }
+    changed
+}
+
+// MEM_DROPPABLE asserts non-trapping at the execution point (matching
+// dse_backward_local and AGENTS.md; never hoisted or speculated here).
+// Fail-closed: rejects calls (incl. FATTR_NOWRITE_ON_RET), traps, atomics, volatile, lifetimes, terms.
+@inline
+priv fn dse_tri_is_barrier(inst: backend.ir.Inst) -> bool {
+    if inst.op == .Nop || inst.op == .Assume || inst.op.is_pure_notrap() { return false }
+    match inst.op {
+        .Load | .Store | .Memcpy | .Memmove | .Memset => !inst.is_mem_droppable(),
+        .UDiv | .SDiv | .URem | .SRem => inst.may_trap(),
+        _ => true,
+    }
+}
+
+@inline
+priv fn dse_edge_target(f: backend.ir.Func, e: u32) -> backend.ir.BlockId {
+    if e == backend.ir.NONE || e.to_u64() >= f.edges.len() { backend.ir.BlockId.none() } else { f.edges[e.to_u64()].target }
+}
+
+@inline
+priv fn dse_term_inst(f: backend.ir.Func, blk: backend.ir.BlockId) -> Option<backend.ir.Inst> {
+    let .Some(tid) = f.block_term(blk) else { return .None }
+    if tid.idx() >= f.insts.len() { .None } else { .Some(f.insts[tid.idx()]) }
+}
+
+@inline
+priv fn dse_is_tri_arm(f: backend.ir.Func, arm: backend.ir.BlockId, tail: backend.ir.BlockId) -> bool {
+    if arm.idx() >= f.blocks.len() || f.blocks[arm.idx()].insts.len() > DSE_TRI_ARM_MAX { return false }
+    let .Some(term) = dse_term_inst(f, arm) else { return false }
+    term.op == .Jump && dse_edge_target(f, term.a).id == tail.id
+}
+
+@inline
+priv fn dse_rpo_after(cfg: backend.ir.FlowGraph, b: backend.ir.BlockId, prev: u32, nb: u64) -> bool {
+    !b.is_none() && b.idx() < nb && b.idx() < cfg.rpo_pos.len() && cfg.is_reachable(b) && cfg.rpo_pos[b.idx()] > prev
+}
+
+// Match `h -> tail` or `h -> {arm, tail}` (`arm -> tail`) with strictly rising RPO; returns `(arm, tail)`.
+priv fn dse_match_tri_succ(f: backend.ir.Func, cfg: backend.ir.FlowGraph, h: backend.ir.BlockId) -> (backend.ir.BlockId, backend.ir.BlockId) {
+    let none = backend.ir.BlockId.none()
+    let nb = f.blocks.len()
+    if h.idx() >= nb || h.idx() >= cfg.rpo_pos.len() { return (none, none) }
+    let .Some(term) = dse_term_inst(f, h) else { return (none, none) }
+    let hrp = cfg.rpo_pos[h.idx()]
+    if term.op == .Jump {
+        let tail = dse_edge_target(f, term.a)
+        return if tail.id != h.id && dse_rpo_after(cfg, tail, hrp, nb) { (none, tail) } else { (none, none) }
+    }
+    if term.op != .BrIf { return (none, none) }
+    let (s0, s1) = (dse_edge_target(f, term.b), dse_edge_target(f, term.c))
+    if s0.is_none() || s1.is_none() || s0.id == h.id || s1.id == h.id || s0.id == s1.id { return (none, none) }
+    let (arm, tail) = if dse_is_tri_arm(f, s0, s1) { (s0, s1) } else if dse_is_tri_arm(f, s1, s0) { (s1, s0) } else { (none, none) }
+    if !dse_rpo_after(cfg, arm, hrp, nb) || !dse_rpo_after(cfg, tail, cfg.rpo_pos[arm.idx()], nb) { return (none, none) }
+    (arm, tail)
+}
+
+// Match `tail` whose reachable preds (incl. backedges/duplicates; unreachable blocks
+// cannot execute) are `{h}` or `{h, arm}` (`arm` sole pred `h`, `Jump(tail)`), `h` ending in Jump/BrIf.
+priv fn dse_match_tri_pred(f: backend.ir.Func, cfg: backend.ir.FlowGraph, tail: backend.ir.BlockId) -> (backend.ir.BlockId, backend.ir.BlockId) {
+    let none = backend.ir.BlockId.none()
+    if tail.is_none() || tail.id == f.entry.id || !cfg.is_reachable(tail) { return (none, none) }
+    let preds = cfg.preds(tail)
+    let h = none
+    let arm = none
+    if preds.len() == 1 {
+        h = preds[0].pred
+    } else if preds.len() == 2 {
+        let (p0, p1) = (preds[0].pred, preds[1].pred)
+        if p0.is_none() || p1.is_none() || p0.id == p1.id || p0.id == tail.id || p1.id == tail.id { return (none, none) }
+        for swap in 0..2 {
+            let (ch, ca) = if swap == 0 { (p0, p1) } else { (p1, p0) }
+            if ca.id != f.entry.id && dse_is_tri_arm(f, ca, tail) && cfg.preds(ca).len() == 1 && cfg.preds(ca)[0].pred.id == ch.id {
+                h = ch
+                arm = ca
+                break
+            }
+        }
+    }
+    if h.is_none() || h.id == tail.id || h.idx() >= f.blocks.len() || !cfg.is_reachable(h) { return (none, none) }
+    let .Some(hterm) = dse_term_inst(f, h) else { return (none, none) }
+    if hterm.op == .Jump || hterm.op == .BrIf { (h, arm) } else { (none, none) }
+}
+
+// Fast pre-AA filter for `dse_covers`; rejects distinct opaque roots before `AliasInfo`.
+priv fn dse_may_cover_store(f: backend.ir.Func, outer: backend.ir.Inst, inner: backend.ir.Inst, has_alias: bool) -> bool {
+    if (outer.flags & backend.ir.MEM_AS_MASK) != (inner.flags & backend.ir.MEM_AS_MASK) { return false }
+    let osz = outer.ty.bytes().to_u64()
+    let isz = inner.ty.bytes().to_u64()
+    if osz == 0 || isz == 0 || osz < isz { return false }
+    let op = dse_resolve_op(f, backend.ir.Val { id: outer.a }, has_alias)
+    let ip = dse_resolve_op(f, backend.ir.Val { id: inner.a }, has_alias)
+    if op.id == ip.id { return !op.is_none() && dse_range_covers(outer.c.to_i32().to_i64(), osz, inner.c.to_i32().to_i64(), isz) }
+    let .Some(ro) = opt_peel_ptr(f, op, outer.c.to_i32(), .Root) else { return false }
+    let .Some(ri) = opt_peel_ptr(f, ip, inner.c.to_i32(), .Root) else { return false }
+    ro.base == ri.base && (!ro.exact || !ri.exact || dse_range_covers(ro.off, osz, ri.off, isz))
+}
+
+// Return defining `Load` InstId.id when `st` stores back a non-volatile `Load`
+// of the same int (!= i1) or ptr type and exact resolved `(ptr, off)`.
+@inline
+priv fn dse_match_sb_load(f: backend.ir.Func, st: backend.ir.Inst, has_alias: bool) -> u32 {
+    if st.ty == .I1 || (!st.ty.is_int() && st.ty != .Ptr) { return backend.ir.NONE }
+    let sv = dse_resolve_op(f, backend.ir.Val { id: st.b }, has_alias)
+    if sv.is_none() || sv.idx() >= f.val_def.len() || f.val_def[sv.idx()].kind != .Inst { return backend.ir.NONE }
+    let owner = f.val_def[sv.idx()].owner
+    if owner.to_u64() >= f.insts.len() { return backend.ir.NONE }
+    let ld = f.insts[owner.to_u64()]
+    if ld.op != .Load || ld.res != sv.id || ld.b != st.c || ld.ty != st.ty || (ld.flags & backend.ir.MEM_VOLATILE) != 0 ||
+        (ld.flags & backend.ir.MEM_AS_MASK) != (st.flags & backend.ir.MEM_AS_MASK) { return backend.ir.NONE }
+    let lp = dse_resolve_op(f, backend.ir.Val { id: ld.a }, has_alias)
+    if !lp.is_none() && lp.id == dse_resolve_op(f, backend.ir.Val { id: st.a }, has_alias).id { owner } else { backend.ir.NONE }
+}
+
+// Scan `f.blocks[bi].insts[lo..hi]` (terminator excluded) for barriers, and when
+// `loc` is `.Some`, aliasing reads (`.Overwrite`) or writes (`.StoreBack`).
+priv fn dse_range_blocked(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, kind: DseScanKind, bi: u64, lo: u64, hi: u64, loc: Option<MemLoc>) -> bool {
+    let ninst = f.insts.len()
+    for k in lo..hi {
+        let iid = f.blocks[bi].insts[k]
+        if iid.idx() >= ninst { continue }
+        let inst = f.insts[iid.idx()]
+        if dse_tri_is_barrier(inst) { return true }
+        if loc is .Some(l) {
+            if kind == .Overwrite && inst.op.may_read_mem() && ai.inst_may_read(m, f, iid, l) { return true }
+            if kind == .StoreBack && inst.op.may_write_mem() && ai.inst_may_write(m, f, iid, l) { return true }
+        }
+    }
+    false
+}
+
+// Delete droppable stores near the end of `h` overwritten in `tail` across `h -> [arm ->] tail`.
+@overflow(wrap)
+priv fn dse_tri_overwrite(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, blk_flags: Vec<u8>, mut ai_ready: bool) -> bool {
+    let ninst = f.insts.len()
+    let changed = false
+    let tail_pos: Vec<u32> = []
+    let nrpo = ac.flow.rpo.len()
+    for rk in 0..nrpo {
+        let h = ac.flow.rpo[rk]
+        let hi = h.idx()
+        if hi >= f.blocks.len() || (blk_flags[hi] & DSE_BF_DROP_ST) == 0 || f.blocks[hi].insts.len() <= 1 { continue }
+        let (arm, tail) = dse_match_tri_succ(f, ac.flow, h)
+        if tail.is_none() || (blk_flags[tail.idx()] & DSE_BF_DROP_ST) == 0 { continue }
+        let tbi = tail.idx()
+        let hlen = f.blocks[hi].insts.len()
+        let tlim = if f.blocks[tbi].insts.len() < DSE_TRI_TAIL_MAX { f.blocks[tbi].insts.len() } else { DSE_TRI_TAIL_MAX }
+        tail_pos.clear()
+        for tk in 0..tlim {
+            let ii = f.blocks[tbi].insts[tk].idx()
+            if ii >= ninst { continue }
+            if dse_tri_is_barrier(f.insts[ii]) { break }
+            if f.insts[ii].op == .Store { tail_pos.push(tk.to_u32()) }
+        }
+        if tail_pos.is_empty() { continue }
+        let hend = hlen - 1
+        let hstop: u64 = if hlen > DSE_TRI_HEAD_MAX { hlen - DSE_TRI_HEAD_MAX } else { 0 }
+        let aend = if arm.is_none() { 0 } else { f.blocks[arm.idx()].insts.len() - 1 }
+        let arm_checked = arm.is_none()
+        let arm_ok = true
+        let hk = hend
+        while hk > hstop && arm_ok {
+            hk -= 1
+            let iid1 = f.blocks[hi].insts[hk]
+            if iid1.idx() >= ninst { continue }
+            let st1 = f.insts[iid1.idx()]
+            if dse_tri_is_barrier(st1) { break }
+            if st1.op != .Store { continue }
+            for si in 0..tail_pos.len() {
+                let tp = tail_pos[si].to_u64()
+                let iid2 = f.blocks[tbi].insts[tp]
+                let st2 = f.insts[iid2.idx()]
+                if !dse_may_cover_store(f, st2, st1, f.has_pending_alias) { continue }
+                if !arm_checked {
+                    arm_ok = !dse_range_blocked(m, f, ac.ai, .Overwrite, arm.idx(), 0, aend, .None)
+                    arm_checked = true
+                    if !arm_ok { break }
+                }
+                if !ai_ready {
+                    ac.ensure_ai(m, f)
+                    ai_ready = true
+                }
+                let loc1 = ac.ai.loc_inst(f, iid1, backend.ir.Val { id: st1.a }, st1.c.to_i32(), st1.ty.bytes().to_u64())
+                let loc2 = ac.ai.loc_inst(f, iid2, backend.ir.Val { id: st2.a }, st2.c.to_i32(), st2.ty.bytes().to_u64())
+                let cand = DseLater { loc: loc2, read_start: 0, trap_count: 0, obs_write_count: 0, iid: iid2 }
+                if !dse_covers(ac.ai, f, cand, loc1, st1) { continue }
+                if (blk_flags[hi] & DSE_BF_MAY_READ) != 0 && dse_range_blocked(m, f, ac.ai, .Overwrite, hi, hk + 1, hend, .Some(loc1)) { break }
+                if !arm.is_none() && (blk_flags[arm.idx()] & DSE_BF_MAY_READ) != 0 && dse_range_blocked(m, f, ac.ai, .Overwrite, arm.idx(), 0, aend, .Some(loc1)) { break }
+                if (blk_flags[tbi] & DSE_BF_MAY_READ) != 0 && dse_range_blocked(m, f, ac.ai, .Overwrite, tbi, 0, tp, .Some(loc1)) { break }
+                f.kill_inst(iid1)
+                changed = true
+                break
+            }
+        }
+    }
+    changed
+}
+
+// Delete redundant droppable store-backs in `sb_blks` loaded in `h` across `h -> [arm ->] tail`.
+@overflow(wrap)
+priv fn dse_tri_store_back(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, sb_blks: Vec<u32>, blk_writes: Vec<u32>, blk_flags: Vec<u8>, mut ai_ready: bool) -> bool {
+    let ninst = f.insts.len()
+    let changed = false
+    for sbi in 0..sb_blks.len() {
+        let tail = backend.ir.BlockId { id: sb_blks[sbi] }
+        let (h, arm) = dse_match_tri_pred(f, ac.flow, tail)
+        if h.is_none() || (blk_flags[h.idx()] & DSE_BF_MAY_READ) == 0 || f.blocks[h.idx()].insts.len() <= 1 { continue }
+        let hi = h.idx()
+        let tbi = tail.idx()
+        let hlen = f.blocks[hi].insts.len()
+        let tlim = if f.blocks[tbi].insts.len() < DSE_TRI_TAIL_MAX { f.blocks[tbi].insts.len() } else { DSE_TRI_TAIL_MAX }
+        let hend = hlen - 1
+        let hstop: u64 = if hlen > DSE_TRI_HEAD_MAX { hlen - DSE_TRI_HEAD_MAX } else { 0 }
+        let aend = if arm.is_none() { 0 } else { f.blocks[arm.idx()].insts.len() - 1 }
+        let arm_checked = arm.is_none()
+        for tk in 0..tlim {
+            let st_iid = f.blocks[tbi].insts[tk]
+            if st_iid.idx() >= ninst { continue }
+            let st = f.insts[st_iid.idx()]
+            if dse_tri_is_barrier(st) { break }
+            if st.op != .Store { continue }
+            let ld_id = dse_match_sb_load(f, st, f.has_pending_alias)
+            if ld_id == backend.ir.NONE { continue }
+            if !arm_checked {
+                if dse_range_blocked(m, f, ac.ai, .StoreBack, arm.idx(), 0, aend, .None) { break }
+                arm_checked = true
+            }
+            let ld_pos = hend
+            let hk = hend
+            while hk > hstop {
+                hk -= 1
+                let hiid = f.blocks[hi].insts[hk]
+                if hiid.id == ld_id {
+                    ld_pos = hk
+                    break
+                }
+                if hiid.idx() < ninst && dse_tri_is_barrier(f.insts[hiid.idx()]) { break }
+            }
+            if ld_pos >= hend { continue }
+            let aw = !arm.is_none() && blk_writes[arm.idx()] != 0
+            if blk_writes[hi] != 0 || aw || blk_writes[tbi] > 1 {
+                if !ai_ready {
+                    ac.ensure_ai(m, f)
+                    ai_ready = true
+                }
+                // Use `ai.loc` (tbaa == 0) so TBAA alone never hides a write.
+                let raw_loc = ac.ai.loc(f, backend.ir.Val { id: st.a }, st.c.to_i32(), st.ty.bytes().to_u64())
+                raw_loc.addr_space = st.flags & backend.ir.MEM_AS_MASK
+                let loc: Option<MemLoc> = .Some(raw_loc)
+                if blk_writes[hi] != 0 && dse_range_blocked(m, f, ac.ai, .StoreBack, hi, ld_pos + 1, hend, loc) { continue }
+                if aw && dse_range_blocked(m, f, ac.ai, .StoreBack, arm.idx(), 0, aend, loc) { continue }
+                if blk_writes[tbi] > 1 && dse_range_blocked(m, f, ac.ai, .StoreBack, tbi, 0, tk, loc) { continue }
+            }
+            f.kill_inst(st_iid)
+            changed = true
+        }
+    }
+    changed
+}
+
+// Mark every non-escaped slot that direct `.Call` `inst` may read, matching
+// `aa_call_may_read` in O(nargs) instead of O(nonesc_slots * nargs).
+// When `kill_mask` is non-empty (indexed at `base + w`), already-killed bits are skipped.
+@inline(always)
+priv fn dse_slot_bit(slot_bit: [u32], si: u64) -> u32 {
+    if slot_bit.len() == 0 { si.to_u32() } else { slot_bit[si] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dse_set_slot_bit(slot_bit: [u32], si: u64, base: u64, mut bits: [u64]) {
+    let bit = dse_slot_bit(slot_bit, si)
+    if bit == backend.ir.NONE { return }
+    let bu = bit.to_u64()
+    let one: u64 = 1
+    let idx = base + (bu >> 6)
+    bits[idx] = bits[idx] | (one << (bu & 63))
+}
+
+@derive(Copy)
+priv struct DseSlotBits {
+    base: u64,
+    nwords: u64,
+    nslots: u64,
+    has_alias: bool,
+}
+
+@overflow(wrap)
+priv fn dse_mark_call_slot_reads(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    inst: backend.ir.Inst,
+    nonesc: [u64],
+    slot_bit: [u32],
+    kill_mask: [u64],
+    sb: DseSlotBits,
+    mut dst: [u64],
+) {
+    let plan = aa_call_read_plan(m, f, inst)
+    if plan.mode == .NoRead { return }
+    let has_kill = kill_mask.len() > 0
+    if plan.mode == .Unknown {
+        let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for w in 0..sb.nwords {
+            let add = if has_kill { nonesc[w] & (all64 ^ kill_mask[sb.base + w]) } else { nonesc[w] }
+            dst[sb.base + w] = dst[sb.base + w] | add
+        }
+        return
+    }
+    let byval_only = plan.mode == .ByvalOnly
+    let limit = if byval_only { plan.nparams } else { plan.nargs }
+    let one: u64 = 1
+    let pool = f.pool.view_of()
+    for j in 0..limit {
+        if byval_only && !aa_call_arg_reads_mem(m, plan, j) { continue }
+        let argv = backend.ir.Val { id: pool[plan.args_start + j] }
+        let s = dse_val_slot(ai, f, argv, sb.has_alias)
+        if s.is_none() { continue }
+        let si = s.idx()
+        if si >= sb.nslots { continue }
+        let bit = dse_slot_bit(slot_bit, si)
+        if bit == backend.ir.NONE { continue }
+        let bu = bit.to_u64()
+        let w = bu >> 6
+        let mask = one << (bu & 63)
+        if (nonesc[w] & mask) == 0 { continue }
+        let cur = if has_kill { dst[sb.base + w] | kill_mask[sb.base + w] } else { dst[sb.base + w] }
+        if (cur & mask) != 0 { continue }
+        if !byval_only && !aa_call_arg_reads_mem(m, plan, j) { continue }
+        dst[sb.base + w] = dst[sb.base + w] | mask
+    }
+}
+
+@overflow(wrap)
+priv fn dse_mark_inst_slot_reads(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    nonesc: [u64],
+    slot_bit: [u32],
+    kill_mask: [u64],
+    sb: DseSlotBits,
+    mut dst: [u64],
+) {
+    let op = inst.op
+    let has_kill = kill_mask.len() > 0
+    if op == .Fence || op == .CompilerBarrier || op == .VaStart || op == .DynAlloca || inst.is_atomic_sync() || aa_call_returns_twice(m, inst) {
+        let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for w in 0..sb.nwords {
+            dst[sb.base + w] = dst[sb.base + w] | (if has_kill { nonesc[w] & (all64 ^ kill_mask[sb.base + w]) } else { nonesc[w] })
+        }
+    } else if op == .Call {
+        dse_mark_call_slot_reads(m, f, ai, inst, nonesc, slot_bit, kill_mask, sb, mut dst)
+    } else if op != .CallIndirect {
+        let rsid = dse_read_slot(ai, f, inst, sb.has_alias)
+        if !rsid.is_none() {
+            let si = rsid.idx()
+            if si < sb.nslots && !ai.slot_is_untracked(rsid) {
+                let bit = dse_slot_bit(slot_bit, si)
+                if bit != backend.ir.NONE {
+                    let bu = bit.to_u64()
+                    let w = bu >> 6
+                    let one: u64 = 1
+                    let mask = one << (bu & 63)
+                    let cur = if has_kill { dst[sb.base + w] | kill_mask[sb.base + w] } else { dst[sb.base + w] }
+                    if (cur & mask) == 0 && ai.inst_may_read(m, f, iid, dse_slot_loc(f, si)) {
+                        dst[sb.base + w] = dst[sb.base + w] | mask
+                    }
+                }
+            }
+        }
+    }
+}
+
+// When `cap == 0`, returns 1 on the first candidate slot write (0 if none).
+// Otherwise assigns dense bit indices `0..n_active` (`<= cap`) to live,
+// non-escaped, non-empty slots with a candidate write.
+@overflow(wrap)
+priv fn dse_scan_cand_slots(f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo, blk_writes: Vec<u32>, has_alias: bool, cap: u64, mut slot_bit: Vec<u32>) -> u64 {
+    let nb = f.blocks.len()
+    let nslots = f.slots.len()
+    let ins = f.insts.view_of()
+    let ninst = ins.len()
+    let rpo = cfg.rpo.view_of()
+    let n_active: u64 = 0
+    for rk in 0..rpo.len() {
+        let bi = rpo[rk].idx()
+        if bi >= nb || blk_writes[bi] == 0 { continue }
+        let binsts = f.blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let idx = binsts[ii].idx()
+            if idx >= ninst { continue }
+            let op = ins[idx].op
+            if op != .Store && op != .Memset && op != .Memcpy && op != .Memmove { continue }
+            let (is_cand, _ksid) = dse_classify_slot_write(ai, f, ins[idx], has_alias)
+            if !is_cand { continue }
+            if cap == 0 { return 1 }
+            let si = dse_val_slot(ai, f, backend.ir.Val { id: ins[idx].a }, has_alias).idx()
+            if si < nslots && f.slots[si].size > 0 && slot_bit[si] == backend.ir.NONE {
+                slot_bit[si] = n_active.to_u32()
+                n_active += 1
+                if n_active >= cap { return n_active }
+            }
+        }
+    }
+    n_active
+}
+
+@overflow(wrap)
+priv fn dse_compute_slot_live_out(m: backend.ir.Module, f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo, nonesc: [u64], slot_bit: [u32], nwords: u64, blk_writes: Vec<u32>, blk_flags: Vec<u8>, has_alias: bool, mut cand_blks: Vec<u32>) -> Vec<u64> {
+    let nb = f.blocks.len()
+    let nslots = f.slots.len()
+    let ins = f.insts.view_of()
+    let ninst = ins.len()
+    let rpo = cfg.rpo.view_of()
+    let nrpo = rpo.len()
+    let total = nb * nwords
+    if total == 0 { return [] }
+    let use_mask: Vec<u64> = Vec.filled<u64>(total, 0)
+    let kill_mask: Vec<u64> = Vec.filled<u64>(total, 0)
+    {
+        let blocks = f.blocks.view_of()
+        let bw_v = blk_writes.view_of()
+        let bf_v = blk_flags.view_of()
+        let um: [u64] = use_mask.slice_mut(0, total)
+        let km: [u64] = kill_mask.slice_mut(0, total)
+        for rk in 0..nrpo {
+            let bi = rpo[rk].idx()
+            if bi >= nb { continue }
+            if bw_v[bi] == 0 && (bf_v[bi] & (DSE_BF_LT_END | DSE_BF_MAY_READ)) == 0 {
+                continue
+            }
+            let base = bi * nwords
+            let binsts = blocks[bi].insts.view_of()
+            let blk_cand = false
+            for ii in 0..binsts.len() {
+                let iid = binsts[ii]
+                let idx = iid.idx()
+                if idx >= ninst { continue }
+                let op = ins[idx].op
+                if op == .Nop || op == .Iconst { continue }
+                if op == .LifetimeEnd {
+                    let sid = ins[idx].a.to_u64()
+                    if sid < nslots { dse_set_slot_bit(slot_bit, sid, base, mut km) }
+                    continue
+                }
+                if op == .Store || op == .Memset {
+                    let (is_cand, ksid) = dse_classify_slot_write(ai, f, ins[idx], has_alias)
+                    if is_cand { blk_cand = true }
+                    if !ksid.is_none() { dse_set_slot_bit(slot_bit, ksid.idx(), base, mut km) }
+                    continue
+                }
+                if op.may_read_mem() {
+                    let sb = DseSlotBits { base, nwords, nslots, has_alias }
+                    dse_mark_inst_slot_reads(m, f, ai, iid, ins[idx], nonesc, slot_bit, km, sb, mut um)
+                }
+                // Record copy kill AFTER source read so self-copy keeps `s` live.
+                if op == .Memcpy || op == .Memmove {
+                    let (is_cand, ksid) = dse_classify_slot_write(ai, f, ins[idx], has_alias)
+                    if is_cand { blk_cand = true }
+                    if !ksid.is_none() { dse_set_slot_bit(slot_bit, ksid.idx(), base, mut km) }
+                }
+            }
+            if blk_cand { cand_blks.push(bi.to_u32()) }
+        }
+    }
+    if cand_blks.is_empty() { return [] }
+    let live_in: Vec<u64> = Vec.filled<u64>(total, 0)
+    let live_out: Vec<u64> = Vec.filled<u64>(total, 0)
+    let has_be = cfg.has_backedge
+    let in_wl: Vec<bool> = if has_be { Vec.filled<bool>(nb, false) } else { [] }
+    let wl: Vec<u32> = []
+    {
+        let umv = use_mask.view_of()
+        let kmv = kill_mask.view_of()
+        let li: [u64] = live_in.slice_mut(0, total)
+        let lo: [u64] = live_out.slice_mut(0, total)
+        let iwl_len = in_wl.len()
+        let iwl: [bool] = in_wl.slice_mut(0, iwl_len)
+        let rpos = cfg.rpo_pos.view_of()
+        let nrpos = rpos.len()
+        let ri = nrpo
+        while ri > 0 {
+            ri -= 1
+            let b = rpo[ri]
+            let in_ch = dse_step_live_block(cfg, b, nb, nwords, umv, kmv, mut li, mut lo)
+            if has_be && in_ch {
+                let bi = b.idx()
+                let pb: u32 = if bi < nrpos { rpos[bi] } else { backend.ir.NONE }
+                let ps = cfg.preds(b)
+                for pi in 0..ps.len() {
+                    let pr = ps[pi].pred
+                    if pr.is_none() { continue }
+                    let pri = pr.idx()
+                    if pri < nb && pri < nrpos && !iwl[pri] {
+                        let pp = rpos[pri]
+                        if pp != backend.ir.NONE && pp >= pb {
+                            iwl[pri] = true
+                            wl.push(pri.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let head: u64 = 0
+        while head < wl.len() {
+            let bi = wl[head].to_u64()
+            head += 1
+            iwl[bi] = false
+            let b = backend.ir.BlockId.from_idx(bi)
+            if dse_step_live_block(cfg, b, nb, nwords, umv, kmv, mut li, mut lo) {
+                let ps = cfg.preds(b)
+                for pi in 0..ps.len() {
+                    let pr = ps[pi].pred
+                    if pr.is_none() { continue }
+                    let pri = pr.idx()
+                    if pri < nb && cfg.is_reachable(pr) && !iwl[pri] {
+                        iwl[pri] = true
+                        wl.push(pri.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    live_out
+}
+
+@inline
+@overflow(wrap)
+priv fn dse_step_live_block(cfg: backend.ir.FlowGraph, b: backend.ir.BlockId, nb: u64, nwords: u64, use_mask: [u64], kill_mask: [u64], mut live_in: [u64], mut live_out: [u64]) -> bool {
+    let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let ss = cfg.succs(b)
+    let ns = ss.len()
+    if nwords == 1 {
+        let bi = b.idx()
+        let t0: u64 = 0
+        for k in 0..ns {
+            let si = ss[k].idx()
+            if si < nb { t0 = t0 | live_in[si] }
+        }
+        let newin = use_mask[bi] | (t0 & (all64 ^ kill_mask[bi]))
+        live_out[bi] = t0
+        if live_in[bi] != newin {
+            live_in[bi] = newin
+            return true
+        }
+        return false
+    }
+    if nwords == 2 {
+        let base = b.idx() * 2
+        let t0: u64 = 0
+        let t1: u64 = 0
+        for k in 0..ns {
+            let si = ss[k].idx()
+            if si < nb {
+                let sbase = si * 2
+                t0 = t0 | live_in[sbase]
+                t1 = t1 | live_in[sbase + 1]
+            }
+        }
+        let newin0 = use_mask[base] | (t0 & (all64 ^ kill_mask[base]))
+        let newin1 = use_mask[base + 1] | (t1 & (all64 ^ kill_mask[base + 1]))
+        live_out[base] = t0
+        live_out[base + 1] = t1
+        let in_changed = false
+        if live_in[base] != newin0 {
+            live_in[base] = newin0
+            in_changed = true
+        }
+        if live_in[base + 1] != newin1 {
+            live_in[base + 1] = newin1
+            in_changed = true
+        }
+        return in_changed
+    }
+    let base = b.idx() * nwords
+    let in_changed = false
+    for w in 0..nwords {
+        let tw: u64 = 0
+        for k in 0..ns {
+            let si = ss[k].idx()
+            if si < nb { tw = tw | live_in[si * nwords + w] }
+        }
+        let newin = use_mask[base + w] | (tw & (all64 ^ kill_mask[base + w]))
+        live_out[base + w] = tw
+        if live_in[base + w] != newin {
+            live_in[base + w] = newin
+            in_changed = true
+        }
+    }
+    in_changed
+}
+
+priv fn dse_cross_block_step_write(mut f: backend.ir.Func, ai: AliasInfo, iid: backend.ir.InstId, inst: backend.ir.Inst, nslots: u64, slot_bit: [u32], can_kill: bool, mut live: [u64]) -> bool {
+    if (inst.flags & backend.ir.MEM_AS_MASK) != 0 { return false }
+    let .Some(sloc) = dse_write_loc(ai, f, iid, inst) else { return false }
+    let .Slot(sid) = sloc.base else { return false }
+    let si = sid.idx()
+    if si >= nslots || ai.slot_is_untracked(sid) || !dse_slot_in_bounds(f, si, sloc) { return false }
+    let bit = dse_slot_bit(slot_bit, si)
+    if bit == backend.ir.NONE { return false }
+    let bu = bit.to_u64()
+    let w = bu >> 6
+    let one: u64 = 1
+    let mask = one << (bu & 63)
+    if (live[w] & mask) == 0 {
+        if !can_kill { return false }
+        f.kill_inst(iid)
+        return true
+    }
+    let ssz = f.slots[si].size.to_u64()
+    if ssz > 0 && sloc.exact && sloc.off == 0 && sloc.size == ssz {
+        let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        live[w] = live[w] & (all64 ^ mask)
+    }
+    false
+}
+
+// Cross-block dead store elimination for non-escaped stack slots. Uses direct
+// 1-2 word indexing for `nslots <= 128`, and a dense remap (up to 512 active
+// slots, `nb * nwords <= 65536`) above 128.
+@overflow(wrap)
+priv fn dse_cross_block_slots(m: backend.ir.Module, mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo, blk_writes: Vec<u32>, blk_flags: Vec<u8>) -> bool {
+    let nb = f.blocks.len()
+    let nslots = f.slots.len()
+    if nb == 0 { return false }
+    let all64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let one: u64 = 1
+    let has_alias = f.has_pending_alias
+    let nonesc_v: Vec<u64> = []
+    let slot_bit_v: Vec<u32> = []
+    let nwords: u64 = 0
+    if nslots <= 128 {
+        let w0: u64 = 0
+        let w1: u64 = 0
+        for si in 0..nslots {
+            if !f.slots[si].dead && !ai.slot_is_untracked(backend.ir.SlotId.from_idx(si)) {
+                if si < 64 { w0 = w0 | (one << si) } else { w1 = w1 | (one << (si - 64)) }
+            }
+        }
+        if w0 == 0 && w1 == 0 { return false }
+        if dse_scan_cand_slots(f, cfg, ai, blk_writes, has_alias, 0, mut slot_bit_v) == 0 { return false }
+        nwords = if nslots <= 64 { 1 } else { 2 }
+        nonesc_v.push(w0)
+        if nwords > 1 { nonesc_v.push(w1) }
+    } else {
+        let mw = 65536 / nb
+        let max_words: u64 = if mw > 8 { 8 } else { mw }
+        if max_words == 0 { return false }
+        slot_bit_v = Vec.filled<u32>(nslots, backend.ir.NONE)
+        let n_active = dse_scan_cand_slots(f, cfg, ai, blk_writes, has_alias, max_words * 64, mut slot_bit_v)
+        if n_active == 0 { return false }
+        nwords = (n_active + 63) / 64
+        nonesc_v = Vec.filled<u64>(nwords, 0)
+        for w in 0..nwords {
+            let rem = n_active - w * 64
+            nonesc_v[w] = if rem >= 64 { all64 } else { (one << rem) - 1 }
+        }
+    }
+    let nonesc = nonesc_v.view_of()
+    let slot_bit = slot_bit_v.view_of()
+    let cand_blks: Vec<u32> = []
+    let live_out = dse_compute_slot_live_out(m, f, cfg, ai, nonesc, slot_bit, nwords, blk_writes, blk_flags, has_alias, mut cand_blks)
+    if cand_blks.is_empty() { return false }
+    let no_kill: Vec<u64> = []
+    let changed = false
+    let live_v: Vec<u64> = Vec.filled<u64>(nwords, 0)
+    let live: [u64] = live_v.slice_mut(0, nwords)
+    let lov = live_out.view_of()
+    let bwv = blk_writes.view_of()
+    let cbv = cand_blks.view_of()
+    let ninst = f.insts.len()
+    for ci in 0..cbv.len() {
+        let bi = cbv[ci].to_u64()
+        if bi >= nb || bwv[bi] == 0 { continue }
+        let rem_writes = bwv[bi]
+        let base = bi * nwords
+        for w in 0..nwords { live[w] = lov[base + w] }
+        let k = f.blocks[bi].insts.len()
+        while k > 0 {
+            k -= 1
+            let iid = f.blocks[bi].insts[k]
+            let ii = iid.idx()
+            if ii >= ninst { continue }
+            let op0 = f.insts[ii].op
+            if op0 == .Nop || op0 == .Iconst { continue }
+            let inst = f.insts[ii]
+            if op0 == .LifetimeEnd {
+                let sid = inst.a.to_u64()
+                if sid < nslots {
+                    let bit = dse_slot_bit(slot_bit, sid)
+                    if bit != backend.ir.NONE {
+                        let bu = bit.to_u64()
+                        let w = bu >> 6
+                        live[w] = live[w] & (all64 ^ (one << (bu & 63)))
+                    }
+                }
+                continue
+            }
+            let is_nv_write = (op0 == .Store || op0 == .Memset || op0 == .Memcpy || op0 == .Memmove) &&
+                (inst.flags & backend.ir.MEM_VOLATILE) == 0
+            if is_nv_write {
+                let can_kill = op0 == .Store || op0 == .Memset || inst.is_mem_droppable()
+                if dse_cross_block_step_write(mut f, ai, iid, inst, nslots, slot_bit, can_kill, mut live) {
+                    changed = true
+                    rem_writes -= 1
+                    if rem_writes == 0 { break }
+                    continue
+                }
+                rem_writes -= 1
+                if rem_writes == 0 { break }
+            }
+            if inst.op.may_read_mem() {
+                let sb = DseSlotBits { base: 0, nwords, nslots, has_alias }
+                dse_mark_inst_slot_reads(m, f, ai, iid, inst, nonesc, slot_bit, no_kill.view_of(), sb, mut live)
+            }
+        }
+    }
+    changed
+}
+
+// Decompose an I8 stored value into a constant byte, byte `byte_idx` of a
+// scalar I16/I32/I64 value, or Opaque.
+priv fn dse_decompose_byte(f: backend.ir.Func, v: backend.ir.Val) -> DseByteVal {
+    let has_alias = f.has_pending_alias
+    let cur = dse_resolve_op(f, v, has_alias)
+    if cur.is_none() { return .Opaque }
+    if f.as_iconst(cur) is .Some(c) { return .Const((c & 0xFF).to_u32()) }
+    let cur_ty = f.ty_of(cur)
+    if cur_ty != .I8 { return .Opaque }
+    let bit_off: u32 = 0
+    for _ in 0..8 {
+        let .Some(iid) = f.def_inst(cur) else { break }
+        if iid.idx() >= f.insts.len() { break }
+        let di = f.insts[iid.idx()]
+        match di.op {
+            .Copy => {
+                let nx = dse_resolve_op(f, backend.ir.Val { id: di.a }, has_alias)
+                if nx.is_none() { break }
+                cur = nx
+            }
+            .Trunc => {
+                let nx = dse_resolve_op(f, backend.ir.Val { id: di.a }, has_alias)
+                if nx.is_none() { break }
+                let nty = f.ty_of(nx)
+                if nty != .I16 && nty != .I32 && nty != .I64 { break }
+                if bit_off + 8 > cur_ty.bits() { break }
+                cur = nx
+                cur_ty = nty
+            }
+            .ZExt | .SExt => {
+                let nx = dse_resolve_op(f, backend.ir.Val { id: di.a }, has_alias)
+                if nx.is_none() { break }
+                let nty = f.ty_of(nx)
+                if (nty != .I16 && nty != .I32) || bit_off + 8 > nty.bits() { break }
+                cur = nx
+                cur_ty = nty
+            }
+            .And => {
+                let av = backend.ir.Val { id: di.a }
+                let bv = backend.ir.Val { id: di.b }
+                let other = backend.ir.Val.none()
+                let mask: u64 = 0
+                if f.as_iconst(bv) is .Some(mb) {
+                    other = dse_resolve_op(f, av, has_alias)
+                    mask = mb
+                } else if f.as_iconst(av) is .Some(ma) {
+                    other = dse_resolve_op(f, bv, has_alias)
+                    mask = ma
+                } else {
+                    break
+                }
+                let lane = (mask >> bit_off.to_u64()) & 0xFF
+                if lane == 0 { return .Const(0) }
+                if lane != 0xFF || other.is_none() { break }
+                cur = other
+            }
+            .LShr | .AShr => {
+                let .Some(kraw) = f.as_iconst(backend.ir.Val { id: di.b }) else { break }
+                let u_bits = cur_ty.bits()
+                let k = (kraw & (u_bits - 1).to_u64()).to_u32()
+                if (k % 8) != 0 || bit_off + k + 8 > u_bits { break }
+                let nx = dse_resolve_op(f, backend.ir.Val { id: di.a }, has_alias)
+                if nx.is_none() { break }
+                bit_off += k
+                cur = nx
+            }
+            _ => break,
+        }
+    }
+    if f.as_iconst(cur) is .Some(c) {
+        return .Const(((c >> bit_off.to_u64()) & 0xFF).to_u32())
+    }
+    if cur_ty == .I16 || cur_ty == .I32 || cur_ty == .I64 {
+        return .ByteOf { src: cur.id, src_ty: cur_ty, byte_idx: (bit_off / 8).to_u8() }
+    }
+    if cur_ty == .I8 && bit_off == 0 {
+        if f.def_inst(cur) is .Some(lid) && lid.idx() < f.insts.len() {
+            let li = f.insts[lid.idx()]
+            if li.op == .Load && li.ty == .I8 && li.res == cur.id && li.is_mem_droppable() {
+                return .LoadByte(lid)
+            }
+        }
+    }
+    .Opaque
+}
+
+priv const DSE_RF_MAY_FAULT: u8 = 1
+priv const DSE_RF_HAS_LOAD: u8 = 2
+priv const DSE_RF_HAS_STORE: u8 = 4
+priv const DSE_RF_HAS_NT_SLOT: u8 = 8
+priv const DSE_RF_CHECK: u8 = 7
+
+priv struct DseMergeRun {
+    run: Vec<DseByteStore>,
+    group: Vec<DseByteStore>,
+    inserts: Vec<DseInsert>,
+    bi: u64,
+    flags: u8,
+    ai_ready: bool,
+}
+
+priv fn dse_store_noalias(m: backend.ir.Module, f: backend.ir.Func, mut ac: AnalysisCache, mut st: DseMergeRun, e: DseByteStore, oid: backend.ir.InstId, oinst: backend.ir.Inst, mut oloc_cache: Option<MemLoc>) -> bool {
+    let is_store = oinst.op == .Store
+    let (e_nt, o_nt) = (!is_store || (e.flags & backend.ir.MEM_NOTRAP) != 0, !is_store || (oinst.flags & backend.ir.MEM_NOTRAP) != 0)
+    if (!e_nt && !o_nt) || (!o_nt && !(e.addr.base is .Slot(_))) { return false }
+    if is_store && (e.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0 && oinst.extra > 0 { return false }
+    let (ooff, osz) = (if is_store { oinst.c } else { oinst.b }, oinst.ty.bytes().to_u64())
+    if e_nt && o_nt && oinst.a == e.ptr {
+        let (a, b) = (ooff.to_i32().to_i64(), e.raw_off.to_i32().to_i64())
+        return a + osz.to_i64() <= b || b + e.width.to_i64() <= a
+    }
+    if !st.ai_ready {
+        ac.ensure_ai(m, f)
+        st.ai_ready = true
+    }
+    if oloc_cache is .None {
+        oloc_cache = .Some(if is_store { ac.ai.loc(f, backend.ir.Val { id: oinst.a }, ooff.to_i32(), osz) } else { ac.ai.loc_inst(f, oid, backend.ir.Val { id: oinst.a }, ooff.to_i32(), osz) })
+    }
+    let .Some(oloc) = oloc_cache else { return false }
+    let eloc = if is_store { ac.ai.loc(f, backend.ir.Val { id: e.ptr }, e.raw_off.to_i32(), e.width.to_u64()) } else { ac.ai.loc_inst(f, e.iid, backend.ir.Val { id: e.ptr }, e.raw_off.to_i32(), e.width.to_u64()) }
+    if (!e_nt && !dse_is_private_slot(ac.ai, oloc)) || (!o_nt && !dse_is_private_slot(ac.ai, eloc)) { return false }
+    // Address-only AA for store-to-store so TBAA never reorders reused storage.
+    if is_store { ac.ai.query_addr(eloc, oloc) == .NoAlias } else { ac.ai.query(m, eloc, oloc) == .NoAlias }
+}
+
+// Validate a classified span lazily before sinking earlier members to last_pos,
+// so runs without an adjacent mergeable span never invoke ensure_ai.
+priv fn dse_span_safe(m: backend.ir.Module, f: backend.ir.Func, mut ac: AnalysisCache, mut st: DseMergeRun, start: u64, w: u64) -> bool {
+    let safe_mask: u8 = backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE
+    let (first_pos, last_pos, first_plain) = (st.group[start].pos, st.group[start].pos, backend.ir.NONE)
+    for j in 0..w {
+        if st.group[start + j].lane != 0 { continue }
+        let e = st.group[start + j]
+        if e.pos < first_pos { first_pos = e.pos }
+        if e.pos > last_pos { last_pos = e.pos }
+        if (e.flags & safe_mask) == 0 && e.pos < first_plain { first_plain = e.pos }
+    }
+    if last_pos <= first_pos + 1 { return true }
+    if last_pos - first_pos > 64 { return false }
+    let (sbase, sdyn) = (st.group[start].addr.base, st.group[start].addr.dyn_idx)
+    for p in (first_pos.to_u64() + 1)..last_pos.to_u64() {
+        let oid = f.blocks[st.bi].insts[p]
+        if oid.idx() >= f.insts.len() { continue }
+        let oinst = f.insts[oid.idx()]
+        if oinst.op != .Load && oinst.op != .Store { continue }
+        let p32 = p.to_u32()
+        if oinst.op == .Load {
+            if first_plain != backend.ir.NONE { return false }
+        } else {
+            let in_span = for j in 0..w { if st.group[start + j].iid == oid { break true } } else { false }
+            if in_span { continue }
+            let same_run = (st.flags & DSE_RF_HAS_STORE) == 0
+            if !same_run {
+                same_run = for ri in 0..st.run.len() {
+                    if st.run[ri].iid == oid { break st.run[ri].addr.base == sbase && st.run[ri].addr.dyn_idx == sdyn }
+                } else { false }
+            }
+            if same_run {
+                if p32 > first_plain || (oinst.flags & safe_mask) == 0 { return false }
+                continue
+            }
+        }
+        let oloc: Option<MemLoc> = .None
+        for j in 0..w {
+            if st.group[start + j].lane != 0 || st.group[start + j].pos >= p32 { continue }
+            let e = st.group[start + j]
+            if !dse_store_noalias(m, f, mut ac, mut st, e, oid, oinst, mut oloc) { return false }
+        }
+    }
+    true
+}
+
+priv fn dse_sort_and_dedup_group(mut group: Vec<DseByteStore>) {
+    let n = group.len()
+    for i in 1..n {
+        let key = group[i]
+        let j = i
+        while j > 0 {
+            let prev = group[j - 1]
+            let gt = prev.addr.off > key.addr.off ||
+                (prev.addr.off == key.addr.off && prev.pos > key.pos)
+            if !gt { break }
+            group[j] = prev
+            j -= 1
+        }
+        group[j] = key
+    }
+    // Keep only the latest write to each offset; any earlier write stays
+    // strictly before the merged store's position and is overwritten by it.
+    let w: u64 = 0
+    for i in 0..n {
+        if w > 0 && group[w - 1].addr.off == group[i].addr.off {
+            group[w - 1] = group[i]
+        } else {
+            group[w] = group[i]
+            w += 1
+        }
+    }
+    group.truncate(w)
+}
+
+priv fn dse_is_cheap_i64_imm(imm: u64) -> bool {
+    let nz: u32 = 0
+    let nf: u32 = 0
+    let nh: u64 = 4
+    for h in 0..nh {
+        let hw = (imm >> (h * 16)) & 0xFFFF
+        if hw != 0 { nz += 1 }
+        if hw != 0xFFFF { nf += 1 }
+    }
+    nz <= 2 || nf <= 2
+}
+
+// Match `w` contiguous `i8` stores fed by `w` contiguous droppable `i8` loads
+// (LE or BE) in the same block `bi`, all placed strictly before the first store
+// with no intervening write, barrier, trap, or lifetime op between the loads.
+// Emitting the wide load right before `ld_last` stays sound even when source
+// and destination overlap or a write occurs between `ld_last` and `st_first`.
+priv fn dse_classify_load_copy(f: backend.ir.Func, bi: u64, group: Vec<DseByteStore>, start: u64, w: u64) -> DseMergeKind {
+    if f.has_returns_twice || w < 2 || w > 8 { return .Unmerged }
+    let lids: [u32; 8] = [backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE]
+    let offs: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let base0: PtrPeelBase = .Val(backend.ir.NONE)
+    let dyn0: u32 = backend.ir.NONE
+    let ld_flags: u8 = MEM_PROOF_MASK
+    let st_first: u32 = group[start].pos
+    let ninst = f.insts.len()
+    for j in 0..w {
+        let e = group[start + j]
+        if e.pos < st_first { st_first = e.pos }
+        let .LoadByte(lid) = e.val else { return .Unmerged }
+        if lid.idx() >= ninst { return .Unmerged }
+        let li = f.insts[lid.idx()]
+        if li.op != .Load || li.ty != .I8 || !li.is_mem_droppable() { return .Unmerged }
+        let .Some(addr) = opt_peel_ptr(f, backend.ir.Val { id: li.a }, li.b.to_i32(), .Addr) else { return .Unmerged }
+        if j == 0 {
+            base0 = addr.base
+            dyn0 = addr.dyn_idx
+        } else if addr.base != base0 || addr.dyn_idx != dyn0 {
+            return .Unmerged
+        }
+        lids[j] = lid.id
+        offs[j] = addr.off
+        ld_flags = opt_merge_mem_flag_bits(ld_flags, li)
+    }
+    if ld_flags == 0 { return .Unmerged }
+    let is_le = for j in 1..w {
+        let .Some(want) = opt_checked_add_i64(offs[0], j.to_i64()) else { break false }
+        if offs[j] != want { break false }
+    } else { true }
+    let lo_j: u64 = 0
+    let bswap = false
+    if !is_le {
+        let lo_off = offs[w - 1]
+        for j in 0..w {
+            let .Some(want) = opt_checked_add_i64(lo_off, (w - 1 - j).to_i64()) else { return .Unmerged }
+            if offs[j] != want { return .Unmerged }
+        }
+        lo_j = w - 1
+        bswap = true
+    }
+    let binsts = f.blocks[bi].insts.view_of()
+    let sf = st_first.to_u64()
+    if sf < w || sf > binsts.len() { return .Unmerged }
+    let floor: u64 = if sf > 64 { sf - 64 } else { 0 }
+    let found: u64 = 0
+    let ld_last: u64 = 0
+    let p = sf
+    while p > floor && found < w {
+        p -= 1
+        let oid = binsts[p]
+        let hit = for j in 0..w { if lids[j] == oid.id { break true } } else { false }
+        if hit {
+            if found == 0 { ld_last = p }
+            found += 1
+        } else if found > 0 {
+            if oid.idx() >= ninst { return .Unmerged }
+            let oinst = f.insts[oid.idx()]
+            if oinst.op != .Nop && !(oinst.op == .Load && oinst.is_mem_droppable()) && !oinst.is_speculatable() {
+                return .Unmerged
+            }
+        }
+    }
+    if found != w { return .Unmerged }
+    let lo_li = f.insts[lids[lo_j].to_u64()]
+    let norm_flags: u8 = if (ld_flags & backend.ir.MEM_NOTRAP) != 0 { backend.ir.MEM_NOTRAP } else { backend.ir.MEM_DROPPABLE }
+    .LoadCopy {
+        ptr: lo_li.a,
+        raw_off: lo_li.b,
+        ld_pos: ld_last.to_u32(),
+        flags: norm_flags,
+        align_log2: lo_li.extra,
+        bswap,
+    }
+}
+
+priv fn dse_classify_byte_span(f: backend.ir.Func, bi: u64, group: Vec<DseByteStore>, start: u64, w: u64) -> DseMergeKind {
+    if start + w > group.len() || group[start].lane != 0 || w <= group[start].width.to_u64() { return .Unmerged }
+    // Contiguous union of complete stores; mixed/wide spans (n_stores != w)
+    // require every member to be MEM_NOTRAP or MEM_DROPPABLE.
+    let off0 = group[start].addr.off
+    let n_stores: u64 = 0
+    let has_plain = false
+    let sj: u64 = 0
+    while sj < w {
+        let e = group[start + sj]
+        let ew = e.width.to_u64()
+        if e.lane != 0 || sj + ew > w { return .Unmerged }
+        if (e.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0 { has_plain = true }
+        let .Some(want) = opt_checked_add_i64(off0, sj.to_i64()) else { return .Unmerged }
+        if e.addr.off != want { return .Unmerged }
+        for k in 1..ew {
+            let ek = group[start + sj + k]
+            if ek.iid != e.iid || ek.lane != k.to_u8() { return .Unmerged }
+        }
+        n_stores += 1
+        sj += ew
+    }
+    if has_plain && n_stores != w { return .Unmerged }
+    match group[start].val {
+        .Const(b0) => {
+            let imm: u64 = b0.to_u64()
+            for j in 1..w {
+                match group[start + j].val {
+                    .Const(bj) => { imm = imm | (bj.to_u64() << (j * 8)) }
+                    _ => return .Unmerged,
+                }
+            }
+            if w == 8 && n_stores == 2 && !dse_is_cheap_i64_imm(imm) { return .Unmerged }
+            .Const(imm)
+        }
+        .ByteOf { src, src_ty, byte_idx } => {
+            let src_bytes = (src_ty.bits() / 8).to_u64()
+            let b0 = byte_idx.to_u64()
+            let is_le = if b0 + w <= src_bytes {
+                for j in 1..w {
+                    let ok = match group[start + j].val {
+                        .ByteOf { src: s2, src_ty: _, byte_idx: bj } => s2 == src && bj.to_u64() == b0 + j,
+                        _ => false,
+                    }
+                    if !ok { break false }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            if is_le {
+                return .LittleEndian { src, src_ty, b_lo: b0.to_u8() }
+            }
+            let b_lo = match group[start + w - 1].val {
+                .ByteOf { src: s2, src_ty: _, byte_idx: bl } => {
+                    if s2 != src { return .Unmerged }
+                    bl.to_u64()
+                }
+                _ => return .Unmerged,
+            }
+            if b_lo + w > src_bytes { return .Unmerged }
+            for j in 0..w {
+                let want_b = b_lo + (w - 1 - j)
+                let ok = match group[start + j].val {
+                    .ByteOf { src: s2, src_ty: _, byte_idx: bj } => s2 == src && bj.to_u64() == want_b,
+                    _ => false,
+                }
+                if !ok { return .Unmerged }
+            }
+            .BigEndian { src, src_ty, b_lo: b_lo.to_u8() }
+        }
+        .LoadByte(_) => if n_stores == w { dse_classify_load_copy(f, bi, group, start, w) } else { .Unmerged },
+        .Opaque => .Unmerged,
+    }
+}
+
+priv fn dse_emit_merged_val(
+    mut f: backend.ir.Func,
+    wty: backend.ir.Ty,
+    kind: DseMergeKind,
+    before_pos: u32,
+    mut inserts: Vec<DseInsert>,
+) -> backend.ir.Val {
+    match kind {
+        .Const(imm) => {
+            let masked = imm & wty.mask64()
+            let (cid, cv) = backend.ir.make1(mut f, .Iconst, wty, 0, 0, backend.ir.u64_lo(masked), backend.ir.u64_hi(masked), 0)
+            inserts.push(DseInsert { before_pos, iid: cid })
+            cv
+        }
+        .LittleEndian { src, src_ty, b_lo } | .BigEndian { src, src_ty, b_lo } => {
+            let cur = backend.ir.Val { id: src }
+            if b_lo > 0 {
+                let sh = b_lo.to_u64() * 8
+                let (sid, sv) = backend.ir.make1(mut f, .Iconst, src_ty, 0, 0, backend.ir.u64_lo(sh), backend.ir.u64_hi(sh), 0)
+                inserts.push(DseInsert { before_pos, iid: sid })
+                let (lid, lv) = backend.ir.make1(mut f, .LShr, src_ty, 0, 0, cur.id, sv.id, backend.ir.NONE)
+                inserts.push(DseInsert { before_pos, iid: lid })
+                cur = lv
+            }
+            if src_ty != wty {
+                let (tid, tv) = backend.ir.make1(mut f, .Trunc, wty, 0, 0, cur.id, backend.ir.NONE, backend.ir.NONE)
+                inserts.push(DseInsert { before_pos, iid: tid })
+                cur = tv
+            }
+            if kind is .BigEndian { src: _, src_ty: _, b_lo: _ } {
+                let (bid, bv) = backend.ir.make1(mut f, .Bswap, wty, 0, 0, cur.id, backend.ir.NONE, backend.ir.NONE)
+                inserts.push(DseInsert { before_pos, iid: bid })
+                cur = bv
+            }
+            cur
+        }
+        .LoadCopy { ptr, raw_off, ld_pos, flags, align_log2, bswap } => {
+            let (lid, lv) = backend.ir.make1(mut f, .Load, wty, flags, align_log2, ptr, raw_off, backend.ir.NONE)
+            inserts.push(DseInsert { before_pos: ld_pos, iid: lid })
+            if bswap {
+                let (bid, bv) = backend.ir.make1(mut f, .Bswap, wty, 0, 0, lv.id, backend.ir.NONE, backend.ir.NONE)
+                inserts.push(DseInsert { before_pos, iid: bid })
+                bv
+            } else {
+                lv
+            }
+        }
+        .Unmerged => backend.ir.Val.none(),
+    }
+}
+
+priv fn dse_emit_merged_store(
+    mut f: backend.ir.Func,
+    group: Vec<DseByteStore>,
+    start: u64,
+    w: u64,
+    kind: DseMergeKind,
+    mut inserts: Vec<DseInsert>,
+) {
+    let wty: backend.ir.Ty = if w == 8 { .I64 } else if w == 4 { .I32 } else { .I16 }
+    let e0 = group[start]
+    let last_j: u64 = 0
+    let last_pos = e0.pos
+    let all_notrap = true
+    let all_droppable = true
+    let e0_after_plain = false
+    for j in 0..w {
+        let e = group[start + j]
+        if e.pos > last_pos {
+            last_pos = e.pos
+            last_j = j
+        }
+        if (e.flags & backend.ir.MEM_NOTRAP) == 0 { all_notrap = false }
+        if (e.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0 {
+            all_droppable = false
+            if e.pos < e0.pos { e0_after_plain = true }
+        }
+    }
+    let elast = group[start + last_j]
+    let sval = dse_emit_merged_val(mut f, wty, kind, elast.pos, mut inserts)
+    for j in 0..w {
+        let e = group[start + j]
+        if e.lane == 0 && e.iid != elast.iid {
+            f.kill_inst(e.iid)
+        }
+    }
+    let semantic_flags: u8 = if all_notrap { backend.ir.MEM_NOTRAP } else if all_droppable { backend.ir.MEM_DROPPABLE } else { 0 }
+    let new_flags = semantic_flags | (e0.flags & backend.ir.MEM_AS_MASK)
+    // Drop e0's alignment if an earlier plain member may fault before e0 runs.
+    let new_align: u8 = if semantic_flags == 0 && e0_after_plain { 0 } else { e0.align_log2 }
+    f.insts[elast.iid.idx()] = backend.ir.Inst {
+        op: .Store,
+        ty: wty,
+        flags: new_flags,
+        extra: new_align,
+        a: e0.ptr,
+        b: sval.id,
+        c: e0.raw_off,
+        res: backend.ir.NONE,
+        res2: backend.ir.NONE,
+    }
+    f.set_tbaa(elast.iid, 0)
+}
+
+// Stable insertion sort on inserts[from..] by before_pos so helper instructions
+// emitted for the same store keep their exact definition order.
+priv fn dse_sort_inserts_from(mut inserts: Vec<DseInsert>, from: u64) {
+    let n = inserts.len()
+    if n <= from + 1 { return }
+    for i in (from + 1)..n {
+        let key = inserts[i]
+        let j = i
+        while j > from && inserts[j - 1].before_pos > key.before_pos {
+            inserts[j] = inserts[j - 1]
+            j -= 1
+        }
+        inserts[j] = key
+    }
+}
+
+priv fn dse_stores_adjacent(a_off: i64, aw: u8, b_off: i64, bw: u8) -> bool {
+    let (lo, lw, hi) = if a_off < b_off { (a_off, aw, b_off) } else { (b_off, bw, a_off) }
+    lo < hi && (opt_checked_add_i64(lo, lw.to_i64()) ?? lo) == hi
+}
+
+priv fn dse_ptr_tag(f: backend.ir.Func, v: u32) -> u64 {
+    if v.to_u64() >= f.val_def.len() { return 0 }
+    let vd = f.val_def[v.to_u64()]
+    if vd.kind != .Inst { return if vd.kind == .Alias { 1 } else { 0 } }
+    if vd.owner.to_u64() >= f.insts.len() { return 0 }
+    let di = f.insts[vd.owner.to_u64()]
+    let k: u64 = match di.op { .PtrAdd | .Copy => return 1, .StackAddr => 2, .GlobalAddr => 3, .TlsAddr => 4, _ => return 0 }
+    (k << 32) | di.a.to_u64()
+}
+
+priv fn dse_flush_byte_run(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, mut st: DseMergeRun) -> bool {
+    let n = st.run.len()
+    if n < 2 {
+        st.run.clear()
+        st.flags = 0
+        return false
+    }
+    let changed = false
+    let visited: u64 = 0
+    let one: u64 = 1
+    let widths: [u64; 3] = [8, 4, 2]
+    let nw: u64 = 3
+    for gi in 0..n {
+        if (visited & (one << gi)) != 0 { continue }
+        let (base, dyn_idx) = (st.run[gi].addr.base, st.run[gi].addr.dyn_idx)
+        let (gmask, gbytes, gcnt) = (one << gi, st.run[gi].width.to_u64(), one)
+        let any_adj = false
+        for k in (gi + 1)..n {
+            if (visited & (one << k)) != 0 || st.run[k].addr.base != base || st.run[k].addr.dyn_idx != dyn_idx { continue }
+            if !any_adj {
+                any_adj = for p in gi..k {
+                    if (gmask & (one << p)) != 0 && dse_stores_adjacent(st.run[p].addr.off, st.run[p].width, st.run[k].addr.off, st.run[k].width) { break true }
+                } else { false }
+            }
+            gmask = gmask | (one << k)
+            gbytes += st.run[k].width.to_u64()
+            gcnt += 1
+        }
+        visited = visited | gmask
+        if !any_adj || (gcnt == 2 && st.run[gi].width.to_u64() * 2 != gbytes) { continue }
+        st.group.clear()
+        st.group.reserve(gbytes)
+        for k in gi..n {
+            if (gmask & (one << k)) == 0 { continue }
+            let e = st.run[k]
+            let ew = e.width.to_u64()
+            let c64: u64 = match e.val { .Const(c) => c.to_u64(), _ => 0 }
+            for lane in 0..ew {
+                let el = e
+                el.addr.off = e.addr.off + lane.to_i64()
+                el.val = if ew == 1 { dse_decompose_byte(f, backend.ir.Val { id: f.insts[e.iid.idx()].b }) } else { .Const(((c64 >> (lane * 8)) & 0xFF).to_u32()) }
+                el.lane = lane.to_u8()
+                st.group.push(el)
+            }
+        }
+        dse_sort_and_dedup_group(mut st.group)
+        let i: u64 = 0
+        let gn = st.group.len()
+        while i + 1 < gn {
+            let step: u64 = if st.group[i].lane != 0 { 1 } else {
+                for wi in 0..nw {
+                    let w = widths[wi]
+                    let kind = dse_classify_byte_span(f, st.bi, st.group, i, w)
+                    if kind != .Unmerged && ((st.flags & DSE_RF_CHECK) == 0 || dse_span_safe(m, f, mut ac, mut st, i, w)) {
+                        dse_emit_merged_store(mut f, st.group, i, w, kind, mut st.inserts)
+                        changed = true
+                        break w
+                    }
+                } else { 1 }
+            }
+            i += step
+        }
+    }
+    st.run.clear()
+    st.flags = 0
+    changed
+}
+
+// Merge adjacent non-volatile I8 and constant I16/I32 stores in each reachable
+// block into wide I16/I32/I64 stores (LE, BE via Bswap, or packed constant).
+priv fn dse_merge_byte_stores(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache, blk_flags: Vec<u8>, ai_ready: bool) -> bool {
+    let nb = f.blocks.len()
+    let nrpo = ac.flow.rpo.len()
+    let changed = false
+    let st = DseMergeRun { run: [], group: [], inserts: [], bi: 0, flags: 0, ai_ready }
+    for rk in 0..nrpo {
+        let bi = ac.flow.rpo[rk].idx()
+        if bi >= nb || (blk_flags[bi] & DSE_BF_NARROW_ST) == 0 { continue }
+        st.bi = bi
+        st.inserts.clear()
+        let blen = f.blocks[bi].insts.len()
+        for pos in 0..blen {
+            let iid = f.blocks[bi].insts[pos]
+            let idx = iid.idx()
+            if idx >= f.insts.len() { continue }
+            let op = f.insts[idx].op
+            if op != .Store && (st.run.is_empty() || op == .Nop) { continue }
+            let inst = f.insts[idx]
+            if op == .Store {
+                if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                    if !st.run.is_empty() && dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                    continue
+                }
+                if !st.run.is_empty() && (st.run[0].flags & backend.ir.MEM_AS_MASK) != (inst.flags & backend.ir.MEM_AS_MASK) {
+                    if dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                }
+                let is_safe = (inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) != 0
+                let c_opt: Option<u64> = if is_safe && (inst.ty == .I16 || inst.ty == .I32) { f.as_iconst(backend.ir.Val { id: inst.b }) } else { .None }
+                let narrow_w: u64 = if inst.ty == .I8 { 1 } else if c_opt is .Some(_) { inst.ty.bytes().to_u64() } else { 0 }
+                let narrow_c: u64 = c_opt ?? 0
+                if narrow_w > 0 {
+                    let .Some(addr) = opt_peel_ptr(f, backend.ir.Val { id: inst.a }, inst.c.to_i32(), .Addr) else {
+                        if !st.run.is_empty() && dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                        continue
+                    }
+                    if narrow_w > 1 && (opt_checked_add_i64(addr.off, (narrow_w - 1).to_i64()) is .None) {
+                        if !st.run.is_empty() && dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                        continue
+                    }
+                    if !st.run.is_empty() {
+                        let flush = st.run.len() >= 64
+                        if !flush && (st.flags & (DSE_RF_HAS_LOAD | DSE_RF_HAS_STORE)) != 0 {
+                            flush = for ri in 0..st.run.len() {
+                                let re = st.run[ri]
+                                if re.addr.base == addr.base && re.addr.dyn_idx == addr.dyn_idx && addr.off <= re.addr.off + (re.width.to_i64() - 1) && re.addr.off <= addr.off + (narrow_w - 1).to_i64() { break true }
+                            } else { false }
+                        }
+                        if flush && dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                        if !st.run.is_empty() && (st.run[0].addr.base != addr.base || st.run[0].addr.dyn_idx != addr.dyn_idx) { st.flags = st.flags | DSE_RF_HAS_STORE }
+                    }
+                    if !is_safe { st.flags = st.flags | DSE_RF_MAY_FAULT }
+                    if (inst.flags & backend.ir.MEM_NOTRAP) != 0 && (addr.base is .Slot(_)) { st.flags = st.flags | DSE_RF_HAS_NT_SLOT }
+                    let val: DseByteVal = if narrow_w == 1 { .Opaque } else { .Const((narrow_c & 0xFFFF_FFFF).to_u32()) }
+                    st.run.push(DseByteStore {
+                        iid, pos: pos.to_u32(), ptr: inst.a, raw_off: inst.c, addr, val,
+                        flags: inst.flags, align_log2: inst.extra, width: narrow_w.to_u8(), lane: 0,
+                    })
+                } else if !st.run.is_empty() {
+                    if (inst.flags & backend.ir.MEM_NOTRAP) != 0 || (st.flags & DSE_RF_HAS_NT_SLOT) != 0 {
+                        st.flags = st.flags | DSE_RF_HAS_STORE
+                    } else if dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                }
+                continue
+            }
+            // Every load crossed by a run is either recorded for alias checking or flushes.
+            if op == .Load {
+                if (st.flags & DSE_RF_MAY_FAULT) == 0 && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && (inst.flags & backend.ir.MEM_NOTRAP) != 0 && inst.ty.bytes() > 0 {
+                    st.flags = st.flags | DSE_RF_HAS_LOAD
+                } else if dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+                continue
+            }
+            // Flush on non-speculatable ops (incl. Assume and div_safe divs) and,
+            // when a plain store may fault, on execution-point proof flags.
+            if !inst.is_speculatable() ||
+                ((st.flags & DSE_RF_MAY_FAULT) != 0 && inst.flags != 0 && op.strip_proof_flags(inst.flags) != inst.flags) {
+                if dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+            }
+        }
+        if !st.run.is_empty() && dse_flush_byte_run(m, mut f, mut ac, mut st) { changed = true }
+        if !st.inserts.is_empty() {
+            // A LoadCopy may insert before an earlier flushed run's store position.
+            dse_sort_inserts_from(mut st.inserts, 0)
+            let new_insts: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(blen + st.inserts.len())
+            let ip: u64 = 0
+            let ni = st.inserts.len()
+            for pos in 0..blen {
+                let p32 = pos.to_u32()
+                while ip < ni && st.inserts[ip].before_pos == p32 {
+                    new_insts.push(st.inserts[ip].iid)
+                    ip += 1
+                }
+                new_insts.push(f.blocks[bi].insts[pos])
+            }
+            f.blocks[bi].insts = move new_insts
+        }
+    }
+    changed
+}
+
+// Apply deferred Memset trims after all passes reading `ac.ai` finish.
+priv fn dse_apply_trims(mut f: backend.ir.Func, trims: Vec<DseTrim>) -> bool {
+    let nt = trims.len()
+    let changed = false
+    let ti: u64 = 0
+    while ti < nt {
+        let bi = trims[ti].bi.to_u64()
+        let te = ti + 1
+        while te < nt && trims[te].bi.to_u64() == bi { te += 1 }
+        let live_cnt: u64 = 0
+        for j in ti..te {
+            let ii = trims[j].iid.idx()
+            if ii < f.insts.len() && f.insts[ii].op == .Memset { live_cnt += 1 }
+        }
+        if live_cnt > 0 && bi < f.blocks.len() {
+            let blen = f.blocks[bi].insts.len()
+            let new_insts: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(blen + live_cnt * 2)
+            // Trims within a block are pushed in descending instruction order.
+            let j = te
+            for pos in 0..blen {
+                let cur = f.blocks[bi].insts[pos]
+                if j > ti && trims[j - 1].iid == cur {
+                    j -= 1
+                    let tr = trims[j]
+                    let ii = cur.idx()
+                    if ii < f.insts.len() && f.insts[ii].op == .Memset {
+                        let inst = f.insts[ii]
+                        if tr.lead > 0 {
+                            let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, inst.a, backend.ir.NONE, tr.lead)
+                            new_insts.push(pid)
+                            inst.a = pv.id
+                            let la: u8 = 3
+                            let lv = tr.lead >> 3
+                            while (lv & 1) == 0 && la < 15 {
+                                la += 1
+                                lv = lv >> 1
+                            }
+                            if la < inst.extra { inst.extra = la }
+                        }
+                        let (lid, lval) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0, tr.new_len, 0, 0)
+                        new_insts.push(lid)
+                        inst.c = lval.id
+                        f.insts[ii] = inst
+                        changed = true
+                    }
+                }
+                new_insts.push(cur)
+            }
+            f.blocks[bi].insts = move new_insts
+        }
+        ti = te
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn run_dse_cached(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache) -> bool {
+    let nb = f.blocks.len()
+    let nslots = f.slots.len()
+    if nb == 0 { return false }
+    if f.has_returns_twice { return false }
+    let has_live_slot = for si in 0..nslots {
+        if !f.slots[si].dead { break true }
+    } else {
+        false
+    }
+    let n_writes: u64 = 0
+    let n_nv_writes: u64 = 0
+    let n_drop_st_blks: u64 = 0
+    let any_load_store = false
+    let any_bwd_cand = false
+    let any_narrow_st = false
+    let sb_blks: Vec<u32> = []
+    let blk_writes: Vec<u32> = Vec.with_capacity<u32>(nb)
+    let blk_flags: Vec<u8> = Vec.with_capacity<u8>(nb)
+    let one: u64 = 1
+    let has_alias = f.has_pending_alias
+    {
+    let ins = f.insts.view_of()
+    let vdef = f.val_def.view_of()
+    let blocks = f.blocks.view_of()
+    let ninst = ins.len()
+    let nvd = vdef.len()
+    for bi in 0..nb {
+        let binsts = blocks[bi].insts.view_of()
+        let blen = binsts.len()
+        let bw: u32 = 0
+        let b8: u32 = 0
+        let ns_off: i64 = 0
+        let (ns_ptr, ns_w, ns_nt) = (backend.ir.NONE, ns_off, false)
+        let bf: u8 = 0
+        let blk_has_sb = false
+        let load_b0: u64 = 0
+        let load_b1: u64 = 0
+        let all_same_ptr_st = true
+        let st_ptr: u32 = backend.ir.NONE
+        let st_base_off: i64 = 0
+        let st_mask: u64 = 0
+        for k in 0..blen {
+            let idx = binsts[k].idx()
+            if idx >= ninst { continue }
+            let op = ins[idx].op
+            match op {
+                .Store => {
+                    n_writes += 1
+                    let inst = ins[idx]
+                    if (inst.flags & backend.ir.MEM_VOLATILE) == 0 {
+                        n_nv_writes += 1
+                        bw += 1
+                        if (bf & DSE_BF_NARROW_ST) == 0 {
+                            let bv = inst.b.to_u64()
+                            let is_narrow = inst.ty == .I8 || ((inst.ty == .I16 || inst.ty == .I32) &&
+                                (inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) != 0 && bv < nvd &&
+                                ((vdef[bv].kind == .Inst && vdef[bv].owner.to_u64() < ninst && ins[vdef[bv].owner.to_u64()].op == .Iconst) ||
+                                 (vdef[bv].kind == .Alias && (f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(_)))))
+                            if is_narrow {
+                                let (nw, noff) = (inst.ty.bytes().to_i64(), inst.c.to_i32().to_i64())
+                                if b8 == 0 {
+                                    ns_ptr = inst.a
+                                    ns_off = noff
+                                    ns_w = nw
+                                    ns_nt = (inst.flags & backend.ir.MEM_NOTRAP) != 0
+                                    b8 = 1
+                                } else if b8 >= 2 || (nw == ns_w && (if inst.a == ns_ptr { noff + nw == ns_off || ns_off + ns_w == noff } else {
+                                    let ta = dse_ptr_tag(f, inst.a)
+                                    let tb: u64 = if ta == 1 { 1 } else { dse_ptr_tag(f, ns_ptr) }
+                                    tb == 1 || (ta != 0 && ta == tb)
+                                })) {
+                                    bf = bf | DSE_BF_NARROW_ST
+                                } else {
+                                    if (inst.flags & backend.ir.MEM_NOTRAP) != 0 { ns_nt = true }
+                                    b8 = 2
+                                }
+                            } else if b8 > 0 && !ns_nt && (inst.flags & backend.ir.MEM_NOTRAP) == 0 { b8 = 0 }
+                        }
+                        if inst.is_mem_droppable() {
+                            bf = bf | DSE_BF_DROP_ST
+                            if !blk_has_sb && nb >= 2 && bi != f.entry.idx() && k < DSE_TRI_TAIL_MAX && dse_match_sb_load(f, inst, has_alias) != backend.ir.NONE {
+                                blk_has_sb = true
+                                sb_blks.push(bi.to_u32())
+                            }
+                        } else if inst.ty != .I1 {
+                            bf = bf | DSE_BF_NON_DROP_ST
+                        }
+                        if all_same_ptr_st {
+                            let sz = inst.ty.bytes().to_u64()
+                            let off = inst.c.to_i32().to_i64()
+                            if sz >= 1 && sz <= 8 {
+                                if bw == 1 {
+                                    st_ptr = inst.a
+                                    st_base_off = off
+                                    st_mask = (one << sz) - 1
+                                } else if inst.a == st_ptr {
+                                    let rel = off - st_base_off
+                                    if rel >= 0 && rel.to_u64() + sz <= 64 {
+                                        let bm = ((one << sz) - 1) << rel.to_u64()
+                                        if (st_mask & bm) != 0 { all_same_ptr_st = false } else { st_mask = st_mask | bm }
+                                    } else if rel < 0 && (0 - rel).to_u64() < 64 {
+                                        let sh = (0 - rel).to_u64()
+                                        let shifted = st_mask << sh
+                                        let bm = (one << sz) - 1
+                                        if (st_mask >> (64 - sh)) != 0 || (shifted & bm) != 0 {
+                                            all_same_ptr_st = false
+                                        } else {
+                                            st_base_off = off
+                                            st_mask = shifted | bm
+                                        }
+                                    } else {
+                                        all_same_ptr_st = false
+                                    }
+                                } else {
+                                    all_same_ptr_st = false
+                                }
+                            } else {
+                                all_same_ptr_st = false
+                            }
+                        }
+                        if load_b0 != 0 && inst.ty != .I1 && (bf & DSE_BF_LOAD_STORE) == 0 {
+                            let sv = dse_resolve_op(f, backend.ir.Val { id: inst.b }, has_alias).id.to_u64()
+                            if (load_b0 & (one << (sv & 63))) != 0 && (load_b1 & (one << ((sv >> 6) & 63))) != 0 {
+                                if sv < nvd && vdef[sv].kind == .Inst {
+                                    let oi = vdef[sv].owner.to_u64()
+                                    if oi < ninst && ins[oi].op == .Load {
+                                        let li = ins[oi]
+                                        if li.ty.bytes() == inst.ty.bytes() &&
+                                            dse_may_must_alias(f, li.a, li.b.to_i32(), inst.a, inst.c.to_i32()) {
+                                            bf = bf | DSE_BF_LOAD_STORE
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        b8 = 0
+                    }
+                }
+                .Load => {
+                    bf = bf | DSE_BF_MAY_READ
+                    let inst = ins[idx]
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 || !inst.is_mem_notrap() { b8 = 0 }
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                        load_b0 = 0
+                        load_b1 = 0
+                    } else if inst.ty != .I1 && (bf & DSE_BF_LOAD_STORE) == 0 && f.owns_val(binsts[k], backend.ir.Val { id: inst.res }) {
+                        let ri = inst.res.to_u64()
+                        load_b0 = load_b0 | (one << (ri & 63))
+                        load_b1 = load_b1 | (one << ((ri >> 6) & 63))
+                    }
+                }
+                .Memset | .Memcpy | .Memmove => {
+                    b8 = 0
+                    n_writes += 1
+                    if op != .Memset { bf = bf | DSE_BF_MAY_READ }
+                    if (ins[idx].flags & backend.ir.MEM_VOLATILE) == 0 {
+                        n_nv_writes += 1
+                        bw += 1
+                        all_same_ptr_st = false
+                    }
+                }
+                .Call | .CallIndirect => {
+                    b8 = 0
+                    bf = bf | DSE_BF_MAY_READ
+                }
+                .AtomicLoad => {
+                    b8 = 0
+                    load_b0 = 0
+                    load_b1 = 0
+                    bf = bf | DSE_BF_MAY_READ
+                }
+                .LifetimeStart => {
+                    b8 = 0
+                    load_b0 = 0
+                    load_b1 = 0
+                }
+                .LifetimeEnd => {
+                    b8 = 0
+                    load_b0 = 0
+                    load_b1 = 0
+                    bf = bf | DSE_BF_LT_END
+                }
+                .AtomicStore | .AtomicRmw | .AtomicCas | .Fence | .CompilerBarrier | .VaStart | .DynAlloca | .FrameAddr => {
+                    b8 = 0
+                    bf = bf | DSE_BF_MAY_READ
+                }
+                .Ret | .Trap | .Unreachable => {
+                    b8 = 0
+                    bf = bf | DSE_BF_TERM_DEAD
+                }
+                .Assume | .TrapIf | .UDiv | .SDiv | .URem | .SRem => { b8 = 0 }
+                _ => {}
+            }
+        }
+        if (bf & DSE_BF_DROP_ST) != 0 { n_drop_st_blks += 1 }
+        if (bf & DSE_BF_LOAD_STORE) != 0 { any_load_store = true }
+        if (bf & DSE_BF_NARROW_ST) != 0 { any_narrow_st = true }
+        if (bw >= 2 && !all_same_ptr_st) || (bw >= 1 && has_live_slot && (bf & (DSE_BF_LT_END | DSE_BF_TERM_DEAD)) != 0) {
+            bf = bf | DSE_BF_BWD_CAND
+            any_bwd_cand = true
+        }
+        blk_writes.push(bw)
+        blk_flags.push(bf)
+    }
+    }
+    let any_xblk_sb = !sb_blks.is_empty()
+    if n_nv_writes == 0 { return false }
+    if n_writes == 1 && !has_live_slot && !any_xblk_sb { return false }
+    let want_cross = has_live_slot && (nslots <= 128 || nb <= 65536)
+    let need_local = any_load_store || any_bwd_cand || any_narrow_st
+    if !need_local && !want_cross && n_drop_st_blks < 2 && !any_xblk_sb { return false }
+    ac.ensure_flow(f)
+    let multi_rpo = ac.flow.rpo.len() > 1
+    let run_cross = want_cross && (multi_rpo || ac.flow.has_backedge)
+    let run_tri_ow = n_drop_st_blks >= 2 && multi_rpo
+    let run_tri_sb = any_xblk_sb && multi_rpo
+    if !need_local && !run_cross && !run_tri_ow && !run_tri_sb { return false }
+    // Sweeps before dse_merge_byte_stores only call f.kill_inst (bumps f.epoch,
+    // no new vals/insts/aliases/escapes), so ac.ai stays conservatively valid.
+    let ai_ready = any_load_store || any_bwd_cand || run_cross
+    if ai_ready { ac.ensure_ai(m, f) }
+    let changed = false
+    let trims: Vec<DseTrim> = []
+    // One sweep each: local overwrite, tri overwrite, local store-back, tri store-back.
+    if any_bwd_cand && dse_backward_local(m, mut f, ac.flow, ac.ai, blk_writes, blk_flags, has_live_slot, mut trims) {
+        changed = true
+    }
+    if run_tri_ow && dse_tri_overwrite(m, mut f, mut ac, blk_flags, mut ai_ready) { changed = true }
+    if any_load_store && dse_forward_store_back(m, mut f, ac.flow, ac.ai, blk_flags) { changed = true }
+    if run_tri_sb && dse_tri_store_back(m, mut f, mut ac, sb_blks, blk_writes, blk_flags, mut ai_ready) { changed = true }
+    if run_cross && dse_cross_block_slots(m, mut f, ac.flow, ac.ai, blk_writes, blk_flags) {
+        changed = true
+    }
+    if any_narrow_st && dse_merge_byte_stores(m, mut f, mut ac, blk_flags, ai_ready) {
+        changed = true
+    }
+    if !trims.is_empty() && dse_apply_trims(mut f, trims) { changed = true }
+    if changed {
+        f.bump()
+        ac.invalidate_values()
+    }
+    changed
+}

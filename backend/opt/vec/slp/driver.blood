@@ -1,0 +1,1751 @@
+namespace backend.opt
+
+// Straight-line (SLP) vectorizer: bottom-up store-seeded tree builder,
+// emitter, dead-scalar cleanup, and top-level `run_slp` driver.
+
+priv fn slp_op_supported(op: backend.ir.Op, elem_ty: backend.ir.Ty) -> bool {
+    if elem_ty == .F64 || elem_ty == .F32 {
+        match op {
+            .FAdd | .FSub | .FMul | .FDiv | .FSqrt | .FNeg | .FAbs | .FFma => true,
+            _ => false,
+        }
+    } else if elem_ty == .I32 {
+        match op {
+            .IAdd | .ISub | .IMul | .And | .Or | .Xor | .INeg | .Not |
+            .UMin | .UMax | .SMin | .SMax | .Shl | .LShr | .AShr => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn slp_op_arity(op: backend.ir.Op) -> u32 {
+    match op {
+        .FSqrt | .FNeg | .FAbs | .INeg | .Not => 1,
+        .FFma => 3,
+        _ => 2,
+    }
+}
+
+@inline(always)
+priv fn slp_op_unit_cost(op: backend.ir.Op) -> i64 {
+    if op == .FDiv || op == .FSqrt { 4 } else { 1 }
+}
+
+priv fn slp_is_good_addsub_child(n: SlpNode) -> bool {
+    match n.kind {
+        .Load | .PermLoad | .PermLoad2 | .PermNode | .Cached | .AddSub | .SignFlip => true,
+        .Op => {
+            n.op == .FMul || n.op == .FAdd || n.op == .FSub ||
+            n.op == .FNeg || n.op == .FAbs || n.op == .FFma
+        }
+        _ => false,
+    }
+}
+
+priv fn slp_is_butterfly_shared(
+    f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    elem_ty: backend.ir.Ty,
+    lanes: [backend.ir.Val],
+    width: u32,
+    use_counts: [u32],
+) -> bool {
+    let w = width.to_u64()
+    for i in 0..w {
+        let lv = lanes[i]
+        if lv.is_none() || lv.idx() >= use_counts.len() || use_counts[lv.idx()] != 2 {
+            return false
+        }
+        for j in 0..i {
+            if lanes[j] == lv { return false }
+        }
+    }
+    let bi = blk.idx()
+    let ni = f.blocks[bi].insts.len()
+    if ni > 512 { return false }
+    let hits: Vec<u32> = Vec.with_capacity<u32>(w)
+    for _ in 0..w { hits.push(0) }
+    for ii in 0..ni {
+        let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+        if (inst.op != .FAdd && inst.op != .FSub) || inst.ty != elem_ty { continue }
+        let a = f.resolve(backend.ir.Val { id: inst.a })
+        let b = f.resolve(backend.ir.Val { id: inst.b })
+        for i in 0..w {
+            if a == lanes[i] || b == lanes[i] { hits[i] += 1 }
+        }
+    }
+    for i in 0..w {
+        if hits[i] < 2 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct SlpBuildSpec {
+    priv blk: backend.ir.BlockId,
+    priv p_hi: u64,
+    priv elem_ty: backend.ir.Ty,
+    priv width: u32,
+}
+
+/// Owned per-function use counts and per-block SLP cache/position tables.
+priv struct SlpState {
+    priv use_counts: Vec<u32>,
+    priv cache: Vec<SlpCacheEntry>,
+    priv covered_loads: Vec<backend.ir.InstId>,
+    priv inst_pos: Vec<u32>,
+}
+
+/// Lazily populated loop metadata read by horizontal F64x2 pair SLP.
+priv struct SlpLoopContext {
+    priv hdrs: Vec<backend.ir.BlockId>,
+    priv depths: Vec<u32>,
+    priv inst_blk: Vec<u32>,
+}
+
+// Credit scalar lanes of an already-built `Load`/`Op` node that become dead
+// once a single `PermNode` also consumes their remaining uses (never double-counted).
+priv fn slp_perm_reuse_saved(
+    tree: SlpTree,
+    src_idx: u32,
+    lanes: [backend.ir.Val],
+    width: u32,
+    use_counts: [u32],
+) -> i64 {
+    let n = tree.nodes[src_idx.to_u64()]
+    match n.kind {
+        .Load | .PermLoad | .PermLoad2 | .Op | .AddSub | .SignFlip => {}
+        _ => return 0,
+    }
+    for k in 0..tree.nodes.len() {
+        let nk = tree.nodes[k]
+        if nk.kind == .PermNode && nk.c0 == src_idx { return 0 }
+    }
+    let w = width.to_u64()
+    let pool = tree.lanes.view_of()
+    let saved: i64 = 0
+    for j in 0..w {
+        let lv = lanes[j]
+        let seen = for p in 0..j {
+            if lanes[p] == lv { break true }
+        } else { false }
+        if seen || lv.is_none() || lv.idx() >= use_counts.len() { continue }
+        let occ_n: u32 = 0
+        for p in 0..w {
+            if slp_node_lane(pool, n, p) == lv { occ_n += 1 }
+        }
+        let occ_l: u32 = 1
+        for p in (j + 1)..w {
+            if lanes[p] == lv { occ_l += 1 }
+        }
+        let uc = use_counts[lv.idx()]
+        if uc > occ_n && uc <= occ_n + occ_l {
+            saved += 1
+        }
+    }
+    saved
+}
+
+// Match DAG reuse, cross-bundle cache reuse, all-const, all-equal splat,
+// and lane-permuted reuse of an existing tree node or cached vector.
+priv fn slp_build_leaf_node(
+    f: backend.ir.Func,
+    inst_pos: [u32],
+    use_counts: [u32],
+    cache: [SlpCacheEntry],
+    spec: SlpBuildSpec,
+    lanes: [backend.ir.Val],
+    mut tree: SlpTree,
+) -> Option<u32> {
+    let width = spec.width
+    let w = width.to_u64()
+    let elem_ty = spec.elem_ty
+    let v0 = lanes[0]
+
+    // Reuse identical node already in this tree (DAG).
+    for i in 0..tree.nodes.len() {
+        if slp_node_lanes_eq(tree.lanes.view_of(), tree.nodes[i], lanes, width) {
+            return .Some(i.to_u32())
+        }
+    }
+
+    // Reuse already-emitted vector from an earlier bundle in this block.
+    for i in 0..cache.len() {
+        let ce = cache[i]
+        if slp_cache_matches(ce, lanes, width) {
+            if slp_val_pos_in_blk(f, inst_pos, ce.vec) is .Some(vp) {
+                if vp < spec.p_hi {
+                    let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+                    return .Some(slp_push_leaf(mut tree, .Cached, width.to_u8(), ls, ce.vec, 0))
+                }
+            }
+        }
+    }
+
+    // All lanes constant -> Vconst.
+    let all_zero = true
+    let all_const = for i in 0..w {
+        let lv = lanes[i]
+        if elem_ty.is_float() {
+            if f.as_fconst(lv) is .Some(bits) {
+                if bits != 0 { all_zero = false }
+            } else {
+                break false
+            }
+        } else {
+            if f.as_iconst(lv) is .Some(bits) {
+                if bits != 0 { all_zero = false }
+            } else {
+                break false
+            }
+        }
+    } else { true }
+    if all_const {
+        let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+        let vc: i64 = if all_zero { 0 } else { 1 }
+        return .Some(slp_push_leaf(mut tree, .Const, width.to_u8(), ls, backend.ir.Val.none(), vc))
+    }
+
+    // All lanes equal -> VSplat.
+    let all_eq = for i in 1..w {
+        if lanes[i] != v0 { break false }
+    } else { true }
+    if all_eq {
+        let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+        return .Some(slp_push_leaf(mut tree, .Splat, width.to_u8(), ls, backend.ir.Val.none(), 1))
+    }
+
+    // Reuse an already-built vector in this tree with a lane permutation (VShuffle).
+    for i in 0..tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.kind != .Load && n.kind != .PermLoad && n.kind != .PermLoad2 && n.kind != .Cached && n.kind != .Op && n.kind != .AddSub && n.kind != .SignFlip { continue }
+        if slp_find_perm_in_node(tree.lanes.view_of(), n, lanes, width) is .Some(perm) {
+            let src_idx = i.to_u32()
+            let saved = slp_perm_reuse_saved(tree, src_idx, lanes, width, use_counts)
+            let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+            let id = tree.nodes.len().to_u32()
+            tree.nodes.push(SlpNode {
+                kind: .PermNode, op: .VShuffle, width: width.to_u8(), sub_mask: 0, lane_start: ls,
+                c0: src_idx, c1: backend.ir.NONE, c2: backend.ir.NONE,
+                cached_vec: backend.ir.Val.none(), load_ptr: backend.ir.Val.none(), load_off: 0,
+                perm, vec_cost: 1, scalar_cost: saved,
+            })
+            return .Some(id)
+        }
+    }
+
+    // Reuse an earlier bundle's cached vector with a lane permutation.
+    for i in 0..cache.len() {
+        let ce = cache[i]
+        if slp_find_perm_in_cache(ce, lanes, width) is .Some(perm) {
+            if slp_val_pos_in_blk(f, inst_pos, ce.vec) is .Some(vp) {
+                if vp < spec.p_hi {
+                    let clanes: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+                    for k in 0..w { clanes.push(slp_cache_lane(ce, k)) }
+                    let cls = slp_push_lanes(mut tree.lanes, clanes.view_of(), width)
+                    let cid_node = slp_push_leaf(mut tree, .Cached, width.to_u8(), cls, ce.vec, 0)
+                    let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+                    let id = tree.nodes.len().to_u32()
+                    tree.nodes.push(SlpNode {
+                        kind: .PermNode, op: .VShuffle, width: width.to_u8(), sub_mask: 0, lane_start: ls,
+                        c0: cid_node, c1: backend.ir.NONE, c2: backend.ir.NONE,
+                        cached_vec: backend.ir.Val.none(), load_ptr: backend.ir.Val.none(), load_off: 0,
+                        perm, vec_cost: 1, scalar_cost: 0,
+                    })
+                    return .Some(id)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn slp_addsub_alt_operands(
+    f: backend.ir.Func,
+    elem_ty: backend.ir.Ty,
+    sub_mask: u8,
+    first_sub: u64,
+    l0_1: [backend.ir.Val],
+    l1_1: [backend.ir.Val],
+    mut l0_2: Vec<backend.ir.Val>,
+    mut l1_2: Vec<backend.ir.Val>,
+) {
+    let w = l0_1.len()
+    let one: u8 = 1
+    let any_swapped = false
+    for i in 0..w {
+        let is_sub = (sub_mask & (one << i.to_u8())) != 0
+        if is_sub {
+            l0_2.push(l0_1[i])
+            l1_2.push(l1_1[i])
+        } else if w == 2 {
+            l0_2.push(l1_1[i])
+            l1_2.push(l0_1[i])
+            any_swapped = true
+        } else {
+            let mate = i ^ 1
+            let ref_i = if mate < w && (sub_mask & (one << mate.to_u8())) != 0 { mate } else { first_sub }
+            let d = i.to_i64() - ref_i.to_i64()
+            let r0 = l0_1[ref_i]
+            let r1 = l1_1[ref_i]
+            let keep = slp_operand_pair_score(f, elem_ty, r0, l0_1[i], d) + slp_operand_pair_score(f, elem_ty, r1, l1_1[i], d)
+            let swap = slp_operand_pair_score(f, elem_ty, r0, l1_1[i], d) + slp_operand_pair_score(f, elem_ty, r1, l0_1[i], d)
+            if swap > keep {
+                l0_2.push(l1_1[i])
+                l1_2.push(l0_1[i])
+                any_swapped = true
+            } else {
+                l0_2.push(l0_1[i])
+                l1_2.push(l1_1[i])
+            }
+        }
+    }
+    // If local scoring kept every FAdd lane unchanged, try commuting all FAdd lanes.
+    if !any_swapped {
+        for i in 0..w {
+            if (sub_mask & (one << i.to_u8())) == 0 {
+                l0_2[i] = l1_1[i]
+                l1_2[i] = l0_1[i]
+            }
+        }
+    }
+}
+
+// Strict IEEE-754 mixed per-lane FAdd/FSub on F64x2, F64x4, F32x4, F32x8
+// (emitted as `FAdd(a, Bitcast(Xor(Bitcast(b), sign_mask)))`).
+priv fn slp_build_addsub_node(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    spec: SlpBuildSpec,
+    st: SlpState,
+    seed_pos: [u64],
+    lanes: [backend.ir.Val],
+    lpos: [u64],
+    depth: u32,
+    mut tree: SlpTree,
+) -> Option<u32> {
+    let elem_ty = spec.elem_ty
+    let width = spec.width
+    let ok_ty = (elem_ty == .F64 && (width == 2 || width == 4)) ||
+                (elem_ty == .F32 && (width == 4 || width == 8))
+    if !ok_ty { return .None }
+
+    let bi = spec.blk.idx()
+    let w = width.to_u64()
+    let sub_mask: u8 = 0
+    let has_add = false
+    let has_sub = false
+    let first_sub: u64 = 0
+    let one: u8 = 1
+    let l0_1: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+    let l1_1: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+    for i in 0..w {
+        let ii = f.insts[f.blocks[bi].insts[lpos[i]].idx()]
+        if ii.ty != elem_ty { return .None }
+        if ii.op == .FSub {
+            if !has_sub { first_sub = i }
+            has_sub = true
+            sub_mask = sub_mask | (one << i.to_u8())
+        } else if ii.op == .FAdd {
+            has_add = true
+        } else {
+            return .None
+        }
+        l0_1.push(f.resolve(backend.ir.Val { id: ii.a }))
+        l1_1.push(f.resolve(backend.ir.Val { id: ii.b }))
+    }
+    if !has_add || !has_sub { return .None }
+
+    // Note: keep `tree.lanes` append-only across rollbacks so saved `cand1`
+    // `lane_start` indices stay valid if Candidate 1 wins.
+    let snap = tree.nodes.len()
+    let c0_1 = slp_build_node(m, f, ai, spec, st, seed_pos, l0_1.view_of(), depth + 1, mut tree)
+    let c1_1 = slp_build_node(m, f, ai, spec, st, seed_pos, l1_1.view_of(), depth + 1, mut tree)
+    let ok1 = slp_is_good_addsub_child(tree.nodes[c0_1.to_u64()]) && slp_is_good_addsub_child(tree.nodes[c1_1.to_u64()])
+    let net1: i64 = 0
+    let cand1: Vec<SlpNode> = []
+    for k in snap..tree.nodes.len() {
+        net1 += tree.nodes[k].vec_cost - tree.nodes[k].scalar_cost
+        if ok1 { cand1.push(tree.nodes[k]) }
+    }
+    tree.nodes.truncate(snap)
+
+    // Candidate 2: commute FAdd lanes (FAdd is commutative in IEEE-754; FSub stays fixed).
+    let l0_2: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+    let l1_2: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+    slp_addsub_alt_operands(f, elem_ty, sub_mask, first_sub, l0_1.view_of(), l1_1.view_of(), mut l0_2, mut l1_2)
+    let c0_2 = slp_build_node(m, f, ai, spec, st, seed_pos, l0_2.view_of(), depth + 1, mut tree)
+    let c1_2 = slp_build_node(m, f, ai, spec, st, seed_pos, l1_2.view_of(), depth + 1, mut tree)
+    let ok2 = slp_is_good_addsub_child(tree.nodes[c0_2.to_u64()]) && slp_is_good_addsub_child(tree.nodes[c1_2.to_u64()])
+    let net2: i64 = 0
+    for k in snap..tree.nodes.len() {
+        net2 += tree.nodes[k].vec_cost - tree.nodes[k].scalar_cost
+    }
+
+    let best_c0 = backend.ir.NONE
+    let best_c1 = backend.ir.NONE
+    let best_net: i64 = 0
+    if ok2 && (!ok1 || net2 < net1) {
+        best_c0 = c0_2
+        best_c1 = c1_2
+        best_net = net2
+    } else if ok1 {
+        tree.nodes.truncate(snap)
+        for k in 0..cand1.len() { tree.nodes.push(cand1[k]) }
+        best_c0 = c0_1
+        best_c1 = c1_1
+        best_net = net1
+    } else {
+        tree.nodes.truncate(snap)
+        return .None
+    }
+
+    let saved_lanes: i64 = if slp_is_butterfly_shared(f, spec.blk, elem_ty, lanes, width, st.use_counts.view_of()) {
+        width.to_i64()
+    } else {
+        slp_count_saved_lanes(lanes, width, st.use_counts.view_of())
+    }
+    let my_vc: i64 = 2
+    let my_sc: i64 = saved_lanes
+    if (my_vc - my_sc) + best_net <= width.to_i64() {
+        let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+        let id = tree.nodes.len().to_u32()
+        let op0 = if (sub_mask & 1) != 0 { backend.ir.Op.FSub } else { backend.ir.Op.FAdd }
+        tree.nodes.push(SlpNode {
+            kind: .AddSub, op: op0, width: width.to_u8(), sub_mask, lane_start: ls,
+            c0: best_c0, c1: best_c1, c2: backend.ir.NONE,
+            cached_vec: backend.ir.Val.none(), load_ptr: backend.ir.Val.none(), load_off: 0,
+            perm: 0, vec_cost: my_vc, scalar_cost: my_sc,
+        })
+        return .Some(id)
+    }
+    tree.nodes.truncate(snap)
+    .None
+}
+
+// Build a mixed `FNeg` / identity node for `F32`/`F64` bundles (emitted as
+// `Bitcast(Xor(Bitcast(child), sign_mask))`, preserving `-0.0` and NaN payload).
+priv fn slp_build_signflip_node(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    spec: SlpBuildSpec,
+    st: SlpState,
+    seed_pos: [u64],
+    lanes: [backend.ir.Val],
+    depth: u32,
+    mut tree: SlpTree,
+) -> Option<u32> {
+    let elem_ty = spec.elem_ty
+    let width = spec.width
+    let ok_ty = (elem_ty == .F64 && (width == 2 || width == 4)) ||
+                (elem_ty == .F32 && (width == 4 || width == 8))
+    if !ok_ty { return .None }
+
+    let w = width.to_u64()
+    let sub_mask: u8 = 0
+    let has_neg = false
+    let has_pos = false
+    let one: u8 = 1
+    let inner: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+    let saved_neg: i64 = 0
+    for i in 0..w {
+        let lv = f.resolve(lanes[i])
+        if lv.is_none() || f.ty_of(lv) != elem_ty { return .None }
+        let pos_opt = slp_val_pos_in_blk(f, st.inst_pos.view_of(), lv)
+        if pos_opt is .Some(p) {
+            if p >= spec.p_hi { return .None }
+        }
+        let d = f.val_def[lv.idx()]
+        let peeled = false
+        if d.kind == .Inst {
+            let ii = f.insts[d.owner.to_u64()]
+            if ii.op == .FNeg && ii.ty == elem_ty && ii.a != backend.ir.NONE {
+                peeled = true
+                has_neg = true
+                sub_mask = sub_mask | (one << i.to_u8())
+                inner.push(f.resolve(backend.ir.Val { id: ii.a }))
+                if pos_opt is .Some(_) {
+                    let dup = for j in 0..i {
+                        if f.resolve(lanes[j]) == lv { break true }
+                    } else { false }
+                    if !dup && lv.idx() < st.use_counts.len() && st.use_counts[lv.idx()] <= 1 {
+                        saved_neg += 1
+                    }
+                }
+            }
+        }
+        if !peeled {
+            has_pos = true
+            inner.push(lv)
+        }
+    }
+    if !has_neg || !has_pos { return .None }
+
+    let snap = tree.nodes.len()
+    let c0 = slp_build_node(m, f, ai, spec, st, seed_pos, inner.view_of(), depth + 1, mut tree)
+    if tree.nodes[c0.to_u64()].kind == .Gather {
+        tree.nodes.truncate(snap)
+        return .None
+    }
+    let child_net: i64 = 0
+    for k in snap..tree.nodes.len() {
+        child_net += tree.nodes[k].vec_cost - tree.nodes[k].scalar_cost
+    }
+    let my_vc: i64 = 1
+    let my_sc: i64 = saved_neg
+    if (my_vc - my_sc) + child_net <= width.to_i64() {
+        let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+        let id = tree.nodes.len().to_u32()
+        tree.nodes.push(SlpNode {
+            kind: .SignFlip, op: .FNeg, width: width.to_u8(), sub_mask, lane_start: ls,
+            c0, c1: backend.ir.NONE, c2: backend.ir.NONE,
+            cached_vec: backend.ir.Val.none(), load_ptr: backend.ir.Val.none(), load_off: 0,
+            perm: 0, vec_cost: my_vc, scalar_cost: my_sc,
+        })
+        return .Some(id)
+    }
+    tree.nodes.truncate(snap)
+    .None
+}
+
+priv fn slp_build_node(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    spec: SlpBuildSpec,
+    st: SlpState,
+    seed_pos: [u64],
+    lanes: [backend.ir.Val],
+    depth: u32,
+    mut tree: SlpTree,
+) -> u32 {
+    let blk = spec.blk
+    let p_hi = spec.p_hi
+    let elem_ty = spec.elem_ty
+    let width = spec.width
+    let inst_pos = st.inst_pos.view_of()
+    let use_counts = st.use_counts.view_of()
+    if slp_build_leaf_node(f, inst_pos, use_counts, st.cache.view_of(), spec, lanes, mut tree) is .Some(id) {
+        return id
+    }
+
+    if depth >= 16 || tree.nodes.len() >= 64 {
+        return slp_push_gather(mut tree, lanes, width)
+    }
+
+    let w = width.to_u64()
+    // Check if all lanes are defined by instructions in this block before p_hi.
+    let lpos: Vec<u64> = Vec.with_capacity<u64>(w)
+    let all_in_blk = for i in 0..w {
+        if slp_val_pos_in_blk(f, inst_pos, lanes[i]) is .Some(p) {
+            if p < p_hi { lpos.push(p) } else { break false }
+        } else {
+            break false
+        }
+    } else { true }
+    if !all_in_blk {
+        if slp_build_signflip_node(m, f, ai, spec, st, seed_pos, lanes, depth, mut tree) is .Some(id) {
+            return id
+        }
+        return slp_push_gather(mut tree, lanes, width)
+    }
+
+    let bi = blk.idx()
+    let i0 = f.insts[f.blocks[bi].insts[lpos[0]].idx()]
+    let same_op = for i in 1..w {
+        let ii = f.insts[f.blocks[bi].insts[lpos[i]].idx()]
+        if ii.op != i0.op || ii.ty != elem_ty { break false }
+    } else { true }
+    if !same_op || i0.ty != elem_ty {
+        if slp_build_addsub_node(m, f, ai, spec, st, seed_pos, lanes, lpos.view_of(), depth, mut tree) is .Some(id) {
+            return id
+        }
+        if slp_build_signflip_node(m, f, ai, spec, st, seed_pos, lanes, depth, mut tree) is .Some(id) {
+            return id
+        }
+        return slp_push_gather(mut tree, lanes, width)
+    }
+
+    if i0.op == .Load {
+        return slp_build_load_node(m, f, ai, spec, use_counts, seed_pos, lanes, lpos.view_of(), mut tree)
+    }
+
+    if slp_op_supported(i0.op, elem_ty) {
+        // For integer shifts, require identical constant shift amount across all lanes
+        // so x64 emits a native immediate vector shift.
+        if i0.op == .Shl || i0.op == .LShr || i0.op == .AShr {
+            let .Some(sh0) = f.as_iconst(backend.ir.Val { id: i0.b }) else {
+                return slp_push_gather(mut tree, lanes, width)
+            }
+            let ok_sh = for i in 1..w {
+                let ii = f.insts[f.blocks[bi].insts[lpos[i]].idx()]
+                if f.as_iconst(backend.ir.Val { id: ii.b }) != .Some(sh0) { break false }
+            } else { true }
+            if !ok_sh {
+                return slp_push_gather(mut tree, lanes, width)
+            }
+        }
+
+        // Reserve checkpoint so we can replace an unprofitable subtree with Gather.
+        let snap = tree.nodes.len()
+        let arity = slp_op_arity(i0.op)
+        let op0: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(w)
+        let op1: Vec<backend.ir.Val> = []
+        let op2: Vec<backend.ir.Val> = []
+        for i in 0..w {
+            let ii = f.insts[f.blocks[bi].insts[lpos[i]].idx()]
+            op0.push(f.resolve(backend.ir.Val { id: ii.a }))
+            if arity >= 2 { op1.push(f.resolve(backend.ir.Val { id: ii.b })) }
+            if arity >= 3 { op2.push(f.resolve(backend.ir.Val { id: ii.c })) }
+        }
+        if arity == 2 && slp_is_commutative(i0.op) {
+            slp_align_commutative_ops(f, elem_ty, mut op0, mut op1)
+        }
+        let c0 = slp_build_node(m, f, ai, spec, st, seed_pos, op0.view_of(), depth + 1, mut tree)
+        let c1 = if arity >= 2 {
+            slp_build_node(m, f, ai, spec, st, seed_pos, op1.view_of(), depth + 1, mut tree)
+        } else { backend.ir.NONE }
+        let c2 = if arity >= 3 {
+            slp_build_node(m, f, ai, spec, st, seed_pos, op2.view_of(), depth + 1, mut tree)
+        } else { backend.ir.NONE }
+
+        let unit = slp_op_unit_cost(i0.op)
+        let is_fp_bfly = (i0.op == .FAdd || i0.op == .FSub) &&
+            slp_is_butterfly_shared(f, blk, elem_ty, lanes, width, use_counts)
+        let saved_lanes = if is_fp_bfly {
+            width.to_i64()
+        } else {
+            slp_count_saved_lanes(lanes, width, use_counts)
+        }
+        let my_vc = unit
+        let my_sc = unit * saved_lanes
+
+        // Check incremental net cost of newly created subtree nodes.
+        // If every lane has >2 uses, the scalar op stays alive for external
+        // users (so its children cannot die either); prefer a cheaper Gather
+        // instead of redundantly recomputing the subtree.
+        let can_kill_children = saved_lanes > 0 || (for i in 0..w {
+            let lv = lanes[i]
+            if lv.is_some() && lv.idx() < use_counts.len() && use_counts[lv.idx()] <= 2 {
+                break true
+            }
+        } else { false })
+        let sub_vc = my_vc
+        let sub_sc = my_sc
+        for k in snap..tree.nodes.len() {
+            sub_vc += tree.nodes[k].vec_cost
+            if can_kill_children { sub_sc += tree.nodes[k].scalar_cost }
+        }
+        if sub_vc - sub_sc > width.to_i64() {
+            tree.nodes.truncate(snap)
+            return slp_push_gather(mut tree, lanes, width)
+        }
+
+        let ls = slp_push_lanes(mut tree.lanes, lanes, width)
+        let id = tree.nodes.len().to_u32()
+        tree.nodes.push(SlpNode {
+            kind: .Op, op: i0.op, width: width.to_u8(), sub_mask: 0, lane_start: ls,
+            c0, c1, c2,
+            cached_vec: backend.ir.Val.none(), load_ptr: backend.ir.Val.none(), load_off: 0,
+            perm: 0, vec_cost: my_vc, scalar_cost: my_sc,
+        })
+        return id
+    }
+
+    slp_push_gather(mut tree, lanes, width)
+}
+
+// Collect merged (flags, align_log2) for a contiguous `.Load` SLP node whose
+// `width` scalar lanes cover the entire vector starting at lane 0.
+priv fn slp_load_node_meta(f: backend.ir.Func, lane_pool: [backend.ir.Val], n: SlpNode, width: u32) -> (u8, u8) {
+    let w = width.to_u64()
+    if w == 0 { return (0, 0) }
+    let flags: u8 = backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE
+    let align: u8 = 0
+    for i in 0..w {
+        let lv = f.resolve(slp_node_lane(lane_pool, n, i))
+        if lv.is_none() || lv.idx() >= f.val_def.len() { return (0, 0) }
+        let d = f.val_def[lv.idx()]
+        if d.kind != .Inst || d.owner.to_u64() >= f.insts.len() { return (0, 0) }
+        let li = f.insts[d.owner.to_u64()]
+        if li.op != .Load { return (0, 0) }
+        flags = opt_merge_mem_flag_bits(flags, li)
+        if i == 0 { align = li.extra }
+    }
+    (flags, align)
+}
+
+// Collect merged (flags, align_log2) for a `.PermLoad` SLP node. Proof flags
+// are kept only when the mask covers every slot in `0..width` (no gap lanes).
+priv fn slp_perm_load_meta(f: backend.ir.Func, lane_pool: [backend.ir.Val], n: SlpNode, mbs: [u8], width: u32) -> (u8, u8) {
+    let w = width.to_u64()
+    if w == 0 || w > 16 || mbs.len() < w { return (0, 0) }
+    let flags: u8 = backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE
+    let align: u8 = 0
+    let seen: u32 = 0
+    let one: u32 = 1
+    for i in 0..w {
+        let idx = mbs[i].to_u64()
+        if idx >= w { return (0, 0) }
+        seen = seen | (one << idx.to_u32())
+        let lv = f.resolve(slp_node_lane(lane_pool, n, i))
+        if lv.is_none() || lv.idx() >= f.val_def.len() { return (0, 0) }
+        let d = f.val_def[lv.idx()]
+        if d.kind != .Inst || d.owner.to_u64() >= f.insts.len() { return (0, 0) }
+        let li = f.insts[d.owner.to_u64()]
+        if li.op != .Load { return (0, 0) }
+        flags = opt_merge_mem_flag_bits(flags, li)
+        if idx == 0 && li.extra > align { align = li.extra }
+    }
+    let full: u32 = (one << width) - 1
+    if seen != full { return (0, align) }
+    (flags, align)
+}
+
+@derive(Copy)
+priv struct SlpEarlyLoad {
+    priv pos: u64,
+    priv id: backend.ir.InstId,
+}
+
+/// Mutable emission buffers and invariant vector shape for `slp_emit_tree`.
+priv struct SlpEmitter {
+    priv elem_ty: backend.ir.Ty,
+    priv vty: backend.ir.Ty,
+    priv width: u32,
+    priv out_insts: Vec<backend.ir.InstId>,
+    priv early_loads: Vec<SlpEarlyLoad>,
+    priv emitted: Vec<backend.ir.Val>,
+    priv cache: Vec<SlpCacheEntry>,
+}
+
+priv fn slp_reuse_vec_load(mut f: backend.ir.Func, iid: backend.ir.InstId, vty: backend.ir.Ty, ptr: backend.ir.Val, off_u: u32, keep_flags: u8, align: u8) -> Option<backend.ir.Val> {
+    let flag_mask: u8 = 0xFF ^ (backend.ir.MEM_DROPPABLE | backend.ir.MEM_NOTRAP)
+    let oi_idx = iid.idx()
+    let oi = f.insts[oi_idx]
+    if oi.op != .Load || oi.ty != vty || oi.a != ptr.id || oi.b != off_u || (oi.flags & flag_mask) != 0 { return .None }
+    if align > oi.extra { f.insts[oi_idx].extra = align }
+    let merged = oi.flags | keep_flags
+    if merged != oi.flags { f.insts[oi_idx].flags = merged }
+    .Some(backend.ir.Val { id: oi.res })
+}
+
+// Emit a non-volatile vector load at `p_hi` (`emit_pos == ir.NONE`) or before
+// `emit_pos` (`early_loads`), reusing only loads at the exact same program point.
+priv fn slp_emit_vec_load(
+    mut f: backend.ir.Func, mut em: SlpEmitter, ptr: backend.ir.Val, off: i32, flags: u8, align: u8, emit_pos: u32,
+) -> backend.ir.Val {
+    let vty = em.vty
+    let off_u = off.to_u32()
+    let keep_flags: u8 = flags & (backend.ir.MEM_DROPPABLE | backend.ir.MEM_NOTRAP)
+    let n = if emit_pos == backend.ir.NONE { em.out_insts.len() } else { em.early_loads.len() }
+    for i in 0..n {
+        if emit_pos != backend.ir.NONE && em.early_loads[i].pos != emit_pos.to_u64() { continue }
+        let cid = if emit_pos == backend.ir.NONE { em.out_insts[i] } else { em.early_loads[i].id }
+        if slp_reuse_vec_load(mut f, cid, vty, ptr, off_u, keep_flags, align) is .Some(v) { return v }
+    }
+    let (iid, v) = backend.ir.make1(mut f, .Load, vty, keep_flags, align, ptr.id, off_u, backend.ir.NONE)
+    if emit_pos == backend.ir.NONE { em.out_insts.push(iid) } else { em.early_loads.push(SlpEarlyLoad { pos: emit_pos.to_u64(), id: iid }) }
+    v
+}
+
+priv fn slp_splice_early_loads(mut f: backend.ir.Func, blk: backend.ir.BlockId, mut early_loads: Vec<SlpEarlyLoad>) {
+    let n = early_loads.len()
+    if n == 0 { return }
+    // Sort descending by `pos` so each splice leaves earlier indices valid.
+    for i in 1..n {
+        let cur = early_loads[i]
+        let j = i
+        while j > 0 && early_loads[j - 1].pos < cur.pos {
+            let prev = early_loads[j - 1]
+            early_loads[j] = prev
+            j -= 1
+        }
+        early_loads[j] = cur
+    }
+    let one_id: Vec<backend.ir.InstId> = [backend.ir.InstId.none()]
+    for i in 0..n {
+        one_id[0] = early_loads[i].id
+        slp_splice_before(mut f, blk, early_loads[i].pos, one_id.view_of())
+    }
+}
+
+priv fn slp_addsub_int_ty(vty: backend.ir.Ty) -> backend.ir.Ty {
+    match vty {
+        .F64x2 => .I64x2,
+        .F64x4 => .I64x4,
+        .F32x4 => .I32x4,
+        _ => .I32x8,
+    }
+}
+
+priv fn slp_emit_sign_xor(
+    mut f: backend.ir.Func,
+    elem_ty: backend.ir.Ty,
+    vty: backend.ir.Ty,
+    width: u32,
+    sub_mask: u8,
+    vb: backend.ir.Val,
+    mut out_insts: Vec<backend.ir.InstId>,
+) -> backend.ir.Val {
+    let w = width.to_u64()
+    let eb = elem_ty.bytes().to_u64()
+    let sign_bit: u64 = if eb == 8 { 0x8000_0000_0000_0000 } else { 0x8000_0000 }
+    let ity = slp_addsub_int_ty(vty)
+    let one: u8 = 1
+    let bs: Vec<u8> = Vec.with_capacity<u8>(w * eb)
+    for i in 0..w {
+        let mb: u64 = if (sub_mask & (one << i.to_u8())) != 0 { sign_bit } else { 0 }
+        vec_push_le(mut bs, mb, eb)
+    }
+    let cid = f.add_const(move bs)
+    let (id_m, vm) = backend.ir.make1(mut f, .Vconst, ity, 0, 0, cid.id, 0, 0)
+    let (id_bi, vbi) = backend.ir.make1(mut f, .Bitcast, ity, 0, 0, vb.id, backend.ir.NONE, backend.ir.NONE)
+    let (id_x, vx) = backend.ir.make1(mut f, .Xor, ity, 0, 0, vbi.id, vm.id, backend.ir.NONE)
+    let (id_bf, vbf) = backend.ir.make1(mut f, .Bitcast, vty, 0, 0, vx.id, backend.ir.NONE, backend.ir.NONE)
+    out_insts.push(id_m)
+    out_insts.push(id_bi)
+    out_insts.push(id_x)
+    out_insts.push(id_bf)
+    vbf
+}
+
+priv fn slp_emit_tree(
+    mut f: backend.ir.Func,
+    nodes: [SlpNode],
+    lane_pool: [backend.ir.Val],
+    root: u32,
+    mut em: SlpEmitter,
+) -> backend.ir.Val {
+    let ri = root.to_u64()
+    if em.emitted[ri].is_some() { return em.emitted[ri] }
+    let n = nodes[ri]
+    let elem_ty = em.elem_ty
+    let vty = em.vty
+    let width = em.width
+    let w = width.to_u64()
+    let res = backend.ir.Val.none()
+    match n.kind {
+        .Cached => res = n.cached_vec,
+        .Splat => {
+            let v0 = slp_node_lane(lane_pool, n, 0)
+            let (iid, v) = backend.ir.make1(mut f, .VSplat, vty, 0, 0, v0.id, backend.ir.NONE, backend.ir.NONE)
+            em.out_insts.push(iid)
+            res = v
+        }
+        .SameLoadSplat => {
+            let (iid, v) = backend.ir.make1(mut f, .VSplat, vty, 0, 0, n.cached_vec.id, backend.ir.NONE, backend.ir.NONE)
+            em.out_insts.push(iid)
+            res = v
+        }
+        .Const => {
+            let eb = elem_ty.bytes().to_u64()
+            let bs: Vec<u8> = Vec.with_capacity<u8>(w * eb)
+            for i in 0..w {
+                let lv = slp_node_lane(lane_pool, n, i)
+                let bits = if elem_ty.is_float() {
+                    f.as_fconst(lv) ?? 0
+                } else {
+                    f.as_iconst(lv) ?? 0
+                }
+                vec_push_le(mut bs, bits, eb)
+            }
+            let cid = f.add_const(move bs)
+            let (iid, v) = backend.ir.make1(mut f, .Vconst, vty, 0, 0, cid.id, 0, 0)
+            em.out_insts.push(iid)
+            res = v
+        }
+        .Load => {
+            let (lf, la) = slp_load_node_meta(f, lane_pool, n, width)
+            res = slp_emit_vec_load(mut f, mut em, n.load_ptr, n.load_off, lf, la, n.c0)
+        }
+        .PermLoad => {
+            let mbs = slp_unpack_perm(n.perm, width)
+            let (lf, la) = slp_perm_load_meta(f, lane_pool, n, mbs.view_of(), width)
+            let lv = slp_emit_vec_load(mut f, mut em, n.load_ptr, n.load_off, lf, la, n.c0)
+            let mcid = f.add_const(move mbs)
+            let (sid, sv) = backend.ir.make1(mut f, .VShuffle, vty, 0, 0, lv.id, lv.id, mcid.id)
+            em.out_insts.push(sid)
+            res = sv
+        }
+        .PermLoad2 => {
+            let vec_bytes = (w * elem_ty.bytes().to_u64()).to_i32()
+            let lv0 = slp_emit_vec_load(mut f, mut em, n.load_ptr, n.load_off, 0, 0, n.c0)
+            let lv1 = slp_emit_vec_load(mut f, mut em, n.load_ptr, n.load_off + vec_bytes, 0, 0, n.c0)
+            let mbs = slp_unpack_perm(n.perm, width)
+            let mcid = f.add_const(move mbs)
+            let (sid, sv) = backend.ir.make1(mut f, .VShuffle, vty, 0, 0, lv0.id, lv1.id, mcid.id)
+            em.out_insts.push(sid)
+            res = sv
+        }
+        .PermNode => {
+            let src = slp_emit_tree(mut f, nodes, lane_pool, n.c0, mut em)
+            let mbs = slp_unpack_perm(n.perm, width)
+            let mcid = f.add_const(move mbs)
+            let (sid, sv) = backend.ir.make1(mut f, .VShuffle, vty, 0, 0, src.id, src.id, mcid.id)
+            em.out_insts.push(sid)
+            res = sv
+        }
+        .AddSub => {
+            let va = slp_emit_tree(mut f, nodes, lane_pool, n.c0, mut em)
+            let vb = slp_emit_tree(mut f, nodes, lane_pool, n.c1, mut em)
+            let vbf = slp_emit_sign_xor(mut f, elem_ty, vty, width, n.sub_mask, vb, mut em.out_insts)
+            let (id_a, vres) = backend.ir.make1(mut f, .FAdd, vty, 0, 0, va.id, vbf.id, backend.ir.NONE)
+            em.out_insts.push(id_a)
+            res = vres
+        }
+        .SignFlip => {
+            let va = slp_emit_tree(mut f, nodes, lane_pool, n.c0, mut em)
+            res = slp_emit_sign_xor(mut f, elem_ty, vty, width, n.sub_mask, va, mut em.out_insts)
+        }
+        .Gather => {
+            let v0 = slp_node_lane(lane_pool, n, 0)
+            let (id0, acc0) = backend.ir.make1(mut f, .VSplat, vty, 0, 0, v0.id, backend.ir.NONE, backend.ir.NONE)
+            em.out_insts.push(id0)
+            let acc = acc0
+            for i in 1..w {
+                let lv = slp_node_lane(lane_pool, n, i)
+                let (idi, acci) = backend.ir.make1(mut f, .VInsertLane, vty, 0, i.to_u8(), acc.id, lv.id, backend.ir.NONE)
+                em.out_insts.push(idi)
+                acc = acci
+            }
+            res = acc
+        }
+        .Op => {
+            let arity = slp_op_arity(n.op)
+            let a = slp_emit_tree(mut f, nodes, lane_pool, n.c0, mut em)
+            let b = if arity >= 2 {
+                slp_emit_tree(mut f, nodes, lane_pool, n.c1, mut em)
+            } else { backend.ir.Val.none() }
+            let c = if arity >= 3 {
+                slp_emit_tree(mut f, nodes, lane_pool, n.c2, mut em)
+            } else { backend.ir.Val.none() }
+            let (iid, v) = backend.ir.make1(mut f, n.op, vty, 0, 0, a.id, b.id, c.id)
+            em.out_insts.push(iid)
+            res = v
+        }
+    }
+    em.emitted[ri] = res
+    if n.kind != .Cached && n.kind != .Const && em.cache.len() < 64 {
+        em.cache.push(slp_cache_entry_from_node(lane_pool, n, width, res))
+    }
+    res
+}
+
+priv fn slp_kill_dead_scalars(
+    mut f: backend.ir.Func,
+    mut use_counts: Vec<u32>,
+    mut covered_loads: Vec<backend.ir.InstId>,
+    seed_ids: [backend.ir.InstId],
+    nodes: [SlpNode],
+    lane_pool: [backend.ir.Val],
+    width: u32,
+) {
+    // Record non-volatile Load instructions covered by this bundle (retained across
+    // bundles in the same block so loads shared via Cached nodes die on their last use).
+    let w = width.to_u64()
+    for ni in 0..nodes.len() {
+        let n = nodes[ni]
+        if n.kind == .Load || n.kind == .PermLoad || n.kind == .PermLoad2 || n.kind == .SameLoadSplat {
+            for i in 0..w {
+                slp_record_covered_load(f, mut covered_loads, slp_node_lane(lane_pool, n, i))
+            }
+        }
+    }
+
+    let wl: Vec<backend.ir.Val> = []
+    let buf: Vec<backend.ir.Val> = []
+    for si in 0..seed_ids.len() {
+        slp_kill_and_dec_uses(mut f, seed_ids[si], mut use_counts, mut buf, mut wl)
+    }
+
+    slp_drain_dead_scalars(mut f, mut use_counts, covered_loads.view_of(), mut wl)
+}
+
+priv fn slp_kill_and_dec_uses(
+    mut f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    mut use_counts: Vec<u32>,
+    mut buf: Vec<backend.ir.Val>,
+    mut wl: Vec<backend.ir.Val>,
+) {
+    buf.clear()
+    f.inst_uses(iid, mut buf)
+    f.kill_inst(iid)
+    for ui in 0..buf.len() {
+        let rv = f.resolve(buf[ui])
+        if rv.is_some() && rv.idx() < use_counts.len() && use_counts[rv.idx()] > 0 {
+            use_counts[rv.idx()] -= 1
+            if use_counts[rv.idx()] == 0 { wl.push(rv) }
+        }
+    }
+}
+
+priv fn slp_drain_dead_scalars(
+    mut f: backend.ir.Func,
+    mut use_counts: Vec<u32>,
+    covered_loads: [backend.ir.InstId],
+    mut wl: Vec<backend.ir.Val>,
+) {
+    let buf: Vec<backend.ir.Val> = []
+    while wl.len() > 0 {
+        let .Some(v) = wl.try_pop() else { break }
+        if v.idx() >= use_counts.len() || use_counts[v.idx()] != 0 { continue }
+        let d = f.val_def[v.idx()]
+        if d.kind != .Inst { continue }
+        let iid = backend.ir.InstId { id: d.owner }
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.has_multi_res() || inst.res2 != backend.ir.NONE { continue }
+        if inst.op == .Call || inst.op == .CallIndirect || !f.owns_val(iid, v) { continue }
+        let can_kill = inst.op.is_pure_notrap()
+        if !can_kill && inst.op == .Load && inst.is_mem_droppable() {
+            for ci in 0..covered_loads.len() {
+                if covered_loads[ci] == iid { can_kill = true; break }
+            }
+        }
+        if !can_kill { continue }
+        slp_kill_and_dec_uses(mut f, iid, mut use_counts, mut buf, mut wl)
+    }
+}
+
+priv const SLP_PRUNE_MAX_DIST: u64 = 512
+
+priv fn slp_collect_droppable_stores(f: backend.ir.Func, bi: u64, elem_ty: backend.ir.Ty) -> (Vec<u64>, Vec<backend.ir.InstId>, Vec<SlpAddr>) {
+    let st_pos: Vec<u64> = []
+    let st_id: Vec<backend.ir.InstId> = []
+    let st_addr: Vec<SlpAddr> = []
+    for ii in 0..f.blocks[bi].insts.len() {
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Store && inst.ty == elem_ty && inst.is_mem_droppable() {
+            st_pos.push(ii)
+            st_id.push(iid)
+            st_addr.push(slp_decomp_addr(f, backend.ir.Val { id: inst.a }, inst.c.to_i32()))
+        }
+    }
+    (move st_pos, move st_id, move st_addr)
+}
+
+// Delete droppable stores of `elem_ty` in `blk` unconditionally overwritten by
+// a later exact-same-address droppable store of `elem_ty` within
+// `SLP_PRUNE_MAX_DIST` slots, with no intervening fault barrier or may-read
+// (ignoring TBAA). Runs before bundling because DSE runs after SLP, so
+// CSE-forwarded in-place intermediate stores otherwise block load grouping and
+// inflate scalar use counts.
+priv fn slp_prune_overwritten_stores(
+    m: backend.ir.Module, mut f: backend.ir.Func, ai: AliasInfo, blk: backend.ir.BlockId,
+    elem_ty: backend.ir.Ty, mut count: u32, mut use_counts: Vec<u32>,
+) -> bool {
+    let bi = blk.idx()
+    let elem_sz = elem_ty.bytes().to_u64()
+    if elem_sz == 0 { return false }
+    let (st_pos, st_id, st_addr) = slp_collect_droppable_stores(f, bi, elem_ty)
+    let nst = st_pos.len()
+    if nst < 2 { return false }
+    let ubuf: Vec<backend.ir.Val> = []
+    let killed: u32 = 0
+    for i in 0..(nst - 1) {
+        let p1 = st_pos[i]
+        let a1 = st_addr[i]
+        let p2_opt: Option<u64> = for j in (i + 1)..nst {
+            let pj = st_pos[j]
+            if pj - p1 > SLP_PRUNE_MAX_DIST { break .None }
+            if slp_same_base(a1, st_addr[j]) && a1.off == st_addr[j].off { break .Some(pj) }
+        } else { .None }
+        let .Some(p2) = p2_opt else { continue }
+        let blocked = for k in (p1 + 1)..p2 {
+            let kid = f.blocks[bi].insts[k]
+            let ki = f.insts[kid.idx()]
+            if ki.op == .Nop { continue }
+            if vec_is_fault_barrier(ki) || slp_inst_may_read_addr(ai, m, f, kid, backend.ir.InstId.none(), a1, elem_sz) { break true }
+        } else { false }
+        if blocked { continue }
+        slp_adjust_uses(f, st_id[i], mut use_counts, mut ubuf, -1)
+        f.kill_inst(st_id[i])
+        killed += 1
+    }
+    if killed == 0 { return false }
+    count = if killed < count { count - killed } else { 0 }
+    true
+}
+
+priv fn slp_run_extent(st_addr: [SlpAddr], a0: SlpAddr, start_step: i64, step: i64) -> u64 {
+    let n: u64 = 0
+    let delta = start_step
+    while n < 64 {
+        let .Some(off) = opt_checked_add_i64(a0.off, delta) else { break }
+        let hit = for i in 0..st_addr.len() {
+            if slp_same_base(a0, st_addr[i]) && st_addr[i].off == off { break true }
+        } else { false }
+        if !hit { break }
+        n += 1
+        delta += step
+    }
+    n
+}
+
+// True when `[a0, a0 + w*elem_sz)` leaves sub-width remainders on both sides of
+// a contiguous same-base store run, so sibling butterfly lanes would be stranded.
+priv fn slp_splits_store_run(st_addr: [SlpAddr], a0: SlpAddr, elem_sz: u64, w: u64) -> bool {
+    let esz = elem_sz.to_i64()
+    slp_run_extent(st_addr, a0, -esz, -esz) % w != 0 &&
+        slp_run_extent(st_addr, a0, w.to_i64() * esz, esz) % w != 0
+}
+
+priv fn slp_try_one_bundle(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ai: AliasInfo,
+    blk: backend.ir.BlockId,
+    vty: backend.ir.Ty,
+    mut st: SlpState,
+    mut rejected: Vec<u64>,
+) -> bool {
+    let elem_ty = vty.lane_ty()
+    let width = vty.lanes()
+    let bi = blk.idx()
+    let w = width.to_u64()
+    let elem_sz = elem_ty.bytes().to_u64()
+    if f.blocks[bi].insts.len() < w { return false }
+
+    let (st_pos, st_id, st_addr) = slp_collect_droppable_stores(f, bi, elem_ty)
+    if st_pos.len() < w { return false }
+
+    let inst_pos_ready = false
+    let nst = st_pos.len()
+    let nlim = if nst > 64 { 64 } else { nst }
+    for s0 in 0..nlim {
+        let id0 = st_id[s0]
+        // Store `id0` fixes `elem_ty`, so `(width, id0)` uniquely keys `vty`.
+        let rej_key: u64 = (w << 32) | id0.id.to_u64()
+        let was_rej = for ri in 0..rejected.len() {
+            if rejected[ri] == rej_key { break true }
+        } else { false }
+        if was_rej { continue }
+
+        let a0 = st_addr[s0]
+        let chosen: Vec<u64> = [s0]
+        let found_all = for lane in 1..w {
+            let .Some(want_off) = opt_checked_add_i64(a0.off, (lane * elem_sz).to_i64()) else {
+                break false
+            }
+            let pick = nst
+            for sj in 0..nst {
+                if sj == s0 { continue }
+                if !slp_same_base(a0, st_addr[sj]) || st_addr[sj].off != want_off { continue }
+                // Prefer closest store within a bounded window.
+                let dist = if st_pos[sj] > st_pos[s0] { st_pos[sj] - st_pos[s0] } else { st_pos[s0] - st_pos[sj] }
+                let max_dist: u64 = if width >= 8 { 128 } else { 64 }
+                if dist > max_dist { continue }
+                if pick == nst {
+                    pick = sj
+                } else {
+                    let pd = if st_pos[pick] > st_pos[s0] { st_pos[pick] - st_pos[s0] } else { st_pos[s0] - st_pos[pick] }
+                    if dist < pd { pick = sj }
+                }
+            }
+            if pick == nst { break false }
+            chosen.push(pick)
+        } else { true }
+        if !found_all { continue }
+
+        let seed_pos: Vec<u64> = []
+        let seed_ids: Vec<backend.ir.InstId> = []
+        let seed_vals: Vec<backend.ir.Val> = []
+        let p_hi: u64 = 0
+        for lane in 0..w {
+            let ci = chosen[lane]
+            let p = st_pos[ci]
+            let sid = st_id[ci]
+            seed_pos.push(p)
+            seed_ids.push(sid)
+            seed_vals.push(f.resolve(backend.ir.Val { id: f.insts[sid.idx()].b }))
+            if p > p_hi { p_hi = p }
+        }
+
+        // Check that every earlier seed store can safely sink to `p_hi`.
+        let sink_ok = true
+        for lane in 0..w {
+            let p = seed_pos[lane]
+            if p == p_hi { continue }
+            let sa = st_addr[chosen[lane]]
+            let sid = seed_ids[lane]
+            for k in (p + 1)..p_hi {
+                if slp_is_seed_pos(seed_pos.view_of(), k) { continue }
+                let kid = f.blocks[bi].insts[k]
+                let ki = f.insts[kid.idx()]
+                if ki.op == .Nop { continue }
+                if vec_is_fault_barrier(ki) ||
+                   slp_inst_may_read_addr(ai, m, f, kid, sid, sa, elem_sz) ||
+                   slp_inst_may_write_addr(ai, m, f, kid, sid, sa, elem_sz) {
+                    sink_ok = false
+                    break
+                }
+            }
+            if !sink_ok { break }
+        }
+        if !sink_ok {
+            rejected.push(rej_key)
+            continue
+        }
+
+        if !inst_pos_ready {
+            st.inst_pos = slp_build_inst_pos(f, blk)
+            inst_pos_ready = true
+        }
+        let tree = slp_tree_new()
+        let spec = SlpBuildSpec { blk, p_hi, elem_ty, width }
+        let root = slp_build_node(m, f, ai, spec, st, seed_pos.view_of(), seed_vals.view_of(), 0, mut tree)
+
+        // Include the seed stores themselves: `width` scalar stores -> 1 vector store.
+        // Compute exact whole-tree saved scalar cost (handles shared butterfly/DAG lanes).
+        let total_vc: i64 = 1
+        for k in 0..tree.nodes.len() {
+            total_vc += tree.nodes[k].vec_cost
+        }
+        let allow_bfly = !slp_splits_store_run(st_addr.view_of(), a0, elem_sz, w)
+        let total_sc = slp_tree_saved_scalars(
+            f, blk, elem_ty, tree, st.use_counts.view_of(), st.covered_loads.view_of(), seed_ids.view_of(),
+            allow_bfly,
+        )
+        if total_vc >= total_sc {
+            rejected.push(rej_key)
+            continue
+        }
+
+        // Emit vector tree + merged unaligned vector store right before `p_hi`,
+        // placing any later-clobbered vector loads before their own `load_hi`.
+        let emitted: Vec<backend.ir.Val> = []
+        for _ in 0..tree.nodes.len() { emitted.push(backend.ir.Val.none()) }
+        let em = SlpEmitter {
+            elem_ty,
+            vty,
+            width,
+            out_insts: [],
+            early_loads: [],
+            emitted: move emitted,
+            cache: std.mem.replace(mut st.cache, []),
+        }
+        let root_vec = slp_emit_tree(
+            mut f, tree.nodes.view_of(), tree.lanes.view_of(), root, mut em,
+        )
+        st.cache = std.mem.replace(mut em.cache, [])
+        let st_flags: u8 = backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE
+        for lane in 0..w {
+            st_flags = opt_merge_mem_flag_bits(st_flags, f.insts[seed_ids[lane].idx()])
+        }
+        let st_align: u8 = f.insts[seed_ids[0].idx()].extra
+        let vst_id = f.alloc_inst(backend.ir.Inst {
+            op: .Store,
+            ty: vty,
+            flags: st_flags,
+            extra: st_align,
+            a: a0.raw_ptr.id,
+            b: root_vec.id,
+            c: a0.raw_off.to_u32(),
+            res: backend.ir.NONE,
+            res2: backend.ir.NONE,
+        })
+        em.out_insts.push(vst_id)
+
+        // Account for new uses before killing dead scalars.
+        while st.use_counts.len() < f.val_ty.len() { st.use_counts.push(0) }
+        let ubuf: Vec<backend.ir.Val> = []
+        for ei in 0..em.early_loads.len() {
+            slp_adjust_uses(f, em.early_loads[ei].id, mut st.use_counts, mut ubuf, 1)
+        }
+        for oi in 0..em.out_insts.len() {
+            slp_adjust_uses(f, em.out_insts[oi], mut st.use_counts, mut ubuf, 1)
+        }
+
+        slp_splice_before(mut f, blk, p_hi, em.out_insts.view_of())
+        slp_splice_early_loads(mut f, blk, mut em.early_loads)
+        slp_kill_dead_scalars(mut f, mut st.use_counts, mut st.covered_loads, seed_ids.view_of(), tree.nodes.view_of(), tree.lanes.view_of(), width)
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct SlpScan {
+    priv any_zero8: bool,
+    priv any_i64_copy: bool,
+    priv any_bundle: bool,
+    priv any_f64_pair: bool,
+    priv any_f64_pair_ai: bool,
+    priv any_f64_lp: bool,
+    priv any_cmp_red: bool,
+}
+
+@derive(Copy, Eq)
+priv enum SlpCountMode {
+    Plain,
+    CopyOnly,
+    ZeroOnly,
+    CopyAndZero,
+}
+
+@derive(Copy)
+priv struct SlpBlockCounts {
+    priv zero8: u32,
+    priv c4_cp: u32,
+    priv c4_ld: u32,
+    priv c8_cp: u32,
+    priv c8_ld: u32,
+    priv c16_st: u32,
+    priv c16_ld: u32,
+    priv f64_st: u32,
+    priv f32_st: u32,
+    priv i32_st: u32,
+    priv f64_ld: u32,
+    priv int_ld: u32,
+    priv icmp_eqne: u32,
+    priv i1_logic: u32,
+    priv f64_addsub: bool,
+}
+
+@overflow(wrap)
+priv fn slp_count_block(f: backend.ir.Func, bi: u64, mode: SlpCountMode) -> SlpBlockCounts {
+    let c = SlpBlockCounts {
+        zero8: 0, c4_cp: 0, c4_ld: 0, c8_cp: 0, c8_ld: 0, c16_st: 0, c16_ld: 0,
+        f64_st: 0, f32_st: 0, i32_st: 0, f64_ld: 0,
+        int_ld: 0, icmp_eqne: 0, i1_logic: 0, f64_addsub: false,
+    }
+    let binsts = f.blocks[bi].insts.view_of()
+    let ni = binsts.len()
+    if ni < 2 { return c }
+    let want_copy = mode == .CopyOnly || mode == .CopyAndZero
+    let want_zero8 = mode == .ZeroOnly || mode == .CopyAndZero
+    let eq_cond: backend.ir.ICond = .Eq
+    let ne_cond: backend.ir.ICond = .Ne
+    let eq_fl = eq_cond.to_u8()
+    let ne_fl = ne_cond.to_u8()
+    let ins = f.insts.view_of()
+    for ii in 0..ni {
+        let iidx = binsts[ii].idx()
+        let op = ins[iidx].op
+        if op == .Store && (ins[iidx].flags & backend.ir.MEM_VOLATILE) == 0 {
+            let ty = ins[iidx].ty
+            let val = backend.ir.Val { id: ins[iidx].b }
+            match ty {
+                .F64 => {
+                    c.f64_st += 1
+                    if want_copy && c.c8_cp < 2 && slp_val_is_copy_load(f, val, .Bytes8) { c.c8_cp += 1 }
+                }
+                .F32 => {
+                    c.f32_st += 1
+                    if want_copy && c.c4_cp < 2 && slp_val_is_copy_load(f, val, .Bytes4) { c.c4_cp += 1 }
+                }
+                .I32 => {
+                    c.i32_st += 1
+                    if want_copy && c.c4_cp < 2 && slp_val_is_copy_load(f, val, .Bytes4) { c.c4_cp += 1 }
+                }
+                .I64 | .Ptr => {
+                    if want_copy && c.c8_cp < 2 && slp_val_is_copy_load(f, val, .Bytes8) { c.c8_cp += 1 }
+                }
+                .I64x2 => { c.c16_st += 1 }
+                _ => {}
+            }
+            if want_zero8 && c.zero8 < 2 && slp_is_zero_8b(f, ty, val) {
+                c.zero8 += 1
+            }
+        } else if op == .Load && (ins[iidx].flags & backend.ir.MEM_VOLATILE) == 0 {
+            match ins[iidx].ty {
+                .F64 => {
+                    c.f64_ld += 1
+                    c.c8_ld += 1
+                }
+                .I64 => {
+                    c.c8_ld += 1
+                    c.int_ld += 1
+                }
+                .Ptr => { c.c8_ld += 1 }
+                .I32 => {
+                    c.c4_ld += 1
+                    c.int_ld += 1
+                }
+                .F32 => { c.c4_ld += 1 }
+                .I8 | .I16 => { c.int_ld += 1 }
+                .I64x2 => { c.c16_ld += 1 }
+                _ => {}
+            }
+        } else if op == .ICmp && ins[iidx].ty == .I1 {
+            let fl = ins[iidx].flags
+            if fl == eq_fl || fl == ne_fl { c.icmp_eqne += 1 }
+        } else if (op == .Or || op == .And) && ins[iidx].ty == .I1 {
+            c.i1_logic += 1
+        } else if (op == .FAdd || op == .FSub) && ins[iidx].ty == .F64 {
+            c.f64_addsub = true
+        }
+    }
+    c
+}
+
+priv fn slp_scan_candidates(f: backend.ir.Func, flow: backend.ir.FlowGraph, max_bits: u32) -> SlpScan {
+    let any_zero8 = false
+    let any_i64_copy = false
+    let any_bundle = false
+    let any_f64_pair = false
+    let any_f64_pair_ai = false
+    let any_f64_lp = false
+    let any_cmp_red = false
+    let check_lp = flow.has_backedge
+    let rpo = flow.rpo.view_of()
+    let blks = f.blocks.view_of()
+    for ri in 0..rpo.len() {
+        let blk = rpo[ri]
+        let bi = blk.idx()
+        if check_lp && !any_f64_lp && blk != f.entry && olib_block_has_f64_param_pair(f, bi) {
+            any_f64_lp = true
+        }
+        if blks[bi].insts.len() < 2 { continue }
+        let mode: SlpCountMode = if !any_i64_copy {
+            if !any_zero8 { .CopyAndZero } else { .CopyOnly }
+        } else if !any_zero8 { .ZeroOnly } else { .Plain }
+        let bc = slp_count_block(f, bi, mode)
+        if bc.zero8 >= 2 { any_zero8 = true }
+        if !any_i64_copy {
+            let has_c4 = bc.c4_cp >= 2 && bc.c4_ld >= 2
+            let has_c8 = bc.c8_cp >= 2 && (bc.c8_ld >= 2 || (bc.c8_ld >= 1 && slp_sole_pred(f, flow, blk).is_some()))
+            let has_c16 = max_bits >= 256 && bc.c16_st >= 2 && bc.c16_ld >= 2
+            if has_c4 || has_c8 || has_c16 {
+                any_i64_copy = true
+            }
+        }
+        if bc.f64_st >= 2 || bc.f32_st >= 4 || bc.i32_st >= 4 { any_bundle = true }
+        if bc.f64_addsub {
+            any_f64_pair = true
+            if bc.f64_ld >= 2 { any_f64_pair_ai = true }
+        }
+        if olib_has_slp_cmp_red_counts(bc.int_ld.to_u64(), bc.icmp_eqne.to_u64(), bc.i1_logic.to_u64()) {
+            any_cmp_red = true
+        }
+        if any_zero8 && any_i64_copy && any_bundle && any_f64_pair_ai && any_cmp_red && (!check_lp || any_f64_lp) {
+            break
+        }
+    }
+    SlpScan { any_zero8, any_i64_copy, any_bundle, any_f64_pair, any_f64_pair_ai, any_f64_lp, any_cmp_red }
+}
+
+priv fn slp_fill_loop_info(f: backend.ir.Func, flow: backend.ir.FlowGraph, li: backend.ir.LoopInfo, mut linfo: SlpLoopContext) {
+    if li.loops.is_empty() && !li.has_irreducible { return }
+    let nb = f.blocks.len()
+    for bi0 in 0..nb {
+        let lid = if bi0 < li.block_loop.len() { li.block_loop[bi0] } else { backend.ir.NONE }
+        if lid != backend.ir.NONE && lid.to_u64() < li.loops.len() {
+            linfo.hdrs.push(li.loops[lid.to_u64()].header)
+        } else {
+            linfo.hdrs.push(backend.ir.BlockId.none())
+        }
+        linfo.depths.push(li.cycle_depth(backend.ir.BlockId.from_idx(bi0)))
+    }
+    let ninst = f.insts.len()
+    backend.ir.fill_u32(mut linfo.inst_blk, ninst, backend.ir.NONE)
+    if ninst > 0 {
+        let ib: [u32] = linfo.inst_blk.slice_mut(0, ninst)
+        let blocks = f.blocks.view_of()
+        let rpo = flow.rpo.view_of()
+        for r0 in 0..rpo.len() {
+            let b0 = rpo[r0].idx()
+            let b0u = b0.to_u32()
+            let binsts = blocks[b0].insts.view_of()
+            for i0 in 0..binsts.len() {
+                let iidx = binsts[i0].idx()
+                if iidx < ninst { ib[iidx] = b0u }
+            }
+        }
+    }
+}
+
+priv fn slp_run_loop_params(mut f: backend.ir.Func, mut ac: AnalysisCache) -> PassOutcome {
+    let rpo_snap: Vec<backend.ir.BlockId> = Vec.with_capacity<backend.ir.BlockId>(ac.flow.rpo.len())
+    for ri in 0..ac.flow.rpo.len() { rpo_snap.push(ac.flow.rpo[ri]) }
+    let changed = false
+    let converged = true
+    let cfg_dirty = false
+    for ri in 0..rpo_snap.len() {
+        let blk = rpo_snap[ri]
+        let lp_rounds: u32 = 0
+        while lp_rounds < 4 {
+            if cfg_dirty {
+                ac.ensure_flow(f)
+                cfg_dirty = false
+            }
+            let nb_before = f.blocks.len()
+            let ne_before = f.edges.len()
+            if slp_try_f64_loop_params(mut f, ac.flow, blk) {
+                changed = true
+                cfg_dirty = true
+                ac.invalidate_all()
+                lp_rounds += 1
+                continue
+            }
+            if f.blocks.len() != nb_before || f.edges.len() != ne_before {
+                cfg_dirty = true
+                ac.invalidate_all()
+            }
+            break
+        }
+        if lp_rounds == 4 { converged = false }
+    }
+    let out = pass_outcome(changed)
+    out.converged = converged
+    out
+}
+
+// Allow widening adjacent `.I64x2` copies into `.I64x4` only when the function
+// has no calls or already uses a 256-bit vector (avoiding extra `vzeroupper`).
+priv fn slp_allow_copy32(f: backend.ir.Func, flow: backend.ir.FlowGraph) -> bool {
+    let has_call = false
+    for ri in 0..flow.rpo.len() {
+        let bi = flow.rpo[ri].idx()
+        let np = f.blocks[bi].params.len()
+        for pi in 0..np {
+            let pv = f.blocks[bi].params[pi]
+            if pv.is_some() {
+                let pty = f.val_ty[pv.idx()]
+                if pty.is_vec() && pty.bits() == 256 { return true }
+            }
+        }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+            if inst.op == .Nop { continue }
+            if inst.ty.is_vec() && inst.ty.bits() == 256 { return true }
+            if inst.op == .Call || inst.op == .CallIndirect { has_call = true }
+        }
+    }
+    !has_call
+}
+
+// Allow widening `.I64x2` copies to `.I64x4` even in a function with calls when
+// a single block holds at least 4 `.I64x2` loads and 4 `.I64x2` stores (64B+),
+// matching x64 InlineMemcpy's 64B YMM threshold where halving vector-move count
+// and avoiding XMM spills outweighs `vzeroupper`.
+priv fn slp_block_has_large_i64x2_copy(f: backend.ir.Func, blk: backend.ir.BlockId) -> bool {
+    let bi = blk.idx()
+    let ni = f.blocks[bi].insts.len()
+    let n_ld: u64 = 0
+    let n_st: u64 = 0
+    for ii in 0..ni {
+        let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+        if inst.ty != .I64x2 || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { continue }
+        if inst.op == .Load {
+            n_ld += 1
+        } else if inst.op == .Store {
+            n_st += 1
+        }
+        if n_ld >= 4 && n_st >= 4 { return true }
+    }
+    false
+}
+
+priv fn run_slp_cached(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache) -> bool {
+    run_slp_outcome(m, mut f, mut ac).changed
+}
+
+priv fn run_slp_outcome(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache) -> PassOutcome {
+    if f.has_returns_twice || f.entry.is_none() { return pass_outcome(false) }
+    ac.ensure_flow(f)
+    let max_bits = olib_max_vec_bits(m.arch())
+    let scan = slp_scan_candidates(f, ac.flow, max_bits)
+    if !scan.any_zero8 && !scan.any_i64_copy && !scan.any_bundle && !scan.any_f64_pair && !scan.any_f64_lp && !scan.any_cmp_red {
+        return pass_outcome(false)
+    }
+    f.resolve_all()
+    let need_ai = scan.any_zero8 || scan.any_i64_copy || scan.any_bundle || scan.any_f64_pair_ai || scan.any_cmp_red
+    if need_ai {
+        ac.ensure_ai(m, f)
+    }
+    let empty_ai = AliasInfo.new()
+    let changed = false
+    let converged = true
+    let did_replace = false
+    let zero16 = backend.ir.ConstId.none()
+
+    // Part A: Adjacent 8-byte zero-store merging.
+    if scan.any_zero8 {
+        let nrpo = ac.flow.rpo.len()
+        for ri in 0..nrpo {
+            let blk = ac.flow.rpo[ri]
+            if slp_merge_zero_stores_block(m, mut f, ac.ai, blk, mut zero16) {
+                changed = true
+            }
+        }
+    }
+
+    // Part A2: Adjacent 16-byte I64x2 copy bundling,
+    // Part B: Consecutive-store SLP (256-bit F64x4/F32x8/I32x8 on x64, then F64x2/F32x4/I32x4),
+    // Part C: 2-wide F64x2 horizontal-pair (FAdd/FSub) SLP.
+    if scan.any_i64_copy || scan.any_bundle || scan.any_f64_pair || scan.any_cmp_red {
+        // Lazy loop/dominator info for Part C (built when an F64 FAdd/FSub exists in a
+        // function with a backedge, or when sinking an external-use VExtractLane).
+        let loop_ready = false
+        let linfo = SlpLoopContext { hdrs: [], depths: [], inst_blk: [] }
+
+        let copy32_ready = false
+        let copy32_ok = false
+        let deferred_c16: Vec<backend.ir.BlockId> = []
+        let copy_pos: Vec<u32> = []
+        let st = SlpState {
+            use_counts: slp_compute_use_counts(f, ac.flow),
+            cache: [], covered_loads: [], inst_pos: [],
+        }
+        let count_mode: SlpCountMode = if scan.any_i64_copy { .CopyOnly } else { .Plain }
+        let nrpo = ac.flow.rpo.len()
+        for ri in 0..nrpo {
+            let blk = ac.flow.rpo[ri]
+            // Fast skip: count candidate stores/loads per type and F64 FAdd/FSub roots in one pass.
+            let bc = slp_count_block(f, blk.idx(), count_mode)
+            if scan.any_i64_copy {
+                if bc.c4_cp >= 2 && bc.c4_ld >= 2 {
+                    let n4 = slp_merge_copies_block(m, mut f, ac.ai, blk, backend.ir.BlockId.none(), .Bytes4, mut st.use_counts, mut copy_pos)
+                    if n4 > 0 {
+                        changed = true
+                        bc.c8_cp += n4.to_u32()
+                        bc.c8_ld += n4.to_u32()
+                    }
+                }
+                if bc.c8_cp >= 2 && bc.c8_ld >= 1 {
+                    let sole_pred = slp_sole_pred(f, ac.flow, blk)
+                    if bc.c8_ld >= 2 || sole_pred.is_some() {
+                        let n8 = slp_merge_copies_block(m, mut f, ac.ai, blk, sole_pred, .Bytes8, mut st.use_counts, mut copy_pos)
+                        if n8 > 0 {
+                            changed = true
+                            bc.c16_st += n8.to_u32()
+                            bc.c16_ld += n8.to_u32()
+                        }
+                    }
+                }
+                if max_bits >= 256 && bc.c16_st >= 2 && bc.c16_ld >= 2 {
+                    if !copy32_ready {
+                        copy32_ready = true
+                        copy32_ok = slp_allow_copy32(f, ac.flow)
+                    }
+                    let blk_copy32 = copy32_ok || slp_block_has_large_i64x2_copy(f, blk)
+                    if blk_copy32 {
+                        if slp_merge_copies_block(m, mut f, ac.ai, blk, backend.ir.BlockId.none(), .Bytes16, mut st.use_counts, mut copy_pos) > 0 {
+                            changed = true
+                            copy32_ok = true
+                        }
+                    } else {
+                        deferred_c16.push(blk)
+                    }
+                }
+            }
+            let has_bundle = bc.f64_st >= 2 || bc.f32_st >= 4 || bc.i32_st >= 4
+            let has_cmp_red = scan.any_cmp_red &&
+                olib_has_slp_cmp_red_counts(bc.int_ld.to_u64(), bc.icmp_eqne.to_u64(), bc.i1_logic.to_u64())
+            if !has_bundle && !bc.f64_addsub && !has_cmp_red { continue }
+            st.cache.clear()
+            st.covered_loads.clear()
+            if has_bundle {
+                if bc.f64_st >= 3 && slp_prune_overwritten_stores(m, mut f, ac.ai, blk, .F64, mut bc.f64_st, mut st.use_counts) { changed = true }
+                if bc.f32_st >= 5 && slp_prune_overwritten_stores(m, mut f, ac.ai, blk, .F32, mut bc.f32_st, mut st.use_counts) { changed = true }
+                if bc.i32_st >= 5 && slp_prune_overwritten_stores(m, mut f, ac.ai, blk, .I32, mut bc.i32_st, mut st.use_counts) { changed = true }
+                let vtys: [backend.ir.Ty; 6] = [.F64x4, .F32x8, .I32x8, .F64x2, .F32x4, .I32x4]
+                let counts: [u32; 3] = [bc.f64_st, bc.f32_st, bc.i32_st]
+                let start: u64 = if max_bits >= 256 { 0 } else { 3 }
+                let rejected: Vec<u64> = []
+                let bundles: u32 = 0
+                while bundles < 32 {
+                    let hit: u64 = for si in start..6 {
+                        let vty = vtys[si]
+                        if counts[si % 3] >= vty.lanes() && slp_try_one_bundle(m, mut f, ac.ai, blk, vty, mut st, mut rejected) {
+                            break si
+                        }
+                    } else { 6 }
+                    if hit == 6 { break }
+                    if hit < 3 {
+                        copy32_ready = true
+                        copy32_ok = true
+                    }
+                    changed = true
+                    bundles += 1
+                }
+                if bundles == 32 { converged = false }
+            }
+            if bc.f64_addsub {
+                if !loop_ready {
+                    loop_ready = true
+                    if ac.flow.has_backedge {
+                        ac.ensure_li(f)
+                        slp_fill_loop_info(f, ac.flow, ac.li, mut linfo)
+                    }
+                }
+                let was_dt = ac.dt_valid
+                let dt_ready = was_dt
+                let pair_rounds: u32 = 0
+                while pair_rounds < 8 {
+                    let (did_pair, pair_rep) = if need_ai {
+                        slp_try_f64_pair_roots(m, mut f, ac.flow, ac.ai, blk, mut ac.dt, mut dt_ready, linfo, mut st)
+                    } else {
+                        slp_try_f64_pair_roots(m, mut f, ac.flow, empty_ai, blk, mut ac.dt, mut dt_ready, linfo, mut st)
+                    }
+                    if pair_rep { did_replace = true }
+                    if did_pair {
+                        changed = true
+                        pair_rounds += 1
+                        continue
+                    }
+                    break
+                }
+                if pair_rounds == 8 { converged = false }
+                if !was_dt && dt_ready {
+                    ac.mark_dt_fresh()
+                }
+            }
+            if has_cmp_red {
+                let cr = slp_reduce_cmp_block(m, mut f, ac.ai, blk, max_bits, mut st.use_counts)
+                if cr.changed { changed = true }
+                if cr.did_replace { did_replace = true }
+                if cr.used_256 {
+                    copy32_ready = true
+                    copy32_ok = true
+                }
+                if !cr.converged { converged = false }
+            }
+        }
+        // Once a later block introduces a 256-bit vector, widen earlier 32B+
+        // I64x2 copy blocks in the same pass so Slp remains idempotent.
+        if copy32_ok && !deferred_c16.is_empty() {
+            for di in 0..deferred_c16.len() {
+                let dblk = deferred_c16[di]
+                if slp_merge_copies_block(m, mut f, ac.ai, dblk, backend.ir.BlockId.none(), .Bytes16, mut st.use_counts, mut copy_pos) > 0 {
+                    changed = true
+                }
+            }
+        }
+    }
+
+    if did_replace {
+        f.resolve_all()
+    }
+
+    // Part D: 1-block and 2-block loop F64x2 block-param-pair SLP over an RPO snapshot.
+    let cfg_changed = false
+    if scan.any_f64_lp {
+        let lp = slp_run_loop_params(mut f, mut ac)
+        if lp.changed {
+            changed = true
+            cfg_changed = true
+        }
+        if !lp.converged { converged = false }
+    }
+
+    if changed {
+        f.bump()
+        if cfg_changed {
+            ac.invalidate_all()
+        } else {
+            ac.invalidate_values()
+        }
+    }
+    let out = pass_outcome(changed)
+    out.converged = converged
+    out
+}

@@ -34,20 +34,20 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 ```
 
 - Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
-- Try `blood build` with `--lto thin` (Linux targets need `ld.lld`), `--opt 3`, or `--pgo generate`, merge `.profraw` with a matching host `llvm-profdata` (not shipped; `xcrun llvm-profdata` for Apple Clang; `BLOOD_LLVM_BIN` for `profile --profdata`), then `--pgo use=merged.profdata`. Re-profile after changes.
-- `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
+- `blood build --release` defaults to `-O3` (`--opt 0|1|2|3|s|z` overrides). Also try `--lto thin|full` (ELF targets need `ld.lld`, else it warns and builds without LTO), `--trap blame|brief|abort`, `--frame-pointer none|non-leaf|all`, `--tune-cpu CPU`, `--target-features=LIST`, or `--pgo generate`, merge `.profraw` with matching host `llvm-profdata` (not shipped; `xcrun llvm-profdata` for Apple Clang; `BLOOD_LLVM_BIN` for `profile --profdata`), then `--pgo use=merged.profdata`. CS-PGO: pair `--pgo use=p1.profdata --pgo cs-generate[=DIR]` (match `--lto`/`--symbols`; LTO: ELF `ld.lld` only, else `--lto off`), merge `p1.profdata` + new `.profraw`, then `--pgo use=merged.profdata`. Re-profile after changes.
+- `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `Tasks.Live` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
 - When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
 - To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
 
 - `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: error in `const`, runtime trap (`step_budget_exceeded`, `heap_budget_exceeded`, `buffer_copy_budget_exceeded`) in `fn`. The trap lands on the allocation or copy that broke it. Budgets stop inlining; put them on a private test wrapper.
-- `@overflow(wrap)` per function: `+`, `-`, `*`, unary `-` wrap, shifts mask counts; `MIN / -1` and `MIN % -1` still trap. `@overflow(trap)` is the default.
+- `@overflow(wrap)` per function: `+`, `-`, `*`, unary `-` wrap, shifts mask counts; `MIN / -1` and `MIN % -1` still trap. `@overflow(trap)` is the default. Caveat: it can defeat bounds-check elimination on `while k + W <= end`; prefer per-op `wrapping_*` or a small leaf helper, and check with `profile --prove`.
 
 ## Hints, SIMD, layout
 
 - `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
-- SIMD: `std.simd.*.load_slice`/`store_slice`. On x86-64-v3 prefer two `u8x32` with `boolx32.bitmask()` over `u8x64`, and don't use `pdep`/`pext` without a check (slow on AMD Zen 1 and 2).
+- SIMD and FMA: `std.simd.*.load_slice`/`store_slice`. Integer SIMD `+`/`-`/`*` check overflow by default; use `wrapping_add`/`wrapping_sub` or a small `@overflow(wrap)` helper for modular math. Plain `a * b + c` stays two roundings (`-ffp-contract=off`); call `std.f32.fma`, `std.f64.fma` or `std.simd.*.fma` for fused multiply-add. On x86-64-v3 prefer two `u8x32` with `boolx32.bitmask()` over `u8x64`, and don't use `pdep`/`pext` without a check (slow on AMD Zen 1 and 2).
 - Parallelism: `std.tasks.par_for_chunks_mut`, `par_map_dynamic`; pad atomics written by different threads with `@align(128)` or `std.sync.CachePadded<T>`.
 - `@derive(Eq, Ord)` compares tags first; `@derive(std.SoA)` stores each field in its own `Vec`.
 

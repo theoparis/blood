@@ -228,9 +228,6 @@ Other ownership and clone traps:
   package root without `src:`, `blood check` also loads it, so an un-namespaced `pub fn main()`
   hits `duplicate_definition`; add a `namespace`, list it in `unloaded`, or give the folder its own
   `package.blood` (run `blood run pkg.scripts.s.main` if it needs package deps).
-- **`blood pkg info` before `pkg add`:** `pkg info` only inspects packages already in
-  `package.lock` or the workspace (`not found` does not mean absent from Blood). Discover with
-  `blood pkg search <kw>` (offline) and preview with `blood pkg add <name> --dry-run`.
 - **`str.clear()` taints `Pure` tests to `HostEffectful`:** `std.text.clear` calls `std.rt.str_clear`,
   demoting reachable tests to uncacheable `HostEffectful`. In pure code, start a fresh `let s = ""`
   (`<= 23` B stays inline SSO) or reuse `std.bytes.Bytes` (`.clear()` only resets `len`).

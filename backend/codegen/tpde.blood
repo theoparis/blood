@@ -1,0 +1,1735 @@
+namespace backend.codegen
+
+// Target-independent TPDE pass-0 tables (reachable layout, canonical alias map,
+// refcounts, rematerialization tags, single-use fusion flags, and loop cuts)
+// plus frame-slot allocation, recycling, and indexing helpers shared by x64 and arm64.
+
+/// Sentinel for absent TPDE value and block indices.
+pub const TPDE_NONE: u32 = 0xFFFF_FFFF
+
+/// Trailing window of deferred edge-arg stubs scanned for reuse by TPDE.
+pub const TP_EDGE_STUB_SCAN: u64 = 8
+
+/// Return true when call instruction `inst` may return twice (call-site flag or callee attribute).
+@inline(always)
+pub fn tpde_call_returns_twice(m: backend.ir.Module, inst: backend.ir.Inst) -> bool {
+    if (inst.flags & backend.ir.CALL_RETURNS_TWICE) != 0 { return true }
+    if inst.op == .Call {
+        let fi = inst.a.to_u64()
+        return fi < m.funcs.len() && (m.funcs[fi].attrs & backend.ir.FATTR_RETURNS_TWICE) != 0
+    }
+    false
+}
+
+/// Per-value rematerialization tag recorded by TPDE pass 0.
+@derive(Copy, Eq)
+pub enum TpdeRemat { Plain, IConst, FConst, Stack, ByVal }
+
+/// Target-specific `PtrAdd` fusion policy for `TpdePlan.sweep`.
+@derive(Copy, Eq)
+pub enum TpdeAddrFuse {
+    /// Fuse any single-use local `PtrAdd` when `pa.c + off` fits in signed 32 bits.
+    Disp32,
+    /// Record single-use local constant-offset `PtrAdd` load/store users in
+    /// `TpdePlan.addr_cands` for target-specific immediate checks before `finalize`.
+    ConstOff,
+}
+
+/// Target-specific `VaStart` validation policy for `TpdePlan.sweep`.
+@derive(Copy, Eq)
+pub enum TpdeVaPolicy {
+    /// Record `has_va_start` and leave validation to the target.
+    Defer,
+    /// Reject `VaStart` during pass 0 (non-variadic function).
+    Reject,
+}
+
+/// Target-specific pass-0 policy for `TpdePlan.sweep`.
+@derive(Copy)
+pub struct TpdeSweepSpec {
+    pub max_vec_bytes: u32,
+    pub max_alloca_align_log2: u8,
+    pub allow_fp_select: bool,
+    pub addr_fuse: TpdeAddrFuse,
+    pub va_policy: TpdeVaPolicy,
+}
+
+/// Function-level facts gathered by `TpdePlan.sweep`.
+@derive(Copy)
+pub struct TpdeSweepFacts {
+    pub uses_vec32: bool,
+    pub has_va_start: bool,
+    pub has_dyn_alloca: bool,
+    pub has_musttail: bool,
+}
+
+/// Reusable per-function TPDE pass-0 analysis tables and layout scratch buffers.
+pub struct TpdePlan {
+    // Layout
+    pub order: Vec<backend.ir.BlockId>,
+    priv blk_ord: Vec<u32>,
+    pub pred_cnt: Vec<u32>,
+    priv loop_end_p1: Vec<u32>,
+    priv cut_ord: Vec<u32>,
+    // Per-Val pass-0 tables (indexed by Val.id)
+    pub canon: Vec<u32>,
+    priv has_val_alias: bool,
+    pub def_blk: Vec<u32>,
+    pub last_use_ord: Vec<u32>,
+    pub is_local: Vec<bool>,
+    pub rem_uses: Vec<u32>,
+    pub remat_kind: Vec<TpdeRemat>,
+    pub remat_imm: Vec<u64>,
+    // Per-Inst flags (indexed by InstId.id)
+    pub fused_inst: Vec<bool>,
+    pub skip_inst: Vec<bool>,
+    pub fuse_cands: Vec<backend.ir.InstId>,
+    pub addr_cands: Vec<backend.ir.InstId>,
+    pub calls: Vec<backend.ir.InstId>,
+    // Reusable BFS scratch buffers for `build_layout`
+    priv seen: Vec<bool>,
+    priv queue: Vec<backend.ir.BlockId>,
+    priv edges: Vec<backend.ir.EdgeId>,
+}
+
+/// Create an empty, zero-allocation `TpdePlan`.
+pub fn TpdePlan.new() -> TpdePlan {
+    TpdePlan {
+        order: [],
+        blk_ord: [],
+        pred_cnt: [],
+        loop_end_p1: [],
+        cut_ord: [],
+        canon: [],
+        has_val_alias: true,
+        def_blk: [],
+        last_use_ord: [],
+        is_local: [],
+        rem_uses: [],
+        remat_kind: [],
+        remat_imm: [],
+        fused_inst: [],
+        skip_inst: [],
+        fuse_cands: [],
+        addr_cands: [],
+        calls: [],
+        seen: [],
+        queue: [],
+        edges: [],
+    }
+}
+
+/// Resize `v` to exact length `n`, zero-filling newly pushed elements and
+/// leaving existing elements in `0..min(old, n)` untouched.
+pub fn tpde_grow_u64(mut v: Vec<u64>, n: u64) {
+    let old = v.len()
+    if old >= n {
+        v.truncate(n)
+    } else {
+        v.reserve(n - old)
+        for _ in old..n { v.push(0) }
+    }
+}
+
+@inline(always)
+priv fn tpde_pop_slot(mut v: Vec<u32>) -> u32 {
+    let n = v.len()
+    if n == 0 { return 0 }
+    let off = v[n - 1]
+    v.truncate(n - 1)
+    off
+}
+
+/// Convert `[frame_base - off, frame_base - off + units*8)` to a non-overlapping
+/// 8-byte-unit index for `resolve_parallel_moves_in`: `s = (off - units*8) / 8`.
+@inline(always)
+pub fn tpde_off_to_unit(off: u32, units: u8) -> u32 {
+    let sz = units.to_u32() * 8
+    (off - sz) / 8
+}
+
+/// Inverse of `tpde_off_to_unit`.
+@inline(always)
+pub fn tpde_unit_to_off(s: u32, units: u8) -> u32 {
+    (s + units.to_u32()) * 8
+}
+
+/// Reset per-block, per-value, and per-instruction pass-0 tables while retaining
+/// backing capacity. Call after `build_layout`.
+@overflow(wrap)
+pub fn TpdePlan.reset(mut p: TpdePlan, n_ord: u64, nv: u64, ni_all: u64) {
+    backend.ir.fill_prefix_u32(mut p.loop_end_p1, n_ord, 0)
+    backend.ir.grow_u32(mut p.cut_ord, n_ord, 0)
+    backend.ir.fill_prefix_u32(mut p.def_blk, nv, TPDE_NONE)
+    backend.ir.fill_prefix_u32(mut p.last_use_ord, nv, TPDE_NONE)
+    backend.ir.fill_prefix_bool(mut p.is_local, nv, false)
+    backend.ir.fill_prefix_u32(mut p.rem_uses, nv, 0)
+    let rk_old = p.remat_kind.len()
+    if rk_old < nv {
+        if rk_old > 0 {
+            let rk_s: [TpdeRemat] = p.remat_kind.slice_mut(0, rk_old)
+            for i in 0..rk_old { rk_s[i] = .Plain }
+        }
+        p.remat_kind.reserve(nv - rk_old)
+        for _ in rk_old..nv { p.remat_kind.push(.Plain) }
+    } else if nv > 0 {
+        let rk_s: [TpdeRemat] = p.remat_kind.slice_mut(0, nv)
+        for i in 0..nv { rk_s[i] = .Plain }
+    }
+    // remat_imm[i] is always written alongside any non-Plain remat_kind[i].
+    if p.remat_imm.len() < nv { tpde_grow_u64(mut p.remat_imm, nv) }
+    backend.ir.fill_prefix_bool(mut p.fused_inst, ni_all, false)
+    backend.ir.fill_prefix_bool(mut p.skip_inst, ni_all, false)
+    p.has_val_alias = true
+    p.fuse_cands.clear()
+    p.addr_cands.clear()
+    p.calls.clear()
+}
+
+/// Return true when `inst` produces a zero-cost register alias of `inst.a`
+/// (rejecting vectors wider than `max_vec_bytes`).
+@inline(always)
+priv fn tpde_is_zero_cost_alias(f: backend.ir.Func, inst: backend.ir.Inst, max_vec_bytes: u32) -> bool {
+    if inst.res == backend.ir.NONE { return false }
+    let dty = inst.ty
+    if dty == .I128 || dty == .Void { return false }
+    if dty.is_vec() && dty.bytes() > max_vec_bytes { return false }
+    match inst.op {
+        .Copy => true,
+        .Trunc => !dty.is_vec() && !f.val_ty[inst.a.to_u64()].is_vec() && f.val_ty[inst.a.to_u64()] != .I128,
+        .PtrToInt => !dty.is_vec() && dty.is_int64_or_less(),
+        .IntToPtr => f.val_ty[inst.a.to_u64()] == .I64,
+        .Bitcast => {
+            let sty = f.val_ty[inst.a.to_u64()]
+            sty != .I128 && !(sty.is_vec() && sty.bytes() > max_vec_bytes) &&
+                ty_reg_class(sty) == ty_reg_class(dty) && ty_units(sty) == ty_units(dty)
+        }
+        _ => false,
+    }
+}
+
+/// Populate `p.canon` for every value in `f`, collapsing zero-cost aliases.
+@inline(always)
+@overflow(wrap)
+pub fn TpdePlan.build_canon(mut p: TpdePlan, f: backend.ir.Func, max_vec_bytes: u32) {
+    let nv = f.val_ty.len()
+    backend.ir.grow_u32(mut p.canon, nv, 0)
+    let vd = f.val_def.view_of()
+    let insts = f.insts.view_of()
+    let limit = vd.len() + 1
+    let has_val_alias = false
+    {
+        let cs: [u32] = p.canon.slice_mut(0, nv)
+        for vi in 0..nv {
+            let d = vd[vi]
+            let out = vi.to_u32()
+            let walk = if d.kind == .Inst {
+                let op = insts[d.owner.to_u64()].op
+                op == .Copy || op == .Trunc || op == .PtrToInt || op == .IntToPtr || op == .Bitcast
+            } else if d.kind == .Alias {
+                has_val_alias = true
+                true
+            } else { false }
+            if walk {
+                let cur = backend.ir.Val { id: out }
+                let steps: u64 = 0
+                while steps < limit {
+                    let rv = f.resolve(cur)
+                    let ri = rv.idx()
+                    if ri < vi {
+                        out = cs[ri]
+                        break
+                    }
+                    let rd = vd[ri]
+                    if rd.kind == .Inst && tpde_is_zero_cost_alias(f, insts[rd.owner.to_u64()], max_vec_bytes) {
+                        cur = backend.ir.Val { id: insts[rd.owner.to_u64()].a }
+                        out = cur.id
+                        steps += 1
+                        continue
+                    }
+                    out = rv.id
+                    break
+                }
+            }
+            cs[vi] = out
+        }
+    }
+    p.has_val_alias = has_val_alias
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tpde_visit_edge(
+    edges: [backend.ir.Edge],
+    eid: u32,
+    mut seen: [bool],
+    mut pred_cnt: [u32],
+    mut queue: Vec<backend.ir.BlockId>,
+) {
+    let tgt = edges[eid.to_u64()].target
+    let ti = tgt.idx()
+    pred_cnt[ti] = pred_cnt[ti] + 1
+    if !seen[ti] {
+        seen[ti] = true
+        queue.push(tgt)
+    }
+}
+
+/// Compute reachable block order, `blk_ord`, and `pred_cnt`, honoring `f.emit_order`
+/// and appending any omitted reachable blocks in BFS order.
+@overflow(wrap)
+pub fn TpdePlan.build_layout(mut p: TpdePlan, f: backend.ir.Func) {
+    let nb = f.blocks.len()
+    backend.ir.fill_prefix_bool(mut p.seen, nb, false)
+    backend.ir.fill_prefix_u32(mut p.pred_cnt, nb, 0)
+    backend.ir.fill_prefix_u32(mut p.blk_ord, nb, TPDE_NONE)
+    p.queue.clear()
+    p.order.clear()
+    if nb == 0 { return }
+    p.queue.reserve(nb)
+    let seen_v: Vec<bool> = std.mem.replace(mut p.seen, [])
+    let pred_v: Vec<u32> = std.mem.replace(mut p.pred_cnt, [])
+    let bo_v: Vec<u32> = std.mem.replace(mut p.blk_ord, [])
+    {
+        let blocks = f.blocks.view_of()
+        let insts = f.insts.view_of()
+        let edges = f.edges.view_of()
+        let seen: [bool] = seen_v.slice_mut(0, nb)
+        let pred_cnt: [u32] = pred_v.slice_mut(0, nb)
+        let blk_ord: [u32] = bo_v.slice_mut(0, nb)
+        let has_entry = !f.entry.is_none() && f.entry.idx() < nb
+        if has_entry {
+            seen[f.entry.idx()] = true
+            p.queue.push(f.entry)
+        }
+        let qi: u64 = 0
+        while qi < p.queue.len() {
+            let b = p.queue[qi]
+            qi += 1
+            let binsts = blocks[b.idx()].insts.view_of()
+            let ni = binsts.len()
+            if ni == 0 { continue }
+            let last = binsts[ni - 1]
+            let inst = insts[last.idx()]
+            match inst.op {
+                .Jump => tpde_visit_edge(edges, inst.a, mut seen, mut pred_cnt, mut p.queue),
+                .BrIf => {
+                    tpde_visit_edge(edges, inst.b, mut seen, mut pred_cnt, mut p.queue)
+                    tpde_visit_edge(edges, inst.c, mut seen, mut pred_cnt, mut p.queue)
+                }
+                .Ret | .Trap | .Unreachable => {}
+                _ => {
+                    if f.block_term(b) is .Some(tid) {
+                        p.edges.clear()
+                        f.term_edges(tid, mut p.edges)
+                        let ne = p.edges.len()
+                        for ei in 0..ne {
+                            let eid = p.edges[ei].id
+                            tpde_visit_edge(edges, eid, mut seen, mut pred_cnt, mut p.queue)
+                        }
+                    }
+                }
+            }
+        }
+
+        let nq = p.queue.len()
+        p.order.reserve(nq)
+        if f.emit_order.is_empty() {
+            for i in 0..nq {
+                let b = p.queue[i]
+                blk_ord[b.idx()] = i.to_u32()
+                p.order.push(b)
+            }
+        } else {
+            if has_entry {
+                blk_ord[f.entry.idx()] = 0
+                p.order.push(f.entry)
+            }
+            for b in f.emit_order {
+                let bi = b.idx()
+                if bi < nb && seen[bi] && blk_ord[bi] == TPDE_NONE {
+                    blk_ord[bi] = p.order.len().to_u32()
+                    p.order.push(b)
+                }
+            }
+            // Append any reachable block omitted from emit_order.
+            if p.order.len() < nq {
+                for i in 0..nq {
+                    let b = p.queue[i]
+                    let bi = b.idx()
+                    if blk_ord[bi] == TPDE_NONE {
+                        blk_ord[bi] = p.order.len().to_u32()
+                        p.order.push(b)
+                    }
+                }
+            }
+        }
+    }
+    p.seen = move seen_v
+    p.pred_cnt = move pred_v
+    p.blk_ord = move bo_v
+}
+
+// Read-only IR and layout slices shared across one `TpdePlan.sweep`.
+priv struct TpdeSweepView {
+    insts: [backend.ir.Inst],
+    val_ty: [backend.ir.Ty],
+    val_def: [backend.ir.ValDef],
+    edges: [backend.ir.Edge],
+    pool: [u32],
+    blk_ord: [u32],
+    canon: [u32],
+    max_vec_bytes: u32,
+    has_val_alias: bool,
+    check_rty: bool,
+}
+
+@inline(always)
+@overflow(trap)
+priv fn tpde_record_use_ci(
+    ci: u64, cur_ord: u32, is_edge_arg: bool, db: [u32],
+    mut lu: [u32], mut il: [bool], mut ru: [u32],
+) -> (u32, bool) {
+    // Checked increment: wrapping at 2^32 would make a live value appear dead.
+    let nru = ru[ci] + 1
+    ru[ci] = nru
+    // `cur_ord` is visited in non-decreasing layout order during the single pass-0 sweep.
+    lu[ci] = cur_ord
+    let same_blk = !is_edge_arg && db[ci] == cur_ord
+    if !same_blk { il[ci] = false }
+    (nru, same_blk)
+}
+
+@inline(always)
+priv fn tpde_record_use(
+    raw_id: u32, cur_ord: u32, is_edge_arg: bool, canon: [u32], db: [u32],
+    mut lu: [u32], mut il: [bool], mut ru: [u32],
+) {
+    if raw_id != backend.ir.NONE {
+        let _ = tpde_record_use_ci(canon[raw_id.to_u64()].to_u64(), cur_ord, is_edge_arg, db, mut lu, mut il, mut ru)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tpde_record_edge(
+    v: TpdeSweepView,
+    eid: backend.ir.EdgeId,
+    cur_ord: u32,
+    db: [u32],
+    mut le: [u32],
+    mut lu: [u32],
+    mut il: [bool],
+    mut ru: [u32],
+) {
+    let e = v.edges[eid.idx()]
+    let to = v.blk_ord[e.target.idx()]
+    if to <= cur_ord {
+        let ep1 = cur_ord + 1
+        if ep1 > le[to.to_u64()] { le[to.to_u64()] = ep1 }
+    }
+    if e.args_len != 0 {
+        let s = e.args_start.to_u64()
+        let pool = v.pool
+        let canon = v.canon
+        for i in s..(s + e.args_len.to_u64()) {
+            tpde_record_use(pool[i], cur_ord, true, canon, db, mut lu, mut il, mut ru)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tpde_record_uses_at(
+    f: backend.ir.Func,
+    v: TpdeSweepView,
+    inst: backend.ir.Inst,
+    ord: u32,
+    db: [u32],
+    mut le: [u32],
+    mut lu: [u32],
+    mut il: [bool],
+    mut ru: [u32],
+) {
+    let canon = v.canon
+    let pool = v.pool
+    match inst.op.use_shape() {
+        .Nullary => {}
+        .Unary => tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru),
+        .PtrAdd | .Binary => {
+            tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+            tpde_record_use(inst.b, ord, false, canon, db, mut lu, mut il, mut ru)
+        }
+        .Ternary => {
+            tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+            tpde_record_use(inst.b, ord, false, canon, db, mut lu, mut il, mut ru)
+            tpde_record_use(inst.c, ord, false, canon, db, mut lu, mut il, mut ru)
+        }
+        .Call => {
+            let s = inst.b.to_u64()
+            for i in s..(s + inst.c.to_u64()) {
+                tpde_record_use(pool[i], ord, false, canon, db, mut lu, mut il, mut ru)
+            }
+        }
+        .CallIndirect => {
+            tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+            let s = inst.b.to_u64() + 1
+            for i in s..(s + inst.c.to_u64()) {
+                tpde_record_use(pool[i], ord, false, canon, db, mut lu, mut il, mut ru)
+            }
+        }
+        .Ret => {
+            let s = inst.a.to_u64()
+            for i in s..(s + inst.b.to_u64()) {
+                tpde_record_use(pool[i], ord, false, canon, db, mut lu, mut il, mut ru)
+            }
+        }
+        .Jump => tpde_record_edge(v, backend.ir.EdgeId { id: inst.a }, ord, db, mut le, mut lu, mut il, mut ru),
+        .BrIf => {
+            tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+            tpde_record_edge(v, backend.ir.EdgeId { id: inst.b }, ord, db, mut le, mut lu, mut il, mut ru)
+            tpde_record_edge(v, backend.ir.EdgeId { id: inst.c }, ord, db, mut le, mut lu, mut il, mut ru)
+        }
+        .Switch => {
+            tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+            let swi = inst.b.to_u64()
+            let cases = f.switches[swi].cases.view_of()
+            for k in 0..cases.len() {
+                tpde_record_edge(v, cases[k].edge, ord, db, mut le, mut lu, mut il, mut ru)
+            }
+            tpde_record_edge(v, f.switches[swi].default_edge, ord, db, mut le, mut lu, mut il, mut ru)
+        }
+    }
+}
+
+/// Return `cv`'s masked integer constant when tagged as `Iconst` rematerialization.
+@inline(always)
+pub fn TpdePlan.as_iconst(p: TpdePlan, cv: u32, ty: backend.ir.Ty) -> Option<u64> {
+    if cv == TPDE_NONE { return .None }
+    let ci = cv.to_u64()
+    if p.remat_kind[ci] == .IConst {
+        return .Some(p.remat_imm[ci] & ty.mask64())
+    }
+    .None
+}
+
+@inline(always)
+priv fn tpde_ptr_add_const_off(canon: [u32], rk: [TpdeRemat], ri: [u64], pa: backend.ir.Inst) -> Option<i64> {
+    let extra = pa.c.to_i32().to_i64()
+    if pa.b == backend.ir.NONE { return .Some(extra) }
+    let icv = canon[pa.b.to_u64()]
+    if icv == TPDE_NONE { return .None }
+    let ii = icv.to_u64()
+    if rk[ii] != .IConst { return .None }
+    let ki = ri[ii].to_i64()
+    if ki >= -2147483648 && ki <= 2147483647 {
+        return .Some(extra + ki)
+    }
+    .None
+}
+
+/// Extract the total constant byte offset of a `PtrAdd` when it has no dynamic
+/// index (or an `i32`-range constant index).
+pub fn TpdePlan.ptr_add_const_off(p: TpdePlan, pa: backend.ir.Inst) -> Option<i64> {
+    tpde_ptr_add_const_off(p.canon.view_of(), p.remat_kind.view_of(), p.remat_imm.view_of(), pa)
+}
+
+// Tag `ci` (`canon[inst.res]`) for rematerialization when `inst` is `Iconst`,
+// `Fconst`, an `i32`-displacement `StackAddr`, or a constant-offset `PtrAdd`
+// chained onto a frame-rematerialized base (including `ByVal` when `chain_byval` is true).
+@inline(always)
+@overflow(wrap)
+priv fn tpde_mark_remat_at(
+    canon: [u32],
+    mut rk: [TpdeRemat],
+    mut ri: [u64],
+    ci: u64,
+    inst: backend.ir.Inst,
+    slot_offs: [u64],
+    chain_byval: bool,
+) -> bool {
+    match inst.op {
+        .Iconst | .Fconst => {
+            rk[ci] = if inst.op == .Iconst { .IConst } else { .FConst }
+            ri[ci] = inst.imm64() & inst.ty.mask64()
+            true
+        }
+        .StackAddr => {
+            let disp = inst.b.to_i32().to_i64() - slot_offs[inst.a.to_u64()].to_i64()
+            if disp < -2147483648 || disp > 2147483647 { return false }
+            rk[ci] = .Stack
+            ri[ci] = disp.to_u64()
+            true
+        }
+        .PtrAdd => {
+            let bcv = canon[inst.a.to_u64()].to_u64()
+            let brk = rk[bcv]
+            if brk != .Stack && !(chain_byval && brk == .ByVal) { return false }
+            let .Some(delta) = tpde_ptr_add_const_off(canon, rk, ri, inst) else { return false }
+            let d = ri[bcv].to_i64() + delta
+            if d < -2147483648 || d > 2147483647 { return false }
+            rk[ci] = brk
+            ri[ci] = d.to_u64()
+            true
+        }
+        _ => false,
+    }
+}
+
+// Return true when `prev_live` is a single-use compare-fusion candidate for `inst`:
+// `.BrIf` after scalar `.ICmp`/`.FCmp`, or scalar `.Select` after scalar `.ICmp`
+// (allowing float selects when `allow_fp_select` is true).
+@inline(always)
+priv fn tpde_can_fuse_cmp(
+    v: TpdeSweepView,
+    inst: backend.ir.Inst,
+    prev_live: backend.ir.InstId,
+    allow_fp_select: bool,
+    il: [bool],
+    ru: [u32],
+) -> bool {
+    if prev_live.is_none() { return false }
+    let is_br = inst.op == .BrIf
+    let is_sel = inst.op == .Select && !inst.ty.is_vec() && (allow_fp_select || !inst.ty.is_float())
+    if !is_br && !is_sel { return false }
+    let pi = v.insts[prev_live.idx()]
+    let ok_op = pi.op == .ICmp || (is_br && pi.op == .FCmp)
+    if !ok_op || pi.ty.is_vec() || pi.res == backend.ir.NONE { return false }
+    let rcv = v.canon[pi.res.to_u64()]
+    rcv == v.canon[inst.a.to_u64()] && il[rcv.to_u64()] && ru[rcv.to_u64()] == 1
+}
+
+@inline(always)
+priv fn tpde_ty_is_scalar_ok(ty: backend.ir.Ty) -> bool { ty.tag() <= 9 && ty != .I128 }
+
+priv fn tpde_check_ty_wide(ty: backend.ir.Ty, max_vec_bytes: u32, mut uses_vec32: bool) fails { Error } {
+    if ty == .I128 { fail .Unsupported { item: "tpde", what: "i128 is not supported" } }
+    if ty.is_vec() {
+        let vb = ty.bytes()
+        if vb > max_vec_bytes { fail .Unsupported { item: "tpde", what: "vector width exceeds target TPDE limit" } }
+        if vb == 32 { uses_vec32 = true }
+    }
+}
+
+@inline(always)
+priv fn tpde_record_def(
+    v: TpdeSweepView, rv_id: u32, ord: u32, mut uses_vec32: bool,
+    mut db: [u32], mut il: [bool], ru: [u32],
+) -> u64 fails { Error } {
+    let ri = rv_id.to_u64()
+    if v.check_rty && !tpde_ty_is_scalar_ok(v.val_ty[ri]) {
+        tpde_check_ty_wide(v.val_ty[ri], v.max_vec_bytes, mut uses_vec32)?
+    }
+    let ci = if v.has_val_alias { v.canon[ri].to_u64() } else { ri }
+    db[ci] = ord
+    // If a non-RPO layout already saw a use in an earlier block, rem_uses > 0 so it is non-local.
+    il[ci] = ru[ci] == 0
+    ci
+}
+
+/// Run the single pass-0 sweep over `p.order`, populating defs, rematerialization
+/// tags, use counts, backward-edge bounds, `skip_inst`, `fuse_cands`, `addr_cands`
+/// (under `TpdeAddrFuse.ConstOff`), and `calls` (in layout order).
+/// Call after `build_layout`, `reset`, and `build_canon`.
+@overflow(wrap)
+pub fn TpdePlan.sweep(
+    mut p: TpdePlan,
+    f: backend.ir.Func,
+    slot_offs: [u64],
+    spec: TpdeSweepSpec,
+) -> TpdeSweepFacts fails { Error } {
+    let n_ord = p.order.len()
+    let nv = f.val_ty.len()
+    let ni_all = f.insts.len()
+    let bo_v: Vec<u32> = std.mem.replace(mut p.blk_ord, [])
+    let le_v: Vec<u32> = std.mem.replace(mut p.loop_end_p1, [])
+    let canon_v: Vec<u32> = std.mem.replace(mut p.canon, [])
+    let db_v: Vec<u32> = std.mem.replace(mut p.def_blk, [])
+    let lu_v: Vec<u32> = std.mem.replace(mut p.last_use_ord, [])
+    let il_v: Vec<bool> = std.mem.replace(mut p.is_local, [])
+    let ru_v: Vec<u32> = std.mem.replace(mut p.rem_uses, [])
+    let rk_v: Vec<TpdeRemat> = std.mem.replace(mut p.remat_kind, [])
+    let ri_v: Vec<u64> = std.mem.replace(mut p.remat_imm, [])
+    let sk_v: Vec<bool> = std.mem.replace(mut p.skip_inst, [])
+    let uses_vec32 = false
+    let has_va_start = false
+    let has_dyn_alloca = false
+    let has_musttail = false
+    {
+        let blocks = f.blocks.view_of()
+        let insts = f.insts.view_of()
+        let val_ty = f.val_ty.view_of()
+        let canon = canon_v[0..nv]
+        let wide_ty: u8 = 0
+        for vi in 0..nv { if !tpde_ty_is_scalar_ok(val_ty[vi]) { wide_ty = 1 } }
+        let mvb = spec.max_vec_bytes
+        let v = TpdeSweepView {
+            insts, val_ty, val_def: f.val_def.view_of(), edges: f.edges.view_of(),
+            pool: f.pool.view_of(), blk_ord: bo_v.view_of(), canon,
+            max_vec_bytes: mvb, has_val_alias: p.has_val_alias, check_rty: wide_ty != 0,
+        }
+        let le: [u32] = le_v.slice_mut(0, n_ord)
+        let db: [u32] = db_v.slice_mut(0, nv)
+        let lu: [u32] = lu_v.slice_mut(0, nv)
+        let il: [bool] = il_v.slice_mut(0, nv)
+        let ru: [u32] = ru_v.slice_mut(0, nv)
+        let rk: [TpdeRemat] = rk_v.slice_mut(0, nv)
+        let ri_s: [u64] = ri_v.slice_mut(0, nv)
+        let sk: [bool] = sk_v.slice_mut(0, ni_all)
+        for oi in 0..n_ord {
+            let ord = oi.to_u32()
+            let bi = p.order[oi].idx()
+            let is_entry_only = oi == 0 && p.pred_cnt[bi] == 0
+            let params = blocks[bi].params.view_of()
+            for pi in 0..params.len() {
+                let cv = tpde_record_def(v, params[pi].id, ord, mut uses_vec32, mut db, mut il, ru)?
+                if !is_entry_only { il[cv] = false }
+            }
+            let binsts = blocks[bi].insts.view_of()
+            let prev_live = backend.ir.InstId.none()
+            let blk_has_pa = false
+            for ii in 0..binsts.len() {
+                let iid = binsts[ii]
+                let iidx = iid.idx()
+                let op = insts[iidx].op
+                if op == .Nop {
+                    sk[iidx] = true
+                    continue
+                }
+                let inst = insts[iidx]
+                if !tpde_ty_is_scalar_ok(inst.ty) {
+                    if op == .I128Const { fail .Unsupported { item: "tpde", what: "i128 constant is not supported" } }
+                    tpde_check_ty_wide(inst.ty, mvb, mut uses_vec32)?
+                }
+                match op {
+                    .Load | .Store => {
+                        let is_load = op == .Load
+                        if is_load {
+                            if inst.res != backend.ir.NONE {
+                                let _ = tpde_record_def(v, inst.res, ord, mut uses_vec32, mut db, mut il, ru)?
+                            }
+                        } else {
+                            // Record stored value before base so `store ptr %p, ptr %p` yields `new_ru >= 2`.
+                            tpde_record_use(inst.b, ord, false, canon, db, mut lu, mut il, mut ru)
+                        }
+                        if inst.a != backend.ir.NONE {
+                            let pcv = canon[inst.a.to_u64()].to_u64()
+                            let (new_ru, same_blk) = tpde_record_use_ci(pcv, ord, false, db, mut lu, mut il, mut ru)
+                            if new_ru == 1 && same_blk && blk_has_pa && rk[pcv] == .Plain && v.val_def[pcv].kind == .Inst {
+                                let owner = v.val_def[pcv].owner
+                                let po = owner.to_u64()
+                                if insts[po].op == .PtrAdd && insts[po].res != backend.ir.NONE {
+                                    if spec.addr_fuse == .Disp32 {
+                                        let o2 = if is_load { inst.b.to_i32().to_i64() } else { inst.c.to_i32().to_i64() }
+                                        let sum = insts[po].c.to_i32().to_i64() + o2
+                                        if sum >= -2147483648 && sum <= 2147483647 {
+                                            p.fuse_cands.push(backend.ir.InstId { id: owner })
+                                        }
+                                    } else if tpde_ptr_add_const_off(canon, rk, ri_s, insts[po]) is .Some(_) {
+                                        p.addr_cands.push(iid)
+                                    }
+                                }
+                            }
+                        }
+                        prev_live = iid
+                        continue
+                    }
+                    .Iconst | .Fconst => {
+                        if inst.res != backend.ir.NONE {
+                            let ci = tpde_record_def(v, inst.res, ord, mut uses_vec32, mut db, mut il, ru)?
+                            rk[ci] = if op == .Iconst { .IConst } else { .FConst }
+                            ri_s[ci] = inst.imm64() & inst.ty.mask64()
+                            sk[iidx] = true
+                            continue
+                        }
+                        prev_live = iid
+                        continue
+                    }
+                    .StackAddr => {
+                        if inst.res != backend.ir.NONE {
+                            let ci = tpde_record_def(v, inst.res, ord, mut uses_vec32, mut db, mut il, ru)?
+                            let disp = inst.b.to_i32().to_i64() - slot_offs[inst.a.to_u64()].to_i64()
+                            if disp >= -2147483648 && disp <= 2147483647 {
+                                rk[ci] = .Stack
+                                ri_s[ci] = disp.to_u64()
+                                sk[iidx] = true
+                                continue
+                            }
+                        }
+                        prev_live = iid
+                        continue
+                    }
+                    .PtrAdd => {
+                        // ByVal params are tagged after pass 0, so only `.Stack` chains here.
+                        if inst.res != backend.ir.NONE {
+                            let ci = tpde_record_def(v, inst.res, ord, mut uses_vec32, mut db, mut il, ru)?
+                            let bcv = canon[inst.a.to_u64()].to_u64()
+                            if rk[bcv] == .Stack && tpde_mark_remat_at(canon, mut rk, mut ri_s, ci, inst, slot_offs, false) {
+                                sk[iidx] = true
+                                continue
+                            }
+                            blk_has_pa = true
+                            let _ = tpde_record_use_ci(bcv, ord, false, db, mut lu, mut il, mut ru)
+                        } else { tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru) }
+                        tpde_record_use(inst.b, ord, false, canon, db, mut lu, mut il, mut ru)
+                        prev_live = iid
+                        continue
+                    }
+                    .Jump => {
+                        tpde_record_edge(v, backend.ir.EdgeId { id: inst.a }, ord, db, mut le, mut lu, mut il, mut ru)
+                        prev_live = iid
+                        continue
+                    }
+                    .BrIf => {
+                        tpde_record_use(inst.a, ord, false, canon, db, mut lu, mut il, mut ru)
+                        tpde_record_edge(v, backend.ir.EdgeId { id: inst.b }, ord, db, mut le, mut lu, mut il, mut ru)
+                        tpde_record_edge(v, backend.ir.EdgeId { id: inst.c }, ord, db, mut le, mut lu, mut il, mut ru)
+                        if inst.a != backend.ir.NONE && tpde_can_fuse_cmp(v, inst, prev_live, spec.allow_fp_select, il, ru) {
+                            p.fuse_cands.push(prev_live)
+                        }
+                        prev_live = iid
+                        continue
+                    }
+                    .I128Const => fail .Unsupported { item: "tpde", what: "i128 constant is not supported" },
+                    .VaStart => {
+                        if spec.va_policy == .Reject {
+                            fail .Internal { item: "tpde", what: "va_start in non-variadic function" }
+                        }
+                        has_va_start = true
+                    }
+                    .DynAlloca => {
+                        if inst.extra > spec.max_alloca_align_log2 {
+                            fail .Unsupported { item: "tpde", what: "dyn_alloca align_log2 exceeds target TPDE limit" }
+                        }
+                        has_dyn_alloca = true
+                    }
+                    .Call | .CallIndirect => {
+                        if (inst.flags & backend.ir.CALL_MUSTTAIL) != 0 { has_musttail = true }
+                        p.calls.push(iid)
+                    }
+                    .Copy | .Trunc | .PtrToInt | .IntToPtr | .Bitcast => {
+                        if tpde_is_zero_cost_alias(f, inst, mvb) {
+                            sk[iidx] = true
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                if (inst.flags & backend.ir.CALL_MULTI_RES) != 0 && (op == .Call || op == .CallIndirect) {
+                    let s = inst.res.to_u64()
+                    for ri in s..(s + inst.res2.to_u64()) {
+                        let _ = tpde_record_def(v, v.pool[ri], ord, mut uses_vec32, mut db, mut il, ru)?
+                    }
+                } else {
+                    if inst.res != backend.ir.NONE { let _ = tpde_record_def(v, inst.res, ord, mut uses_vec32, mut db, mut il, ru)? }
+                    if inst.res2 != backend.ir.NONE { let _ = tpde_record_def(v, inst.res2, ord, mut uses_vec32, mut db, mut il, ru)? }
+                }
+                tpde_record_uses_at(f, v, inst, ord, db, mut le, mut lu, mut il, mut ru)
+                if op == .Select && tpde_can_fuse_cmp(v, inst, prev_live, spec.allow_fp_select, il, ru) {
+                    p.fuse_cands.push(prev_live)
+                }
+                prev_live = iid
+            }
+        }
+    }
+    p.blk_ord = move bo_v
+    p.loop_end_p1 = move le_v
+    p.canon = move canon_v
+    p.def_blk = move db_v
+    p.last_use_ord = move lu_v
+    p.is_local = move il_v
+    p.rem_uses = move ru_v
+    p.remat_kind = move rk_v
+    p.remat_imm = move ri_v
+    p.skip_inst = move sk_v
+    TpdeSweepFacts { uses_vec32, has_va_start, has_dyn_alloca, has_musttail }
+}
+
+/// Commit single-use fusion candidates (once all use counts and locality flags
+/// are final) and compute prefix-max `loop_end_p1` and DAG-cut `cut_ord`.
+@overflow(wrap)
+pub fn TpdePlan.finalize(mut p: TpdePlan, f: backend.ir.Func) {
+    let nfc = p.fuse_cands.len()
+    for fi in 0..nfc {
+        let ci_idx = p.fuse_cands[fi].idx()
+        let cinst = f.insts[ci_idx]
+        let rcv = p.canon[cinst.res.to_u64()].to_u64()
+        if p.is_local[rcv] && p.rem_uses[rcv] == 1 && p.remat_kind[rcv] == .Plain {
+            p.fused_inst[ci_idx] = true
+            p.skip_inst[ci_idx] = true
+        }
+    }
+    let n_ord = p.order.len()
+    let cur: u32 = 0
+    for oi in 0..n_ord {
+        if p.loop_end_p1[oi] > cur {
+            cur = p.loop_end_p1[oi]
+        }
+        p.loop_end_p1[oi] = cur
+    }
+    let i = n_ord
+    while i > 0 {
+        i -= 1
+        let ep1 = p.loop_end_p1[i]
+        if ep1 <= (i + 1).to_u32() {
+            p.cut_ord[i] = i.to_u32()
+        } else {
+            p.cut_ord[i] = p.cut_ord[(ep1 - 1).to_u64()]
+        }
+    }
+}
+
+/// Decrement `rem_uses[ci]` with saturation at zero.
+@inline(always)
+@overflow(wrap)
+pub fn TpdePlan.dec_use(mut p: TpdePlan, ci: u64) {
+    let c = p.rem_uses[ci]
+    if c > 0 { p.rem_uses[ci] = c - 1 }
+}
+
+/// Decrement `rem_uses[ci]` with saturation at zero, returning true when it is now zero.
+@inline(always)
+@overflow(wrap)
+pub fn TpdePlan.dec_use_is_zero(mut p: TpdePlan, ci: u64) -> bool {
+    let c = p.rem_uses[ci]
+    if c == 0 { return true }
+    let nc = c - 1
+    p.rem_uses[ci] = nc
+    nc == 0
+}
+
+/// True iff `cur_ord` is outside every backward edge (no edge from `>= cur_ord`
+/// to `<= cur_ord`) and `cv` has no uses in any block `> cur_ord`.
+@inline(always)
+pub fn TpdePlan.is_acyclic_last_block(p: TpdePlan, cur_ord: u32, cv: u32) -> bool {
+    if cur_ord == TPDE_NONE { return false }
+    if p.loop_end_p1[cur_ord.to_u64()] > cur_ord { return false }
+    let lu = p.last_use_ord[cv.to_u64()]
+    lu == TPDE_NONE || lu <= cur_ord
+}
+
+/// True iff `cv` has no remaining uses and is either block-local or in its
+/// acyclic last block (and distinct from `pinned_val`, such as `sret`).
+@inline(always)
+pub fn TpdePlan.is_dead_val(p: TpdePlan, cur_ord: u32, cv: u32, pinned_val: u32) -> bool {
+    let ci = cv.to_u64()
+    if p.rem_uses[ci] != 0 { return false }
+    if p.is_local[ci] { return true }
+    cv != pinned_val && p.is_acyclic_last_block(cur_ord, cv)
+}
+
+/// Size-classed (8/16/32-byte) recycled home-slot freelists.
+priv struct TpdeFreeBins {
+    priv b8: Vec<u32>,
+    priv b16: Vec<u32>,
+    priv b32: Vec<u32>,
+}
+
+/// Push `off` onto the freelist matching `units` (1 = 8B, 2 = 16B, else 32B).
+@inline(always)
+priv fn TpdeFreeBins.push(mut b: TpdeFreeBins, units: u8, off: u32) {
+    if units == 1 { b.b8.push(off) } else if units == 2 { b.b16.push(off) } else { b.b32.push(off) }
+}
+
+@inline(always)
+priv fn tpde_bins_pop(mut b: TpdeFreeBins, units: u8) -> u32 {
+    if units == 1 {
+        tpde_pop_slot(mut b.b8)
+    } else if units == 2 {
+        tpde_pop_slot(mut b.b16)
+    } else {
+        tpde_pop_slot(mut b.b32)
+    }
+}
+
+priv fn tpde_bins_clear(mut b: TpdeFreeBins) {
+    b.b8.clear()
+    b.b16.clear()
+    b.b32.clear()
+}
+
+/// Reusable per-function TPDE frame-slot allocator and recycled home-slot
+/// freelists (block-local and DAG-cut-expired non-local kept disjoint).
+pub struct TpdeSlots {
+    pub val_slot: Vec<u32>,
+    pub frame_used: u64,
+    pub realign: bool,
+    priv scratch_off: u32,
+    priv scratch_size: u64,
+    priv vec_tmp_a: u32,
+    priv vec_tmp_b: u32,
+    priv vec_tmp_d: u32,
+    priv vec_tmp_size: u64,
+    priv free_local: TpdeFreeBins,
+    priv local_slots: Vec<u32>,
+    priv free_nl: TpdeFreeBins,
+    priv expire_head: Vec<u32>,
+    priv expire_next: Vec<u32>,
+}
+
+/// Create an empty, zero-allocation `TpdeSlots`.
+pub fn TpdeSlots.new() -> TpdeSlots {
+    TpdeSlots {
+        val_slot: [],
+        frame_used: 0,
+        realign: false,
+        scratch_off: 0,
+        scratch_size: 0,
+        vec_tmp_a: 0,
+        vec_tmp_b: 0,
+        vec_tmp_d: 0,
+        vec_tmp_size: 0,
+        free_local: TpdeFreeBins { b8: [], b16: [], b32: [] },
+        local_slots: [],
+        free_nl: TpdeFreeBins { b8: [], b16: [], b32: [] },
+        expire_head: [],
+        expire_next: [],
+    }
+}
+
+/// Reset per-function slot tables and freelists while retaining backing capacity.
+pub fn TpdeSlots.reset(mut s: TpdeSlots, n_ord: u64, nv: u64, frame_used: u64, realign: bool) {
+    backend.ir.fill_prefix_u32(mut s.val_slot, nv, 0)
+    s.frame_used = frame_used
+    s.realign = realign
+    s.scratch_off = 0
+    s.scratch_size = 0
+    s.vec_tmp_a = 0
+    s.vec_tmp_b = 0
+    s.vec_tmp_d = 0
+    s.vec_tmp_size = 0
+    tpde_bins_clear(mut s.free_local)
+    s.local_slots.clear()
+    tpde_bins_clear(mut s.free_nl)
+    backend.ir.fill_prefix_u32(mut s.expire_head, n_ord, TPDE_NONE)
+    backend.ir.grow_u32(mut s.expire_next, nv, 0)
+}
+
+/// Allocate `size` bytes aligned to `align` (capped at 16 when `!s.realign`)
+/// below `frame_base`, returning the positive offset `off` for `[frame_base - off]`.
+@inline(always)
+pub fn TpdeSlots.alloc(mut s: TpdeSlots, size: u64, align: u64) -> u32 fails { Error } {
+    let a: u64 = if align <= 1 { 1 } else { align }
+    let eff_a: u64 = if !s.realign && a > 16 { 16 } else { a }
+    let next = align_up_u64(s.frame_used + size, eff_a)
+    if next > 0x7FFF_0000 {
+        fail .Unsupported { item: "tpde", what: "stack frame exceeds 2 GiB" }
+    }
+    s.frame_used = next
+    next.to_u32()
+}
+
+/// Clear and recycle block-local value `ci`'s home slot if one was assigned.
+@inline(always)
+pub fn TpdeSlots.recycle_local(mut s: TpdeSlots, f: backend.ir.Func, ci: u64) {
+    let off = s.val_slot[ci]
+    if off != 0 {
+        s.val_slot[ci] = 0
+        s.free_local.push(ty_units(f.val_ty[ci]), off)
+    }
+}
+
+/// Return true when any block-local home slot was assigned in the current block.
+@inline(always)
+pub fn TpdeSlots.has_local_slots(s: TpdeSlots) -> bool { !s.local_slots.is_empty() }
+
+/// Recycle `cv`'s home slot when it is a block-local value with no remaining uses.
+@inline(always)
+pub fn TpdeSlots.recycle_if_dead_local(mut s: TpdeSlots, plan: TpdePlan, f: backend.ir.Func, cv: u32) {
+    if cv == TPDE_NONE { return }
+    let ci = cv.to_u64()
+    if s.val_slot[ci] != 0 && plan.is_local[ci] && plan.rem_uses[ci] == 0 {
+        s.recycle_local(f, ci)
+    }
+}
+
+/// Return `cv`'s home-slot offset, popping a recycled slot or allocating on first
+/// use. Non-local slots allocated while `cur_ord != TPDE_NONE` (and distinct from
+/// `pinned_val`) are queued for recycling at their DAG cut.
+pub fn TpdeSlots.ensure(
+    mut s: TpdeSlots,
+    plan: TpdePlan,
+    f: backend.ir.Func,
+    cv: u32,
+    cur_ord: u32,
+    pinned_val: u32,
+) -> u32 fails { Error } {
+    let ci = cv.to_u64()
+    let cur = s.val_slot[ci]
+    if cur != 0 { return cur }
+    let units = ty_units(f.val_ty[ci])
+    let is_loc = plan.is_local[ci]
+    let off: u32 = if is_loc {
+        tpde_bins_pop(mut s.free_local, units)
+    } else if cur_ord != TPDE_NONE {
+        tpde_bins_pop(mut s.free_nl, units)
+    } else {
+        0
+    }
+    if off == 0 {
+        let sz = units.to_u64() * 8
+        let al: u64 = if sz >= 32 { 32 } else if sz >= 16 { 16 } else { 8 }
+        off = s.alloc(sz, al)?
+    }
+    s.val_slot[ci] = off
+    if is_loc {
+        s.local_slots.push(cv)
+    } else if cur_ord != TPDE_NONE && cv != pinned_val {
+        let lu = plan.last_use_ord[ci]
+        let base = if lu != TPDE_NONE && lu > cur_ord { lu } else { cur_ord }
+        let cut = plan.cut_ord[base.to_u64()]
+        if cut.to_u64() + 1 < plan.order.len() {
+            let cut_i = cut.to_u64()
+            s.expire_next[ci] = s.expire_head[cut_i]
+            s.expire_head[cut_i] = cv
+        }
+    }
+    off
+}
+
+/// Lazily allocate (or grow to a fresh slot for a larger `size`) the shared
+/// 16-byte-aligned parallel-move scratch slot; never shrinks.
+@inline(always)
+pub fn TpdeSlots.ensure_scratch(mut s: TpdeSlots, size: u64) -> u32 fails { Error } {
+    if s.scratch_off == 0 || size > s.scratch_size {
+        let off = s.alloc(size, 16)?
+        s.scratch_off = off
+        s.scratch_size = size
+    }
+    s.scratch_off
+}
+
+/// Lazily allocate (or grow to fresh slots for a larger `size`) three
+/// 16-byte-aligned vector temporary slots of `size` bytes each; never shrinks.
+pub fn TpdeSlots.ensure_vec_tmps(mut s: TpdeSlots, size: u64) -> (u32, u32, u32) fails { Error } {
+    if s.vec_tmp_a == 0 || size > s.vec_tmp_size {
+        let oa = s.alloc(size, 16)?
+        let ob = s.alloc(size, 16)?
+        let od = s.alloc(size, 16)?
+        s.vec_tmp_a = oa
+        s.vec_tmp_b = ob
+        s.vec_tmp_d = od
+        s.vec_tmp_size = size
+    }
+    (s.vec_tmp_a, s.vec_tmp_b, s.vec_tmp_d)
+}
+
+/// Release block-local home slots after emitting block `oi`, and when `is_cut`
+/// is true also recycle expired non-local home slots (preserving `val_slot` for
+/// deferred edge trampolines).
+pub fn TpdeSlots.end_block(mut s: TpdeSlots, f: backend.ir.Func, oi: u64, is_cut: bool) {
+    let nls = s.local_slots.len()
+    if nls > 0 {
+        for i in 0..nls {
+            let ci = s.local_slots[i].to_u64()
+            s.recycle_local(f, ci)
+        }
+        s.local_slots.clear()
+    }
+    if is_cut {
+        let cur = s.expire_head[oi]
+        s.expire_head[oi] = TPDE_NONE
+        while cur != TPDE_NONE {
+            let ci = cur.to_u64()
+            let off = s.val_slot[ci]
+            if off != 0 {
+                s.free_nl.push(ty_units(f.val_ty[ci]), off)
+            }
+            cur = s.expire_next[ci]
+        }
+    }
+}
+
+/// Pre-allocate permanent home slots for all non-entry (or looped-entry) block
+/// parameters so blocks emitted before deferred trampolines or backedges agree.
+pub fn TpdeSlots.prealloc_block_params(mut s: TpdeSlots, plan: TpdePlan, f: backend.ir.Func) fails { Error } {
+    let n_ord = plan.order.len()
+    for oi in 0..n_ord {
+        let bi = plan.order[oi].idx()
+        if oi == 0 && plan.pred_cnt[bi] == 0 { continue }
+        let np = f.blocks[bi].params.len()
+        for pi in 0..np {
+            let cv = plan.canon[f.blocks[bi].params[pi].idx()]
+            let _ = s.ensure(plan, f, cv, TPDE_NONE, TPDE_NONE)?
+        }
+    }
+}
+
+/// Sentinel for an unassigned hardware register in `TpdeRegCache`.
+pub const TPDE_NO_REG: u8 = 255
+
+/// Bitmask for hardware register `r` (0..31) in `TpdeRegBank.occ`, `dirty`, and `pin`.
+@inline(always)
+pub fn tpde_reg_bit(r: u8) -> u32 {
+    let one: u32 = 1
+    one << (r & 31).to_u32()
+}
+
+/// Result of `TpdeRegCache.alloc`. `reg == TPDE_NO_REG` means every allocatable
+/// register in the bank is pinned; `spill_val != TPDE_NONE` means the caller
+/// must store `spill_val` from `reg` to its home slot before overwriting `reg`.
+@derive(Copy, Eq)
+pub struct TpdeAlloc {
+    pub reg: u8,
+    pub spill_val: u32,
+}
+
+/// One dirty live register returned by `TpdeRegCache.flush_next`.
+@derive(Copy, Eq)
+pub struct TpdeSpill {
+    pub reg: u8,
+    pub val: u32,
+}
+
+/// Scope of a `TpdeRegCache.flush_next` scan.
+@derive(Copy, Eq)
+pub enum TpdeFlush {
+    NonLocal,
+    AllLive,
+}
+
+/// Single-class TPDE register bank (up to 32 hardware registers, indexed by
+/// hardware register number). `order` lists allocatable registers in exact
+/// clock-scan and flush order.
+pub struct TpdeRegBank {
+    pub order: Vec<u8>,
+    pub val: Vec<u32>,
+    pub occ: u32,
+    pub dirty: u32,
+    pub pin: u32,
+    pub clock: u64,
+}
+
+/// Create a `TpdeRegBank` with `hw_len` (`<= 32`) hardware slots and
+/// allocatable registers `order`.
+pub fn TpdeRegBank.new(move order: Vec<u8>, hw_len: u64) -> TpdeRegBank {
+    let val: Vec<u32> = Vec.filled<u32>(hw_len, TPDE_NONE)
+    TpdeRegBank { order: move order, val: move val, occ: 0, dirty: 0, pin: 0, clock: 0 }
+}
+
+/// Reset all entries, occ/dirty/pin bitmasks, and the clock hand, retaining capacity.
+@inline(always)
+pub fn TpdeRegBank.reset(mut b: TpdeRegBank) {
+    let n = b.val.len()
+    backend.ir.fill_prefix_u32(mut b.val, n, TPDE_NONE)
+    b.occ = 0
+    b.dirty = 0
+    b.pin = 0
+    b.clock = 0
+}
+
+/// Return true when hardware register `r` currently holds a dirty value.
+@inline(always)
+pub fn TpdeRegBank.is_dirty(b: TpdeRegBank, r: u8) -> bool {
+    (b.dirty & tpde_reg_bit(r)) != 0
+}
+
+/// Release hardware register `r` and clear `val_reg[ci]` without spilling.
+@inline(always)
+priv fn tpde_bank_release(mut b: TpdeRegBank, mut val_reg: Vec<u8>, r: u8, ci: u64) {
+    let mask = tpde_reg_bit(r) ^ 0xFFFF_FFFF
+    val_reg[ci] = TPDE_NO_REG
+    b.val[r.to_u64()] = TPDE_NONE
+    b.occ = b.occ & mask
+    b.dirty = b.dirty & mask
+}
+
+/// Record a freshly materialized clean value `cv` in `r` and pin `r`.
+@inline(always)
+priv fn tpde_bank_insert_clean(mut b: TpdeRegBank, mut val_reg: Vec<u8>, cv: u32, r: u8) {
+    let bit = tpde_reg_bit(r)
+    b.val[r.to_u64()] = cv
+    b.occ = b.occ | bit
+    b.dirty = b.dirty & (bit ^ 0xFFFF_FFFF)
+    b.pin = b.pin | bit
+    val_reg[cv.to_u64()] = r
+}
+
+/// Bind canonical result `cv` as dirty in `r`, or release `r` if `cv` is a dead local.
+@inline(always)
+priv fn tpde_bank_bind(mut b: TpdeRegBank, mut val_reg: Vec<u8>, plan: TpdePlan, cv: u32, r: u8) {
+    if cv == TPDE_NONE { return }
+    let ci = cv.to_u64()
+    if plan.is_local[ci] && plan.rem_uses[ci] == 0 {
+        tpde_bank_release(mut b, mut val_reg, r, ci)
+        return
+    }
+    let bit = tpde_reg_bit(r)
+    b.val[r.to_u64()] = cv
+    b.occ = b.occ | bit
+    b.dirty = b.dirty | bit
+    val_reg[ci] = r
+}
+
+/// Evict `r` from `b`, clearing its `val_reg` mapping, and return the canonical
+/// value to spill (or `TPDE_NONE` when empty, clean, rematerializable, or dead).
+@inline(always)
+priv fn tpde_bank_evict(
+    mut b: TpdeRegBank,
+    mut val_reg: Vec<u8>,
+    r: u8,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+) -> u32 {
+    let ri = r.to_u64()
+    let cv = b.val[ri]
+    if cv == TPDE_NONE { return TPDE_NONE }
+    let bit = tpde_reg_bit(r)
+    let mask = bit ^ 0xFFFF_FFFF
+    let was_dirty = (b.dirty & bit) != 0
+    let ci = cv.to_u64()
+    b.occ = b.occ & mask
+    b.dirty = b.dirty & mask
+    b.val[ri] = TPDE_NONE
+    val_reg[ci] = TPDE_NO_REG
+    if !was_dirty || plan.remat_kind[ci] != .Plain || plan.is_dead_val(cur_ord, cv, pinned_val) {
+        return TPDE_NONE
+    }
+    cv
+}
+
+/// Single-pass tiered clock allocation on `b`: free/dead > remat > clean > dirty.
+@inline(always)
+priv fn tpde_bank_alloc(
+    mut b: TpdeRegBank,
+    mut val_reg: Vec<u8>,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+) -> TpdeAlloc {
+    let n = b.order.len()
+    let slot = b.clock
+    let pin = b.pin
+    let dirty = b.dirty
+    let remat_r: u8 = TPDE_NO_REG
+    let remat_next: u64 = 0
+    let clean_r: u8 = TPDE_NO_REG
+    let clean_next: u64 = 0
+    let dirty_r: u8 = TPDE_NO_REG
+    let dirty_next: u64 = 0
+    for _ in 0..n {
+        let r = b.order[slot]
+        let next: u64 = if slot + 1 == n { 0 } else { slot + 1 }
+        let bit = tpde_reg_bit(r)
+        if (pin & bit) == 0 {
+            let ri = r.to_u64()
+            let cv = b.val[ri]
+            if cv == TPDE_NONE {
+                b.clock = next
+                return TpdeAlloc { reg: r, spill_val: TPDE_NONE }
+            }
+            let ci = cv.to_u64()
+            if plan.is_dead_val(cur_ord, cv, pinned_val) {
+                tpde_bank_release(mut b, mut val_reg, r, ci)
+                b.clock = next
+                return TpdeAlloc { reg: r, spill_val: TPDE_NONE }
+            }
+            if plan.remat_kind[ci] != .Plain {
+                if remat_r == TPDE_NO_REG {
+                    remat_r = r
+                    remat_next = next
+                }
+            } else if (dirty & bit) == 0 {
+                if clean_r == TPDE_NO_REG {
+                    clean_r = r
+                    clean_next = next
+                }
+            } else if dirty_r == TPDE_NO_REG {
+                dirty_r = r
+                dirty_next = next
+            }
+        }
+        slot = next
+    }
+    let (vr, vn) = if remat_r != TPDE_NO_REG { (remat_r, remat_next) }
+        else if clean_r != TPDE_NO_REG { (clean_r, clean_next) }
+        else { (dirty_r, dirty_next) }
+    if vr == TPDE_NO_REG {
+        return TpdeAlloc { reg: TPDE_NO_REG, spill_val: TPDE_NONE }
+    }
+    let vcv = b.val[vr.to_u64()]
+    let is_dirty_victim = remat_r == TPDE_NO_REG && clean_r == TPDE_NO_REG
+    tpde_bank_release(mut b, mut val_reg, vr, vcv.to_u64())
+    b.clock = vn
+    TpdeAlloc { reg: vr, spill_val: if is_dirty_victim { vcv } else { TPDE_NONE } }
+}
+
+/// Advance `cursor` through `b.order`, clearing the dirty bit on each matching
+/// entry and returning the next dirty live non-remat entry to store.
+@inline(always)
+@overflow(wrap)
+priv fn tpde_bank_flush_next(
+    mut b: TpdeRegBank,
+    scope: TpdeFlush,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+    mut cursor: u64,
+) -> Option<TpdeSpill> {
+    let rem = b.occ & b.dirty
+    if rem == 0 { return .None }
+    let n = b.order.len()
+    let include_local = scope == .AllLive
+    while cursor < n {
+        let r = b.order[cursor]
+        cursor += 1
+        let bit = tpde_reg_bit(r)
+        if (rem & bit) == 0 { continue }
+        let mask = bit ^ 0xFFFF_FFFF
+        rem = rem & mask
+        let cv = b.val[r.to_u64()]
+        if cv == TPDE_NONE {
+            if rem == 0 { return .None }
+            continue
+        }
+        let ci = cv.to_u64()
+        if !include_local && plan.is_local[ci] {
+            if rem == 0 { return .None }
+            continue
+        }
+        b.dirty = b.dirty & mask
+        if plan.remat_kind[ci] != .Plain || plan.is_dead_val(cur_ord, cv, pinned_val) {
+            if rem == 0 { return .None }
+            continue
+        }
+        return .Some(TpdeSpill { reg: r, val: cv })
+    }
+    .None
+}
+
+/// Drop all cached entries, dirty bits, and pins in `b` without spilling.
+@inline(always)
+@overflow(wrap)
+priv fn tpde_bank_clear(mut b: TpdeRegBank, mut val_reg: Vec<u8>) {
+    let m = b.occ.to_u64()
+    if m == 0 {
+        b.dirty = 0
+        b.pin = 0
+        return
+    }
+    while m != 0 {
+        let ri = std.u64.trailing_zeros(m)
+        m = m & (m - 1)
+        let cv = b.val[ri]
+        if cv != TPDE_NONE {
+            val_reg[cv.to_u64()] = TPDE_NO_REG
+            b.val[ri] = TPDE_NONE
+        }
+    }
+    b.occ = 0
+    b.dirty = 0
+    b.pin = 0
+}
+
+/// Release block-local entries (and, at a DAG cut, expired non-local entries
+/// other than `pinned_val`) from `b`, then clear `b.pin`.
+@inline(always)
+@overflow(wrap)
+priv fn tpde_bank_end_block(
+    mut b: TpdeRegBank,
+    mut val_reg: Vec<u8>,
+    plan: TpdePlan,
+    ord: u32,
+    is_cut: bool,
+    pinned_val: u32,
+) {
+    let m = b.occ.to_u64()
+    while m != 0 {
+        let ri = std.u64.trailing_zeros(m)
+        m = m & (m - 1)
+        let cv = b.val[ri]
+        if cv != TPDE_NONE {
+            let ci = cv.to_u64()
+            let dead_nl = is_cut && cv != pinned_val &&
+                (plan.last_use_ord[ci] == TPDE_NONE || plan.last_use_ord[ci] <= ord)
+            if plan.is_local[ci] || dead_nl {
+                tpde_bank_release(mut b, mut val_reg, ri.to_u8(), ci)
+            }
+        }
+    }
+    b.pin = 0
+}
+
+/// Target-independent two-bank (GPR + FPR/XMM) TPDE register cache shared by
+/// x64 and arm64. Owns the bidirectional `bank.val` / `val_reg` mapping and
+/// reuses its backing buffers across functions via `reset`.
+pub struct TpdeRegCache {
+    pub gpr: TpdeRegBank,
+    pub fpr: TpdeRegBank,
+    pub val_reg: Vec<u8>,
+}
+
+/// Create a `TpdeRegCache` owning the given integer and float/vector banks.
+pub fn TpdeRegCache.new(move gpr: TpdeRegBank, move fpr: TpdeRegBank) -> TpdeRegCache {
+    TpdeRegCache { gpr: move gpr, fpr: move fpr, val_reg: [] }
+}
+
+/// Reset per-value mappings and both banks for a function with `nv` values.
+pub fn TpdeRegCache.reset(mut c: TpdeRegCache, nv: u64) {
+    backend.ir.fill_prefix_u8(mut c.val_reg, nv, TPDE_NO_REG)
+    c.gpr.reset()
+    c.fpr.reset()
+}
+
+/// Clear pin masks on both banks.
+@inline(always)
+pub fn TpdeRegCache.unpin_all(mut c: TpdeRegCache) {
+    c.gpr.pin = 0
+    c.fpr.pin = 0
+}
+
+/// Pin hardware register `r` in bank `cls`.
+@inline(always)
+pub fn TpdeRegCache.pin(mut c: TpdeRegCache, cls: RegClass, r: u8) {
+    let bit = tpde_reg_bit(r)
+    if cls == .Float { c.fpr.pin = c.fpr.pin | bit } else { c.gpr.pin = c.gpr.pin | bit }
+}
+
+/// Unpin hardware register `r` in bank `cls`.
+@inline(always)
+pub fn TpdeRegCache.unpin(mut c: TpdeRegCache, cls: RegClass, r: u8) {
+    let mask = tpde_reg_bit(r) ^ 0xFFFF_FFFF
+    if cls == .Float { c.fpr.pin = c.fpr.pin & mask } else { c.gpr.pin = c.gpr.pin & mask }
+}
+
+/// Release hardware register `r` (holding value index `ci`) in bank `cls`.
+@inline(always)
+pub fn TpdeRegCache.release_reg(mut c: TpdeRegCache, cls: RegClass, r: u8, ci: u64) {
+    if cls == .Float {
+        tpde_bank_release(mut c.fpr, mut c.val_reg, r, ci)
+    } else {
+        tpde_bank_release(mut c.gpr, mut c.val_reg, r, ci)
+    }
+}
+
+/// Release `cv`'s cached register in bank `cls` if `cv` is currently resident.
+@inline(always)
+pub fn TpdeRegCache.release_val(mut c: TpdeRegCache, cls: RegClass, cv: u32) {
+    let ci = cv.to_u64()
+    let r = c.val_reg[ci]
+    if r != TPDE_NO_REG {
+        c.release_reg(cls, r, ci)
+    }
+}
+
+/// Return `cv`'s resident register (pinning it in `cls`), or `TPDE_NO_REG` on miss.
+@inline(always)
+pub fn TpdeRegCache.lookup_pin(mut c: TpdeRegCache, cls: RegClass, cv: u32) -> u8 {
+    let cur = c.val_reg[cv.to_u64()]
+    if cur != TPDE_NO_REG {
+        c.pin(cls, cur)
+    }
+    cur
+}
+
+/// Record a freshly materialized clean value `cv` in `r` of bank `cls` and pin it.
+@inline(always)
+pub fn TpdeRegCache.insert_clean(mut c: TpdeRegCache, cls: RegClass, cv: u32, r: u8) {
+    if cls == .Float {
+        tpde_bank_insert_clean(mut c.fpr, mut c.val_reg, cv, r)
+    } else {
+        tpde_bank_insert_clean(mut c.gpr, mut c.val_reg, cv, r)
+    }
+}
+
+/// Bind canonical result `cv` as dirty in `r` of bank `cls` (or release if dead local).
+@inline(always)
+pub fn TpdeRegCache.bind(mut c: TpdeRegCache, cls: RegClass, plan: TpdePlan, cv: u32, r: u8) {
+    if cls == .Float {
+        tpde_bank_bind(mut c.fpr, mut c.val_reg, plan, cv, r)
+    } else {
+        tpde_bank_bind(mut c.gpr, mut c.val_reg, plan, cv, r)
+    }
+}
+
+/// Evict `r` from bank `cls`, returning the value to spill or `TPDE_NONE`.
+@inline(always)
+pub fn TpdeRegCache.evict(
+    mut c: TpdeRegCache,
+    cls: RegClass,
+    r: u8,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+) -> u32 {
+    if cls == .Float {
+        tpde_bank_evict(mut c.fpr, mut c.val_reg, r, plan, cur_ord, pinned_val)
+    } else {
+        tpde_bank_evict(mut c.gpr, mut c.val_reg, r, plan, cur_ord, pinned_val)
+    }
+}
+
+/// Allocate a register in bank `cls` via the tiered clock scan.
+@inline(always)
+pub fn TpdeRegCache.alloc(
+    mut c: TpdeRegCache,
+    cls: RegClass,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+) -> TpdeAlloc {
+    if cls == .Float {
+        tpde_bank_alloc(mut c.fpr, mut c.val_reg, plan, cur_ord, pinned_val)
+    } else {
+        tpde_bank_alloc(mut c.gpr, mut c.val_reg, plan, cur_ord, pinned_val)
+    }
+}
+
+/// Return the next dirty live non-remat entry to spill from bank `cls` at `cursor`.
+@inline(always)
+pub fn TpdeRegCache.flush_next(
+    mut c: TpdeRegCache,
+    cls: RegClass,
+    scope: TpdeFlush,
+    plan: TpdePlan,
+    cur_ord: u32,
+    pinned_val: u32,
+    mut cursor: u64,
+) -> Option<TpdeSpill> {
+    if cls == .Float {
+        tpde_bank_flush_next(mut c.fpr, scope, plan, cur_ord, pinned_val, mut cursor)
+    } else {
+        tpde_bank_flush_next(mut c.gpr, scope, plan, cur_ord, pinned_val, mut cursor)
+    }
+}
+
+/// Drop all cached entries and pins across both banks without spilling.
+pub fn TpdeRegCache.clear(mut c: TpdeRegCache) {
+    tpde_bank_clear(mut c.gpr, mut c.val_reg)
+    tpde_bank_clear(mut c.fpr, mut c.val_reg)
+}
+
+/// Release block-local entries (and, at a DAG cut, expired non-local entries
+/// other than `pinned_val`) from both banks, clear pins, and return `is_cut`.
+pub fn TpdeRegCache.end_block(mut c: TpdeRegCache, plan: TpdePlan, oi: u64, pinned_val: u32) -> bool {
+    let ord = oi.to_u32()
+    let is_cut = plan.cut_ord[oi] == ord
+    tpde_bank_end_block(mut c.gpr, mut c.val_reg, plan, ord, is_cut, pinned_val)
+    tpde_bank_end_block(mut c.fpr, mut c.val_reg, plan, ord, is_cut, pinned_val)
+    is_cut
+}
+
+/// Resolve the current `Loc` of canonical value `cv` for parallel-move resolution.
+/// Precedence: resident register (when `allow_reg`), rematerializable value,
+/// assigned home slot, incoming stack argument, then a lazily allocated home slot
+/// for a defined non-local value. Hardware registers map to Int `0..31`, Float `32..63`.
+@inline(always)
+pub fn tpde_val_loc(
+    mut slots: TpdeSlots,
+    plan: TpdePlan,
+    cache: TpdeRegCache,
+    val_in_arg: [u32],
+    f: backend.ir.Func,
+    cv: u32,
+    cur_ord: u32,
+    pinned_val: u32,
+    allow_reg: bool,
+) -> Loc fails { Error } {
+    let ci = cv.to_u64()
+    if allow_reg {
+        let r = cache.val_reg[ci]
+        if r != TPDE_NO_REG {
+            let hw = r & 31
+            let id: u8 = if ty_reg_class(f.val_ty[ci]) == .Float { 32 + hw } else { hw }
+            return .Reg(PReg { id })
+        }
+    }
+    if plan.remat_kind[ci] != .Plain {
+        return .Remat(cv)
+    }
+    let off = slots.val_slot[ci]
+    if off != 0 {
+        return .Stack(tpde_off_to_unit(off, ty_units(f.val_ty[ci])))
+    }
+    if val_in_arg[ci] != TPDE_NONE {
+        return .Remat(cv)
+    }
+    if !plan.is_local[ci] && plan.def_blk[ci] != TPDE_NONE {
+        let loff = slots.ensure(plan, f, cv, cur_ord, pinned_val)?
+        return .Stack(tpde_off_to_unit(loff, ty_units(f.val_ty[ci])))
+    }
+    fail .Internal { item: "tpde", what: "missing location for parallel move source" }
+}
+
+/// Call-site argument offset, indirect callee target, and cursor for `tpde_collect_call_moves`.
+@derive(Copy)
+pub struct TpdeCallArgs {
+    pub args_start: u64,
+    pub cur_ord: u32,
+    pub pinned_val: u32,
+    pub callee_cv: u32,
+    pub callee_reg: PReg,
+}
+
+/// Summary of register-destination moves collected by `tpde_collect_call_moves`.
+@derive(Copy)
+pub struct TpdeCallMoves {
+    pub disjoint: bool,
+    pub has_narrow: bool,
+}
+
+/// Collect non-identity register-destination call moves; `disjoint` indicates
+/// that `moves` matches `resolve_parallel_moves_in` in exact `0..len` order.
+@inline(always)
+@overflow(wrap)
+pub fn tpde_collect_call_moves(
+    mut moves: Vec<ParMove>, mut slots: TpdeSlots, plan: TpdePlan, cache: TpdeRegCache,
+    val_in_arg: [u32], f: backend.ir.Func, abi_args: [ArgLoc], arg_cvs: [u32], call: TpdeCallArgs,
+) -> TpdeCallMoves fails { Error } {
+    let one: u64 = 1
+    let src_mask: u64 = 0
+    let dst_mask: u64 = 0
+    let has_narrow = false
+    moves.clear()
+    if call.callee_cv != TPDE_NONE {
+        let cl = tpde_val_loc(mut slots, plan, cache, val_in_arg, f, call.callee_cv, call.cur_ord, call.pinned_val, true)?
+        if cl != .Reg(call.callee_reg) {
+            if cl is .Reg(sp) { src_mask = one << (sp.id & 63).to_u64() }
+            dst_mask = one << (call.callee_reg.id & 63).to_u64()
+            moves.push(ParMove { from: cl, to: .Reg(call.callee_reg), class: .Int, units: 1 })
+        }
+    }
+    let pool = f.pool.view_of()
+    let val_ty = f.val_ty.view_of()
+    for i in 0..arg_cvs.len() {
+        if abi_args[i] is .Reg(p) {
+            let ty = val_ty[pool[call.args_start + i].to_u64()]
+            if ty == .I1 || ty == .I8 || ty == .I16 { has_narrow = true }
+            let fl = tpde_val_loc(mut slots, plan, cache, val_in_arg, f, arg_cvs[i], call.cur_ord, call.pinned_val, true)?
+            if fl is .Reg(sp) {
+                if sp.id == p.id { continue }
+                src_mask = src_mask | (one << (sp.id & 63).to_u64())
+            }
+            let dbit = one << (p.id & 63).to_u64()
+            if (dst_mask & dbit) != 0 { src_mask = src_mask | dbit }
+            dst_mask = dst_mask | dbit
+            let cls = ty_reg_class(ty)
+            moves.push(ParMove { from: fl, to: .Reg(p), class: cls, units: if cls == .Int { 1 } else { ty_units(ty) } })
+        }
+    }
+    TpdeCallMoves {
+        disjoint: (src_mask & dst_mask) == 0 && moves.len() <= PAR_MOVE_DIRECT_MAX,
+        has_narrow,
+    }
+}
+
+/// Compute CFA-relative offsets for fixed stack slots when a TPDE prologue sets
+/// `CFA = FP + 16` and places each live slot at `[FP - slot_offs[si]]`.
+pub fn tpde_slot_cfa_offs(f: backend.ir.Func, slot_offs: [u64], has_frame_base: bool) -> Vec<Option<i64>> {
+    if !has_frame_base || f.debug_vars.is_empty() || f.slots.is_empty() {
+        return []
+    }
+    let offs: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(f.slots.len())
+    for si in 0..f.slots.len() {
+        let s = f.slots[si]
+        let sz = s.size.to_u64()
+        let soff = slot_offs[si]
+        if s.dead || sz == 0 || soff > 0x7FFF_0000 || sz > soff {
+            offs.push(.None)
+        } else {
+            offs.push(.Some(0 - soff.to_i64() - 16))
+        }
+    }
+    offs
+}

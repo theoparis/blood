@@ -1,0 +1,1142 @@
+namespace linker.incr
+
+// Deterministic parallel v14 sidecar encode/decode (`caps: []`, `needs { std.tasks.Tasks }`).
+//
+// Kept in a separate file from `incr/codec.blood` so 1T codegen stays clean while
+// reusing the exact same per-record validation, encoding, and decoding helpers.
+// Output bytes and accept/reject behavior are strictly identical to `State.encode`
+// and `State.decode_if` across all thread counts (`1T == 2T == 4T == 8T`).
+
+priv const PAR_CODEC_MIN_RECS: u64 = 16_384
+priv const PAR_CODEC_MIN_BYTES: u64 = 1 << 20
+priv const PAR_CODEC_MAX_W: u64 = 64
+
+@inline(always)
+priv fn codec_workers(threads: u32) -> u64 {
+    let t = threads.to_u64()
+    if t <= 1 { 1 } else if t > PAR_CODEC_MAX_W { PAR_CODEC_MAX_W } else { t }
+}
+
+/// Chunk length guaranteeing `num_chunks = (n - 1) / cl + 1 <= w` (for `n > 0`),
+/// so `par_for_chunks_mut` and `par_map_dynamic` never spawn more than `w` workers.
+@inline(always)
+priv fn codec_chunk_len(n: u64, w: u64, min_cl: u64) -> u64 {
+    std.num.max(min_cl, (n - 1) / w + 1)
+}
+
+/// Parallel twin of `sidecar_digest` using dynamic chunk-batch claiming across
+/// at most `threads` workers. Strictly identical output to `sidecar_digest`.
+priv fn sidecar_digest_par(body: [u8], threads: u32) -> [u8; 32] needs { std.tasks.Tasks } {
+    sidecar_digest_with_table_par(body, threads).0
+}
+
+priv fn valid_sym_order_par(
+    sym_order: [u32],
+    symbols: [SymRecord],
+    strtab: [u8],
+    w: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let n = symbols.len()
+    if sym_order.len() != n { return false }
+    if w <= 1 || n < PAR_CODEC_MIN_RECS {
+        return valid_sym_order(sym_order, symbols, strtab)
+    }
+    let step: u64 = 4096
+    let next = std.sync.Atomic.new(1u64)
+    let bad = std.sync.Atomic.new(0u32)
+    let nw = std.num.min(w, (n - 2) / step + 1)
+    let _ = std.tasks.run_workers<u8>(nw, |_: u64| -> u8 {
+        loop {
+            if bad.load(.Relaxed) != 0 { break }
+            let lo = next.fetch_add(step, .Relaxed)
+            if lo >= n { break }
+            let hi = std.num.min(n, lo + step)
+            if !valid_sym_order_range(sym_order, symbols, strtab, lo, hi) {
+                bad.store(1, .Relaxed)
+                break
+            }
+        }
+        0
+    })
+    bad.load(.Relaxed) == 0
+}
+
+priv fn valid_comdat_order_raw_par(
+    raw: [u8],
+    cd_off: u64,
+    ord_off: u64,
+    n: u64,
+    str_off: u64,
+    w: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if w <= 1 || n < PAR_CODEC_MIN_RECS {
+        return valid_comdat_order_raw(raw, cd_off, ord_off, n, str_off)
+    }
+    let step: u64 = 4096
+    let next = std.sync.Atomic.new(1u64)
+    let bad = std.sync.Atomic.new(0u32)
+    let nw = std.num.min(w, (n - 2) / step + 1)
+    let _ = std.tasks.run_workers<u8>(nw, |_: u64| -> u8 {
+        loop {
+            if bad.load(.Relaxed) != 0 { break }
+            let lo = next.fetch_add(step, .Relaxed)
+            if lo >= n { break }
+            let hi = std.num.min(n, lo + step)
+            if !valid_comdat_order_raw_range(raw, cd_off, ord_off, n, str_off, lo, hi) {
+                bad.store(1, .Relaxed)
+                break
+            }
+        }
+        0
+    })
+    bad.load(.Relaxed) == 0
+}
+
+@derive(Copy)
+priv struct SlotChunkStat {
+    err: u8, // 0 = ok, 1 = invalid slot, 2 = name > MAX_NAME_BYTES or budget
+    has_any: bool,
+    has_nz: bool,
+    ids_sorted: bool,
+    spans_sorted: bool,
+    all_nz: bool,
+    wide: bool,
+    name_sum: u64,
+    first_id: u64,
+    last_id: u64,
+    first_lo: u64,
+    last_hi: u64,
+}
+
+priv fn slot_stat_empty() -> SlotChunkStat {
+    SlotChunkStat {
+        err: 0, has_any: false, has_nz: false, ids_sorted: true, spans_sorted: true,
+        all_nz: true, wide: false, name_sum: 0, first_id: 0, last_id: 0, first_lo: 0, last_hi: 0,
+    }
+}
+
+@inline(always)
+priv fn slot_stat_push(mut st: SlotChunkStat, sr: SlotRecord, base: u64, check_wide: bool) {
+    if !st.has_any {
+        st.has_any = true
+        st.first_id = sr.id.raw
+    } else if sr.id.raw <= st.last_id {
+        st.ids_sorted = false
+    }
+    st.last_id = sr.id.raw
+    if sr.capacity == 0 {
+        st.all_nz = false
+    } else {
+        if !st.has_nz {
+            st.has_nz = true
+            st.first_lo = sr.file_off
+        } else if sr.file_off < st.last_hi {
+            st.spans_sorted = false
+        }
+        st.last_hi = sr.file_off + sr.capacity
+    }
+    if check_wide && !st.wide && slot_needs_wide(sr, base) {
+        st.wide = true
+    }
+}
+
+/// Stitch ordered per-chunk slot stats into `(err, ids_sorted, spans_sorted, all_nz, saw_wide)`.
+priv fn stitch_slot_stats(stats: [SlotChunkStat], name_budget: u64, init_wide: bool) -> (u8, bool, bool, bool, bool) {
+    let ids_sorted = true
+    let spans_sorted = true
+    let all_nz = true
+    let wide = init_wide
+    let name_sum: u64 = 0
+    let have_id = false
+    let prev_id: u64 = 0
+    let have_nz = false
+    let prev_hi: u64 = 0
+    for st in stats {
+        if st.name_sum > name_budget - name_sum { return (2, false, false, false, false) }
+        if st.err != 0 { return (st.err, false, false, false, false) }
+        name_sum += st.name_sum
+        if !st.has_any { continue }
+        if !st.ids_sorted || (have_id && st.first_id <= prev_id) { ids_sorted = false }
+        have_id = true
+        prev_id = st.last_id
+        if !st.all_nz { all_nz = false }
+        if st.has_nz {
+            if !st.spans_sorted || (have_nz && st.first_lo < prev_hi) { spans_sorted = false }
+            have_nz = true
+            prev_hi = st.last_hi
+        }
+        if st.wide { wide = true }
+    }
+    (0, ids_sorted, spans_sorted, all_nz, wide)
+}
+
+priv struct SymChunkStat {
+    err: u8,
+    wide: bool,
+    name_sum: u64,
+    exts: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct RevChunkStat {
+    ok: bool,
+    first_ext: u64,
+    ext_cnt: u64,
+}
+
+priv fn zero_slot_rec() -> SlotRecord {
+    SlotRecord {
+        id: StableAtomId { raw: 0 }, file_off: 0, vaddr: 0, used: 0, capacity: 0,
+        align: 0, tag: 0, tag2: 0, shard: 0, dup_ord: 0, name_off: 0, name_len: 0,
+        fill: 0, kind: .Text, alive: false, pinned: false,
+    }
+}
+
+priv fn zero_sym_rec() -> SymRecord {
+    SymRecord {
+        vaddr: 0, size: 0, slot_off: 0, symtab_off: 0,
+        name_off: 0, name_len: 0, slot: 0, owner_shard: 0,
+        got_slot: 0, tpgot_slot: 0, plt_stub: 0,
+        tag: .DefGlobal, vis: .Default, kind: .NoType,
+        is_tls: false, export_dyn: false, is_live: false,
+        from_archive: false, pinned: false, gc_rank: 0,
+    }
+}
+
+priv fn encode_revs_par(
+    mut dst: [u8],
+    revs_v: [RevReloc],
+    bits_v: [u64],
+    es_v: [u32],
+    rpc: u64,
+    rsz: u64,
+    has_ext: bool,
+    target: Target,
+) needs { std.tasks.Tasks } {
+    let n_revs = revs_v.len()
+    std.tasks.par_for_chunks_mut<u8>(mut dst, rpc * rsz, |ci: u64, mut chunk: [u8]| -> () {
+        let lo = ci * rpc
+        let hi = std.num.min(n_revs, lo + rpc)
+        let _ = encode_revs_into(mut chunk, revs_v[lo..hi], lo, bits_v, has_ext, es_v[ci], target)
+    })
+}
+
+/// Parallel twin of `State.encode` using up to `threads` workers (clamped to 64).
+/// Produces byte-for-byte identical v14 output to `State.encode` and enforces
+/// the exact same fail-closed validation invariants.
+pub fn State.encode_par(s: State, threads: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { linker.core.Error } {
+    let w = codec_workers(threads)
+    if w <= 1 || (s.slots.len() < PAR_CODEC_MIN_RECS && s.symbols.len() < PAR_CODEC_MIN_RECS
+        && s.rev_relocs.len() < PAR_CODEC_MIN_RECS && s.strtab.len() <= PAR_CHUNK_BATCH_BYTES) {
+        return s.encode()?
+    }
+    let (wc, cb) = validate_encode_header(s)?
+    let name_budget = max_name_budget(s.strtab.len())
+    let slabs_v = s.slabs.view_of()
+    let slots_v = s.slots.view_of()
+    let syms_v = s.symbols.view_of()
+    let str_v = s.strtab.view_of()
+    let revs_v = s.rev_relocs.view_of()
+    let des_v = s.dyn_edges.view_of()
+    let ord_v = s.sym_order.view_of()
+    let n_slots = slots_v.len()
+    let n_syms = syms_v.len()
+    let n_revs = revs_v.len()
+    let base = s.base
+    let init_wide_slot = s.next_atom_id > U32_MAX_U64
+
+    let (sl_err, ids_sorted, spans_sorted, all_nz, wide_slot, slot_name_sum) = if n_slots >= PAR_CODEC_MIN_RECS {
+        let cl = codec_chunk_len(n_slots, w, 4096)
+        let nc = (n_slots - 1) / cl + 1
+        let stats = std.tasks.run_workers<SlotChunkStat>(nc, |ci: u64| -> SlotChunkStat {
+            let lo = ci * cl
+            let hi = std.num.min(n_slots, lo + cl)
+            let st = slot_stat_empty()
+            for i in lo..hi {
+                let sr = slots_v[i]
+                if !valid_slot_rec(cb, sr, slabs_v) { st.err = 1; return st }
+                let nl = sr.name_len.to_u64()
+                if nl > linker.core.MAX_NAME_BYTES || nl > name_budget - st.name_sum { st.err = 2; return st }
+                st.name_sum += nl
+                slot_stat_push(mut st, sr, base, !init_wide_slot)
+            }
+            st
+        })
+        let (er, is_, ss_, nz_, sw_) = stitch_slot_stats(stats.view_of(), name_budget, init_wide_slot)
+        let sum: u64 = 0
+        if er == 0 { for st in stats.view_of() { sum += st.name_sum } }
+        (er, is_, ss_, nz_, sw_, sum)
+    } else {
+        let st = slot_stat_empty()
+        for i in 0..n_slots {
+            let sr = slots_v[i]
+            if !valid_slot_rec(cb, sr, slabs_v) { st.err = 1; break }
+            let nl = sr.name_len.to_u64()
+            if nl > linker.core.MAX_NAME_BYTES || nl > name_budget - st.name_sum { st.err = 2; break }
+            st.name_sum += nl
+            slot_stat_push(mut st, sr, base, !init_wide_slot)
+        }
+        (st.err, st.ids_sorted, st.spans_sorted, st.all_nz, init_wide_slot || st.wide, st.name_sum)
+    }
+    if sl_err == 1 { fail linker.core.Error.limit("ldincr", "incremental sidecar slot invalid") }
+    if sl_err != 0 { fail linker.core.Error.limit("ldincr", "incremental sidecar slot name budget exceeded") }
+    if !ids_sorted && !slot_ids_unique(slots_v) {
+        fail linker.core.Error.limit("ldincr", "incremental sidecar slot IDs duplicate or spans overlap")
+    }
+    let use_direct_slots = spans_sorted && all_nz
+    let enc_slot_spans: Vec<SpanKey> = if !spans_sorted || (n_revs > 0 && !use_direct_slots) {
+        let .Some(sp) = build_disjoint_slot_spans(slots_v) else {
+            fail linker.core.Error.limit("ldincr", "incremental sidecar slot IDs duplicate or spans overlap")
+        }
+        sp
+    } else {
+        []
+    }
+    let spans_v = enc_slot_spans.view_of()
+
+    validate_encode_aux_pre_sym(s, cb, name_budget)?
+
+    let target = s.target
+    let n_str = str_v.len()
+    let symtab_pool = s.symtab_pool
+    let strtab_pool = s.strtab_pool
+    let got_vaddr = s.got_vaddr
+    let plt_vaddr = s.plt_vaddr
+    let plt_stride = plt_stride_for(target)
+    let image_len = s.image_len
+    let wide_sym = false
+    let sym_name_sum: u64 = 0
+    let sym_ext_idxs: Vec<u32> = []
+    if n_syms >= PAR_CODEC_MIN_RECS {
+        let cl = codec_chunk_len(n_syms, w, 4096)
+        let nc = (n_syms - 1) / cl + 1
+        let stats = std.tasks.run_workers<SymChunkStat>(nc, |ci: u64| -> SymChunkStat {
+            let lo = ci * cl
+            let hi = std.num.min(n_syms, lo + cl)
+            let exts: Vec<u32> = []
+            let nsum: u64 = 0
+            let ws = false
+            for si in lo..hi {
+                let sy = syms_v[si]
+                let nl = sy.name_len.to_u64()
+                if nl > name_budget - nsum {
+                    return SymChunkStat { err: 1, wide: false, name_sum: 0, exts: [] }
+                }
+                let ec = check_encode_sym(sy, slots_v, target, n_str, symtab_pool, got_vaddr, plt_vaddr, plt_stride, image_len)
+                if ec != 0 {
+                    return SymChunkStat { err: ec, wide: false, name_sum: nsum + nl, exts: [] }
+                }
+                if sym_has_ext(sy) { exts.push(si.to_u32()) }
+                if !ws && sym_needs_wide(sy, base) { ws = true }
+                nsum += nl
+            }
+            SymChunkStat { err: 0, wide: ws, name_sum: nsum, exts }
+        })
+        let nsum: u64 = 0
+        for st in stats.view_of() {
+            if st.name_sum > name_budget - nsum { fail encode_sym_err(1) }
+            if st.err != 0 { fail encode_sym_err(st.err) }
+            nsum += st.name_sum
+            if st.wide { wide_sym = true }
+            for ei in st.exts.view_of() { sym_ext_idxs.push(ei) }
+        }
+        sym_name_sum = nsum
+    } else {
+        let nsum: u64 = 0
+        for si in 0..n_syms {
+            let sy = syms_v[si]
+            let nl = sy.name_len.to_u64()
+            if nl > name_budget - nsum { fail encode_sym_err(1) }
+            let ec = check_encode_sym(sy, slots_v, target, n_str, symtab_pool, got_vaddr, plt_vaddr, plt_stride, image_len)
+            if ec != 0 { fail encode_sym_err(ec) }
+            if sym_has_ext(sy) { sym_ext_idxs.push(si.to_u32()) }
+            if !wide_sym && sym_needs_wide(sy, base) { wide_sym = true }
+            nsum += nl
+        }
+        sym_name_sum = nsum
+    }
+
+    let (comdat_order, comdat_name_sum) = validate_encode_smeta_and_comdats(s, name_budget)?
+
+    let n_dedge = des_v.len()
+    if n_dedge >= PAR_CODEC_MIN_RECS {
+        let cl = codec_chunk_len(n_dedge, w, 4096)
+        let nc = (n_dedge - 1) / cl + 1
+        let oks = std.tasks.run_workers<bool>(nc, |ci: u64| -> bool {
+            let lo = ci * cl
+            let hi = std.num.min(n_dedge, lo + cl)
+            for i in lo..hi {
+                let de = des_v[i]
+                if de.sym_idx.to_u64() >= n_syms || de.src_rank >= linker.core.NIL - 1 { return false }
+                if !valid_edge(syms_v[de.sym_idx.to_u64()].tag, EdgeFlags { strong: de.strong, imports: de.imports }) { return false }
+            }
+            true
+        })
+        for ok in oks.view_of() {
+            if !ok { fail linker.core.Error.limit("ldincr", "incremental sidecar reachability edge invalid") }
+        }
+    } else {
+        for de in des_v {
+            if de.sym_idx.to_u64() >= n_syms || de.src_rank >= linker.core.NIL - 1
+                || !valid_edge(syms_v[de.sym_idx.to_u64()].tag, EdgeFlags { strong: de.strong, imports: de.imports }) {
+                fail linker.core.Error.limit("ldincr", "incremental sidecar reachability edge invalid")
+            }
+        }
+    }
+
+    if !valid_sym_order_par(ord_v, syms_v, str_v, w) {
+        fail linker.core.Error.limit("ldincr", "incremental sidecar sym_order invalid or unsorted")
+    }
+
+    let n_rev_ext: u64 = 0
+    let rev_ext_bits: Vec<u64> = []
+    let rev_ext_starts: Vec<u32> = []
+    let rev_rpc: u64 = 0
+    let header_len = s.header_len
+    let wlim = cb.wlim
+    if n_revs >= PAR_CODEC_MIN_RECS {
+        let n_words = (n_revs + 63) / 64
+        let wpc = codec_chunk_len(n_words, w, 64)
+        let nc = (n_words - 1) / wpc + 1
+        rev_rpc = wpc * 64
+        rev_ext_bits = Vec.filled(n_words, 0)
+        let ext_cnts = Vec.zeroed_atomic_u64(nc)
+        let errs = Vec.zeroed_atomic_u32(nc)
+        let ec_v = ext_cnts.view_of()
+        let er_v = errs.view_of()
+        {
+            let bsl = rev_ext_bits.slice_mut(0, n_words)
+            std.tasks.par_for_chunks_mut<u64>(mut bsl, wpc, |ci: u64, mut bchunk: [u64]| -> () {
+                let lo = ci * wpc * 64
+                let hi = std.num.min(n_revs, lo + bchunk.len() * 64)
+                let cnt: u64 = 0
+                for ri in lo..hi {
+                    let rr = revs_v[ri]
+                    let rw = rr.kind.width()
+                    if !valid_rev_bounds(rr, rw, target, header_len, wlim, n_slots, n_syms) {
+                        er_v[ci].store(1, .Relaxed)
+                        return
+                    }
+                    let compact = if rr.src_slot != linker.core.NIL {
+                        let sr = slots_v[rr.src_slot.to_u64()]
+                        if !valid_rev_src_in_slot(sr, rr.file_off, rw) {
+                            er_v[ci].store(2, .Relaxed)
+                            return
+                        }
+                        rev_can_compact_in_slot(rr, sr, syms_v)
+                    } else {
+                        if !valid_rev_nil_src(slots_v, spans_v, use_direct_slots, slabs_v, symtab_pool, strtab_pool, rr.file_off, rw) {
+                            er_v[ci].store(3, .Relaxed)
+                            return
+                        }
+                        false
+                    }
+                    if !compact {
+                        let rel = ri - lo
+                        bchunk[rel >> 6] = bchunk[rel >> 6] | (1u64 << (rel & 63))
+                        cnt += 1
+                    }
+                }
+                ec_v[ci].store(cnt, .Relaxed)
+            })
+        }
+        rev_ext_starts = Vec.with_capacity(nc)
+        for ci in 0..nc {
+            let ec = er_v[ci].load(.Relaxed)
+            if ec != 0 { fail encode_rev_err(ec.to_u8()) }
+            rev_ext_starts.push(n_rev_ext.to_u32())
+            n_rev_ext += ec_v[ci].load(.Relaxed)
+        }
+    } else {
+        for ri in 0..n_revs {
+            let rr = revs_v[ri]
+            let rw = rr.kind.width()
+            if !valid_rev_bounds(rr, rw, target, header_len, wlim, n_slots, n_syms) {
+                fail encode_rev_err(1)
+            }
+            let compact = if rr.src_slot != linker.core.NIL {
+                let sr = slots_v[rr.src_slot.to_u64()]
+                if !valid_rev_src_in_slot(sr, rr.file_off, rw) { fail encode_rev_err(2) }
+                rev_can_compact_in_slot(rr, sr, syms_v)
+            } else {
+                if !valid_rev_nil_src(slots_v, spans_v, use_direct_slots, slabs_v, symtab_pool, strtab_pool, rr.file_off, rw) {
+                    fail encode_rev_err(3)
+                }
+                false
+            }
+            if !compact {
+                if rev_ext_bits.is_empty() { rev_ext_bits = Vec.filled((n_revs + 63) / 64, 0) }
+                rev_ext_bits[ri >> 6] = rev_ext_bits[ri >> 6] | (1u64 << (ri & 63))
+                n_rev_ext += 1
+            }
+        }
+    }
+
+    let n_sym_ext = sym_ext_idxs.len()
+    let widths = WireWidths { wide_slot, wide_sym }
+    if wire_total_len(wc, widths, n_sym_ext, n_rev_ext, 0, 0) > MAX_SIDECAR_BYTES {
+        fail linker.core.Error.limit("ldincr", "incremental sidecar exceeds 128 MiB size limit")
+    }
+    let sidx = build_shard_indexes(s)
+    let n_idx_slots = sidx.slot_idx.len()
+    let n_idx_syms = sidx.sym_idx.len()
+    let body_len = wire_body_len(wc, widths, n_sym_ext, n_rev_ext, n_idx_slots, n_idx_syms)
+    let n_chunks = sidecar_chunk_count(body_len)
+    let n_stamp_str = wc.n_stamp_str
+    let manifest_end = HDR_BYTES + s.stamps.len() * STAMP_REC + n_stamp_str
+    let chunk_tbl_off = manifest_end + DIGEST_BYTES
+    let body_off = chunk_tbl_off + n_chunks * DIGEST_BYTES
+    let total = body_off + body_len
+    if total > MAX_SIDECAR_BYTES {
+        fail linker.core.Error.limit("ldincr", "incremental sidecar exceeds 128 MiB size limit")
+    }
+    let (hidx_dir, hidx_ent) = build_sym_hidx_par(ord_v, syms_v, str_v, w)
+    let flags: u32 = (if wide_slot { FLAG_WIDE_SLOT } else { 0 })
+        | (if wide_sym { FLAG_WIDE_SYM } else { 0 })
+
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let slot_sz = slot_rec_size(wide_slot)
+    let sym_sz = sym_rec_size(wide_sym)
+    let rsz = rev_rec_size(target)
+    let bits_v = rev_ext_bits.view_of()
+    let has_ext = n_rev_ext > 0
+    let p: u64 = HDR_BYTES
+    let ext_written: u64 = 0
+
+    if !s.stamps.is_empty() {
+        let nb = s.stamps.len() * STAMP_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_stamps_into(mut d, s.stamps.view_of())
+        p += nb
+    }
+    if n_stamp_str > 0 {
+        let d = out.slice_mut(p, p + n_stamp_str)
+        encode_stamp_strs_into(mut d, s.stamps.view_of(), str_v)
+        p += n_stamp_str
+    }
+    p += DIGEST_BYTES + n_chunks * DIGEST_BYTES
+    if !slabs_v.is_empty() {
+        let nb = slabs_v.len() * SLAB_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_slabs_into(mut d, slabs_v)
+        p += nb
+    }
+    if n_slots > 0 {
+        let nb = n_slots * slot_sz
+        let d = out.slice_mut(p, p + nb)
+        if n_slots >= PAR_CODEC_MIN_RECS {
+            let rpc = codec_chunk_len(n_slots, w, 4096)
+            std.tasks.par_for_chunks_mut<u8>(mut d, rpc * slot_sz, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * rpc
+                let hi = std.num.min(n_slots, lo + rpc)
+                encode_slots_into(mut chunk, slots_v[lo..hi], base, wide_slot)
+            })
+        } else {
+            encode_slots_into(mut d, slots_v, base, wide_slot)
+        }
+        p += nb
+    }
+    if !s.fixed_atoms.is_empty() {
+        let nb = s.fixed_atoms.len() * FIXED_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_fixed_into(mut d, s.fixed_atoms.view_of())
+        p += nb
+    }
+    if n_syms > 0 {
+        let nb = n_syms * sym_sz
+        let d = out.slice_mut(p, p + nb)
+        if n_syms >= PAR_CODEC_MIN_RECS {
+            let rpc = codec_chunk_len(n_syms, w, 4096)
+            std.tasks.par_for_chunks_mut<u8>(mut d, rpc * sym_sz, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * rpc
+                let hi = std.num.min(n_syms, lo + rpc)
+                encode_syms_into(mut chunk, syms_v[lo..hi], base, wide_sym)
+            })
+        } else {
+            encode_syms_into(mut d, syms_v, base, wide_sym)
+        }
+        p += nb
+    }
+    if n_sym_ext > 0 {
+        let nb = n_sym_ext * SYM_EXT_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_sym_ext_into(mut d, syms_v, sym_ext_idxs.view_of())
+        p += nb
+    }
+    if !ord_v.is_empty() {
+        let nb = ord_v.len() * 4
+        let d = out.slice_mut(p, p + nb)
+        if ord_v.len() >= PAR_CODEC_MIN_RECS * 4 {
+            let rpc = codec_chunk_len(ord_v.len(), w, 16_384)
+            std.tasks.par_for_chunks_mut<u8>(mut d, rpc * 4, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * rpc
+                let hi = std.num.min(ord_v.len(), lo + rpc)
+                encode_u32s_into(mut chunk, ord_v[lo..hi])
+            })
+        } else {
+            encode_u32s_into(mut d, ord_v)
+        }
+        p += nb
+    }
+    if !s.comdats.is_empty() {
+        let nb = s.comdats.len() * COMDAT_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_comdats_into(mut d, s.comdats.view_of())
+        p += nb
+        let onb = comdat_order.len() * 4
+        let od = out.slice_mut(p, p + onb)
+        encode_u32s_into(mut od, comdat_order.view_of())
+        p += onb
+    }
+    if !s.shard_meta.is_empty() {
+        let nb = s.shard_meta.len() * SMETA_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_smeta_into(mut d, s.shard_meta.view_of())
+        p += nb
+    }
+    if n_dedge > 0 {
+        let nb = n_dedge * DEDGE_REC
+        let d = out.slice_mut(p, p + nb)
+        if n_dedge >= PAR_CODEC_MIN_RECS {
+            let rpc = codec_chunk_len(n_dedge, w, 8192)
+            std.tasks.par_for_chunks_mut<u8>(mut d, rpc * DEDGE_REC, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * rpc
+                let hi = std.num.min(n_dedge, lo + rpc)
+                encode_dyn_edges_into(mut chunk, des_v[lo..hi])
+            })
+        } else {
+            encode_dyn_edges_into(mut d, des_v)
+        }
+        p += nb
+    }
+    if !s.dso_dyn_hashes.is_empty() {
+        let nb = s.dso_dyn_hashes.len() * 8
+        let d = out.slice_mut(p, p + nb)
+        encode_u64s_into(mut d, s.dso_dyn_hashes.view_of())
+        p += nb
+    }
+    if !s.dead_sym_hashes.is_empty() {
+        let nb = s.dead_sym_hashes.len() * 8
+        let d = out.slice_mut(p, p + nb)
+        encode_u64s_into(mut d, s.dead_sym_hashes.view_of())
+        p += nb
+    }
+    if n_revs > 0 {
+        let nb = n_revs * rsz
+        let d = out.slice_mut(p, p + nb)
+        if rev_rpc > 0 {
+            encode_revs_par(mut d, revs_v, bits_v, rev_ext_starts.view_of(), rev_rpc, rsz, has_ext, target)
+        } else {
+            let _ = encode_revs_into(mut d, revs_v, 0, bits_v, has_ext, 0, target)
+        }
+        p += nb
+    }
+    if has_ext {
+        let nb = n_rev_ext * REV_EXT_REC
+        let d = out.slice_mut(p, p + nb)
+        ext_written = encode_rev_exts_into(mut d, revs_v, bits_v)
+        p += nb
+    }
+    if n_str > 0 {
+        let d = out.slice_mut(p, p + n_str)
+        if n_str >= PAR_CODEC_MIN_BYTES {
+            let cl = codec_chunk_len(n_str, w, 262_144)
+            std.tasks.par_for_chunks_mut<u8>(mut d, cl, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * cl
+                let _ = std.slice.copy_bytes(mut chunk, str_v[lo..lo + chunk.len()])
+            })
+        } else {
+            let _ = std.slice.copy_bytes(mut d, str_v)
+        }
+        p += n_str
+    }
+    if !sidx.dir.is_empty() {
+        let nb = sidx.dir.len() * SHARD_DIR_REC
+        let d = out.slice_mut(p, p + nb)
+        encode_shard_dir_into(mut d, sidx.dir.view_of())
+        p += nb
+    }
+    if n_idx_slots > 0 {
+        let nb = n_idx_slots * 4
+        let d = out.slice_mut(p, p + nb)
+        encode_u32s_into(mut d, sidx.slot_idx.view_of())
+        p += nb
+    }
+    if n_idx_syms > 0 {
+        let nb = n_idx_syms * 4
+        let d = out.slice_mut(p, p + nb)
+        encode_u32s_into(mut d, sidx.sym_idx.view_of())
+        p += nb
+    }
+    if n_syms > 0 {
+        let dd = out.slice_mut(p, p + SYM_HIDX_DIR_BYTES)
+        encode_u32s_into(mut dd, hidx_dir.view_of())
+        p += SYM_HIDX_DIR_BYTES
+        let hnb = n_syms * SYM_HIDX_REC
+        let hd = out.slice_mut(p, p + hnb)
+        let hev = hidx_ent.view_of()
+        if n_syms >= PAR_CODEC_MIN_RECS * 4 {
+            let rpc = codec_chunk_len(n_syms, w, 16_384)
+            std.tasks.par_for_chunks_mut<u8>(mut hd, rpc * SYM_HIDX_REC, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * rpc
+                let hi = std.num.min(n_syms, lo + rpc)
+                encode_sym_hidx_entries_into(mut chunk, hev[lo..hi])
+            })
+        } else {
+            encode_sym_hidx_entries_into(mut hd, hev)
+        }
+        p += hnb
+    }
+    if ext_written != n_rev_ext {
+        fail linker.core.Error.of(.Internal, "ldincr", "sidecar rev_ext count mismatch")
+    }
+    if p != total {
+        fail linker.core.Error.of(.Internal, "ldincr", "sidecar encoded length mismatch ($p vs $total)")
+    }
+    let (body_dig, ctbl_buf) = sidecar_digest_with_table_par(out[body_off..total], threads)
+    if n_chunks > 0 {
+        let cdst = out.slice_mut(chunk_tbl_off, body_off)
+        let _ = std.slice.copy_bytes(mut cdst, ctbl_buf[16..16 + n_chunks * DIGEST_BYTES])
+    }
+    let hext = EncHdrExt {
+        n_chunks, base_flags: sidx.base_flags,
+        slot_name_sum, sym_name_sum, comdat_name_sum,
+        n_idx_slots, n_idx_syms,
+    }
+    {
+        let hdst = out.slice_mut(0, HDR_BYTES)
+        encode_header_into(mut hdst, s, flags, n_sym_ext, n_rev_ext, n_stamp_str, hext, body_dig)
+    }
+    let m_dig = std.crypto.sha256(out[0..manifest_end])
+    {
+        let mdst = out.slice_mut(manifest_end, chunk_tbl_off)
+        let _ = std.slice.copy_bytes(mut mdst, m_dig[0..32])
+    }
+    out
+}
+
+priv fn decode_body_par(
+    raw: [u8],
+    h: DecodedHdr,
+    move stamps: Vec<InputStamp>,
+    threads: u32,
+) -> State needs { std.tasks.Tasks } fails { FallbackReason } {
+    let w = codec_workers(threads)
+    if w <= 1 || (h.n_slots < PAR_CODEC_MIN_RECS && h.n_syms < PAR_CODEC_MIN_RECS && h.n_revs < PAR_CODEC_MIN_RECS && h.n_comdats < PAR_CODEC_MIN_RECS) {
+        return decode_body(raw, h, move stamps)?
+    }
+    let cb = codec_bounds_of(h)
+    let p: u64 = h.body_off
+    let slabs = decode_slabs_raw(raw, p, h.n_slabs, cb)?
+    let slabs_v = slabs.view_of()
+    p += h.n_slabs * SLAB_REC
+
+    let name_budget = max_name_budget(h.n_str)
+    let base = h.base
+    let wide_slot = h.wide_slot
+    let slot_sz = slot_rec_size(wide_slot)
+    let init_wide_slot = h.next_atom_id > U32_MAX_U64
+    let p_slots = p
+    let (slots, sl_err, ids_sorted, spans_sorted, all_nz, saw_wide_slot, slot_name_sum) = if h.n_slots >= PAR_CODEC_MIN_RECS {
+        let cl = codec_chunk_len(h.n_slots, w, 4096)
+        let nc = (h.n_slots - 1) / cl + 1
+        let sv: Vec<SlotRecord> = Vec.filled(h.n_slots, zero_slot_rec())
+        let stats_mu = std.sync.Mutex.new(Vec.filled(nc, slot_stat_empty()))
+        {
+            let ssl = sv.slice_mut(0, h.n_slots)
+            std.tasks.par_for_chunks_mut<SlotRecord>(mut ssl, cl, |ci: u64, mut chunk: [SlotRecord]| -> () {
+                let st = slot_stat_empty()
+                let cp = p_slots + ci * cl * slot_sz
+                if wide_slot {
+                    for elem in mut chunk {
+                        let .Some(sr) = decode_one_slot_wide(raw, cp, cb, slabs_v) else { st.err = 1; break }
+                        let nlu = sr.name_len.to_u64()
+                        if nlu > name_budget - st.name_sum { st.err = 2; break }
+                        st.name_sum += nlu
+                        slot_stat_push(mut st, sr, base, !init_wide_slot)
+                        elem = sr
+                        cp += SLOT_REC_WIDE
+                    }
+                } else {
+                    for elem in mut chunk {
+                        let .Some(sr) = decode_one_slot_compact(raw, cp, base, cb, slabs_v) else { st.err = 1; break }
+                        let nlu = sr.name_len.to_u64()
+                        if nlu > name_budget - st.name_sum { st.err = 2; break }
+                        st.name_sum += nlu
+                        slot_stat_push(mut st, sr, base, false)
+                        elem = sr
+                        cp += SLOT_REC
+                    }
+                }
+                let fin = st
+                stats_mu.with(|mut arr: Vec<SlotChunkStat>| -> () { arr[ci] = fin })
+            })
+        }
+        let stats = stats_mu.into_inner()
+        let (er, is_, ss_, nz_, sw_) = stitch_slot_stats(stats.view_of(), name_budget, init_wide_slot)
+        let sum: u64 = 0
+        if er == 0 { for st in stats.view_of() { sum += st.name_sum } }
+        (sv, er, is_, ss_, nz_, sw_, sum)
+    } else {
+        let sv: Vec<SlotRecord> = Vec.with_capacity(h.n_slots)
+        let st = slot_stat_empty()
+        let cp = p_slots
+        for _ in 0..h.n_slots {
+            let opt = if wide_slot { decode_one_slot_wide(raw, cp, cb, slabs_v) } else { decode_one_slot_compact(raw, cp, base, cb, slabs_v) }
+            let .Some(sr) = opt else { st.err = 1; break }
+            let nlu = sr.name_len.to_u64()
+            if nlu > name_budget - st.name_sum { st.err = 2; break }
+            st.name_sum += nlu
+            slot_stat_push(mut st, sr, base, wide_slot && !init_wide_slot)
+            sv.push(sr)
+            cp += slot_sz
+        }
+        (sv, st.err, st.ids_sorted, st.spans_sorted, st.all_nz, init_wide_slot || st.wide, st.name_sum)
+    }
+    if sl_err != 0 || (wide_slot && !saw_wide_slot) || slot_name_sum != h.slot_name_sum { fail .CorruptSidecar }
+    p += h.n_slots * slot_sz
+
+    let slots_v = slots.view_of()
+    if !ids_sorted && !slot_ids_unique(slots_v) { fail .CorruptSidecar }
+    let use_direct_slots = spans_sorted && all_nz
+    let slot_spans: Vec<SpanKey> = if !spans_sorted || (h.n_rev_ext > 0 && !use_direct_slots) {
+        let .Some(sp) = build_disjoint_slot_spans(slots_v) else { fail .CorruptSidecar }
+        sp
+    } else {
+        []
+    }
+
+    let fixed_atoms = decode_fixed_raw(raw, p, h.n_fixed, cb, name_budget)?
+    p += h.n_fixed * FIXED_REC
+
+    let target = h.target
+    let n_str = h.n_str
+    let symtab_pool = h.symtab_pool
+    let wide_sym = h.wide_sym
+    let sym_sz = sym_rec_size(wide_sym)
+    let p_syms = p
+    let symbols: Vec<SymRecord> = if h.n_syms >= PAR_CODEC_MIN_RECS {
+        // `SymRecord` has 20 scalar leaves (> v0.0.23's 16-leaf zeroing-alloc cap),
+        // so initialize via `par_map_dynamic` to avoid a serial `Vec.filled` pass.
+        let idxs: Vec<u32> = Vec.filled(h.n_syms, 0)
+        let icl = codec_chunk_len(h.n_syms, w, 16_384)
+        {
+            let isl = idxs.slice_mut(0, h.n_syms)
+            std.tasks.par_for_chunks_mut<u32>(mut isl, icl, |ci: u64, mut chunk: [u32]| -> () {
+                let b = (ci * icl).to_u32()
+                for j in 0..chunk.len() { chunk[j] = b + j.to_u32() }
+            })
+        }
+        let scl = codec_chunk_len(h.n_syms, w, 4096)
+        let sym_bad = std.sync.Atomic.new(0u32)
+        let sym_wide = std.sync.Atomic.new(0u32)
+        let zsy = zero_sym_rec()
+        let ys = std.tasks.par_map_dynamic<u32, SymRecord>(idxs.view_of(), scl, |iu: u32| -> SymRecord {
+            let cp = p_syms + iu.to_u64() * sym_sz
+            let opt = if wide_sym {
+                decode_one_sym_wide(raw, cp, slots_v, target, n_str, symtab_pool)
+            } else {
+                decode_one_sym_compact(raw, cp, base, slots_v, target, n_str, symtab_pool)
+            }
+            match opt {
+                .Some(sy) => {
+                    if wide_sym && sym_wide.load(.Relaxed) == 0 && sym_needs_wide(sy, base) {
+                        sym_wide.store(1, .Relaxed)
+                    }
+                    sy
+                }
+                .None => {
+                    sym_bad.store(1, .Relaxed)
+                    zsy.clone()
+                }
+            }
+        })
+        if sym_bad.load(.Relaxed) != 0 { fail .CorruptSidecar }
+        if wide_sym && sym_wide.load(.Relaxed) == 0 { fail .CorruptSidecar }
+        // Enforce cumulative symbol name budget BEFORE `valid_sym_order_par` touches `strtab`.
+        let yv = ys.view_of()
+        let nc = (h.n_syms - 1) / scl + 1
+        let sums = std.tasks.run_workers<u64>(nc, |ci: u64| -> u64 {
+            let lo = ci * scl
+            let hi = std.num.min(h.n_syms, lo + scl)
+            let acc: u64 = 0
+            for i in lo..hi { acc += yv[i].name_len.to_u64() }
+            acc
+        })
+        let tot_nm: u64 = 0
+        for cs in sums.view_of() {
+            if cs > name_budget - tot_nm { fail .CorruptSidecar }
+            tot_nm += cs
+        }
+        if tot_nm != h.sym_name_sum { fail .CorruptSidecar }
+        ys
+    } else {
+        let ys: Vec<SymRecord> = Vec.with_capacity(h.n_syms)
+        let nsum: u64 = 0
+        let saw_ws = false
+        let cp = p_syms
+        for _ in 0..h.n_syms {
+            let opt = if wide_sym {
+                decode_one_sym_wide(raw, cp, slots_v, target, n_str, symtab_pool)
+            } else {
+                decode_one_sym_compact(raw, cp, base, slots_v, target, n_str, symtab_pool)
+            }
+            let .Some(sy) = opt else { fail .CorruptSidecar }
+            let nlu = sy.name_len.to_u64()
+            if nlu > name_budget - nsum { fail .CorruptSidecar }
+            nsum += nlu
+            if wide_sym && !saw_ws && sym_needs_wide(sy, base) { saw_ws = true }
+            ys.push(sy)
+            cp += sym_sz
+        }
+        if (wide_sym && !saw_ws) || nsum != h.sym_name_sum { fail .CorruptSidecar }
+        ys
+    }
+    p += h.n_syms * sym_sz
+
+    apply_sym_ext_raw(raw, p, h, mut symbols)?
+    p += h.n_sym_ext * SYM_EXT_REC
+    let syms_v = symbols.view_of()
+
+    let p_ord = p
+    let n_syms = h.n_syms
+    let sym_order: Vec<u32> = if n_syms >= PAR_CODEC_MIN_RECS * 4 {
+        let ov: Vec<u32> = Vec.filled(n_syms, 0)
+        let ocl = codec_chunk_len(n_syms, w, 16_384)
+        let obad = std.sync.Atomic.new(0u32)
+        {
+            let osl = ov.slice_mut(0, n_syms)
+            std.tasks.par_for_chunks_mut<u32>(mut osl, ocl, |ci: u64, mut chunk: [u32]| -> () {
+                let cp = p_ord + ci * ocl * 4
+                for elem in mut chunk {
+                    let oi = std.bytes.load_u32_le(raw, cp)
+                    if oi.to_u64() >= n_syms { obad.store(1, .Relaxed); return }
+                    elem = oi
+                    cp += 4
+                }
+            })
+        }
+        if obad.load(.Relaxed) != 0 { fail .CorruptSidecar }
+        ov
+    } else {
+        let ov: Vec<u32> = Vec.with_capacity(n_syms)
+        let cp = p_ord
+        for _ in 0..n_syms {
+            let oi = std.bytes.load_u32_le(raw, cp)
+            if oi.to_u64() >= n_syms { fail .CorruptSidecar }
+            ov.push(oi)
+            cp += 4
+        }
+        ov
+    }
+    p += n_syms * 4
+
+    let p_cd = p
+    let (comdats, comdat_name_sum) = decode_comdats_raw(raw, p_cd, h.n_comdats, n_str, name_budget)?
+    if comdat_name_sum != h.comdat_name_sum { fail .CorruptSidecar }
+    p += h.n_comdats * COMDAT_REC
+    if !valid_comdat_order_raw_par(raw, p_cd, p, h.n_comdats, h.str_off, w) {
+        fail .CorruptSidecar
+    }
+    p += h.n_comdats * 4
+
+    let shard_meta = decode_smeta_raw(raw, p, h)?
+    p += h.n_smeta * SMETA_REC
+
+    let p_de = p
+    let dyn_edges: Vec<DynEdge> = if h.n_dedge >= PAR_CODEC_MIN_RECS {
+        let zde = DynEdge { shard: 0, sym_idx: 0, strong: false, imports: false, src_rank: 0 }
+        let dv: Vec<DynEdge> = Vec.filled(h.n_dedge, zde)
+        let dcl = codec_chunk_len(h.n_dedge, w, 8192)
+        let dbad = std.sync.Atomic.new(0u32)
+        {
+            let dsl = dv.slice_mut(0, h.n_dedge)
+            std.tasks.par_for_chunks_mut<DynEdge>(mut dsl, dcl, |ci: u64, mut chunk: [DynEdge]| -> () {
+                let cp = p_de + ci * dcl * DEDGE_REC
+                for elem in mut chunk {
+                    if raw[cp + DEDGE_OFF_FLAGS] > 3 {
+                        dbad.store(1, .Relaxed)
+                        return
+                    }
+                    let de = load_dedge_rec(raw, cp)
+                    let fl = EdgeFlags { strong: de.strong, imports: de.imports }
+                    if de.sym_idx.to_u64() >= n_syms || de.src_rank >= linker.core.NIL - 1
+                        || !valid_edge(syms_v[de.sym_idx.to_u64()].tag, fl) {
+                        dbad.store(1, .Relaxed)
+                        return
+                    }
+                    elem = de
+                    cp += DEDGE_REC
+                }
+            })
+        }
+        if dbad.load(.Relaxed) != 0 { fail .CorruptSidecar }
+        dv
+    } else {
+        let dv: Vec<DynEdge> = Vec.with_capacity(h.n_dedge)
+        let cp = p_de
+        for _ in 0..h.n_dedge {
+            if raw[cp + DEDGE_OFF_FLAGS] > 3 { fail .CorruptSidecar }
+            let de = load_dedge_rec(raw, cp)
+            let fl = EdgeFlags { strong: de.strong, imports: de.imports }
+            if de.sym_idx.to_u64() >= n_syms || de.src_rank >= linker.core.NIL - 1
+                || !valid_edge(syms_v[de.sym_idx.to_u64()].tag, fl) {
+                fail .CorruptSidecar
+            }
+            dv.push(de)
+            cp += DEDGE_REC
+        }
+        dv
+    }
+    p += h.n_dedge * DEDGE_REC
+
+    let dso_dyn_hashes = decode_sorted_u64s_raw(raw, p, h.n_dhash)?
+    p += h.n_dhash * 8
+    let dead_sym_hashes = decode_sorted_u64s_raw(raw, p, h.n_deadh)?
+    p += h.n_deadh * 8
+
+    let rsz = rev_rec_size(target)
+    let p_revs = p
+    let ext_base = p_revs + h.n_revs * rsz
+    let n_rev_ext = h.n_rev_ext
+    if ext_base + n_rev_ext * REV_EXT_REC != h.str_off {
+        fail .CorruptSidecar
+    }
+    let spans_v = slot_spans.view_of()
+    let rev_relocs: Vec<RevReloc> = if h.n_revs >= PAR_CODEC_MIN_RECS {
+        let zrr = RevReloc {
+            file_off: 0, vaddr: 0, addend: 0, src_slot: 0,
+            target_slot: 0, target_sym: 0, sub_slot: 0, insn: 0, kind: .Pc32,
+        }
+        let rv: Vec<RevReloc> = Vec.filled(h.n_revs, zrr)
+        let rcl = codec_chunk_len(h.n_revs, w, 8192)
+        let nc = (h.n_revs - 1) / rcl + 1
+        let rstats_mu = std.sync.Mutex.new(Vec.filled(nc, RevChunkStat { ok: false, first_ext: 0, ext_cnt: 0 }))
+        {
+            let rsl = rv.slice_mut(0, h.n_revs)
+            std.tasks.par_for_chunks_mut<RevReloc>(mut rsl, rcl, |ci: u64, mut chunk: [RevReloc]| -> () {
+                let cp = p_revs + ci * rcl * rsz
+                let ok = true
+                let first_ext: u64 = 0
+                let ext_cnt: u64 = 0
+                for elem in mut chunk {
+                    let .Some((rr, ei)) = decode_one_rev(raw, cp, ext_base, n_rev_ext, cb, slots_v, spans_v, use_direct_slots, slabs_v, syms_v) else {
+                        ok = false
+                        break
+                    }
+                    if ei != linker.core.NIL {
+                        let eiu = ei.to_u64()
+                        if ext_cnt == 0 {
+                            first_ext = eiu
+                            ext_cnt = 1
+                        } else if eiu == first_ext + ext_cnt {
+                            ext_cnt += 1
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    elem = rr
+                    cp += rsz
+                }
+                let fin = RevChunkStat { ok, first_ext, ext_cnt }
+                rstats_mu.with(|mut arr: Vec<RevChunkStat>| -> () { arr[ci] = fin })
+            })
+        }
+        let rstats = rstats_mu.into_inner()
+        let cur_ext: u64 = 0
+        for rs in rstats.view_of() {
+            if !rs.ok { fail .CorruptSidecar }
+            if rs.ext_cnt > 0 {
+                if rs.first_ext != cur_ext { fail .CorruptSidecar }
+                cur_ext += rs.ext_cnt
+            }
+        }
+        if cur_ext != n_rev_ext { fail .CorruptSidecar }
+        rv
+    } else {
+        let rv: Vec<RevReloc> = Vec.with_capacity(h.n_revs)
+        let cp = p_revs
+        let ext_seen: u64 = 0
+        for _ in 0..h.n_revs {
+            let .Some((rr, ei)) = decode_one_rev(raw, cp, ext_base, n_rev_ext, cb, slots_v, spans_v, use_direct_slots, slabs_v, syms_v) else {
+                fail .CorruptSidecar
+            }
+            if ei != linker.core.NIL {
+                if ei.to_u64() != ext_seen { fail .CorruptSidecar }
+                ext_seen += 1
+            }
+            rv.push(rr)
+            cp += rsz
+        }
+        if ext_seen != n_rev_ext { fail .CorruptSidecar }
+        rv
+    }
+
+    let str_src = raw[h.str_off..h.str_off + n_str]
+    let strtab: Vec<u8> = if n_str >= PAR_CODEC_MIN_BYTES {
+        let stv: Vec<u8> = Vec.filled(n_str, 0)
+        let scl = codec_chunk_len(n_str, w, 262_144)
+        {
+            let ssl = stv.slice_mut(0, n_str)
+            std.tasks.par_for_chunks_mut<u8>(mut ssl, scl, |ci: u64, mut chunk: [u8]| -> () {
+                let lo = ci * scl
+                let _ = std.slice.copy_bytes(mut chunk, str_src[lo..lo + chunk.len()])
+            })
+        }
+        stv
+    } else {
+        let stv: Vec<u8> = Vec.with_capacity(n_str)
+        if n_str > 0 { stv.push_bytes(str_src) }
+        stv
+    }
+
+    if !valid_sym_order_par(sym_order.view_of(), syms_v, strtab.view_of(), w) {
+        fail .CorruptSidecar
+    }
+    let lay = base_layout_of(h)
+    let _ = validate_base_indexes_raw_par(raw, h, lay, dedge_slice_is_sorted(dyn_edges.view_of()), w)?
+
+    let arenas = DecodedArenas {
+        slabs: move slabs, slots: move slots, fixed_atoms: move fixed_atoms,
+        symbols: move symbols, sym_order: move sym_order, comdats: move comdats,
+        shard_meta: move shard_meta, dyn_edges: move dyn_edges,
+        dso_dyn_hashes: move dso_dyn_hashes, dead_sym_hashes: move dead_sym_hashes,
+        rev_relocs: move rev_relocs, stamps: move stamps, strtab: move strtab,
+    }
+    assemble_decoded_state(h, move arenas)
+}
+
+/// Verify a Shape A sidecar's manifest, `chunk_table` root, AND full body
+/// SHA-256 in parallel (plus `stamp_strs == strtab` equality) before any body
+/// arena allocation.
+priv fn decode_base_verified_par(raw: [u8], threads: u32) -> (DecodedHdr, Vec<InputStamp>) needs { std.tasks.Tasks } fails { FallbackReason } {
+    let (h, stamps) = decode_manifest_verified(raw, false)?
+    verify_base_chunks_par(raw, h, threads)?
+    verify_stamp_strs_match(raw, h, stamps.view_of())?
+    (h, stamps)
+}
+
+/// Parallel twin of `State.decode_if` using up to `threads` workers (clamped to
+/// 64) for the v14 chunked SHA-256 verification and (when `check` returns
+/// `true`) arena decoding and `sym_order`/`comdat_order` validation. Verifies
+/// both `manifest_digest` and the full body digest before calling `check`.
+/// Rejects `FLAG_DELTA` heads with `CorruptSidecar`. Delegates directly to
+/// `State.decode_if` when `threads <= 1`.
+pub fn State.decode_if_par<T>(
+    raw: [u8],
+    threads: u32,
+    check: SidecarProbe -> (bool, T) from { check } fails E,
+) -> (Option<State>, T) needs { std.tasks.Tasks } fails { FallbackReason, E } {
+    if threads <= 1 {
+        return State.decode_if(raw, check)?
+    }
+    let (h, stamps) = decode_base_verified_par(raw, threads)?
+    let probe = make_probe(raw, h, stamps.view_of())
+    let (need_full, out) = check(probe)?
+    if !need_full {
+        return (.None, out)
+    }
+    let st = decode_body_par(raw, h, move stamps, threads)?
+    (.Some(st), out)
+}

@@ -79,6 +79,7 @@ enum {
     BLOOD_IOS_EDITOR_SYNC_HEADER_BYTES = 92u,
     BLOOD_IOS_SHEET_SPEC_BYTES         = 16u,
     BLOOD_IOS_ALERT_SLOT_HEADER_BYTES  = 20u,
+    BLOOD_IOS_MAX_MENU_WIRE_BYTES      = 1u + 512u * (14u + 256u),
 
     // Inbound event payload sizes.
     BLOOD_IOS_EDITOR_EDIT_HEADER_BYTES = 40u,
@@ -143,6 +144,21 @@ enum {
     BLOOD_IOS_MENU_FLAG_CONTEXT_LONG_PRESS = 1u << 1,
     BLOOD_IOS_MENU_FLAG_OVERLAY            = 1u << 2,
     BLOOD_IOS_MENU_FLAG_HAS_CLIP           = 1u << 7,
+};
+
+// ui.Menu v1 wire constants (pkg/ui/menu.blood), pinned in seams_tests.blood.
+enum {
+    BLOOD_IOS_MENU_WIRE_VERSION      = 1u,
+    BLOOD_IOS_MENU_TAG_ITEM          = 1u,
+    BLOOD_IOS_MENU_TAG_LINE          = 2u,
+    BLOOD_IOS_MENU_TAG_SUBMENU_START = 3u,
+    BLOOD_IOS_MENU_TAG_SUBMENU_END   = 4u,
+    BLOOD_IOS_MENU_ITEM_ENABLED      = 1u,
+    BLOOD_IOS_MENU_ITEM_CHECKED      = 2u,
+    BLOOD_IOS_MENU_ITEM_HAS_KEY      = 4u,
+    BLOOD_IOS_MAX_MENU_DEPTH         = 8u,
+    BLOOD_IOS_MAX_MENU_NODES         = 512u,
+    BLOOD_IOS_MAX_MENU_LABEL_BYTES   = 256u,
 };
 
 // EditorSync flags (u16 at offset 72; bits 14..15 are wire-only presence bits).

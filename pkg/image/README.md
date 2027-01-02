@@ -117,10 +117,23 @@ producers write zeroed or uninitialized alpha bytes.
 `image.resize(src, w, h)` uses high-precision premultiplied Lanczos3. It delays
 rounding until after both passes. `resize_with_cap` takes an additional pixel budget.
 
-`image.resample(src, w, h, filter)` matches Pillow 13 RGBA8, including intermediate
-byte rounding, premultiplication and pass order. Filters: `.Nearest`, `.Box`,
-`.Bilinear`, `.Hamming`, `.Bicubic`, `.Lanczos`, `.Mks2013`, `.Mks2021`.
+`image.resample(src, w, h, filter)` matches Pillow 13 RGBA8 for its eight filters
+(`.Nearest`, `.Box`, `.Bilinear`, `.Hamming`, `.Bicubic`, `.Lanczos`, `.Mks2013`,
+`.Mks2021`), including intermediate byte rounding, premultiplication and pass order,
+and adds `.Hermite` and `.Gaussian` using the same pixel-center and rounding rules.
 Identity and nearest preserve hidden RGB; filtered pixels may lose it.
+
+`SampleLayout` (`.Luma8`, `.Rgb8`, `.Rgba8Straight`, `.Rgba8Premul`) and
+`ResamplePlan.new(src_w, src_h, dst_w, dst_h, layout, filter)` precompute axis
+plans once; `resample`, `resample_into` and `resample_region_into` (with a
+caller-owned `ResampleScratch` from `ResampleScratch.new()`) reuse them for
+tight or strided buffers, and `src_size`, `dst_size`, `layout` and `filter`
+report plan metadata. `.Rgba8Premul` filters premultiplied channels directly and
+clamps R, G, and B to alpha after every pass (including identity and nearest).
+Reused plans prioritize plan reuse and strided region-write flexibility with
+deterministic filter parity across channel layouts (using caller-owned
+`ResampleScratch` intermediate buffers), while `image.resample` remains faster for
+one-shot opaque RGBA resizes today.
 
 `image.crop(src, rect)` copies a half-open `Rect` into a tightly packed RGBA8 image,
 preserving RGB behind zero alpha. `image.resample_region(src, rect, w, h, filter)`

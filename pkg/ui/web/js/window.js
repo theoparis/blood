@@ -1,6 +1,6 @@
 import {
   ABI_VERSION, HEADER_WORDS, HEADER_BYTES, MAX_EDIT_BYTES,
-  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
+  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
   HEADER, STRIDE, A11Y, SURFACE, decodeWakeup,
 } from './abi.js'
 import { readRuns } from './render.js'
@@ -34,15 +34,57 @@ function toBasisU64(basis, fallback) {
   throw RangeError(`Invalid edit basis (${basis})`)
 }
 
+// Captured at load time for realm-independent brand checks (e.g. a `WebAssembly.Module` or
+// `ArrayBuffer` compiled in a same-origin parent/iframe realm where `instanceof` is false).
+const nativeModuleImports = typeof WebAssembly !== 'undefined' ? WebAssembly.Module.imports : null
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get ?? null
+
+function readWasmModuleImports(value) {
+  if (!value || typeof value !== 'object' || !nativeModuleImports) return null
+  try { return nativeModuleImports(value) } catch { return null }
+}
+
+function isBufferSource(value) {
+  if (!value || typeof value !== 'object') return false
+  if (ArrayBuffer.isView(value)) return true
+  if (!arrayBufferByteLength) return false
+  try { arrayBufferByteLength.call(value); return true } catch { return false }
+}
+
+// Realm-independent check for a `WebAssembly.Module` or `BufferSource` accepted by `openWindow`.
+export function isWasmSource(value) {
+  return isBufferSource(value) || readWasmModuleImports(value) !== null
+}
+
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-export async function openWindow(bytes, width, height, reduced) {
-  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, {})
-  if (WebAssembly.Module.imports(module).length) throw Error('Unexpected imports')
+// `source` may be a `BufferSource` or a precompiled `WebAssembly.Module` (including from another
+// same-origin realm; checked for zero imports before instantiation).
+// `opts.open(exports, width, height, reducedFlag)` overrides `exports.open_surface` and must
+// synchronously return a non-zero handle unchanged in the type expected by the module's surface
+// exports (not a `Promise`; Blood's `u64` preview ABI requires `bigint`, while a safe-integer
+// `number` works only with exports that accept `Number` handles).
+export async function openWindow(source, width, height, reduced, opts = {}) {
+  const openFn = opts?.open
+  if (openFn !== undefined && typeof openFn !== 'function') {
+    throw TypeError('openWindow opts.open must be a function')
+  }
+  const modImports = isBufferSource(source) ? null : readWasmModuleImports(source)
+  let instance
+  if (modImports !== null) {
+    if (modImports.length) throw Error('Unexpected imports')
+    instance = await WebAssembly.instantiate(source, {})
+  } else {
+    const res = await WebAssembly.instantiate(source, {})
+    if (WebAssembly.Module.imports(res.module).length) throw Error('Unexpected imports')
+    instance = res.instance
+  }
+  const e = instance.exports
   let dead = false
   let lastFocus = 0n
   let lastFocusRev = 0n
+  let cached = null
 
   // Any exception escaping a Wasm export (including `RangeError` on call-stack exhaustion,
   // not only `WebAssembly.RuntimeError`) retires the instance; JS-side validation and
@@ -53,6 +95,7 @@ export async function openWindow(bytes, width, height, reduced) {
       return fn()
     } catch (err) {
       dead = true
+      cached = null
       throw err instanceof WebAssembly.RuntimeError ? formatTrap(e, err) : err
     }
   }
@@ -116,8 +159,13 @@ export async function openWindow(bytes, width, height, reduced) {
   }
 
   if (typeof e.__wasm_call_ctors === 'function') callExport(() => e.__wasm_call_ctors())
-  const handle = callExport(() => e.open_surface(width, height, reduced ? 1 : 0))
+  const reducedFlag = reduced ? 1 : 0
+  const handle = callExport(() => openFn ? openFn(e, width, height, reducedFlag) : e.open_surface(width, height, reducedFlag))
   if (!handle) throw Error('Failed to open window')
+  if (typeof handle !== 'bigint' && !Number.isSafeInteger(handle)) {
+    if (typeof handle === 'object' || typeof handle === 'function') Promise.resolve(handle).catch(() => {})
+    throw TypeError('openWindow opts.open must synchronously return a bigint or safe integer handle')
+  }
 
   let headerPtr
   try {
@@ -150,6 +198,28 @@ export async function openWindow(bytes, width, height, reduced) {
   function viewBytes(plane, count) {
     if (count === 0 || !plane.ptr) return EMPTY_U8
     return new Uint8Array(e.memory.buffer, plane.ptr, count * plane.stride)
+  }
+
+  function makeViews(c) {
+    return {
+      quads: viewBytes(planes.quads, c.nq),
+      tris: viewBytes(planes.tris, c.nt),
+      icons: viewBytes(planes.icons, c.ni),
+      glyphs: viewBytes(planes.glyphs, c.ng),
+      strokes: viewBytes(planes.strokes, c.ns),
+      images: viewBytes(planes.images, c.nim),
+      clips: viewBytes(planes.clips, c.nc),
+      text: viewBytes(planes.text, c.ntext),
+      names: viewBytes(planes.names, c.nnames),
+      runBytes: viewBytes(planes.runs, c.nr),
+    }
+  }
+
+  function sameCounts(c, nq, nt, ni, nr, ng, ns, nim, nc, ntext, nctrl, nnames, nsurf) {
+    return c.nq === nq && c.nt === nt && c.ni === ni
+      && c.nr === nr && c.ng === ng && c.ns === ns
+      && c.nim === nim && c.nc === nc && c.ntext === ntext
+      && c.nctrl === nctrl && c.nnames === nnames && c.nsurf === nsurf
   }
 
   function readControls(buffer, count, nameBytes) {
@@ -213,6 +283,7 @@ export async function openWindow(bytes, width, height, reduced) {
     close() {
       if (dead) return
       dead = true
+      cached = null
       e.close_surface(handle)
       e.blood_free(headerPtr, HEADER_BYTES)
       for (const plane of Object.values(planes)) {
@@ -225,16 +296,19 @@ export async function openWindow(bytes, width, height, reduced) {
     },
     // Returns the stepped frame snapshot. Borrowed `Uint8Array` plane views are invalidated
     // (or detached if Wasm linear memory grows) on the next `step()`, `edit()`, or `close()`.
+    // On `unchanged` frames with matching plane counts and focus-value range, plane views (when
+    // `memory.buffer` has not grown) and decoded `controls`, `surfaces`, and `runs` are reused;
+    // callers must treat them as read-only.
     step(now, kind = 0, mods = 0, a = 0, b = 0) {
       const nowNs = msToNs(now)
       return guard(() => {
         const ok = callExport(() => e.step_surface(
           handle, nowNs, kind, mods, a, b, headerPtr, HEADER_WORDS,
         ))
-        if (!ok) throw Error('Surface rejected frame')
+        if (!ok) { cached = null; throw Error('Surface rejected frame') }
         const hv = new DataView(e.memory.buffer, headerPtr, HEADER_BYTES)
         const abi = hv.getUint32(HEADER.abi, true)
-        if (abi !== ABI_VERSION) throw Error(`Unsupported ui_web ABI version ${abi}`)
+        if (abi !== ABI_VERSION) { cached = null; throw Error(`Unsupported ui_web ABI version ${abi}`) }
         const flags = hv.getUint32(HEADER.flags, true)
         const wantQuads = hv.getUint32(HEADER.quads, true)
         const wantTris = hv.getUint32(HEADER.tris, true)
@@ -255,64 +329,104 @@ export async function openWindow(bytes, width, height, reduced) {
         const glassLayers = hv.getUint32(HEADER.glassLayers, true)
         const glyphLayers = hv.getUint32(HEADER.glyphLayers, true)
         const focusRev = hv.getBigUint64(HEADER.focusRev, true)
-        const hasFocusValue = !(flags & FLAG_QUIT) && !!(flags & FLAG_HAS_FOCUS_VALUE)
+        const quit = !!(flags & FLAG_QUIT)
+        const unchanged = !quit && !!(flags & FLAG_UNCHANGED)
+        const hasFocusValue = !quit && !!(flags & FLAG_HAS_FOCUS_VALUE)
         const focusValueAt = hasFocusValue ? hv.getUint32(HEADER.focusValueAt, true) : 0
         const focusValueLen = hasFocusValue ? hv.getUint32(HEADER.focusValueLen, true) : 0
 
-        const nq = pull(planes.quads, wantQuads)
-        const nt = pull(planes.tris, wantTris)
-        const ni = pull(planes.icons, wantIcons)
-        const nr = pull(planes.runs, wantRuns)
-        const ng = pull(planes.glyphs, wantGlyphs)
-        const ns = pull(planes.strokes, wantStrokes)
-        const nim = pull(planes.images, wantImages)
-        const nc = pull(planes.clips, wantClips)
-        const ntext = pull(planes.text, wantText)
-        const nctrl = pull(planes.controls, wantCtrl)
-        const nnames = pull(planes.names, wantNames)
-        const nsurf = pull(planes.surfaces, wantSurf)
+        let snap = cached
+        const canReuse = unchanged && snap !== null
+          && sameCounts(
+            snap, wantQuads, wantTris, wantIcons, wantRuns, wantGlyphs, wantStrokes,
+            wantImages, wantClips, wantText, wantCtrl, wantNames, wantSurf,
+          )
+          && snap.hasFocusValue === hasFocusValue
+          && snap.focusValueAt === focusValueAt
+          && snap.focusValueLen === focusValueLen
 
-        // Refresh memory.buffer after any blood_alloc that may have called memory.grow.
-        const buffer = e.memory.buffer
-        const clips = viewBytes(planes.clips, nc)
-        const controls = readControls(buffer, nctrl, nnames)
-        const surfaces = readSurfaces(buffer, nsurf)
-        const runs = readRuns(buffer, planes.runs.ptr, nr, planes.text.ptr, ntext, clips, nc)
-        let focusValue = null
-        if (hasFocusValue) {
-          if (focusValueAt + focusValueLen > ntext) throw Error('Invalid focus value range')
-          focusValue = focusValueLen > 0
-            ? decoder.decode(new Uint8Array(buffer, planes.text.ptr + focusValueAt, focusValueLen))
-            : ''
+        if (canReuse) {
+          // Refresh borrowed views if step_surface() or an intervening edit() grew linear memory.
+          const buffer = e.memory.buffer
+          if (snap.buffer !== buffer) {
+            const views = makeViews(snap)
+            snap.buffer = buffer
+            snap.views = views
+          }
+        } else {
+          // Clear before pulling so a partial overwrite or thrown alloc/decode never stays cached.
+          cached = null
+          const nq = pull(planes.quads, wantQuads)
+          const nt = pull(planes.tris, wantTris)
+          const ni = pull(planes.icons, wantIcons)
+          const nr = pull(planes.runs, wantRuns)
+          const ng = pull(planes.glyphs, wantGlyphs)
+          const ns = pull(planes.strokes, wantStrokes)
+          const nim = pull(planes.images, wantImages)
+          const nc = pull(planes.clips, wantClips)
+          const ntext = pull(planes.text, wantText)
+          const nctrl = pull(planes.controls, wantCtrl)
+          const nnames = pull(planes.names, wantNames)
+          const nsurf = pull(planes.surfaces, wantSurf)
+
+          // Refresh memory.buffer after any blood_alloc that may have called memory.grow.
+          const buffer = e.memory.buffer
+          const counts = { nq, nt, ni, nr, ng, ns, nim, nc, ntext, nctrl, nnames, nsurf }
+          const views = makeViews(counts)
+          const controls = readControls(buffer, nctrl, nnames)
+          const surfaces = readSurfaces(buffer, nsurf)
+          const runs = readRuns(buffer, planes.runs.ptr, nr, planes.text.ptr, ntext, views.clips, nc)
+          let focusValue = null
+          if (hasFocusValue) {
+            if (focusValueAt + focusValueLen > ntext) throw Error('Invalid focus value range')
+            focusValue = focusValueLen > 0
+              ? decoder.decode(new Uint8Array(buffer, planes.text.ptr + focusValueAt, focusValueLen))
+              : ''
+          }
+          snap = {
+            ...counts, buffer, views, controls, surfaces, runs,
+            hasFocusValue, focusValueAt, focusValueLen, focusValue,
+          }
+          // Only cache complete, non-quit snapshots so short/over reads retry on the next step.
+          if (!quit && sameCounts(
+            snap, wantQuads, wantTris, wantIcons, wantRuns, wantGlyphs, wantStrokes,
+            wantImages, wantClips, wantText, wantCtrl, wantNames, wantSurf,
+          )) {
+            cached = snap
+          }
         }
+        const v = snap.views
         lastFocus = focus
         lastFocusRev = focusRev
         return {
           abi,
-          quit: !!(flags & FLAG_QUIT),
+          quit,
           selection: [anchor, caret],
-          controls,
-          surfaces,
+          controls: snap.controls,
+          surfaces: snap.surfaces,
           ring: !!(flags & FLAG_RING),
-          modal: !(flags & FLAG_QUIT) && !!(flags & FLAG_MODAL),
+          modal: !quit && !!(flags & FLAG_MODAL),
+          unchanged,
+          planesReused: canReuse,
+          pointerCapture: !quit && !!(flags & FLAG_POINTER_CAPTURE),
           wakeup: decodeWakeup(flags, deadlineNs),
           focus,
           focusRev,
-          focusValue,
+          focusValue: snap.focusValue,
           glassLayers,
           glyphLayers,
-          memoryBytes: buffer.byteLength,
-          quads: viewBytes(planes.quads, nq), count: nq,
-          tris: viewBytes(planes.tris, nt), triCount: nt,
-          icons: viewBytes(planes.icons, ni), iconCount: ni,
-          glyphs: viewBytes(planes.glyphs, ng), glyphCount: ng,
-          strokes: viewBytes(planes.strokes, ns), strokeCount: ns,
-          images: viewBytes(planes.images, nim), imageCount: nim,
-          clips, clipCount: nc,
-          text: viewBytes(planes.text, ntext), textBytes: ntext,
-          names: viewBytes(planes.names, nnames), nameBytes: nnames,
-          runBytes: viewBytes(planes.runs, nr),
-          runs,
+          memoryBytes: snap.buffer.byteLength,
+          quads: v.quads, count: snap.nq,
+          tris: v.tris, triCount: snap.nt,
+          icons: v.icons, iconCount: snap.ni,
+          glyphs: v.glyphs, glyphCount: snap.ng,
+          strokes: v.strokes, strokeCount: snap.ns,
+          images: v.images, imageCount: snap.nim,
+          clips: v.clips, clipCount: snap.nc,
+          text: v.text, textBytes: snap.ntext,
+          names: v.names, nameBytes: snap.nnames,
+          runBytes: v.runBytes,
+          runs: snap.runs,
         }
       })
     },

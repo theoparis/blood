@@ -111,9 +111,9 @@ mismatch before returning).
 
 ## Using another TLS library
 
-Only `http.HttpStream` and its helpers use the `http.Tls` service and can swap libraries via
+Only `http.client.HttpStream` and its helpers use the `http.Tls` service and can swap libraries via
 another layer. Other HTTP clients/servers and `pkg/pg` call `pkg/tls` directly:
-`http.ClientFetch`, `http.Client.Reactor`, `http.H2Socket`, `http.accept_tls`.
+`http.client.ClientFetch`, `http.client.Reactor`, `http.client.H2Socket`, `http.client.accept_tls`.
 
 ## CI verification coverage
 

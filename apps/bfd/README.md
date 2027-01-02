@@ -24,7 +24,9 @@ bfd -e rs -X rustfmt {}   # run one command for all results
 
 ## Flags
 
-- `[PATTERN] [PATH...]`: smart case (insensitive unless the pattern has uppercase ASCII); default pattern matches all, default path `.`.
+- `[PATTERN] [PATH...]`: smart case (insensitive unless a pattern has uppercase
+  ASCII, or for a regex any uppercase letter; the `S` in `\S` doesn't count);
+  default pattern matches all, default path `.`.
 - `-e, --extension EXT` (repeatable), `-t, --type TYPE` (`f`, `d`, `l`, `x`, `e`, `s`, `p`, `b`, `c`, repeatable), `-d, --max-depth N`, `--min-depth N`, `--exact-depth N`.
 - `-H, --hidden`, `-I, --no-ignore`, `--no-ignore-vcs` / `--ignore-vcs`, `--no-ignore-parent` / `--ignore-parent`, `--no-require-git` / `--require-git`, `--ignore-file FILE` (repeatable), `--ignore-contain NAME` (repeatable), `-u, --unrestricted`.
 - `-E, --exclude GLOB`, `--and PATTERN` (repeatable), `-C, --base-directory DIR`, `--search-path DIR`, `--tracked`, `--show-errors`.

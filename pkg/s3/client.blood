@@ -1,0 +1,1370 @@
+/// S3-compatible object storage client over `http.Client`, `s3.sigv4`, `crypto.Crypto`, and `xml`.
+namespace s3
+
+priv const MAX_ERROR_XML_BYTES: u64 = 65_536
+priv const MAX_META_XML_BYTES: u64 = 262_144
+priv const MAX_DELETE_XML_BYTES: u64 = 2_097_152
+priv const MAX_COMPLETE_REQ_XML_BYTES: u64 = 4_194_304
+priv const MAX_LIST_XML_BYTES: u64 = 8_388_608
+priv const READ_CHUNK_BYTES: u64 = 16_384
+priv const MAX_KEY_BYTES: u64 = 1024
+priv const MAX_DELETE_KEYS: u64 = 1000
+priv const MAX_LIST_KEYS: u32 = 1000
+priv const MAX_PARTS: u64 = 10_000
+priv const MIN_PART_BYTES: u64 = 5_242_880
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const META_PREFIX: str = "x-amz-meta-"
+priv const OCTET_STREAM: str = "application/octet-stream"
+priv const APPLICATION_XML: str = "application/xml"
+
+@derive(Copy, Eq)
+priv enum TimeoutKind {
+    Buffered
+    Streaming
+}
+
+@derive(Copy, Eq)
+priv enum PutHeaderMode {
+    ObjectWithBody
+    ObjectEmpty
+    MultipartInit
+}
+
+priv struct Target {
+    priv host: str
+    priv raw_path: str
+}
+
+priv struct RequestSpec {
+    priv method: http.Method
+    priv target: Target
+    priv query: Vec<(str, str)>
+    priv headers: Vec<(str, str)>
+    priv payload: s3.sigv4.PayloadHash
+    priv body: http.ClientBody
+    priv response_cap: u64
+    priv exact_response_cap: bool = false
+    priv timeout_kind: TimeoutKind
+    priv url_error_kind: Error.Kind
+}
+
+/// Validated S3 client. Cheap to borrow across calls; holds no sockets or mutable state.
+pub struct Client {
+    priv scheme: http.Scheme
+    priv authority: str
+    priv region_name: str
+    priv credentials: s3.sigv4.Credentials
+    priv addressing: AddressingStyle
+    priv max_response_bytes: u64
+    priv timeout_ms: Option<u64>
+}
+
+/// Validates `config` and constructs a [[Client]].
+///
+/// Rejects `http://` endpoints when `tls` is `.RequireHttps`, endpoints containing userinfo, paths,
+/// queries, fragments, backslashes, whitespace, control bytes, or invalid ports, IP-literal
+/// endpoints paired with `.VirtualHosted`, empty/invalid `region_name` or credentials, and
+/// non-positive `timeout` values. Strips a single optional trailing slash and default ports
+/// (`:443` for HTTPS, `:80` for HTTP) so the signed `host` header matches the wire `Host` header.
+pub fn Client.new(move config: Config) -> Client fails { Error } {
+    let Config {
+        endpoint,
+        region_name,
+        credentials,
+        addressing,
+        tls,
+        max_response_bytes,
+        timeout,
+    } = move config
+    let (scheme, authority, is_ip) = parse_endpoint(endpoint, tls)?
+    if addressing is .VirtualHosted && is_ip {
+        fail make_error(.InvalidConfig, "virtual-hosted addressing cannot use an IP literal endpoint")
+    }
+    let scope = s3.sigv4.Scope { region_name: region_name.clone() }
+    scope.validate() catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
+    }
+    credentials.validate() catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
+    }
+    let timeout_ms: Option<u64> = match timeout {
+        .None => .None,
+        .Some(d) => {
+            if d.ns <= 0 {
+                fail make_error(.InvalidConfig, "timeout must be greater than zero")
+            }
+            let ns = d.ns.to_u64()
+            .Some((ns - 1) / NANOS_PER_MILLI + 1)
+        },
+    }
+    Client {
+        scheme,
+        authority,
+        region_name,
+        credentials,
+        addressing,
+        max_response_bytes,
+        timeout_ms,
+    }
+}
+
+/// Downloads an object into memory, bounded by `Config.max_response_bytes` (and by the requested
+/// `ByteRange` span for `Inclusive` and `Suffix`).
+pub fn Client.get(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: GetOptions = GetOptions {},
+) -> Object needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let body_cap = range_body_cap(c.max_response_bytes, options.range)
+    let (opened, range_span) = open_get(c, bucket, key, options, body_cap, .Buffered)?
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let _ = status
+    let data = read_body_capped(mut body, body_cap)?
+    if range_span is .Some((start, end)) {
+        if data.len() == 0 || data.len() - 1 != end - start {
+            fail make_error(.InvalidRange, "HTTP 206 response body length does not match Content-Range")
+        }
+    }
+    let meta = ObjectMeta.from_headers(headers, .Some(data.len()))?
+    Object { meta, body: data }
+}
+
+/// Opens a streaming `GET` response. The caller owns and must close the returned linear
+/// [[http.OpenedResponse]]; non-2xx and invalid range responses are closed before failing.
+/// When `options.range` is `Inclusive { lo: 0, .. }` or `From(0)`, an HTTP `200` response is
+/// accepted and streams the full object if the server ignores `Range` (for
+/// `Inclusive { lo: 0, .. }`, unlike [[Client.get]], which caps the buffered body at the requested
+/// span and fails with
+/// `Error.Kind.LimitExceeded`).
+pub fn Client.get_stream(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: GetOptions = GetOptions {},
+) -> http.OpenedResponse needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let (opened, _) = open_get(c, bucket, key, options, c.max_response_bytes, .Streaming)?
+    opened
+}
+
+/// Fetches object metadata via `HEAD` without downloading the body.
+pub fn Client.head(
+    c: Client,
+    bucket: str,
+    key: str,
+    version_id: Option<str> = .None,
+) -> ObjectMeta needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let query: Vec<(str, str)> = []
+    if version_id is .Some(vid) {
+        validate_query_value(vid, "version_id")?
+        query.push(("versionId", vid.clone()))
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Head,
+        target,
+        query,
+        headers: [],
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: 0,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let (_, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    ObjectMeta.from_headers(headers)?
+}
+
+/// Uploads a buffered object via `PUT`.
+///
+/// Non-empty bodies without `options.content_type` explicitly send and sign
+/// `content-type: application/octet-stream` so the HTTP transport cannot inject an unsigned header.
+pub fn Client.put(
+    c: Client,
+    bucket: str,
+    key: str,
+    body: [u8],
+    options: PutOptions = PutOptions {},
+) -> PutResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    let mode: PutHeaderMode = if body.is_empty() { .ObjectEmpty } else { .ObjectWithBody }
+    append_put_headers(mut headers, options, mode)?
+    let payload = payload_for_mode(body, options.payload_mode)?
+    let req_body: http.ClientBody = if body.is_empty() {
+        .Empty
+    } else {
+        .Bytes { data: body.to_vec() }
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Put,
+        target,
+        query: [],
+        headers,
+        payload,
+        body: req_body,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    read_put_result(move opened)?
+}
+
+/// Opens a streaming `PUT` upload of exactly `content_length` bytes.
+///
+/// `payload_hash` is authoritative (`options.payload_mode` is ignored). Write chunks via
+/// `http.Client.write_body` and finalize with [[Client.finish_put]] (or abort with
+/// `http.Client.abort_body`).
+pub fn Client.put_stream(
+    c: Client,
+    bucket: str,
+    key: str,
+    content_length: u64,
+    payload_hash: s3.sigv4.PayloadHash,
+    options: PutOptions = PutOptions {},
+) -> http.UploadHandle needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    let mode: PutHeaderMode = if content_length > 0 { .ObjectWithBody } else { .ObjectEmpty }
+    append_put_headers(mut headers, options, mode)?
+    let req = build_signed_request(c, RequestSpec {
+        method: .Put,
+        target,
+        query: [],
+        headers,
+        payload: payload_hash,
+        body: .Empty,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Streaming,
+        url_error_kind: .InvalidKey,
+    })?
+    open_upload_request(move req, content_length)?
+}
+
+/// Finishes a streaming upload started by [[Client.put_stream]] and closes the response body.
+pub fn Client.finish_put(
+    c: Client,
+    move handle: http.UploadHandle,
+) -> PutResult needs { http.Client } fails { Error } {
+    let _ = c
+    let opened = finish_upload_request(move handle)?
+    read_put_result(move opened)?
+}
+
+/// Deletes a single object (or specific `version_id`).
+pub fn Client.delete(
+    c: Client,
+    bucket: str,
+    key: str,
+    version_id: Option<str> = .None,
+) needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let query: Vec<(str, str)> = []
+    if version_id is .Some(vid) {
+        validate_query_value(vid, "version_id")?
+        query.push(("versionId", vid.clone()))
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Delete,
+        target,
+        query,
+        headers: [],
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    http.OpenedResponse.close_quiet(move opened)
+}
+
+/// Deletes `1..=1000` objects in one `DeleteObjects` (`POST ?delete=`) request, signing
+/// `x-amz-checksum-sha256` over the XML body.
+pub fn Client.delete_many(
+    c: Client,
+    bucket: str,
+    keys: [str],
+) -> DeleteResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = bucket_target(c, bucket)?
+    if keys.is_empty() || keys.len() > MAX_DELETE_KEYS {
+        fail make_error(.InvalidKey, "delete_many requires 1..=${MAX_DELETE_KEYS} keys")
+    }
+    for key in keys {
+        validate_key(key)?
+    }
+    let xml_body = encode_delete_many(keys, MAX_DELETE_XML_BYTES)?
+    let digest = crypto.digest.sha256(xml_body.view_of()) catch {
+        _ => fail make_error(.Crypto, "SHA-256 computation failed"),
+    }
+    let checksum = std.enc.base64_str(digest, .Standard)
+    let cap = std.num.min<u64>(MAX_DELETE_XML_BYTES, c.max_response_bytes)
+    let req = build_signed_request(c, RequestSpec {
+        method: .Post,
+        target,
+        query: [("delete", "")],
+        headers: [
+            ("content-type", APPLICATION_XML),
+            ("x-amz-checksum-sha256", checksum),
+        ],
+        payload: .Sha256(digest),
+        body: .Bytes { data: xml_body },
+        response_cap: cap,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidConfig,
+    })?
+    let opened = open_request(move req)?
+    let data = read_ok_body(move opened, cap)?
+    parse_delete_xml(data.view_of(), cap)?
+}
+
+/// Lists one page of objects and common prefixes via `ListObjectsV2`.
+/// Fails with `Error.Kind.InvalidConfig` when `options.max_keys` is outside `1..=1000`.
+pub fn Client.list(
+    c: Client,
+    bucket: str,
+    options: ListOptions = ListOptions {},
+) -> ListPage needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = bucket_target(c, bucket)?
+    if options.max_keys == 0 || options.max_keys > MAX_LIST_KEYS {
+        fail make_error(.InvalidConfig, "max_keys must be in 1..=${MAX_LIST_KEYS}")
+    }
+    let query: Vec<(str, str)> = [
+        ("encoding-type", "url"),
+        ("list-type", "2"),
+        ("max-keys", "${options.max_keys}"),
+    ]
+    if options.prefix is .Some(v) {
+        validate_query_value(v, "prefix")?
+        query.push(("prefix", v.clone()))
+    }
+    if options.delimiter is .Some(v) {
+        validate_query_value(v, "delimiter")?
+        query.push(("delimiter", v.clone()))
+    }
+    if options.continuation_token is .Some(v) {
+        validate_query_value(v, "continuation_token")?
+        query.push(("continuation-token", v.clone()))
+    }
+    if options.start_after is .Some(v) {
+        validate_query_value(v, "start_after")?
+        query.push(("start-after", v.clone()))
+    }
+    let cap = std.num.min<u64>(MAX_LIST_XML_BYTES, c.max_response_bytes)
+    let req = build_signed_request(c, RequestSpec {
+        method: .Get,
+        target,
+        query,
+        headers: [],
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: cap,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidConfig,
+    })?
+    let opened = open_request(move req)?
+    let data = read_ok_body(move opened, cap)?
+    parse_list_xml(data.view_of(), cap)?
+}
+
+/// Starts a multipart upload (`POST ?uploads=`), forwarding `content_type`, `cache_control`, and
+/// `metadata` from `options`. `precondition` is validated locally (invalid `IfMatch` fails with
+/// `Error.Kind.InvalidConfig`) and not sent here; `payload_mode` is ignored here (see
+/// [[Client.complete_multipart]] and [[Client.put_multipart]]).
+pub fn Client.create_multipart(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: PutOptions = PutOptions {},
+) -> MultipartUpload needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    validate_precondition(options.precondition)?
+    let target = object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    append_put_headers(mut headers, options, .MultipartInit)?
+    let cap = std.num.min<u64>(MAX_META_XML_BYTES, c.max_response_bytes)
+    let req = build_signed_request(c, RequestSpec {
+        method: .Post,
+        target,
+        query: [("uploads", "")],
+        headers,
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: cap,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    let data = read_ok_body(move opened, cap)?
+    let upload_id = parse_initiate_multipart_xml(data.view_of(), cap)?
+    validate_query_value(upload_id, "upload_id")?
+    MultipartUpload {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        upload_id,
+    }
+}
+
+/// Uploads one buffered multipart part (`part_number` in `1..=10_000`) with a signed SHA-256 body.
+pub fn Client.upload_part(
+    c: Client,
+    upload: MultipartUpload,
+    part_number: u32,
+    body: [u8],
+) -> CompletedPart needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    upload_part_with(c, upload, part_number, body, .Signed)?
+}
+
+/// Opens a streaming multipart part upload (`part_number` in `1..=10_000`) of `content_length`
+/// bytes. Finalize with [[Client.finish_part]].
+pub fn Client.upload_part_stream(
+    c: Client,
+    upload: MultipartUpload,
+    part_number: u32,
+    content_length: u64,
+    payload_hash: s3.sigv4.PayloadHash,
+) -> http.UploadHandle needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    validate_part_number(part_number)?
+    validate_upload_id(upload.upload_id)?
+    let target = object_target(c, upload.bucket, upload.key)?
+    let headers: Vec<(str, str)> = []
+    if content_length > 0 {
+        headers.push(("content-type", OCTET_STREAM))
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Put,
+        target,
+        query: [
+            ("partNumber", "${part_number}"),
+            ("uploadId", upload.upload_id.clone()),
+        ],
+        headers,
+        payload: payload_hash,
+        body: .Empty,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Streaming,
+        url_error_kind: .InvalidKey,
+    })?
+    open_upload_request(move req, content_length)?
+}
+
+/// Finishes a streaming part upload started by [[Client.upload_part_stream]].
+/// Fails with `Error.Kind.Service` if the 2xx response omits `ETag`.
+pub fn Client.finish_part(
+    c: Client,
+    part_number: u32,
+    move handle: http.UploadHandle,
+) -> CompletedPart needs { http.Client } fails { Error } {
+    let _ = c
+    if part_number == 0 || part_number.to_u64() > MAX_PARTS {
+        http.Client.abort_body_quiet(move handle)
+        fail make_error(.InvalidPart, "part_number must be in 1..=${MAX_PARTS}")
+    }
+    let opened = finish_upload_request(move handle)?
+    read_part_result(part_number, move opened)?
+}
+
+/// Completes a multipart upload. `parts` must be non-empty, at most `10_000` entries, with
+/// strictly ascending `part_number` values in `1..=10_000` and non-empty `etag` values.
+///
+/// Applies `precondition` via `If-None-Match: *` (`.IfAbsent`) or `If-Match` (`.IfMatch`).
+/// Inspects the response XML root element even on HTTP `200 OK` and fails with the mapped S3
+/// error when the server returns an embedded `<Error>` body.
+pub fn Client.complete_multipart(
+    c: Client,
+    move upload: MultipartUpload,
+    parts: [CompletedPart],
+    precondition: Precondition = .Any,
+) -> PutResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    complete_multipart_ref(c, upload, parts, precondition)?
+}
+
+priv fn complete_multipart_ref(
+    c: Client,
+    upload: MultipartUpload,
+    parts: [CompletedPart],
+    precondition: Precondition,
+) -> PutResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    validate_upload_id(upload.upload_id)?
+    validate_parts(parts)?
+    let target = object_target(c, upload.bucket, upload.key)?
+    let headers: Vec<(str, str)> = [("content-type", APPLICATION_XML)]
+    append_precondition_header(mut headers, precondition)?
+    let xml_body = encode_complete_multipart(parts, MAX_COMPLETE_REQ_XML_BYTES)?
+    let payload = hash_payload(xml_body.view_of())?
+    let cap = std.num.min<u64>(MAX_META_XML_BYTES, c.max_response_bytes)
+    let req = build_signed_request(c, RequestSpec {
+        method: .Post,
+        target,
+        query: [("uploadId", upload.upload_id.clone())],
+        headers,
+        payload,
+        body: .Bytes { data: xml_body },
+        response_cap: cap,
+        timeout_kind: .Streaming,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let (status, resp_headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let data = read_body_capped(mut body, cap)?
+    match parse_complete_multipart_xml(data.view_of(), cap)? {
+        .ServiceError(parsed) => {
+            fail build_service_error(status, .Some(parsed), resp_headers.get("x-amz-request-id"))
+        },
+        .Completed { etag } => PutResult {
+            etag,
+            version_id: resp_headers.get("x-amz-version-id"),
+        },
+    }
+}
+
+/// Aborts an in-progress multipart upload.
+pub fn Client.abort_multipart(
+    c: Client,
+    move upload: MultipartUpload,
+) needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    validate_upload_id(upload.upload_id)?
+    let target = object_target(c, upload.bucket, upload.key)?
+    let req = build_signed_request(c, RequestSpec {
+        method: .Delete,
+        target,
+        query: [("uploadId", upload.upload_id.clone())],
+        headers: [],
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    http.OpenedResponse.close_quiet(move opened)
+}
+
+/// Uploads `body` as a multipart upload with `part_bytes >= 5_242_880` (5 MiB) and at most
+/// `10_000` parts. Applies `options.payload_mode` to each part and `options.precondition` to the
+/// completing request. Best-effort aborts the upload if any part or completion fails, returning
+/// the original error (if the enclosing scope is already cancelled, the abort request may also fail
+/// and leave uploaded parts on the server).
+pub fn Client.put_multipart(
+    c: Client,
+    bucket: str,
+    key: str,
+    body: [u8],
+    part_bytes: u64 = 8_388_608,
+    options: PutOptions = PutOptions {},
+) -> PutResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let part_count = MultipartUpload.plan_parts(body.len(), part_bytes)?.to_u64()
+    let upload = c.create_multipart(bucket, key, options)?
+    let parts: Vec<CompletedPart> = Vec.with_capacity(part_count)
+    for idx in 0..part_count {
+        let part_number = (idx + 1).to_u32()
+        let start = idx * part_bytes
+        let end = std.num.min<u64>(body.len(), std.u64.saturating_add(start, part_bytes))
+        match try upload_part_with(c, upload, part_number, body[start..end], options.payload_mode) {
+            .Ok(part) => parts.push(part),
+            .Err(err) => {
+                c.abort_multipart(move upload) ?? ()
+                fail err
+            },
+        }
+    }
+    c.complete_or_abort_multipart(move upload, parts.view_of(), options.precondition)?
+}
+
+/// Validates multipart upload parameters before calling [[Client.create_multipart]] and returns
+/// the required part count (`1` for `total_bytes == 0`, at most `10_000`).
+///
+/// Requires `part_bytes >= 5_242_880` (5 MiB); fails with `Error.Kind.InvalidPart` when
+/// `part_bytes` is too small or more than `10_000` parts would be required.
+pub fn MultipartUpload.plan_parts(total_bytes: u64, part_bytes: u64) -> u32 fails { Error } {
+    if part_bytes < MIN_PART_BYTES {
+        fail make_error(.InvalidPart, "part_bytes must be at least ${MIN_PART_BYTES}")
+    }
+    let part_count: u64 = if total_bytes == 0 {
+        1
+    } else {
+        (total_bytes - 1) / part_bytes + 1
+    }
+    if part_count > MAX_PARTS {
+        fail make_error(.InvalidPart, "multipart upload requires ${part_count} parts (max ${MAX_PARTS})")
+    }
+    part_count.to_u32()
+}
+
+/// Completes `upload` like [[Client.complete_multipart]] and, on any failure whose `code` is not
+/// `NoSuchUpload`, best-effort aborts `upload` before re-failing with the original error.
+pub fn Client.complete_or_abort_multipart(
+    c: Client,
+    move upload: MultipartUpload,
+    parts: [CompletedPart],
+    precondition: Precondition = .Any,
+) -> PutResult needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    match try complete_multipart_ref(c, upload, parts, precondition) {
+        .Ok(result) => result,
+        .Err(err) => {
+            if err.code != .Some("NoSuchUpload") {
+                c.abort_multipart(move upload) ?? ()
+            }
+            fail err
+        },
+    }
+}
+
+/// Builds a presigned `GET` URL valid for `expires` (whole seconds in `1..=604_800`).
+pub fn Client.presign_get(
+    c: Client,
+    bucket: str,
+    key: str,
+    expires: std.time.Duration,
+) -> str needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    presign_object(c, "GET", bucket, key, expires, .None)?
+}
+
+/// Builds a presigned `PUT` URL valid for `expires` (whole seconds in `1..=604_800`).
+/// When `content_type` is `.Some`, it is included in `X-Amz-SignedHeaders`.
+pub fn Client.presign_put(
+    c: Client,
+    bucket: str,
+    key: str,
+    expires: std.time.Duration,
+    content_type: Option<str> = .None,
+) -> str needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    presign_object(c, "PUT", bucket, key, expires, content_type)?
+}
+
+priv fn presign_object(
+    c: Client,
+    method: str,
+    bucket: str,
+    key: str,
+    expires: std.time.Duration,
+    content_type: Option<str>,
+) -> str needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = [("host", target.host.clone())]
+    if content_type is .Some(ct) {
+        validate_header_val("content-type", ct)?
+        headers.push(("content-type", ct.clone()))
+    }
+    let endpoint = "${scheme_prefix(c.scheme)}${target.host}"
+    let scope = s3.sigv4.Scope { region_name: c.region_name.clone() }
+    let input = s3.sigv4.SignInput {
+        method: method.clone(),
+        path: target.raw_path,
+        headers,
+        payload: .Unsigned,
+        timestamp: std.sys.Clock.wall(),
+    }
+    s3.sigv4.presign_url(c.credentials, scope, endpoint, input, expires, .Single) catch {
+        err => fail map_sigv4_error(err, .InvalidKey),
+    }
+}
+
+priv fn open_get(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: GetOptions,
+    body_cap: u64,
+    timeout_kind: TimeoutKind,
+) -> (http.OpenedResponse, Option<(u64, u64)>) needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    let target = object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    if options.range is .Some(range) {
+        let formatted = format_byte_range(range)?
+        headers.push(("range", formatted))
+    }
+    if options.if_match is .Some(etag) {
+        if etag.is_empty() {
+            fail make_error(.InvalidConfig, "if_match must not be empty")
+        }
+        validate_header_val("if-match", etag)?
+        headers.push(("if-match", etag.clone()))
+    }
+    if options.if_none_match is .Some(etag) {
+        if etag.is_empty() {
+            fail make_error(.InvalidConfig, "if_none_match must not be empty")
+        }
+        validate_header_val("if-none-match", etag)?
+        headers.push(("if-none-match", etag.clone()))
+    }
+    let query: Vec<(str, str)> = []
+    if options.version_id is .Some(vid) {
+        validate_query_value(vid, "version_id")?
+        query.push(("versionId", vid.clone()))
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Get,
+        target,
+        query,
+        headers,
+        payload: hash_payload(b"")?,
+        body: .Empty,
+        response_cap: body_cap,
+        exact_response_cap: timeout_kind is .Streaming,
+        timeout_kind,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let range_span: Option<(u64, u64)> = if options.range is .Some(range) {
+        match try verify_range_response(range, opened.status, opened.headers) {
+            .Ok(span) => span,
+            .Err(err) => {
+                http.OpenedResponse.close_quiet(move opened)
+                fail err
+            },
+        }
+    } else {
+        .None
+    }
+    (opened, range_span)
+}
+
+priv fn upload_part_with(
+    c: Client,
+    upload: MultipartUpload,
+    part_number: u32,
+    body: [u8],
+    payload_mode: PayloadMode,
+) -> CompletedPart needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Error } {
+    validate_part_number(part_number)?
+    validate_upload_id(upload.upload_id)?
+    let target = object_target(c, upload.bucket, upload.key)?
+    let headers: Vec<(str, str)> = []
+    if !body.is_empty() {
+        headers.push(("content-type", OCTET_STREAM))
+    }
+    let req_body: http.ClientBody = if body.is_empty() {
+        .Empty
+    } else {
+        .Bytes { data: body.to_vec() }
+    }
+    let req = build_signed_request(c, RequestSpec {
+        method: .Put,
+        target,
+        query: [
+            ("partNumber", "${part_number}"),
+            ("uploadId", upload.upload_id.clone()),
+        ],
+        headers,
+        payload: payload_for_mode(body, payload_mode)?,
+        body: req_body,
+        response_cap: MAX_ERROR_XML_BYTES,
+        timeout_kind: .Buffered,
+        url_error_kind: .InvalidKey,
+    })?
+    let opened = open_request(move req)?
+    read_part_result(part_number, move opened)?
+}
+
+
+priv fn scheme_prefix(scheme: http.Scheme) -> str {
+    match scheme {
+        .Http => "http://",
+        .Https => "https://",
+    }
+}
+
+priv fn hash_payload(body: [u8]) -> s3.sigv4.PayloadHash needs { crypto.Crypto } fails { Error } {
+    s3.sigv4.hash_payload(body) catch {
+        err => fail map_sigv4_error(err, .Crypto),
+    }
+}
+
+priv fn payload_for_mode(body: [u8], mode: PayloadMode) -> s3.sigv4.PayloadHash needs { crypto.Crypto } fails { Error } {
+    match mode {
+        .Signed => hash_payload(body)?,
+        .Unsigned => .Unsigned,
+    }
+}
+
+/// Strict unsigned decimal `u64` (`std.num.parse_u64` without its optional leading `'+'`).
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.byte(0) == '+' { return .None }
+    let val = std.num.parse_u64(s) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(val)
+}
+
+priv fn parse_endpoint(endpoint: str, tls: TlsPolicy) -> (http.Scheme, str, bool) fails { Error } {
+    let ep = s3.sigv4.Endpoint.parse(endpoint) catch {
+        err => fail map_sigv4_error(err, .InvalidConfig),
+    }
+    let scheme: http.Scheme = if ep.scheme == "https" {
+        .Https
+    } else {
+        if tls is .RequireHttps {
+            fail make_error(.InvalidConfig, "endpoint must use https:// when tls is RequireHttps")
+        }
+        .Http
+    }
+    let is_ip = ep.host.byte(0) == '[' || (try std.sys.Ipv4Addr.parse(ep.host)) is .Ok { .. }
+    (scheme, ep.authority, is_ip)
+}
+
+priv fn is_bucket_edge_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)
+}
+
+priv fn validate_bucket(bucket: str, addressing: AddressingStyle, scheme: http.Scheme) fails { Error } {
+    if bucket.len() < 3 || bucket.len() > 63 {
+        fail make_error(.InvalidBucket, "bucket name must be 3..=63 bytes")
+    }
+    if !is_bucket_edge_byte(bucket.byte(0)) || !is_bucket_edge_byte(bucket.byte(bucket.len() - 1)) {
+        fail make_error(.InvalidBucket, "bucket name must start and end with lowercase ASCII letter or digit")
+    }
+    let has_dot = false
+    let prev_dot = false
+    for i in 0..bucket.len() {
+        let b = bucket.byte(i)
+        if !is_bucket_edge_byte(b) && b != '-' && b != '.' {
+            fail make_error(.InvalidBucket, "bucket name contains an invalid character")
+        }
+        if b == '.' {
+            if prev_dot {
+                fail make_error(.InvalidBucket, "bucket name must not contain adjacent dots")
+            }
+            has_dot = true
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    if (try std.sys.Ipv4Addr.parse(bucket)) is .Ok { .. } {
+        fail make_error(.InvalidBucket, "bucket name must not be formatted as an IPv4 address")
+    }
+    if has_dot && addressing is .VirtualHosted && scheme is .Https {
+        fail make_error(.InvalidBucket, "dotted bucket names require Path addressing over HTTPS")
+    }
+}
+
+priv fn validate_key(key: str) fails { Error } {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        fail make_error(.InvalidKey, "object key must be 1..=${MAX_KEY_BYTES} UTF-8 bytes")
+    }
+    s3.sigv4.validate_path("/${key}") catch {
+        _ => fail make_error(.InvalidKey, "object key contains a character forbidden in a signed path"),
+    }
+}
+
+priv fn validate_query_value(value: str, label: str) fails { Error } {
+    s3.sigv4.validate_query_part(value) catch {
+        _ => fail make_error(.InvalidConfig, "${label} contains a forbidden query character"),
+    }
+}
+
+priv fn validate_upload_id(upload_id: str) fails { Error } {
+    if upload_id.is_empty() {
+        fail make_error(.InvalidPart, "upload_id must not be empty")
+    }
+    s3.sigv4.validate_query_part(upload_id) catch {
+        _ => fail make_error(.InvalidPart, "upload_id contains a forbidden query character"),
+    }
+}
+
+priv fn validate_part_number(part_number: u32) fails { Error } {
+    if part_number == 0 || part_number.to_u64() > MAX_PARTS {
+        fail make_error(.InvalidPart, "part_number must be in 1..=${MAX_PARTS}")
+    }
+}
+
+priv fn validate_parts(parts: [CompletedPart]) fails { Error } {
+    if parts.is_empty() || parts.len() > MAX_PARTS {
+        fail make_error(.InvalidPart, "complete_multipart requires 1..=${MAX_PARTS} parts")
+    }
+    let prev: u32 = 0
+    for part in parts {
+        validate_part_number(part.part_number)?
+        if part.part_number <= prev {
+            fail make_error(.InvalidPart, "part numbers must be strictly ascending")
+        }
+        if part.etag.is_empty() {
+            fail make_error(.InvalidPart, "part ETag must not be empty")
+        }
+        prev = part.part_number
+    }
+}
+
+priv fn validate_header_val(name: str, value: str) fails { Error } {
+    http.validate_header_value(name, value) catch {
+        _ => fail make_error(.InvalidConfig, "invalid value for header ${name}"),
+    }
+}
+
+priv fn validate_precondition(precondition: Precondition) fails { Error } {
+    if precondition is .IfMatch(etag) {
+        if etag.is_empty() {
+            fail make_error(.InvalidConfig, "IfMatch ETag must not be empty")
+        }
+        validate_header_val("if-match", etag)?
+    }
+}
+
+priv fn append_precondition_header(mut headers: Vec<(str, str)>, precondition: Precondition) fails { Error } {
+    validate_precondition(precondition)?
+    match precondition {
+        .Any => (),
+        .IfAbsent => headers.push(("if-none-match", "*")),
+        .IfMatch(etag) => headers.push(("if-match", etag.clone())),
+    }
+}
+
+priv fn append_put_headers(
+    mut headers: Vec<(str, str)>,
+    options: PutOptions,
+    mode: PutHeaderMode,
+) fails { Error } {
+    match options.content_type {
+        .Some(ct) => {
+            validate_header_val("content-type", ct)?
+            headers.push(("content-type", ct.clone()))
+        },
+        .None => {
+            if mode is .ObjectWithBody {
+                headers.push(("content-type", OCTET_STREAM))
+            }
+        },
+    }
+    if options.cache_control is .Some(cc) {
+        validate_header_val("cache-control", cc)?
+        headers.push(("cache-control", cc.clone()))
+    }
+    if !(mode is .MultipartInit) {
+        append_precondition_header(mut headers, options.precondition)?
+    }
+    for (raw_key, value) in options.metadata {
+        http.validate_header_name(raw_key) catch {
+            _ => fail make_error(.InvalidConfig, "metadata key must be a non-empty HTTP token"),
+        }
+        let lower = std.text.ascii_lower_str(raw_key)
+        let name = "${META_PREFIX}${lower}"
+        validate_header_val(name, value)?
+        headers.push((name, value.clone()))
+    }
+}
+
+priv fn bucket_target(c: Client, bucket: str) -> Target fails { Error } {
+    validate_bucket(bucket, c.addressing, c.scheme)?
+    match c.addressing {
+        .VirtualHosted => Target {
+            host: "${bucket}.${c.authority}",
+            raw_path: "/",
+        },
+        .Path => Target {
+            host: c.authority.clone(),
+            raw_path: "/${bucket}",
+        },
+    }
+}
+
+priv fn object_target(c: Client, bucket: str, key: str) -> Target fails { Error } {
+    validate_bucket(bucket, c.addressing, c.scheme)?
+    validate_key(key)?
+    match c.addressing {
+        .VirtualHosted => Target {
+            host: "${bucket}.${c.authority}",
+            raw_path: "/${key}",
+        },
+        .Path => Target {
+            host: c.authority.clone(),
+            raw_path: "/${bucket}/${key}",
+        },
+    }
+}
+
+priv fn client_timeout(c: Client, kind: TimeoutKind) -> http.ClientTimeout {
+    let base = match kind {
+        .Buffered => http.ClientTimeout.default(),
+        .Streaming => http.ClientTimeout.streaming(),
+    }
+    match c.timeout_ms {
+        .None => base,
+        .Some(ms) => http.ClientTimeout {
+            connect_ms: std.num.min<u64>(base.connect_ms, ms),
+            headers_ms: std.num.min<u64>(base.headers_ms, ms),
+            total_ms: ms,
+            idle_ms: std.num.min<u64>(base.idle_ms, ms),
+        },
+    }
+}
+
+priv fn append_wire_header(mut out: http.ClientHeaders, name: str, value: str) fails { Error } {
+    out.append(name, value) catch {
+        _ => fail make_error(.InvalidConfig, "invalid request header ${name}"),
+    }
+}
+
+priv fn build_signed_request(
+    c: Client,
+    move spec: RequestSpec,
+) -> http.ClientRequest needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    let RequestSpec {
+        method,
+        target,
+        query,
+        headers,
+        payload,
+        body,
+        response_cap,
+        exact_response_cap,
+        timeout_kind,
+        url_error_kind,
+    } = move spec
+    let Target { host, raw_path } = move target
+    let sign_headers: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1)
+    sign_headers.push(("host", host.clone()))
+    for (name, value) in headers {
+        sign_headers.push((name.clone(), value.clone()))
+    }
+    let scope = s3.sigv4.Scope { region_name: c.region_name.clone() }
+    let input = s3.sigv4.SignInput {
+        method: http.method_name(method),
+        path: raw_path,
+        query,
+        headers: sign_headers,
+        payload,
+        timestamp: std.sys.Clock.wall(),
+    }
+    let signed = s3.sigv4.sign(c.credentials, scope, input, .Single) catch {
+        err => fail map_sigv4_error(err, url_error_kind),
+    }
+    let url = if signed.canonical_query.is_empty() {
+        "${scheme_prefix(c.scheme)}${host}${signed.wire_path}"
+    } else {
+        "${scheme_prefix(c.scheme)}${host}${signed.wire_path}?${signed.canonical_query}"
+    }
+    // `http.Client` owns the wire `Host` header and rejects caller-supplied copies.
+    let wire_headers = http.ClientHeaders.new()
+    for (name, value) in headers {
+        append_wire_header(mut wire_headers, name, value)?
+    }
+    append_wire_header(mut wire_headers, "authorization", signed.authorization)?
+    append_wire_header(mut wire_headers, "x-amz-date", signed.amz_date)?
+    append_wire_header(mut wire_headers, "x-amz-content-sha256", signed.content_sha256)?
+    if signed.security_token is .Some(token) {
+        append_wire_header(mut wire_headers, "x-amz-security-token", token.expose())?
+    }
+    http.ClientRequest {
+        method,
+        url,
+        headers: wire_headers,
+        body,
+        timeout: client_timeout(c, timeout_kind),
+        max_response_bytes: if exact_response_cap { response_cap } else { std.num.max<u64>(response_cap, MAX_ERROR_XML_BYTES) },
+    }
+}
+
+priv fn wipe_signed_headers(mut req: http.ClientRequest) {
+    req.headers.remove("authorization")
+    req.headers.remove("x-amz-security-token")
+}
+
+priv fn open_request(move req: http.ClientRequest) -> http.OpenedResponse needs { http.Client } fails { Error } {
+    let res = try http.Client.open(req)
+    wipe_signed_headers(mut req)
+    match res {
+        .Ok(opened) => opened,
+        .Err(err) => fail Error.from_http(err),
+    }
+}
+
+priv fn open_upload_request(
+    move req: http.ClientRequest,
+    content_length: u64,
+) -> http.UploadHandle needs { http.Client } fails { Error } {
+    let res = try http.Client.open_upload(req, .Some(content_length))
+    wipe_signed_headers(mut req)
+    match res {
+        .Ok(handle) => handle,
+        .Err(err) => fail Error.from_http(err),
+    }
+}
+
+priv fn finish_upload_request(
+    move handle: http.UploadHandle,
+) -> http.OpenedResponse needs { http.Client } fails { Error } {
+    http.Client.finish_body(move handle) catch {
+        err => fail Error.from_http(err),
+    }
+}
+
+priv fn read_body_capped(
+    mut body: http.BodyHandle,
+    limit: u64,
+) -> Vec<u8> needs { http.Client } fails { Error } {
+    let out: Vec<u8> = []
+    loop {
+        let remaining = limit - out.len()
+        let ask = if remaining < READ_CHUNK_BYTES { remaining + 1 } else { READ_CHUNK_BYTES }
+        let chunk = http.Client.read_body(mut body, ask) catch {
+            err => fail Error.from_http(err),
+        }
+        if chunk.data.len() > remaining {
+            fail make_error(.LimitExceeded, "response body exceeds ${limit} byte limit")
+        }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_service_error(move opened: http.OpenedResponse) -> Error needs { http.Client } fails { Error } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let req_id = headers.get("x-amz-request-id")
+    let raw = match try read_body_capped(mut body, MAX_ERROR_XML_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(err) => {
+            if err.kind is .LimitExceeded {
+                return build_service_error(status, .None, req_id)
+            }
+            fail err
+        },
+    }
+    let parsed: Option<ParsedError> = if raw.is_empty() || is_xml_whitespace(raw.view_of()) {
+        .None
+    } else {
+        match try parse_error_xml(raw.view_of(), MAX_ERROR_XML_BYTES) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    }
+    build_service_error(status, parsed, req_id)
+}
+
+priv fn read_ok_body(move opened: http.OpenedResponse, limit: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    read_body_capped(mut body, limit)?
+}
+
+priv fn read_put_result(move opened: http.OpenedResponse) -> PutResult needs { http.Client } fails { Error } {
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let (_, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    PutResult {
+        etag: headers.get("etag"),
+        version_id: headers.get("x-amz-version-id"),
+    }
+}
+
+priv fn read_part_result(part_number: u32, move opened: http.OpenedResponse) -> CompletedPart needs { http.Client } fails { Error } {
+    if !opened.is_ok() {
+        fail read_service_error(move opened)?
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let etag: str = headers.get("etag") ?? ""
+    if etag.is_empty() {
+        fail Error {
+            kind: .Service,
+            status: .Some(status),
+            code: .None,
+            request_id: sanitize_service_token(headers.get("x-amz-request-id")),
+            message: "upload part response missing or empty ETag header",
+        }
+    }
+    CompletedPart { part_number, etag }
+}
+
+priv fn parse_content_length_header(raw: str, kind: Error.Kind, message: str) -> u64 fails { Error } {
+    let trimmed = std.text.trim(raw)
+    http.content_length(trimmed, 0, trimmed.len()) catch {
+        std.Malformed => fail make_error(kind, message),
+        std.Overflow => fail make_error(kind, message),
+    }
+}
+
+/// Extracts [[ObjectMeta]] from S3 response headers (for example from [[Client.get_stream]]).
+///
+/// When `content_length` is `.Some(n)`, `n` is used directly and `Content-Length` is not parsed.
+/// When `.None`, `Content-Length` is parsed (`0` when absent; fails with `Error.Kind.Service`
+/// when invalid). `x-amz-meta-*` header suffixes are ASCII-lowercased and non-UTF-8 values are
+/// skipped.
+pub fn ObjectMeta.from_headers(
+    headers: http.ClientHeaders,
+    content_length: Option<u64> = .None,
+) -> ObjectMeta fails { Error } {
+    let resolved_len: u64 = match content_length {
+        .Some(n) => n,
+        .None => match headers.get("content-length") {
+            .None => 0,
+            .Some(raw) => parse_content_length_header(raw, .Service, "invalid Content-Length response header")?,
+        },
+    }
+    let metadata: Vec<(str, str)> = []
+    for entry in headers.entries() {
+        if entry.name.len() > META_PREFIX.len()
+            && std.text.eq_ignore_ascii_case(entry.name[0..META_PREFIX.len()], META_PREFIX)
+        {
+            let raw_suffix = entry.name[META_PREFIX.len()..entry.name.len()].clone()
+            let suffix = std.text.ascii_lower_str(raw_suffix)
+            let val = std.text.from_utf8_slice(entry.value.view_of()) catch {
+                std.Malformed => continue,
+            }
+            metadata.push((suffix, val))
+        }
+    }
+    ObjectMeta {
+        content_length: resolved_len,
+        etag: headers.get("etag"),
+        content_type: headers.get("content-type"),
+        content_range: headers.get("content-range"),
+        last_modified: headers.get("last-modified"),
+        version_id: headers.get("x-amz-version-id"),
+        metadata,
+    }
+}
+
+priv fn format_byte_range(range: ByteRange) -> str fails { Error } {
+    match range {
+        .Inclusive { lo, hi } => {
+            if lo > hi {
+                fail make_error(.InvalidRange, "byte range lo must not exceed hi")
+            }
+            "bytes=${lo}-${hi}"
+        },
+        .From(lo) => "bytes=${lo}-",
+        .Suffix(n) => {
+            if n == 0 {
+                fail make_error(.InvalidRange, "suffix byte range must be at least 1")
+            }
+            "bytes=-${n}"
+        },
+    }
+}
+
+priv fn range_body_cap(max_response_bytes: u64, range: Option<ByteRange>) -> u64 {
+    match range {
+        .Some(.Inclusive { lo, hi }) => {
+            if lo > hi {
+                max_response_bytes
+            } else {
+                let span = std.u64.saturating_add(hi - lo, 1)
+                std.num.min<u64>(max_response_bytes, span)
+            }
+        },
+        .Some(.Suffix(n)) => std.num.min<u64>(max_response_bytes, n),
+        .Some(.From(_)) | .None => max_response_bytes,
+    }
+}
+
+/// Parses a satisfied HTTP `206` `Content-Range` value of the form `bytes <lo>-<hi>/<total|*>`.
+///
+/// Trims surrounding whitespace and requires a lowercase `bytes ` prefix, `lo <= hi`, and
+/// `hi < total` when `total` is present. Rejects unsatisfied `416` `bytes */<total>` values,
+/// other units, and leading `+` signs without allocating.
+pub fn ContentRange.parse(value: str) -> Option<ContentRange> {
+    let trimmed = std.text.trim(value)
+    if !trimmed.starts_with("bytes ") { return .None }
+    let rest = trimmed[6..trimmed.len()]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    if slash >= rest.len() { return .None }
+    let span = rest[0..slash]
+    let total_str = rest[slash + 1..rest.len()]
+    let dash = std.text.find_byte_in(span, 0, span.len(), '-')
+    if dash >= span.len() { return .None }
+    let .Some(lo) = parse_ascii_u64(span[0..dash]) else { return .None }
+    let .Some(hi) = parse_ascii_u64(span[dash + 1..span.len()]) else { return .None }
+    if lo > hi { return .None }
+    let total: Option<u64> = if total_str == "*" {
+        .None
+    } else {
+        let .Some(t) = parse_ascii_u64(total_str) else { return .None }
+        if hi >= t { return .None }
+        .Some(t)
+    }
+    .Some(ContentRange { lo, hi, total })
+}
+
+priv fn verify_range_response(
+    range: ByteRange,
+    status: u16,
+    headers: http.ClientHeaders,
+) -> Option<(u64, u64)> fails { Error } {
+    let requires_partial = match range {
+        .Inclusive { lo, .. } => lo > 0,
+        .From(lo) => lo > 0,
+        .Suffix(_) => true,
+    }
+    if requires_partial && status != 206 {
+        fail make_error(.InvalidRange, "expected HTTP 206 for byte range request, got HTTP ${status}")
+    }
+    if status != 206 {
+        return .None
+    }
+    let .Some(raw) = headers.get("content-range") else {
+        fail make_error(.InvalidRange, "HTTP 206 response missing Content-Range header")
+    }
+    let .Some(ContentRange { lo: start, hi: end, total }) = ContentRange.parse(raw) else {
+        fail make_error(.InvalidRange, "malformed Content-Range header in HTTP 206 response")
+    }
+    match range {
+        .Inclusive { lo, hi } => {
+            if start != lo || end > hi {
+                fail make_error(.InvalidRange, "Content-Range does not match requested inclusive range")
+            }
+            if total is .Some(t) && end != std.num.min<u64>(hi, t - 1) {
+                fail make_error(.InvalidRange, "Content-Range is shorter than requested inclusive range")
+            }
+        },
+        .From(lo) => {
+            if start != lo {
+                fail make_error(.InvalidRange, "Content-Range does not match requested start offset")
+            }
+            if total is .Some(t) && end + 1 != t {
+                fail make_error(.InvalidRange, "Content-Range is shorter than remaining object length")
+            }
+        },
+        .Suffix(n) => {
+            if end - start > n - 1 {
+                fail make_error(.InvalidRange, "Content-Range exceeds requested suffix length")
+            }
+            if total is .Some(t) {
+                let expected_start = if t > n { t - n } else { 0 }
+                if end + 1 != t || start != expected_start {
+                    fail make_error(.InvalidRange, "Content-Range does not match requested suffix range")
+                }
+            }
+        },
+    }
+    if headers.get("content-length") is .Some(raw_cl) {
+        let cl = parse_content_length_header(
+            raw_cl,
+            .InvalidRange,
+            "malformed Content-Length header in HTTP 206 response",
+        )?
+        if cl == 0 || cl - 1 != end - start {
+            fail make_error(.InvalidRange, "Content-Length does not match Content-Range in HTTP 206 response")
+        }
+    }
+    .Some((start, end))
+}

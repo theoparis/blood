@@ -1,7 +1,7 @@
 # scheduler-eval
 
 Eight workloads that load a task scheduler the way real programs do, written once per language
-with the same work and the same checksum: Blood under `std.tasks.PoolTasks`, Go, Rust (Rayon and
+with the same work and the same checksum: Blood under `std.tasks.Tasks.Live`, Go, Rust (Rayon and
 Tokio, plus a `std::thread` flavor), and C with pthreads. The suite records where Blood's scheduler
 stands today, including the rows it loses and the row that never finishes.
 
@@ -94,7 +94,7 @@ languages.
 50 ms late because every thread is running a hog reports 50 ms of lag and then catches up, so a
 scheduler cannot hide starvation by never starting the probe.
 
-`w5` reports `TIMEOUT` when the watchdog fires. Under `PoolTasks` with `W` equal to
+`w5` reports `TIMEOUT` when the watchdog fires. Under `Tasks.Live` with `W` equal to
 `Tasks.width()` that is the expected result today: slot 0 belongs to the calling thread, which
 is parked as the supervisor, so `W` shards and a client never all start. The program prints how
 many requests were served and exits with status 3. The runner prints a note under any row that
@@ -105,7 +105,7 @@ variant.
 
 | Variant | `w1`, `w2`, `w8` | `w3` to `w7` | Width |
 |---|---|---|---|
-| `blood-pool` | `scope` + `fork` + `Task.join` on `PoolTasks` | the same; `std.sync.Channel`, `Mutex`, `WaitFlag`, `std.sys.Clock.sleep` | `BLOOD_THREADS` (at most 64) |
+| `blood-pool` | `scope` + `fork` + `Task.join` on `Tasks.Live` | the same; `std.sync.Channel`, `Mutex`, `WaitFlag`, `std.sys.Clock.sleep` | `BLOOD_THREADS` (at most 64) |
 | `go` | goroutine + `sync.WaitGroup` | goroutines, buffered `chan`, `sync.Mutex`, `time.Sleep` | `GOMAXPROCS` |
 | `rust-rayon` | `scope.spawn` (`w1`), `rayon::join` (`w2`) | | `num_threads` |
 | `rust-tokio` | `tokio::spawn` (`w8`) | tasks, `tokio::sync::mpsc`, `tokio::sync::Mutex`, `tokio::time::sleep`, `spawn_blocking` | `worker_threads` (`unrestricted` on `w3`: `spawn_blocking` pool) |

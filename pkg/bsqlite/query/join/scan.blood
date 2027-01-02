@@ -279,9 +279,8 @@ priv fn join_probe_index(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
         let slots = ip.slots.view_of()
         ps.ic.reopen(p, ip.root, .Some(plan), true, 0)
         while !acc.stopped && step_index_to_tuple(
-            mut p, mut ps.ic, plan, ps.key_buf.view_of(), q, t, table, sscan, .None,
-            [], [], sp.start, ip.primary, slots, mut ps.target, mut ps.buf,
-            mut ps.cpage, mut tuple, mut ps.cell_tmp, mut acc.tmp,
+            mut p, plan, .ProbeKey, q, t, table, sscan, .None,
+            [], [], sp.start, ip.primary, slots, mut ps, mut tuple, mut acc.tmp,
         )? is .Loaded {
             join_step(mut tuple)?
             if join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)? {
@@ -595,19 +594,214 @@ priv fn emit_outer_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schem
     }
 }
 
+/// Ordered streaming mode when the driving base table (`steps[0]`) is walked in
+/// `ORDER BY` order (rowid or matching index) and `LIMIT n [OFFSET m]` lets
+/// execution stop once `cap = offset + limit` rows or groups are produced.
+@derive(Copy, Eq)
+priv enum OuterStream {
+    Off,
+    Rows { reverse: bool, cap: u64 },
+    Groups { reverse: bool, cap: u64 },
+}
+
+priv fn unwrap_src_col(q: Query, e: ExprId) -> Option<u64> {
+    let sub_mask: u8 = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
+    if q.exprs[e.raw].from_outer || (q.exprs[e.raw].hint & sub_mask) != 0 { return .None }
+    if find_sub_by_target(q, e) is .Some { return .None }
+    let target: ExprId = gs_target(q, e)
+    let node = q.exprs[target.raw]
+    if node.from_outer || (node.hint & sub_mask) != 0 { return .None }
+    if target.raw != e.raw && find_sub_by_target(q, target) is .Some { return .None }
+    let .Col(ci) = node.kind else { return .None }
+    if ci == ROWID_COL { return .None }
+    .Some(ci.to_u64())
+}
+
+priv fn is_src_rowid_expr(q: Query, table: Table, start: u64, e: ExprId) -> bool {
+    if table.without_rowid || !(expr_coll(q, e) is .Binary) { return false }
+    let .Some(c) = unwrap_src_col(q, e) else { return false }
+    c >= start && is_src_rowid_local(table, c - start)
+}
+
+@inline
+priv fn outer_stream_cap(q: Query) -> Option<u64> {
+    if q.order.len() == 0 { return .None }
+    let .Some(lim) = q.limit else { return .None }
+    if lim == 0 { return .None }
+    if q.distinct || q.stream || has_win(q) || has_win_syntax(q) || q.has_ordered_agg { return .None }
+    if q.defer_key_err || q.defer_filter is .Some || q.bad_limit is .Some || q.has_per_row_sub { return .None }
+    if q.arms.len() > 0 || q.value_rows.len() > 0 || q.row_order is .Some { return .None }
+    .Some(q.offset.saturating_add(lim))
+}
+
+priv fn outer_rowid_stream(q: Query, table: Table, start: u64) -> OuterStream {
+    if table.without_rowid || q.order.len() != 1 { return .Off }
+    let .Some(cap) = outer_stream_cap(q) else { return .Off }
+    let o = q.order[0]
+    // A driving rowid-table column is never NULL and never null-extended, so
+    // NULLS FIRST/LAST cannot alter the order.
+    if !is_src_rowid_expr(q, table, start, o.expr) { return .Off }
+    if q.has_agg {
+        if q.group_by.len() != 1 || !is_src_rowid_expr(q, table, start, q.group_by[0]) { return .Off }
+        return .Groups { reverse: o.desc, cap }
+    }
+    if q.group_by.len() != 0 || q.having is .Some { return .Off }
+    .Rows { reverse: o.desc, cap }
+}
+
+/// Returns `(cap, reverse)` when an unaggregated join's `ORDER BY ... LIMIT`
+/// matches `keys` via `match_index_order_dir` and every projection, `ON`, and
+/// `WHERE` expression is infallible (with no TVF sources), so changing scan
+/// order or stopping early cannot suppress runtime errors on skipped rows.
+/// Callers verify `!has_second_phase(plan)`.
+priv fn outer_index_keys_order(
+    q: Query, t: TableRef, table: Table, start: u64,
+    keys: [IndexKey], arity: u64, access: IndexAccess,
+) -> Option<(u64, bool)> {
+    if q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
+    let .Some(cap) = outer_stream_cap(q) else { return .None }
+    let .Some(rev) = match_index_order_dir(q, table_ref_of(table), .Join { start }, keys, arity, access) else {
+        return .None
+    }
+    if !all_proj_safe(q, t) || !can_cap_outer_stream(q, t, [], 0, .SafeOnly) { return .None }
+    .Some((cap, rev))
+}
+
+priv fn outer_index_plan_stream(
+    q: Query, t: TableRef, schema: Schema, table: Table, hint: IndexHint, start: u64, plan: IndexPlan,
+) -> OuterStream {
+    if q.order.len() == 0 || q.limit is .None || has_second_phase(plan) { return .Off }
+    if table.without_rowid && !(table.cluster is .Some(c) && c.ordered) { return .Off }
+    let .Some(keys) = plan_index_keys_for(schema, table.name, hint, plan) else { return .Off }
+    match outer_index_keys_order(q, t, table, start, keys, plan.arity, plan.access) {
+        .Some((cap, reverse)) => .Rows { reverse, cap },
+        .None => .Off,
+    }
+}
+
+/// Picks a full-scan index (preferring a `WITHOUT ROWID` clustered primary key,
+/// otherwise the narrowest non-partial secondary index) that satisfies `q`'s
+/// `ORDER BY ... LIMIT` for driving source `table_idx` at tuple offset `start`.
+priv fn choose_outer_order_index(
+    q: Query, t: TableRef, schema: Schema, table_idx: u64, hint: IndexHint, start: u64,
+) -> Option<(IndexPlan, u64)> {
+    if !(hint is .Auto) || q.has_agg || q.group_by.len() != 0 || q.having is .Some { return .None }
+    if outer_stream_cap(q) is .None { return .None }
+    let table = schema.tables[table_idx]
+    if table.without_rowid {
+        let .Some(cluster) = table.cluster else { return .None }
+        if !cluster.ordered { return .None }
+        let ckeys = cluster.terms.view_of()
+        if table.root >= 2 && ckeys.len > 0 &&
+            outer_index_keys_order(q, t, table, start, ckeys, ckeys.len, .All) is .Some((cap, _)) {
+            return .Some((IndexPlan { tail: .Clustered(table_idx), root: table.root, arity: ckeys.len, access: .All }, cap))
+        }
+    }
+    let best: Option<(IndexPlan, u64)> = .None
+    for i in 0..schema.indexes.len() {
+        let ix = schema.indexes[i]
+        if !usable_table_index(ix, table) { continue }
+        let keys = ix.layout.keys.view_of()
+        let .Some((cap, _)) = outer_index_keys_order(q, t, table, start, keys, ix.layout.arity, .All) else { continue }
+        if best is .Some((prev, _)) && ix.layout.arity >= prev.arity { continue }
+        let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
+        best = .Some((IndexPlan { tail, root: ix.root, arity: ix.layout.arity, access: .All }, cap))
+    }
+    best
+}
+
+priv const OUTER_GROUP_FLUSH_ROWS: u64 = 64
+priv const OUTER_GROUP_FLUSH_BYTES: u64 = 1_048_576
+
+/// Finalize the current `.Groups` batch, recording the simultaneous peak of
+/// retained groups plus admitted output rows before clearing `acc.buckets` or
+/// dropping leading `OFFSET` rows. Callers keep `ng <= q.offset - skipped` and
+/// `acc.results.rows` empty while `skipped < q.offset`, so every row emitted in
+/// a skipping batch falls inside `OFFSET`.
+priv fn flush_outer_groups(q: Query, t: TableRef, mut acc: Acc) fails { Error } {
+    let ng: u64 = acc.buckets.groups.len()
+    if ng == 0 { return }
+    let skipping: bool = acc.results.skipped < q.offset
+    let hk = acc.buckets.index.hash_key
+    finish_groups(q, t, mut acc.buckets, mut acc.results)?
+    // `finish_groups` keeps all `ng` groups alive while admitting passing rows
+    // into `acc.results.rows` (`cap == 0`, so `rows.len()` only grows).
+    let live: u64 = ng.saturating_add(acc.results.rows.len())
+    if live > acc.results.peak { acc.results.peak = live }
+    acc.buckets = new_buckets_with_key(hk)
+    if skipping {
+        while (try acc.results.rows.pop()).ok() is .Some(dropped) {
+            acc.results.retained -= dropped.bytes
+            acc.results.skipped += 1
+        }
+    }
+}
+
+/// Stop at `cap` for `.Rows`, or finalize completed outer-rowid groups for
+/// `.Groups`, after all of an outer row's joined rows are emitted. `.Groups` is
+/// only used for `outer_rowid_stream`; because each outer rowid is strictly
+/// unique and visited in final `ORDER BY` order, it flushes in bounded batches (never larger than
+/// the remaining `OFFSET` or `LIMIT`, so no extra outer row is read and
+/// leading `OFFSET` rows can be discarded whole) and whenever retained group
+/// bytes reach 1 MiB, freeing `HAVING`-rejected and skipped payloads early.
+priv fn finish_outer_step(q: Query, t: TableRef, stream: OuterStream, mut acc: Acc) fails { Error } {
+    match stream {
+        .Off => (),
+        .Rows { cap, .. } => {
+            if acc.results.rows.len().saturating_add(acc.results.skipped) >= cap {
+                acc.stopped = true
+            }
+        }
+        .Groups { cap, .. } => {
+            let ng: u64 = acc.buckets.groups.len()
+            if ng == 0 { return }
+            let done: u64 = acc.results.rows.len().saturating_add(acc.results.skipped)
+            if done >= cap { acc.stopped = true; return }
+            let need: u64 = if acc.results.skipped < q.offset { q.offset - acc.results.skipped } else { cap - done }
+            let batch: u64 = std.num.min(OUTER_GROUP_FLUSH_ROWS, need)
+            if ng < batch && acc.buckets.retained < OUTER_GROUP_FLUSH_BYTES { return }
+            flush_outer_groups(q, t, mut acc)?
+            if acc.results.rows.len().saturating_add(acc.results.skipped) >= cap {
+                acc.stopped = true
+            }
+        }
+    }
+}
+
+/// Rowid bounds, fast-path resume cursor, and ordered-streaming mode for `scan_rowid_outer`.
+@derive(Copy)
+priv struct OuterRowidWindow {
+    priv range: RowRange = RowRange {},
+    priv emit_lo: i64 = std.i64.MIN,
+    priv init_last: Option<i64> = .None,
+    priv stream: OuterStream = .Off,
+}
+
 priv fn scan_rowid_outer(
     mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan,
-    split: Option<FilterSplit>, range: RowRange, emit_lo: i64, init_last: Option<i64>,
+    split: Option<FilterSplit>, win: OuterRowidWindow,
     start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
     mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes,
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output,
 ) needs { std.sys.Fs } fails { Error } {
+    let range = win.range
+    let emit_lo = win.emit_lo
+    let stream = win.stream
+    let reverse: bool = match stream {
+        .Rows { reverse, .. } | .Groups { reverse, .. } => reverse,
+        .Off => false,
+    }
+    // Grouped outer-rowid batches arrive in strict final ORDER BY order and are
+    // already bounded by `cap`, so skip `admit`'s max-heap sift-up (which
+    // otherwise swaps every already-sorted row to the root and breaks the
+    // already-sorted check in `sort_results`).
+    if stream is .Groups { acc.results.cap = 0 }
     walk.pending.clear()
     walk.pending.push(PgNode { pgno: table.root, depth: 0 })
     walk.remaining = reachable_pages(p)
-    walk.reverse = false
+    walk.reverse = reverse
     walk.range = range
-    walk.last = init_last
+    walk.last = win.init_last
     b.page.clear()
     b.page.reserve(page_size(p))
     let src: TableRef = table_ref_of(table)
@@ -617,7 +811,7 @@ priv fn scan_rowid_outer(
     let on_f = sp0.on_filters.view_of()
     let post_f = sp0.post_filters.view_of()
     let fast_paths = p.fast_paths
-    if fast_paths && !bounded && split is .None && on_f.len == 0 && post_f.len == 0 &&
+    if fast_paths && stream is .Off && !bounded && split is .None && on_f.len == 0 && post_f.len == 0 &&
         steps.len == 2 && tuple.tvf_guard_end == 0 && tuple.pending_inner_res is .None {
         let sp1: StepPlan = steps[1]
         if sp1.on_filters.len() == 0 && sp1.post_filters.len() == 0 &&
@@ -632,15 +826,22 @@ priv fn scan_rowid_outer(
             return
         }
     }
-    while !acc.stopped {
+    let past_range: bool = false
+    while !acc.stopped && !past_range {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }
         let page: [u8] = b.page.view_range(0, u)
         for i in 0..h.count {
             if acc.stopped { break }
-            let cell: TableCell = walk.cell(page, h, i)?
+            let idx: u64 = if reverse { h.count - i - 1 } else { i }
+            let cell: TableCell = walk.cell(page, h, idx)?
             if bounded {
-                if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
-                if cell.rowid > range.hi { return }
+                if reverse {
+                    if cell.rowid > range.hi { continue }
+                    if cell.rowid < range.lo || cell.rowid < emit_lo { past_range = true; break }
+                } else {
+                    if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
+                    if cell.rowid > range.hi { past_range = true; break }
+                }
             }
             tuple.bytes.clear()
             let loaded = if cell.local == cell.total {
@@ -660,8 +861,16 @@ priv fn scan_rowid_outer(
                     mut p, mut q, t, schema, env, ids, scans, steps,
                     mut tuple, mut probes, mut acc, mut out,
                 )?
+                if !(stream is .Off) {
+                    finish_outer_step(q, t, stream, mut acc)?
+                }
             }
         }
+    }
+    // Flush any trailing partial batch so `acc.buckets.groups` is empty on
+    // return and `finish` does not add the tail onto an earlier batch's peak.
+    if stream is .Groups && acc.buckets.groups.len() > 0 {
+        flush_outer_groups(q, t, mut acc)?
     }
 }
 
@@ -787,6 +996,7 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
     let prev_bounds_hi: i64 = 0
     let prior_visits: u64 = 0
     while !acc.stopped {
+        poll_interrupt(mut p, INTERRUPT_PAGE_MASK)?
         if prior_visits >= reachable || p.memo.gen != gen { return .At(range.lo, cur_lo, .None) }
         let mark: SeekMark = seek_mark(p)
         let slot: u32 = match (try seek_rowid_leaf_fast(mut p, table.root, seek_lo, gen, max_pg, u, mut probes[0])) {
@@ -946,15 +1156,22 @@ priv fn join_outer(
     env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor,
     mut acc: Acc, mut out: Output,
-) needs { std.sys.Fs } fails { Error } {
+) -> SourceAccess needs { std.sys.Fs } fails { Error } {
     let cur_access: SourceAccess = access
-    if cur_access is .Empty { return }
+    if cur_access is .Empty { return access }
     let resume_emit: i64 = std.i64.MIN
     let resume_last: Option<i64> = .None
     let sp0 = steps[0]
     let start: u64 = sp0.start
     let on_f = sp0.on_filters.view_of()
     let post_f = sp0.post_filters.view_of()
+    let stream: OuterStream = match cur_access {
+        .RowidRange | .FullTable => outer_rowid_stream(q, table, start),
+        // A proven unique equality matches at most one driving row; keep the
+        // forward point lookup and small-int leaf fast path instead of streaming.
+        .IndexScan(plan, false, _) => outer_index_plan_stream(q, t, schema, table, q.sources[sp0.source].hint, start, plan),
+        _ => .Off,
+    }
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
     let has_ps0: bool = probes.len() > 0
     if has_ps0 && p.fast_paths {
@@ -964,12 +1181,12 @@ priv fn join_outer(
                 if load_rowid_fast(mut p, table, sscan, target, start, false, mut probes[0], mut tuple)? {
                     emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
                 }
-                return
+                return access
             }
-            .RowidRange(range) if sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
+            .RowidRange(range) if stream is .Off && sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
                 (range.lo != std.i64.MIN || range.hi != std.i64.MAX) => {
                 match scan_rowid_outer_fast(mut p, mut q, t, schema, table, sscan, range, start, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)? {
-                    .Done => return
+                    .Done => return access
                     .At(seek_lo, emit_lo, init_last) => {
                         cur_access = .RowidRange(RowRange { lo: seek_lo, hi: range.hi })
                         resume_emit = emit_lo
@@ -977,7 +1194,7 @@ priv fn join_outer(
                     }
                 }
             }
-            .IndexScan(plan, unique_eq, _) if plan.tail is .Rowid && plan.arity == 1 => {
+            .IndexScan(plan, unique_eq, _) if stream is .Off && plan.tail is .Rowid && plan.arity == 1 => {
                 if plan.access is .Bounded(key, aff, bounds) && !(aff is .Real | .Text) && key.coll is .Binary {
                     if bounds.lo is .Some(le) && bounds.hi is .Some(he) && le.inclusive && he.inclusive {
                         if le.value is .Int(lv) && he.value is .Int(hv) && lv <= hv {
@@ -1005,7 +1222,7 @@ priv fn join_outer(
                                         )?
                                     }
                                 }
-                                return
+                                return access
                             }
                         }
                     }
@@ -1030,8 +1247,56 @@ priv fn join_outer(
         ps0.cell_tmp.clear()
         if has_ps0 { probes[0] = move ps0 }
     }
+    if cur_access is .IndexScan(plan, unique_eq, _) {
+        let saved_steps: u64 = tuple.steps
+        let saved_tvf_ret: u64 = acc.tvf_retained
+        let ran: Result<(), Error> = try {
+            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
+            let reverse: bool = stream is .Rows { reverse: true, .. }
+            let dir: Direction = if reverse { .Desc } else { .Asc }
+            ps0.target.clear()
+            // `index_cursor_prev` requires a fresh cursor opened with `seek = .None`.
+            ps0.ic.reopen(p, plan.root, if reverse { .None } else { .Some(plan) }, true, 0)
+            while !acc.stopped {
+                tuple.bytes.clear()
+                match step_index_to_tuple(
+                    mut p, plan, .Query(dir), q, t, table, sscan, split,
+                    on_f, post_f, start, primary, slots.view_of(),
+                    mut ps0, mut tuple, mut acc.tmp,
+                )? {
+                    .End => break,
+                    .Skip => (),
+                    .Loaded => {
+                        dispatch_outer_matched(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                        if !(stream is .Off) {
+                            finish_outer_step(q, t, stream, mut acc)?
+                        }
+                    }
+                }
+                if unique_eq { break }
+            }
+        }
+        match ran {
+            .Ok(()) => return access,
+            // Retry an unforced, buffered ordered secondary scan as `.FullTable` on
+            // `Error.Unsupported` (e.g. >MAX_BUFFERED_RECORD entry or reserved serial
+            // type). Driving-source predicates stay on `steps[0]`, and `out` is
+            // untouched while `!q.stream`.
+            .Err(.Unsupported) if !q.stream && !(q.sources[sp0.source].hint is .Force) &&
+                !(plan.tail is .Clustered) && !(stream is .Off) => {
+                ps0 = empty_probe_state()
+                reset_join_exec(q, env.hash_key, saved_steps, saved_tvf_ret, mut tuple, mut probes, mut walk, mut acc)
+                cur_access = .FullTable
+                stream = outer_rowid_stream(q, table, start)
+            }
+            .Err(err) => fail err,
+        }
+    }
     match cur_access {
-        .Empty | .Materialized(_) => (),
+        .Empty | .Materialized(_) | .IndexScan => (),
         .RowidPoint(target) => {
             tuple.bytes.clear()
             ps0.cpage.pgno = 0
@@ -1041,8 +1306,9 @@ priv fn join_outer(
         }
         .RowidRange(range) => {
             ps0.cpage.pgno = 0
+            let win = OuterRowidWindow { range, emit_lo: resume_emit, init_last: resume_last, stream }
             scan_rowid_outer(
-                mut p, mut q, t, schema, table, sscan, split, range, resume_emit, resume_last,
+                mut p, mut q, t, schema, table, sscan, split, win,
                 start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
                 mut tuple, mut probes, mut acc, mut out,
             )?
@@ -1054,9 +1320,8 @@ priv fn join_outer(
                     let .Some(j) = ps0.ic.next(mut p, b"")? else { break }
                     tuple.bytes.clear()
                     if load_clustered_local(
-                        mut p, mut ps0.ic, j, .None, b"", q, t, table, sscan, split,
-                        on_f, post_f, start, mut ps0.buf, mut ps0.cpage,
-                        mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                        mut p, j, .None, .Query(.Asc), q, t, table, sscan, split,
+                        on_f, post_f, start, mut ps0, mut tuple, mut acc.tmp,
                     )? is .Loaded {
                         dispatch_outer_matched(
                             mut p, mut q, t, schema, env, ids, scans, steps,
@@ -1067,33 +1332,12 @@ priv fn join_outer(
             } else {
                 ps0.cpage.pgno = 0
                 scan_rowid_outer(
-                    mut p, mut q, t, schema, table, sscan, split, RowRange {}, std.i64.MIN,
-                    .None, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
+                    mut p, mut q, t, schema, table, sscan, split, OuterRowidWindow { stream },
+                    start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
                     mut tuple, mut probes, mut acc, mut out,
                 )?
             }
         }
-        .IndexScan(plan, unique_eq, _) => {
-            let (primary, slots) = index_primary_locator(schema, table, plan.tail)?
-            ps0.target.clear()
-            ps0.ic.reopen(p, plan.root, .Some(plan), true, 0)
-            while !acc.stopped {
-                tuple.bytes.clear()
-                match step_index_to_tuple(
-                    mut p, mut ps0.ic, plan, q.lits.view_of(), q, t, table, sscan, split,
-                    on_f, post_f, start, primary, slots.view_of(),
-                    mut ps0.target, mut ps0.buf, mut ps0.cpage,
-                    mut tuple, mut ps0.cell_tmp, mut acc.tmp,
-                )? {
-                    .End => break,
-                    .Skip => (),
-                    .Loaded => dispatch_outer_matched(
-                        mut p, mut q, t, schema, env, ids, scans, steps,
-                        mut tuple, mut probes, mut acc, mut out,
-                    )?,
-                }
-                if unique_eq { break }
-            }
-        }
     }
+    if cur_access is .FullTable { .FullTable } else { access }
 }

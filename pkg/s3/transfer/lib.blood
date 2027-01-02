@@ -1,0 +1,817 @@
+/// Concurrent streaming file uploads and downloads for `s3`.
+///
+/// `put_file` streams files smaller than `part_bytes` as a single `PUT` and splits larger files
+/// into bounded concurrent multipart uploads via `std.tasks.all_n`, aborting on failure.
+/// `get_to_file` stages downloads into an exclusive sibling temporary file (via
+/// `std.sys.AtomicFile`), pins follow-up byte ranges to a strong `ETag`, flushes and closes the
+/// descriptor, and atomically renames it over the destination path.
+namespace s3.transfer
+
+priv const MIN_DOWNLOAD_PART_BYTES: u64 = 65_536
+priv const MIN_CONCURRENCY: u32 = 1
+priv const MAX_CONCURRENCY: u32 = 64
+priv const MIN_CHUNK_BYTES: u64 = 4_096
+priv const MAX_CHUNK_BYTES: u64 = 16_777_216
+priv const MIN_ATTEMPTS: u32 = 1
+priv const MAX_ATTEMPTS: u32 = 10
+priv const RETRY_BASE_DELAY_MS: u64 = 100
+priv const RETRY_MAX_DELAY_MS: u64 = 2_000
+priv const NANOS_PER_MILLI: u64 = 1_000_000
+priv const TEMP_FILE_MODE: u32 = 0o644
+
+/// Options controlling [[put_file]].
+@derive(Eq, Show)
+pub struct UploadOptions {
+    /// Threshold and part size in bytes (`>= 5_242_880`, 5 MiB).
+    pub part_bytes: u64 = 8_388_608
+    /// Maximum concurrent multipart part uploads (`1..=64`).
+    pub concurrency: u32 = 4
+    /// Streaming read/hash/write buffer size in bytes (`4_096..=16_777_216`).
+    pub chunk_bytes: u64 = 65_536
+    /// Maximum attempts per single `PUT` or multipart part on transient errors (`1..=10`).
+    pub max_attempts: u32 = 3
+    /// Object-level upload options. On multipart uploads, `precondition` is applied to
+    /// `complete_multipart`.
+    pub put: s3.PutOptions = s3.PutOptions {}
+}
+
+/// Options controlling [[get_to_file]].
+@derive(Eq, Show)
+pub struct DownloadOptions {
+    /// Byte-range size for concurrent downloads (`>= 65_536`, 64 KiB).
+    pub part_bytes: u64 = 8_388_608
+    /// Maximum concurrent range downloads (`1..=64`; `1` issues a single unranged `GET`).
+    pub concurrency: u32 = 4
+    /// Streaming read/write chunk size in bytes (`4_096..=16_777_216`).
+    pub chunk_bytes: u64 = 65_536
+    /// Maximum attempts per request or byte range on transient errors (`1..=10`).
+    pub max_attempts: u32 = 3
+    /// Object-level download options. Setting `get.range` fails with `s3.Error.Kind.InvalidRange`.
+    pub get: s3.GetOptions = s3.GetOptions {}
+}
+
+priv enum TransferError {
+    S3(s3.Error)
+    Io(std.sys.IoError)
+}
+
+priv enum FirstRangeOutcome {
+    Done(s3.ObjectMeta)
+    FallbackUnranged
+    Remaining {
+        meta: s3.ObjectMeta
+        next_offset: u64
+        total: u64
+        pin_etag: str
+    }
+}
+
+/// Uploads the regular file at `path` to `bucket`/`key` without loading the file into memory.
+///
+/// Files strictly smaller than `options.part_bytes` (including 0-byte files) use a single
+/// streaming `PUT`. Larger files use a concurrent multipart upload of at most `10_000` parts,
+/// forwarding `options.put.precondition` to `complete_multipart` and best-effort aborting the
+/// upload on part failure or any completion failure other than `NoSuchUpload`.
+pub fn put_file(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    path: str,
+    options: UploadOptions = UploadOptions {},
+) -> s3.PutResult needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { s3.Error, std.sys.IoError } {
+    validate_upload_options(options)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    match st.kind {
+        .File => (),
+        .Dir => fail std.sys.io(.IsDir, path),
+        .Symlink | .Other => fail std.sys.io(.Invalid, path),
+    }
+    let size = st.len
+    if size < options.part_bytes {
+        return unwrap_transfer(put_single_with_retry(client, bucket, key, fd, path, size, options))?
+    }
+    let part_count = s3.MultipartUpload.plan_parts(size, options.part_bytes)?.to_u64()
+    let upload = client.create_multipart(bucket, key, options.put)?
+    let part_bytes = options.part_bytes
+    let chunk_bytes = options.chunk_bytes
+    let payload_mode = options.put.payload_mode
+    let max_attempts = options.max_attempts
+    let uploaded = std.tasks.all_n<s3.CompletedPart, TransferError>(part_count, options.concurrency.to_u64()) { idx =>
+        let part_number = (idx + 1).to_u32()
+        let offset = idx * part_bytes
+        let len = std.num.min<u64>(part_bytes, size - offset)
+        upload_part_with_retry(client, upload, part_number, fd, path, offset, len, chunk_bytes, payload_mode, max_attempts)
+    }
+    let parts = match uploaded {
+        .Ok(list) => list,
+        .Err(err) => {
+            client.abort_multipart(move upload) ?? ()
+            return fail_transfer(err)?
+        },
+    }
+    client.complete_or_abort_multipart(move upload, parts.view_of(), options.put.precondition)?
+}
+
+/// Downloads `bucket`/`key` into `path` atomically via an exclusive sibling temporary file.
+///
+/// When `options.concurrency > 1`, the first request fetches `bytes=0-(part_bytes-1)` so small
+/// objects finish in one round trip; remaining ranges run concurrently pinned with `If-Match` to
+/// the first response's validated strong `ETag` ([[http.is_strong_etag]]; caller
+/// `options.get.if_match` is sent on the initial request). Responses with HTTP `416`, an unknown
+/// `Content-Range` total (`*`), or a missing, weak, or malformed `ETag` fall back once to an
+/// unranged `GET`. On any failure, the temporary file is removed and any existing `path` is left
+/// untouched.
+pub fn get_to_file(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    path: str,
+    options: DownloadOptions = DownloadOptions {},
+) -> s3.ObjectMeta needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { s3.Error, std.sys.IoError } {
+    validate_download_options(options)?
+    let target_os = std.path.OsPath.from_str(path)
+    let staged = std.sys.AtomicFile.create_os(target_os, TEMP_FILE_MODE)?
+    let (tmp_os, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let meta = match download_into_fd(client, bucket, key, fd, path, options) {
+        .Ok(m) => m,
+        .Err(err) => {
+            std.sys.close_quiet(move fd)
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            return fail_transfer(err)?
+        },
+    }
+    match try std.sys.Fs.sync(fd, .Ordered) {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.close_quiet(move fd)
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            fail std.sys.io(err.kind, path)
+        },
+    }
+    match try std.sys.Fs.close(move fd) {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            fail std.sys.io(err.kind, path)
+        },
+    }
+    match try std.sys.Fs.rename_os(tmp_os, target_os) {
+        .Ok(_) => meta,
+        .Err(err) => {
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            fail std.sys.io(err.kind, path)
+        },
+    }
+}
+
+priv fn validate_common_options(concurrency: u32, chunk_bytes: u64, max_attempts: u32) fails { s3.Error } {
+    if concurrency < MIN_CONCURRENCY || concurrency > MAX_CONCURRENCY {
+        fail make_s3_error(.InvalidConfig, "concurrency must be in ${MIN_CONCURRENCY}..=${MAX_CONCURRENCY}")
+    }
+    if chunk_bytes < MIN_CHUNK_BYTES || chunk_bytes > MAX_CHUNK_BYTES {
+        fail make_s3_error(.InvalidConfig, "chunk_bytes must be in ${MIN_CHUNK_BYTES}..=${MAX_CHUNK_BYTES}")
+    }
+    if max_attempts < MIN_ATTEMPTS || max_attempts > MAX_ATTEMPTS {
+        fail make_s3_error(.InvalidConfig, "max_attempts must be in ${MIN_ATTEMPTS}..=${MAX_ATTEMPTS}")
+    }
+}
+
+priv fn validate_upload_options(options: UploadOptions) fails { s3.Error } {
+    let _ = s3.MultipartUpload.plan_parts(0, options.part_bytes)?
+    validate_common_options(options.concurrency, options.chunk_bytes, options.max_attempts)?
+}
+
+priv fn validate_download_options(options: DownloadOptions) fails { s3.Error } {
+    if options.get.range is .Some {
+        fail make_s3_error(.InvalidRange, "get_to_file does not accept get.range")
+    }
+    if options.part_bytes < MIN_DOWNLOAD_PART_BYTES {
+        fail make_s3_error(.InvalidConfig, "part_bytes must be at least ${MIN_DOWNLOAD_PART_BYTES}")
+    }
+    validate_common_options(options.concurrency, options.chunk_bytes, options.max_attempts)?
+}
+
+priv fn make_s3_error(kind: s3.Error.Kind, message: str) -> s3.Error {
+    s3.Error {
+        kind,
+        status: .None,
+        code: .None,
+        request_id: .None,
+        message: message.clone(),
+    }
+}
+
+priv fn cancelled_error() -> TransferError {
+    .S3(make_s3_error(.Cancelled, "request cancelled"))
+}
+
+priv fn unwrap_transfer<T>(move res: Result<T, TransferError>) -> T fails { s3.Error, std.sys.IoError } {
+    match res {
+        .Ok(val) => val,
+        .Err(err) => fail_transfer(err)?,
+    }
+}
+
+priv fn fail_transfer<T>(move err: TransferError) -> T fails { s3.Error, std.sys.IoError } {
+    match err {
+        .S3(e) => fail e,
+        .Io(e) => fail e,
+    }
+}
+
+priv fn is_transient_s3_error(err: s3.Error) -> bool {
+    !std.tasks.scope_cancelled() && err.retryable
+}
+
+/// Sleeps for the next capped exponential backoff interval when another attempt remains and the
+/// current task scope is not cancelled. Returns `true` to retry, `false` to stop.
+priv fn wait_retry(max_attempts: u32, attempt: u32) -> bool needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return false }
+    if max_attempts <= 1 || attempt >= max_attempts - 1 {
+        return false
+    }
+    let delay_ms: u64 = std.num.min<u64>(
+        schedule.sat_shl_u64(RETRY_BASE_DELAY_MS, attempt.to_u64()),
+        RETRY_MAX_DELAY_MS,
+    )
+    if delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * NANOS_PER_MILLI).to_i64() })
+    }
+    !std.tasks.scope_cancelled()
+}
+
+priv fn hash_file_slice(
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    len: u64,
+    chunk_bytes: u64,
+    mode: s3.PayloadMode,
+) -> Result<s3.sigv4.PayloadHash, TransferError> needs { std.sys.Fs } {
+    if mode is .Unsigned {
+        return .Ok(.Unsigned)
+    }
+    let hasher = std.crypto.Sha256.new()
+    let cap = std.num.min<u64>(len, chunk_bytes)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let done: u64 = 0
+    while done < len {
+        if std.tasks.scope_cancelled() {
+            hasher.wipe()
+            return .Err(cancelled_error())
+        }
+        let want = std.num.min<u64>(chunk_bytes, len - done)
+        buf.clear()
+        let got = match try std.sys.Fs.read_at(fd, offset + done, want, mut buf) {
+            .Ok(n) => n,
+            .Err(err) => {
+                hasher.wipe()
+                return .Err(.Io(std.sys.io(err.kind, path)))
+            },
+        }
+        if got == 0 {
+            hasher.wipe()
+            return .Err(.Io(std.sys.io(.UnexpectedEof, path)))
+        }
+        hasher.update(buf.view_of())
+        done += got
+    }
+    .Ok(.Sha256(hasher.finish()))
+}
+
+priv fn stream_file_slice(
+    move handle: http.UploadHandle,
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    len: u64,
+    chunk_bytes: u64,
+) -> Result<http.UploadHandle, TransferError> needs { http.Client, std.sys.Fs } {
+    let cap = std.num.min<u64>(len, chunk_bytes)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let done: u64 = 0
+    while done < len {
+        if std.tasks.scope_cancelled() {
+            http.Client.abort_body_quiet(move handle)
+            return .Err(cancelled_error())
+        }
+        let want = std.num.min<u64>(chunk_bytes, len - done)
+        buf.clear()
+        let got = match try std.sys.Fs.read_at(fd, offset + done, want, mut buf) {
+            .Ok(n) => n,
+            .Err(err) => {
+                http.Client.abort_body_quiet(move handle)
+                return .Err(.Io(std.sys.io(err.kind, path)))
+            },
+        }
+        if got == 0 {
+            http.Client.abort_body_quiet(move handle)
+            return .Err(.Io(std.sys.io(.UnexpectedEof, path)))
+        }
+        match try http.Client.write_body(mut handle, buf.view_of()) {
+            .Ok(_) => (),
+            .Err(err) => {
+                http.Client.abort_body_quiet(move handle)
+                return .Err(.S3(s3.Error.from_http(err)))
+            },
+        }
+        done += got
+    }
+    .Ok(handle)
+}
+
+priv fn put_single_with_retry(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    size: u64,
+    options: UploadOptions,
+) -> Result<s3.PutResult, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let payload_hash = match hash_file_slice(fd, path, 0, size, options.chunk_bytes, options.put.payload_mode) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    let attempt: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        let res = put_single_once(client, bucket, key, fd, path, size, payload_hash, options)
+        match res {
+            .Ok(out) => return .Ok(out),
+            .Err(.S3(err)) => {
+                if is_transient_s3_error(err) && wait_retry(options.max_attempts, attempt) {
+                    attempt += 1
+                    continue
+                }
+                return .Err(.S3(err))
+            },
+            .Err(.Io(err)) => return .Err(.Io(err)),
+        }
+    }
+}
+
+priv fn put_single_once(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    size: u64,
+    payload_hash: s3.sigv4.PayloadHash,
+    options: UploadOptions,
+) -> Result<s3.PutResult, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let handle = match try client.put_stream(bucket, key, size, payload_hash, options.put) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(.S3(err)),
+    }
+    let handle = match stream_file_slice(move handle, fd, path, 0, size, options.chunk_bytes) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    match try client.finish_put(move handle) {
+        .Ok(out) => .Ok(out),
+        .Err(err) => .Err(.S3(err)),
+    }
+}
+
+priv fn upload_part_with_retry(
+    client: s3.Client,
+    upload: s3.MultipartUpload,
+    part_number: u32,
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    len: u64,
+    chunk_bytes: u64,
+    payload_mode: s3.PayloadMode,
+    max_attempts: u32,
+) -> Result<s3.CompletedPart, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let payload_hash = match hash_file_slice(fd, path, offset, len, chunk_bytes, payload_mode) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    let attempt: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        let res = upload_part_once(client, upload, part_number, fd, path, offset, len, chunk_bytes, payload_hash)
+        match res {
+            .Ok(part) => return .Ok(part),
+            .Err(.S3(err)) => {
+                if is_transient_s3_error(err) && wait_retry(max_attempts, attempt) {
+                    attempt += 1
+                    continue
+                }
+                return .Err(.S3(err))
+            },
+            .Err(.Io(err)) => return .Err(.Io(err)),
+        }
+    }
+}
+
+priv fn upload_part_once(
+    client: s3.Client,
+    upload: s3.MultipartUpload,
+    part_number: u32,
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    len: u64,
+    chunk_bytes: u64,
+    payload_hash: s3.sigv4.PayloadHash,
+) -> Result<s3.CompletedPart, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let handle = match try client.upload_part_stream(upload, part_number, len, payload_hash) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(.S3(err)),
+    }
+    let handle = match stream_file_slice(move handle, fd, path, offset, len, chunk_bytes) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    match try client.finish_part(part_number, move handle) {
+        .Ok(part) => .Ok(part),
+        .Err(err) => .Err(.S3(err)),
+    }
+}
+
+priv fn download_into_fd(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    options: DownloadOptions,
+) -> Result<s3.ObjectMeta, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if options.concurrency == 1 {
+        return download_unranged_with_retry(client, bucket, key, fd, path, options)
+    }
+    let first = match download_first_range_with_retry(client, bucket, key, fd, path, options) {
+        .Ok(outcome) => outcome,
+        .Err(err) => return .Err(err),
+    }
+    match first {
+        .Done(meta) => .Ok(meta),
+        .FallbackUnranged => download_unranged_with_retry(client, bucket, key, fd, path, options),
+        .Remaining { meta, next_offset, total, pin_etag } => {
+            let rem_bytes = total - next_offset
+            let part_bytes = options.part_bytes
+            let rem_parts = 1 + (rem_bytes - 1) / part_bytes
+            let chunk_bytes = options.chunk_bytes
+            let max_attempts = options.max_attempts
+            let version_id = options.get.version_id.clone()
+            let workers = std.num.min<u64>(rem_parts, options.concurrency.to_u64())
+            let done = std.tasks.all_n<(), TransferError>(workers, workers) { worker =>
+                let idx = worker
+                let outcome: Result<(), TransferError> = .Ok(())
+                while idx < rem_parts {
+                    if std.tasks.scope_cancelled() {
+                        outcome = .Err(cancelled_error())
+                        break
+                    }
+                    let lo = next_offset + idx * part_bytes
+                    let span = std.num.min<u64>(part_bytes, total - lo)
+                    let hi = lo + (span - 1)
+                    match download_range_with_retry(client, bucket, key, fd, path, lo, hi, pin_etag, version_id, chunk_bytes, max_attempts) {
+                        .Ok(()) => (),
+                        .Err(err) => {
+                            outcome = .Err(err)
+                            break
+                        },
+                    }
+                    idx += workers
+                }
+                outcome
+            }
+            match done {
+                .Ok(_) => .Ok(s3.ObjectMeta {
+                    content_length: total,
+                    etag: meta.etag,
+                    content_type: meta.content_type,
+                    content_range: .None,
+                    last_modified: meta.last_modified,
+                    version_id: meta.version_id,
+                    metadata: meta.metadata,
+                }),
+                .Err(err) => .Err(err),
+            }
+        },
+    }
+}
+
+priv fn download_unranged_with_retry(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    options: DownloadOptions,
+) -> Result<s3.ObjectMeta, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let get_opts = s3.GetOptions {
+        range: .None,
+        if_match: options.get.if_match.clone(),
+        if_none_match: options.get.if_none_match.clone(),
+        version_id: options.get.version_id.clone(),
+    }
+    let attempt: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        match try std.sys.Fs.truncate(fd, 0) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(.Io(std.sys.io(err.kind, path))),
+        }
+        match download_unranged_once(client, bucket, key, fd, path, get_opts, options.chunk_bytes) {
+            .Ok(meta) => return .Ok(meta),
+            .Err(.S3(err)) => {
+                if is_transient_s3_error(err) && wait_retry(options.max_attempts, attempt) {
+                    attempt += 1
+                    continue
+                }
+                return .Err(.S3(err))
+            },
+            .Err(.Io(err)) => return .Err(.Io(err)),
+        }
+    }
+}
+
+priv fn download_unranged_once(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    get_opts: s3.GetOptions,
+    chunk_bytes: u64,
+) -> Result<s3.ObjectMeta, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let opened = match try client.get_stream(bucket, key, get_opts) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.S3(err)),
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 {
+        return .Err(.S3(make_s3_error(.Service, "expected HTTP 200 for unranged GET, got HTTP ${status}")))
+    }
+    let written = match stream_body_to_fd(mut body, fd, path, 0, .None, chunk_bytes) {
+        .Ok(n) => n,
+        .Err(err) => return .Err(err),
+    }
+    extract_meta(headers, written)
+}
+
+priv fn download_first_range_with_retry(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    options: DownloadOptions,
+) -> Result<FirstRangeOutcome, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let first_opts = s3.GetOptions {
+        range: .Some(.Inclusive { lo: 0, hi: options.part_bytes - 1 }),
+        if_match: options.get.if_match.clone(),
+        if_none_match: options.get.if_none_match.clone(),
+        version_id: options.get.version_id.clone(),
+    }
+    let attempt: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        if attempt > 0 {
+            match try std.sys.Fs.truncate(fd, 0) {
+                .Ok(_) => (),
+                .Err(err) => return .Err(.Io(std.sys.io(err.kind, path))),
+            }
+        }
+        match download_first_range_once(client, bucket, key, fd, path, first_opts, options) {
+            .Ok(outcome) => return .Ok(outcome),
+            .Err(.S3(err)) => {
+                if err.kind is .InvalidRange && err.status == .Some(416) {
+                    return .Ok(.FallbackUnranged)
+                }
+                if is_transient_s3_error(err) && wait_retry(options.max_attempts, attempt) {
+                    attempt += 1
+                    continue
+                }
+                return .Err(.S3(err))
+            },
+            .Err(.Io(err)) => return .Err(.Io(err)),
+        }
+    }
+}
+
+priv fn download_first_range_once(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    first_opts: s3.GetOptions,
+    options: DownloadOptions,
+) -> Result<FirstRangeOutcome, TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let opened = match try client.get_stream(bucket, key, first_opts) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.S3(err)),
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status == 200 {
+        let written = match stream_body_to_fd(mut body, fd, path, 0, .None, options.chunk_bytes) {
+            .Ok(n) => n,
+            .Err(err) => return .Err(err),
+        }
+        return match extract_meta(headers, written) {
+            .Ok(meta) => .Ok(.Done(meta)),
+            .Err(err) => .Err(err),
+        }
+    }
+    if status != 206 {
+        return .Err(.S3(make_s3_error(.Service, "expected HTTP 200 or 206 for GET, got HTTP ${status}")))
+    }
+    let .Some(raw_range) = headers.get("content-range") else {
+        return .Err(.S3(make_s3_error(.InvalidRange, "HTTP 206 response missing Content-Range header")))
+    }
+    let .Some(s3.ContentRange { lo: start, hi: end, total: total_opt }) = s3.ContentRange.parse(raw_range) else {
+        return .Err(.S3(make_s3_error(.InvalidRange, "malformed Content-Range header in HTTP 206 response")))
+    }
+    if start != 0 || end >= options.part_bytes {
+        return .Err(.S3(make_s3_error(.InvalidRange, "Content-Range does not match requested initial range")))
+    }
+    let .Some(total) = total_opt else {
+        return .Ok(.FallbackUnranged)
+    }
+    let part_len = end + 1
+    if part_len < total {
+        let .Some(etag) = headers.get("etag") else {
+            return .Ok(.FallbackUnranged)
+        }
+        if !http.is_strong_etag(etag) {
+            return .Ok(.FallbackUnranged)
+        }
+        let pin_etag = etag
+        match stream_body_to_fd(mut body, fd, path, 0, .Some(part_len), options.chunk_bytes) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(err),
+        }
+        let meta = match extract_meta(headers, total) {
+            .Ok(m) => m,
+            .Err(err) => return .Err(err),
+        }
+        return .Ok(.Remaining { meta, next_offset: part_len, total, pin_etag })
+    }
+    match stream_body_to_fd(mut body, fd, path, 0, .Some(part_len), options.chunk_bytes) {
+        .Ok(_) => (),
+        .Err(err) => return .Err(err),
+    }
+    match extract_meta(headers, total) {
+        .Ok(meta) => .Ok(.Done(meta)),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn download_range_with_retry(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    lo: u64,
+    hi: u64,
+    pin_etag: str,
+    version_id: Option<str>,
+    chunk_bytes: u64,
+    max_attempts: u32,
+) -> Result<(), TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let range_opts = s3.GetOptions {
+        range: .Some(.Inclusive { lo, hi }),
+        if_match: .Some(pin_etag.clone()),
+        if_none_match: .None,
+        version_id: version_id.clone(),
+    }
+    let expected = hi - lo + 1
+    let attempt: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        match download_range_once(client, bucket, key, fd, path, lo, expected, range_opts, chunk_bytes) {
+            .Ok(_) => return .Ok(()),
+            .Err(.S3(err)) => {
+                if is_transient_s3_error(err) && wait_retry(max_attempts, attempt) {
+                    attempt += 1
+                    continue
+                }
+                return .Err(.S3(err))
+            },
+            .Err(.Io(err)) => return .Err(.Io(err)),
+        }
+    }
+}
+
+priv fn download_range_once(
+    client: s3.Client,
+    bucket: str,
+    key: str,
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    expected: u64,
+    range_opts: s3.GetOptions,
+    chunk_bytes: u64,
+) -> Result<(), TransferError> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs } {
+    let opened = match try client.get_stream(bucket, key, range_opts) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(.S3(err)),
+    }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status != 206 {
+        return .Err(.S3(make_s3_error(.InvalidRange, "expected HTTP 206 for byte range request, got HTTP ${status}")))
+    }
+    match stream_body_to_fd(mut body, fd, path, offset, .Some(expected), chunk_bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn stream_body_to_fd(
+    mut body: http.BodyHandle,
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    expected: Option<u64>,
+    chunk_bytes: u64,
+) -> Result<u64, TransferError> needs { http.Client, std.sys.Fs } {
+    let written: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(cancelled_error())
+        }
+        let ask = match expected {
+            .None => chunk_bytes,
+            .Some(limit) => {
+                let rem = limit - written
+                if rem < chunk_bytes { rem + 1 } else { chunk_bytes }
+            },
+        }
+        let chunk = match try http.Client.read_body(mut body, ask) {
+            .Ok(c) => c,
+            .Err(err) => return .Err(.S3(s3.Error.from_http(err))),
+        }
+        let n = chunk.data.len()
+        if expected is .Some(limit) && n > limit - written {
+            return .Err(.S3(make_s3_error(.Transport, "range response exceeded expected ${limit} bytes")))
+        }
+        if n > 0 {
+            match try write_all_at(fd, path, offset + written, chunk.data.view_of()) {
+                .Ok(_) => (),
+                .Err(err) => return .Err(.Io(err)),
+            }
+            written += n
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if expected is .Some(limit) && written != limit {
+        return .Err(.S3(make_s3_error(.Transport, "range response truncated: got ${written} of ${limit} bytes")))
+    }
+    .Ok(written)
+}
+
+priv fn write_all_at(
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    data: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    while written < data.len() {
+        let n = std.sys.Fs.write_at(fd, offset + written, data[written..data.len()]) catch {
+            err => fail std.sys.io(err.kind, path),
+        }
+        if n == 0 {
+            fail std.sys.io(.UnexpectedEof, path)
+        }
+        written += n
+    }
+}
+
+priv fn extract_meta(headers: http.ClientHeaders, content_length: u64) -> Result<s3.ObjectMeta, TransferError> {
+    match try s3.ObjectMeta.from_headers(headers, .Some(content_length)) {
+        .Ok(meta) => {
+            let out = meta
+            out.content_range = .None
+            .Ok(out)
+        },
+        .Err(err) => .Err(.S3(err)),
+    }
+}

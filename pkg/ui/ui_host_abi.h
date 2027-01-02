@@ -37,7 +37,7 @@
 #define UI_WINDOW_LEVEL_POPUP        3u
 #define UI_WINDOW_LEVEL_SCREEN_SAVER 4u
 
-// Pointer cursor shapes for blood_ui_set_cursor (pkg/ui/host_abi.blood's PointerCursor.raw()).
+// Pointer cursor shapes for blood_ui_set_cursor (pkg/ui/tokens/cursor.blood PointerCursor.raw()).
 #define UI_CURSOR_DEFAULT   0u
 #define UI_CURSOR_POINTER   1u
 #define UI_CURSOR_TEXT      2u
@@ -65,16 +65,16 @@
 #define UI_EV_A11Y_ACTION 17u
 #define UI_EV_KEY_UP      18u
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
-// windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
+// windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/window/host_abi.blood.
 #define UI_EV_REOPEN      19u
 // Host or compositor unmapped a previously visible window without closing it (for example,
 // Wayland zwlr_layer_surface_v1.closed on output removal); mods and a are 0.
-// Matches ui.EV_HIDDEN in pkg/ui/host/abi.blood.
+// Matches ui.EV_HIDDEN in pkg/ui/window/host_abi.blood.
 #define UI_EV_HIDDEN      20u
 // Native window-attached alert sheet completion (from blood_ui_show_alert).
 // a is the non-zero token returned by blood_ui_show_alert (1..=INT32_MAX);
 // b is UI_ALERT_CONFIRM (1) or UI_ALERT_CANCEL (0); mods is 0.
-// Matches ui.EV_ALERT in pkg/ui/host/abi.blood.
+// Matches ui.EV_ALERT in pkg/ui/window/host_abi.blood.
 #define UI_EV_ALERT       21u
 #define UI_ALERT_CANCEL   0
 #define UI_ALERT_CONFIRM  1
@@ -90,17 +90,30 @@
 #define UI_ALERT_MAX_TEXT_BYTES      4096uLL
 #define UI_ALERT_MAX_BUTTON_BYTES    256uLL
 // blood_ui_set_traffic_light_inset mode and maximum inset in logical points.
-// Matches ui.MAX_TRAFFIC_LIGHT_INSET_PT in pkg/ui/host/abi.blood.
+// Matches ui.MAX_TRAFFIC_LIGHT_INSET_PT in pkg/ui/window/host_abi.blood.
 #define UI_TRAFFIC_LIGHT_DEFAULT      0uLL
 #define UI_TRAFFIC_LIGHT_CUSTOM       1uLL
 #define UI_TRAFFIC_LIGHT_MAX_INSET_PT 512.0f
+// blood_ui_set_ui_scale bounds in milli-units (1000 = 1.0x). Floating panels and overlays stop at
+// UI_SCALE_PANEL_MAX_MILLI; standard document windows allow up to UI_SCALE_MAX_MILLI.
+// Matches ui.UI_SCALE_{MIN,PANEL_MAX,MAX}_MILLI in pkg/ui/window/host_abi.blood.
+#define UI_SCALE_MIN_MILLI       750uLL
+#define UI_SCALE_PANEL_MAX_MILLI 1600uLL
+#define UI_SCALE_MAX_MILLI       2000uLL
+
+static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel) {
+    uint64_t hi = is_panel ? UI_SCALE_PANEL_MAX_MILLI : UI_SCALE_MAX_MILLI;
+    if (scale_milli < UI_SCALE_MIN_MILLI) return UI_SCALE_MIN_MILLI;
+    if (scale_milli > hi) return hi;
+    return scale_milli;
+}
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
 #define UI_COMMIT_COMPOSED 1u
 // EV_QUIT (kind == 10) mods bit set for app-level termination (Cmd+Q, Quit menu item, Dock Quit,
 // AppleEvent, or OS logout/shutdown); 0u means single-window close; a == 0. Matches ui.QUIT_APP
-// in pkg/ui/host/abi.blood.
+// in pkg/ui/window/host_abi.blood.
 #define UI_QUIT_APP       1u
 
 // Wire key codes carried in HostEvent.a (matching pkg/ui/shell_core.blood's HOST_KEY_*).

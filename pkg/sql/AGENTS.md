@@ -8,7 +8,7 @@ Check commands: `blood test pkg/sql/`, `blood test pkg/sql/sqlite/`, `blood test
 
 ### Service Seam
 
-`pub service Db`: 11 monomorphic ops: 6 required, 3 public defaults, 2 package-private defaults.
+`pub shareable service Db`: 11 monomorphic ops: 6 required, 3 public defaults, 2 package-private defaults (`QueryBudgetCtrl`, `RecorderCtrl`, `sql.pg.Pg`, and `sql.sqlite.Sqlite` are also `pub shareable service`).
 
 | Group | Operations |
 |---|---|

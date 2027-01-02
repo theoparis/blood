@@ -36,6 +36,8 @@
 #include <openssl/rsa.h>
 #include <openssl/base.h>
 #include <openssl/mem.h>
+#include <openssl/pool.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -68,6 +70,20 @@ enum {
     NAME_KIND_DNS = 0,
     NAME_KIND_IP4 = 1,
     NAME_KIND_IP6 = 2
+};
+
+enum {
+    VERIFY_STRICT = 0,
+    VERIFY_DANGER_ACCEPT_INVALID = 1,
+    VERIFY_PIN_LEAF_SHA256 = 2
+};
+
+#define PIN_SHA256_LEN 32u
+
+enum {
+    CHAIN_PRIMARY = 0,
+    CHAIN_VERIFIED = 1,
+    CHAIN_WIRE = 2
 };
 
 enum {
@@ -157,13 +173,13 @@ enum {
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
 #define MAX_SIG_SCHEMES 6u
+#define MAX_GROUPS 3u
 #define MAX_SIG_ALG_DER_DEPTH 8u
 /* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
 #define MAX_IDLE_RECORDS 32u
 
 static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
-static const char TLS13_GROUPS[] = "X25519:P-256:P-384";
 /* Matches tls.SIG_CERT_ONLY (RFC 8446 section 4.2.3): offered for certificate signatures only;
  * AWS-LC and map_peer_sig_scheme both reject RSASSA-PKCS1-v1_5 in TLS 1.3 CertificateVerify. */
 static const uint16_t CERT_ONLY_SIGALGS[3] = {
@@ -189,6 +205,9 @@ typedef struct {
     uint16_t group_code;
     uint16_t scheme_code;
     uint16_t alpn_len;
+    uint32_t wire_count;
+    uint16_t has_unverified_fault;
+    uint16_t unverified_fault;
 } raw_step_out;
 
 typedef struct {
@@ -201,8 +220,9 @@ typedef struct {
 
 _Static_assert(sizeof(void *) <= sizeof(uint64_t), "opaque handle fits in u64");
 _Static_assert(sizeof(raw_error) == 16u, "raw_error ABI size");
-_Static_assert(sizeof(raw_step_out) == 40u, "raw_step_out ABI size");
+_Static_assert(sizeof(raw_step_out) == 48u, "raw_step_out ABI size");
 _Static_assert(offsetof(raw_step_out, suite_code) == 32u, "raw_step_out suite_code offset");
+_Static_assert(offsetof(raw_step_out, wire_count) == 40u, "raw_step_out wire_count offset");
 _Static_assert(sizeof(raw_open_out) == 32u, "raw_open_out ABI size");
 
 typedef struct blood_tls_ctx {
@@ -243,10 +263,18 @@ typedef struct blood_tls_conn {
     SSL *ssl;
     BIO *rbio; /* owned by ssl once SSL_set_bio runs */
     BIO *wbio; /* owned by ssl once SSL_set_bio runs */
+    STACK_OF(X509) *bypassed_chain; /* owned; retained for deny checks when verify_result != OK */
     uint8_t *alpn_wire;
     size_t alpn_len;
     int verify_err;
+    int bypassed_verify_err;
+    int64_t now_secs;
+    uint8_t pin_sha256[PIN_SHA256_LEN];
     uint8_t verify_depth;
+    uint8_t allow_invalid_certs;
+    uint8_t has_pin;
+    uint8_t pin_verified;
+    uint8_t unverified;
     uint8_t saw_cert_msg;
     uint8_t bad_cert_der;
     uint8_t bad_cert_depth;
@@ -307,6 +335,7 @@ static void ctx_destroy(blood_tls_ctx *ctx) {
 static void conn_destroy(blood_tls_conn *c) {
     if (c == NULL) return;
     if (c->wbio != NULL) (void)BIO_reset(c->wbio);
+    if (c->bypassed_chain != NULL) sk_X509_pop_free(c->bypassed_chain, X509_free);
     if (c->ssl != NULL) SSL_free(c->ssl);
     if (c->ssl_ctx != NULL) SSL_CTX_free(c->ssl_ctx);
     if (c->server != NULL) server_release(c->server);
@@ -564,8 +593,32 @@ static int check_issuer_ca(X509 *cert) {
     return X509_V_OK;
 }
 
+/* Returns 1 iff vr is one of the four CertError classes bypassed by
+ * VerifyPolicy.DangerAcceptInvalidCerts: trust anchor (UnknownIssuer), hostname/SAN (NameMismatch),
+ * or validity window (NotYetValid, Expired). Explicitly untrusted/rejected/revoked and all
+ * structural, signature, key, usage, constraint, and depth errors stay fatal. */
+static int is_bypassable_verify_error(long vr) {
+    switch (vr) {
+        case X509_V_ERR_CERT_NOT_YET_VALID:
+        case X509_V_ERR_CERT_HAS_EXPIRED:
+        case X509_V_ERR_HOSTNAME_MISMATCH:
+        case X509_V_ERR_IP_ADDRESS_MISMATCH:
+        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+        case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+        case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+        case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /* Requires strict DER peer Certificate framing and basicConstraints CA:TRUE on issuers
- * (depth >= 1), recording failure code and depth. Never turns failed preverify_ok into success. */
+ * (depth >= 1), recording failure code and depth. Under VERIFY_STRICT, never turns failed
+ * preverify_ok into success; under VERIFY_DANGER_ACCEPT_INVALID, overrides only
+ * is_bypassable_verify_error codes and records the first in c->bypassed_verify_err (leaving
+ * c->verify_err untouched so later CertificateVerify/Finished failures are not masked). */
 static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
     if (xctx == NULL) return 0;
     int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
@@ -579,6 +632,7 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
         return 0;
     }
     int depth = X509_STORE_CTX_get_error_depth(xctx);
+    uint8_t d = (depth < 0) ? 0u : (depth > 255 ? 255u : (uint8_t)depth);
     if (preverify_ok && depth >= 1) {
         int verr = check_issuer_ca(X509_STORE_CTX_get_current_cert(xctx));
         if (verr != X509_V_OK) {
@@ -587,10 +641,171 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
         }
     }
     if (!preverify_ok) {
-        c->verify_err = X509_STORE_CTX_get_error(xctx);
-        c->verify_depth = (depth < 0) ? 0u : (depth > 255 ? 255u : (uint8_t)depth);
+        int verr = X509_STORE_CTX_get_error(xctx);
+        if (c->allow_invalid_certs && is_bypassable_verify_error((long)verr)) {
+            if (depth >= 1) {
+                int ca_err = check_issuer_ca(X509_STORE_CTX_get_current_cert(xctx));
+                if (ca_err != X509_V_OK) {
+                    X509_STORE_CTX_set_error(xctx, ca_err);
+                    c->verify_err = ca_err;
+                    c->verify_depth = d;
+                    return 0;
+                }
+            }
+            /* AWS-LC's SSL_get0_verified_chain returns NULL whenever SSL_get_verify_result is
+             * not X509_V_OK, so retain the built chain (including any non-wire trust anchor) for
+             * post-handshake TrustStore.is_denied checks before draining client Finished. */
+            STACK_OF(X509) *cur = X509_STORE_CTX_get0_chain(xctx);
+            size_t cur_n = (cur != NULL) ? sk_X509_num(cur) : 0u;
+            size_t prev_n = (c->bypassed_chain != NULL) ? sk_X509_num(c->bypassed_chain) : 0u;
+            if (cur_n > prev_n) {
+                STACK_OF(X509) *copy = X509_STORE_CTX_get1_chain(xctx);
+                if (copy == NULL) {
+                    X509_STORE_CTX_set_error(xctx, X509_V_ERR_OUT_OF_MEM);
+                    c->verify_err = X509_V_ERR_OUT_OF_MEM;
+                    c->verify_depth = d;
+                    return 0;
+                }
+                if (c->bypassed_chain != NULL) sk_X509_pop_free(c->bypassed_chain, X509_free);
+                c->bypassed_chain = copy;
+            }
+            if (c->bypassed_verify_err == X509_V_OK) {
+                c->bypassed_verify_err = verr;
+            }
+            return 1;
+        }
+        c->verify_err = verr;
+        c->verify_depth = d;
+        return 0;
     }
-    return preverify_ok;
+    return 1;
+}
+
+static int asn1_time_to_unix(const ASN1_TIME *t, int64_t *out);
+
+static enum ssl_verify_result_t fail_pin_verify(SSL *ssl, blood_tls_conn *c, int verr,
+                                                uint8_t depth, uint8_t alert, uint8_t *out_alert) {
+    c->pin_verified = 0u;
+    c->verify_err = verr;
+    c->verify_depth = depth;
+    SSL_set_verify_result(ssl, (long)verr);
+    if (out_alert != NULL) *out_alert = alert;
+    return ssl_verify_invalid;
+}
+
+/* Custom verifier for VERIFY_PIN_LEAF_SHA256. Hashes the exact wire DER of the peer's leaf
+ * certificate with SHA-256 and compares it in constant time via CRYPTO_memcmp, then enforces
+ * pkg/tls's leaf usage policy and inclusive validity window at c->now_secs. Does not walk
+ * intermediates or check server_name SANs; AWS-LC still enforces TLS 1.3 CertificateVerify and
+ * Finished. live.blood checks TrustStore.is_denied and tls.Cert.parse before draining wbio. */
+static enum ssl_verify_result_t verify_pin_cb(SSL *ssl, uint8_t *out_alert) {
+    if (ssl == NULL) {
+        if (out_alert != NULL) *out_alert = SSL_AD_INTERNAL_ERROR;
+        return ssl_verify_invalid;
+    }
+    blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
+    if (c == NULL || !c->has_pin) {
+        if (out_alert != NULL) *out_alert = SSL_AD_INTERNAL_ERROR;
+        return ssl_verify_invalid;
+    }
+    c->pin_verified = 0u;
+    if (!c->saw_cert_msg || c->bad_cert_der) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, c->bad_cert_depth,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    const STACK_OF(CRYPTO_BUFFER) *certs = SSL_get0_peer_certificates(ssl);
+    if (certs == NULL || sk_CRYPTO_BUFFER_num(certs) == 0u) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 0u,
+                               SSL_AD_UNKNOWN_CA, out_alert);
+    }
+    const CRYPTO_BUFFER *leaf_buf = sk_CRYPTO_BUFFER_value(certs, 0u);
+    const uint8_t *der = (leaf_buf != NULL) ? CRYPTO_BUFFER_data(leaf_buf) : NULL;
+    size_t der_len = (leaf_buf != NULL) ? CRYPTO_BUFFER_len(leaf_buf) : 0u;
+    if (der == NULL || der_len == 0u) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, 0u,
+                               SSL_AD_UNKNOWN_CA, out_alert);
+    }
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    if (SHA256(der, der_len, digest) == NULL) {
+        OPENSSL_cleanse(digest, sizeof(digest));
+        return fail_pin_verify(ssl, c, X509_V_ERR_OUT_OF_MEM, 0u,
+                               SSL_AD_INTERNAL_ERROR, out_alert);
+    }
+    int mismatch = CRYPTO_memcmp(digest, c->pin_sha256, PIN_SHA256_LEN);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    if (mismatch != 0) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_CERT_UNTRUSTED, 0u,
+                               SSL_AD_UNKNOWN_CA, out_alert);
+    }
+    if (der_len > (size_t)LONG_MAX) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    const uint8_t *p = der;
+    X509 *leaf = d2i_X509(NULL, &p, (long)der_len);
+    if (leaf == NULL || p != der + der_len) {
+        if (leaf != NULL) X509_free(leaf);
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    int is_ca = X509_check_ca(leaf);
+    uint32_t ex_flags = X509_get_extension_flags(leaf);
+    if ((ex_flags & EXFLAG_INVALID) != 0u) {
+        X509_free(leaf);
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    if (is_ca != 0 || (ex_flags & EXFLAG_CA) != 0u) {
+        X509_free(leaf);
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_NON_CA, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    if (X509_get_ext_by_NID(leaf, NID_name_constraints, -1) >= 0) {
+        X509_free(leaf);
+        return fail_pin_verify(ssl, c, X509_V_ERR_PERMITTED_VIOLATION, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    if ((ex_flags & EXFLAG_KUSAGE) != 0u) {
+        uint32_t ku = X509_get_key_usage(leaf);
+        if ((ku & X509v3_KU_KEY_CERT_SIGN) != 0u || (ku & X509v3_KU_DIGITAL_SIGNATURE) == 0u) {
+            X509_free(leaf);
+            return fail_pin_verify(ssl, c, X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE, 0u,
+                                   SSL_AD_BAD_CERTIFICATE, out_alert);
+        }
+    }
+    if ((ex_flags & EXFLAG_XKUSAGE) != 0u) {
+        uint32_t eku = X509_get_extended_key_usage(leaf);
+        int eku_idx = X509_get_ext_by_NID(leaf, NID_ext_key_usage, -1);
+        const X509_EXTENSION *eku_ext = (eku_idx >= 0) ? X509_get_ext(leaf, eku_idx) : NULL;
+        int eku_crit = (eku_ext != NULL) ? X509_EXTENSION_get_critical(eku_ext) : 0;
+        if ((eku & XKU_SSL_SERVER) == 0u || (eku & XKU_ANYEKU) != 0u || eku_crit != 0) {
+            X509_free(leaf);
+            return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_PURPOSE, 0u,
+                                   SSL_AD_BAD_CERTIFICATE, out_alert);
+        }
+    }
+    int64_t not_before = 0;
+    int64_t not_after = 0;
+    if (!asn1_time_to_unix(X509_get0_notBefore(leaf), &not_before) ||
+        !asn1_time_to_unix(X509_get0_notAfter(leaf), &not_after)) {
+        X509_free(leaf);
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
+    X509_free(leaf);
+    if (c->now_secs < not_before) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_CERT_NOT_YET_VALID, 0u,
+                               SSL_AD_CERTIFICATE_EXPIRED, out_alert);
+    }
+    if (c->now_secs > not_after) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_CERT_HAS_EXPIRED, 0u,
+                               SSL_AD_CERTIFICATE_EXPIRED, out_alert);
+    }
+    c->verify_err = X509_V_OK;
+    c->verify_depth = 0u;
+    c->pin_verified = 1u;
+    SSL_set_verify_result(ssl, X509_V_OK);
+    return ssl_verify_ok;
 }
 
 static void info_alert_cb(const SSL *ssl, int where, int ret) {
@@ -671,11 +886,12 @@ static void msg_record_cb(int write_p, int version, int content_type,
     if (c->state != STATE_ESTABLISHED) return;
     if (content_type == SSL3_RT_HEADER && len >= 5u) {
         c->saw_rx_record = 1u;
-        /* AWS-LC does not emit OpenSSL's SSL3_RT_INNER_CONTENT_TYPE. All three TLS 1.3 suites use
-         * a 16-byte AEAD tag and RFC 8446 forbids empty handshake/alert fragments, so an outer
-         * application_data record with payload length 17 (1-byte inner content type + 16-byte tag)
-         * is unambiguously an unpadded empty application-data record. Padded empty app-data and
-         * partial post-handshake fragments both report STATUS_HANDLED and still charge idle. */
+        /* AWS-LC does not emit SSL3_RT_INNER_CONTENT_TYPE and discards empty inner handshake
+         * records without calling msg_record_cb, so a 17-byte outer application_data record
+         * (1-byte inner content type + 16-byte AEAD tag) cannot be distinguished from an empty
+         * inner handshake record via the public API. Both report 0-byte STATUS_DATA (preserving
+         * Opened.Data for unpadded empty app-data) and both charge MAX_IDLE_RECORDS. Padded empty
+         * app-data and partial post-handshake fragments report STATUS_HANDLED and charge idle. */
         uint16_t rlen = (uint16_t)(((uint16_t)bytes[3] << 8) | (uint16_t)bytes[4]);
         if (bytes[0] == SSL3_RT_APPLICATION_DATA && rlen == 17u) c->saw_app_header = 1u;
         else c->saw_non_app = 1u;
@@ -785,6 +1001,7 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
         case SSL_R_BAD_CHANGE_CIPHER_SPEC:
             return RULE_BAD_CHANGE_CIPHER_SPEC;
         case SSL_R_UNEXPECTED_MESSAGE:
+        case SSL_R_EXCESS_HANDSHAKE_DATA:
         case SSL_R_TOO_MANY_KEY_UPDATES:
         case SSL_R_TOO_MANY_WARNING_ALERTS:
         case SSL_R_TOO_MANY_EMPTY_FRAGMENTS:
@@ -878,6 +1095,10 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
         set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)c->bad_cert_depth);
         return;
     }
+    if (c->state != STATE_ESTABLISHED && c->has_pin && c->verify_err != X509_V_OK) {
+        map_verify_error((long)c->verify_err, (uint32_t)c->verify_depth, err);
+        return;
+    }
     long vr = SSL_get_verify_result(c->ssl);
     if (c->state != STATE_ESTABLISHED && vr != X509_V_OK &&
         (ssl_reason == SSL_R_CERTIFICATE_VERIFY_FAILED || c->verify_err != X509_V_OK)) {
@@ -888,6 +1109,14 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
     if (ssl_reason >= SSL_AD_REASON_OFFSET && ssl_reason <= SSL_AD_REASON_OFFSET + 255) {
         set_alert_err(err, (uint8_t)(ssl_reason - SSL_AD_REASON_OFFSET), phase);
         return;
+    }
+    /* msg_record_cb advances hs_phase to PHASE_CERTIFICATE only once a complete Certificate
+     * arrives, so an oversized Certificate after EncryptedExtensions fails while phase is still
+     * PHASE_ENCRYPTED_EXTENSIONS. Because AWS-LC rejects before msg_record_cb sees the type byte,
+     * any other oversized handshake message right after EncryptedExtensions also maps here. */
+    if (!c->is_server && ssl_reason == SSL_R_EXCESSIVE_MESSAGE_SIZE &&
+        phase == PHASE_ENCRYPTED_EXTENSIONS) {
+        phase = PHASE_CERTIFICATE;
     }
     set_proto_err(err, map_ssl_reason(ssl_reason, phase), phase);
 }
@@ -918,6 +1147,27 @@ static int asn1_time_to_unix(const ASN1_TIME *t, int64_t *out) {
 static uint16_t map_group_id(uint16_t id) {
     if (id == 0x001du || id == 0x0017u || id == 0x0018u) return id;
     return 0u;
+}
+
+static int build_group_prefs(const uint16_t *codes, size_t count,
+                             uint16_t out[MAX_GROUPS], size_t *out_len) {
+    if (count == 0u) {
+        out[0] = 0x001du;
+        out[1] = 0x0017u;
+        out[2] = 0x0018u;
+        *out_len = 3u;
+        return 1;
+    }
+    if (codes == NULL || count > MAX_GROUPS) return 0;
+    for (size_t i = 0u; i < count; i++) {
+        if (map_group_id(codes[i]) == 0u) return 0;
+        for (size_t j = 0u; j < i; j++) {
+            if (codes[j] == codes[i]) return 0;
+        }
+        out[i] = codes[i];
+    }
+    *out_len = count;
+    return 1;
 }
 
 static uint16_t map_peer_sig_scheme(const SSL *ssl) {
@@ -969,22 +1219,92 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)c->bad_cert_depth);
         return 0;
     }
-    long vr = SSL_get_verify_result(c->ssl);
-    if (vr != X509_V_OK) {
-        map_verify_error(vr, (uint32_t)c->verify_depth, err);
-        return 0;
-    }
-    STACK_OF(X509) *chain = SSL_get0_verified_chain(c->ssl);
-    size_t count = (chain != NULL) ? sk_X509_num(chain) : 0u;
-    if (count == 0u) {
-        set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
-        return 0;
-    }
-    /* pkg/tls PeerInfo.chain_len excludes the signing anchor; a pinned leaf has length 1. */
-    size_t chain_len = (count == 1u) ? 1u : (count - 1u);
-    if (chain_len > 255u || count > 256u) {
-        set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
-        return 0;
+    uint16_t has_unverified_fault = 0u;
+    uint16_t unverified_fault = 0u;
+    STACK_OF(X509) *wchain = SSL_get_peer_cert_chain(c->ssl);
+    size_t wcount = (wchain != NULL) ? sk_X509_num(wchain) : 0u;
+    size_t vcount = 0u;
+    STACK_OF(X509) *chain = NULL;
+    size_t chain_len = 0u;
+    if (c->has_pin != 0u) {
+        /* AWS-LC documents SSL_get0_verified_chain as UB when SSL_CTX_set_custom_verify is set;
+         * verify_pin_cb already verified the exact wire-DER leaf fingerprint, so read wchain[0]. */
+        if (c->pin_verified == 0u || c->verify_err != X509_V_OK) {
+            long bad_vr = (c->verify_err != X509_V_OK)
+                ? (long)c->verify_err
+                : X509_V_ERR_CERT_UNTRUSTED;
+            map_verify_error(bad_vr, (uint32_t)c->verify_depth, err);
+            return 0;
+        }
+        if (wcount > 255u) {
+            set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
+            return 0;
+        }
+        if (wcount == 0u) {
+            set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
+            return 0;
+        }
+        vcount = 1u;
+        chain = wchain;
+        chain_len = 1u;
+    } else {
+        long vr = SSL_get_verify_result(c->ssl);
+        if (vr != X509_V_OK || c->bypassed_verify_err != X509_V_OK) {
+            if (!c->allow_invalid_certs) {
+                long bad_vr = (vr != X509_V_OK) ? vr : (long)c->bypassed_verify_err;
+                map_verify_error(bad_vr, (uint32_t)c->verify_depth, err);
+                return 0;
+            }
+            if (vr != X509_V_OK && !is_bypassable_verify_error(vr)) {
+                map_verify_error(vr, (uint32_t)c->verify_depth, err);
+                return 0;
+            }
+            long first_vr = (c->bypassed_verify_err != X509_V_OK)
+                ? (long)c->bypassed_verify_err
+                : vr;
+            if (!is_bypassable_verify_error(first_vr)) {
+                map_verify_error(first_vr, (uint32_t)c->verify_depth, err);
+                return 0;
+            }
+            raw_error mapped;
+            memset(&mapped, 0, sizeof(mapped));
+            map_verify_error(first_vr, 0u, &mapped);
+            if (mapped.kind != ERR_KIND_CERT || mapped.code > UINT16_MAX) {
+                set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CERTIFICATE);
+                return 0;
+            }
+            has_unverified_fault = 1u;
+            unverified_fault = (uint16_t)mapped.code;
+        }
+        STACK_OF(X509) *vchain = SSL_get0_verified_chain(c->ssl);
+        if (vchain == NULL && has_unverified_fault != 0u) {
+            vchain = c->bypassed_chain;
+        }
+        vcount = (vchain != NULL) ? sk_X509_num(vchain) : 0u;
+        if (vcount > 256u || wcount > 255u) {
+            set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
+            return 0;
+        }
+        if (has_unverified_fault != 0u) {
+            if (wcount == 0u) {
+                set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
+                return 0;
+            }
+            chain = wchain;
+            chain_len = wcount;
+        } else {
+            if (vcount == 0u) {
+                set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
+                return 0;
+            }
+            /* pkg/tls PeerInfo.chain_len excludes the signing anchor; a pinned leaf has length 1. */
+            chain = vchain;
+            chain_len = (vcount == 1u) ? 1u : (vcount - 1u);
+            if (chain_len > 255u) {
+                set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
+                return 0;
+            }
+        }
     }
     X509 *leaf = sk_X509_value(chain, 0);
     if (leaf == NULL) {
@@ -1044,13 +1364,17 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         }
         memcpy(alpn_out, alpn, (size_t)alpn_len);
     }
+    c->unverified = (has_unverified_fault != 0u) ? 1u : 0u;
     out->not_after = not_after;
-    out->verified_count = (uint32_t)count;
+    out->verified_count = (uint32_t)vcount;
     out->chain_len = (uint32_t)chain_len;
     out->suite_code = suite;
     out->group_code = group;
     out->scheme_code = scheme;
     out->alpn_len = (uint16_t)alpn_len;
+    out->wire_count = (uint32_t)wcount;
+    out->has_unverified_fault = has_unverified_fault;
+    out->unverified_fault = unverified_fault;
     return 1;
 }
 
@@ -1115,7 +1439,10 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
                                    uint32_t name_kind, const uint8_t *name, size_t name_len,
                                    const uint8_t *alpn_wire, size_t alpn_len,
                                    const uint16_t *sig_codes, size_t sig_count,
-                                   int64_t now_secs, raw_error *err) {
+                                   const uint16_t *group_codes, size_t group_count,
+                                   int64_t now_secs, uint32_t verify_policy,
+                                   const uint8_t *pin_sha256, size_t pin_sha256_len,
+                                   raw_error *err) {
     clear_err(err);
     if (ctx == NULL || ctx->alive == 0u) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
@@ -1124,10 +1451,18 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     time_t check_time = 0;
     uint16_t sigalgs[MAX_SIG_SCHEMES + 3u];
     size_t sigalgs_len = 0u;
-    if (name == NULL ||
+    uint16_t groups[MAX_GROUPS];
+    size_t groups_len = 0u;
+    int policy_ok =
+        (verify_policy == VERIFY_STRICT && pin_sha256_len == 0u) ||
+        (verify_policy == VERIFY_DANGER_ACCEPT_INVALID && pin_sha256_len == 0u) ||
+        (verify_policy == VERIFY_PIN_LEAF_SHA256 && pin_sha256 != NULL &&
+         pin_sha256_len == PIN_SHA256_LEN);
+    if (name == NULL || !policy_ok ||
         (alpn_len > 0u && (alpn_wire == NULL || alpn_len > (size_t)UINT_MAX)) ||
         !fits_time_t(now_secs, &check_time) ||
-        !build_sigalg_prefs(sig_codes, sig_count, sigalgs, MAX_SIG_SCHEMES + 3u, &sigalgs_len)) {
+        !build_sigalg_prefs(sig_codes, sig_count, sigalgs, MAX_SIG_SCHEMES + 3u, &sigalgs_len) ||
+        !build_group_prefs(group_codes, group_count, groups, &groups_len)) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
         return NULL;
     }
@@ -1138,6 +1473,13 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     if (c == NULL) goto fail;
     c->hs_phase = PHASE_CLIENT_HELLO;
     c->verify_err = X509_V_OK;
+    c->bypassed_verify_err = X509_V_OK;
+    c->now_secs = now_secs;
+    c->allow_invalid_certs = (verify_policy == VERIFY_DANGER_ACCEPT_INVALID) ? 1u : 0u;
+    if (verify_policy == VERIFY_PIN_LEAF_SHA256) {
+        memcpy(c->pin_sha256, pin_sha256, PIN_SHA256_LEN);
+        c->has_pin = 1u;
+    }
     c->state = STATE_INIT;
 
     if (alpn_len > 0u) {
@@ -1152,7 +1494,7 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     if (SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_ciphersuites(c->ssl_ctx, TLS13_CIPHERSUITES) != 1 ||
-        SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1) {
+        SSL_CTX_set1_group_ids(c->ssl_ctx, groups, groups_len) != 1) {
         goto fail;
     }
     if (SSL_CTX_set_verify_algorithm_prefs(c->ssl_ctx, sigalgs, sigalgs_len) != 1) {
@@ -1168,8 +1510,12 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
 #endif
     (void)SSL_CTX_clear_mode(c->ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
     (void)SSL_CTX_set_max_cert_list(c->ssl_ctx, MAX_CERT_LIST_BYTES);
-    SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_PEER, verify_record_cb);
-    SSL_CTX_set_verify_depth(c->ssl_ctx, MAX_VERIFY_DEPTH);
+    if (c->has_pin != 0u) {
+        SSL_CTX_set_custom_verify(c->ssl_ctx, SSL_VERIFY_PEER, verify_pin_cb);
+    } else {
+        SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_PEER, verify_record_cb);
+        SSL_CTX_set_verify_depth(c->ssl_ctx, MAX_VERIFY_DEPTH);
+    }
 
     c->ssl = SSL_new(c->ssl_ctx);
     if (c->ssl == NULL || SSL_set_app_data(c->ssl, c) != 1) goto fail;
@@ -1328,7 +1674,7 @@ int32_t blood_tls_conn_step(blood_tls_conn *c,
                 c->alpn_len = 0u;
             }
             c->state = STATE_ESTABLISHED;
-            /* Leave wbio buffered so the caller checks the deny set before draining. */
+            /* Leave wbio buffered so the caller checks the verified chain before draining. */
             rc = STATUS_ESTABLISHED;
         }
     } else {
@@ -1356,17 +1702,31 @@ done:
     return rc;
 }
 
-int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
+int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t source, uint32_t index,
                                   uint8_t *out, size_t out_cap, uint64_t *need_len) {
-    if (c == NULL || need_len == NULL || (out_cap > 0u && out == NULL)) {
+    if (c == NULL || need_len == NULL || (out_cap > 0u && out == NULL) ||
+        (source != CHAIN_PRIMARY && source != CHAIN_VERIFIED && source != CHAIN_WIRE)) {
         return STATUS_ERR_INVALID_ARG;
     }
     *need_len = 0u;
     ERR_clear_error();
     int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) { rc = STATUS_ERR_STATE; goto done; }
-    STACK_OF(X509) *chain = SSL_get0_verified_chain(c->ssl);
+    int use_wire = (source == CHAIN_WIRE) || (c->has_pin != 0u) ||
+                   (source == CHAIN_PRIMARY && c->unverified != 0u);
+    STACK_OF(X509) *chain = NULL;
+    if (use_wire) {
+        chain = SSL_get_peer_cert_chain(c->ssl);
+    } else {
+        chain = SSL_get0_verified_chain(c->ssl);
+        if (chain == NULL && source == CHAIN_VERIFIED && c->unverified != 0u) {
+            chain = c->bypassed_chain;
+        }
+    }
     size_t count = (chain != NULL) ? sk_X509_num(chain) : 0u;
+    if (c->has_pin != 0u && source != CHAIN_WIRE && count > 1u) {
+        count = 1u;
+    }
     if (count == 0u || (size_t)index >= count) { rc = STATUS_ERR_INVALID_ARG; goto done; }
     X509 *cert = sk_X509_value(chain, (size_t)index);
     if (cert == NULL) { rc = STATUS_ERR_TLS; goto done; }
@@ -1381,6 +1741,57 @@ int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
 done:
     leave_ssl();
     return rc;
+}
+
+/* Copies the TLS 1.3 client Finished verify_data (32 B for SHA-256, 48 B for SHA-384) without the
+ * 4-byte handshake header: the value sent for clients, or received and verified for servers. */
+int32_t blood_tls_conn_client_finished(blood_tls_conn *c,
+                                       uint8_t *out, size_t out_cap, uint64_t *out_len) {
+    ERR_clear_error();
+    if (c == NULL || out_len == NULL || (out_cap > 0u && out == NULL)) {
+        leave_ssl();
+        return STATUS_ERR_INVALID_ARG;
+    }
+    *out_len = 0u;
+    int32_t rc = STATUS_OK;
+    uint8_t tmp[48];
+    memset(tmp, 0, sizeof(tmp));
+    if (c->state != STATE_ESTABLISHED || c->ssl == NULL) {
+        rc = STATUS_ERR_STATE;
+        goto done;
+    }
+    size_t n = c->is_server
+        ? SSL_get_peer_finished(c->ssl, tmp, sizeof(tmp))
+        : SSL_get_finished(c->ssl, tmp, sizeof(tmp));
+    if (n != 32u && n != 48u) {
+        rc = STATUS_ERR_TLS;
+        goto done;
+    }
+    *out_len = (uint64_t)n;
+    if (out_cap < n) {
+        rc = STATUS_ERR_BUF_TOO_SMALL;
+        goto done;
+    }
+    memcpy(out, tmp, n);
+
+done:
+    OPENSSL_cleanse(tmp, sizeof(tmp));
+    leave_ssl();
+    return rc;
+}
+
+/* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush it with a zero-length write. */
+static int flush_pending_key_update(blood_tls_conn *c, raw_error *err) {
+    if (SSL_get_key_update_type(c->ssl) == SSL_KEY_UPDATE_NONE) return 1;
+    ERR_clear_error();
+    int wr = SSL_write(c->ssl, NULL, 0);
+    if (wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+        int ke = SSL_get_error(c->ssl, wr);
+        capture_ssl_error(c, ke, PHASE_CONNECTED, err);
+        c->state = STATE_FAILED;
+        return 0;
+    }
+    return 1;
 }
 
 /* Feeds at most one caller-framed record (or offending 5-byte header) unless data is buffered. */
@@ -1443,12 +1854,17 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->idle = 0u;
             out->plain_len = (uint64_t)read_n;
             rc = STATUS_DATA;
-        } else if (!charge_idle(c, 1u, err)) {
+        } else if (c->rx_hs_msgs == 0u && !charge_idle(c, 1u, err)) {
             OPENSSL_cleanse(plain_out, read_cap);
             rc = STATUS_ERR_TLS;
         } else {
             out->plain_len = 0u;
             rc = STATUS_DATA;
+        }
+        if (rc == STATUS_DATA && !flush_pending_key_update(c, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            out->plain_len = 0u;
+            rc = STATUS_ERR_TLS;
         }
     } else {
         int se = SSL_get_error(c->ssl, rr);
@@ -1457,21 +1873,12 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->peer_closed = 1u;
             rc = STATUS_PEER_CLOSED;
         } else if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            if (c->saw_rx_record) {
+            if (c->saw_rx_record || c->rx_hs_msgs > 0u) {
                 uint32_t charge = (c->rx_hs_msgs > 0u) ? (uint32_t)c->rx_hs_msgs : 1u;
                 if (!charge_idle(c, charge, err)) rc = STATUS_ERR_TLS;
             }
-            int kut = (rc == STATUS_OK) ? SSL_get_key_update_type(c->ssl) : SSL_KEY_UPDATE_NONE;
-            if (kut != SSL_KEY_UPDATE_NONE) {
-                /* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush with len 0. */
-                ERR_clear_error();
-                int wr = SSL_write(c->ssl, NULL, 0);
-                if (wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
-                    int ke = SSL_get_error(c->ssl, wr);
-                    capture_ssl_error(c, ke, PHASE_CONNECTED, err);
-                    c->state = STATE_FAILED;
-                    rc = STATUS_ERR_TLS;
-                }
+            if (rc == STATUS_OK && !flush_pending_key_update(c, err)) {
+                rc = STATUS_ERR_TLS;
             }
             if (rc == STATUS_OK) {
                 int rbio_empty = (BIO_ctrl_pending(c->rbio) == 0u);
@@ -1895,10 +2302,10 @@ done:
 }
 
 static EVP_PKEY *build_rsa_pkey(const uint8_t *secret, size_t secret_len) {
-    /* Layout from tls.ServerKey.expose_secret: u16_be(k) || n(k) || e(8) || d,p,q,dp,dq,q_inv(k each) || cache. */
+    /* Layout from tls.internal.expose_server_key_secret: u16_be(k) || n(k) || e(8) || d,p,q,dp,dq,q_inv(k each). */
     if (secret_len < 10u) return NULL;
     size_t k = ((size_t)secret[0] << 8) | (size_t)secret[1];
-    if (k == 0u || k > (SIZE_MAX - 10u) / 7u || secret_len < 10u + 7u * k) return NULL;
+    if (k == 0u || k > (SIZE_MAX - 10u) / 7u || secret_len != 10u + 7u * k) return NULL;
     size_t off = 2u;
     BIGNUM *n = BN_bin2bn(secret + off, k, NULL); off += k;
     BIGNUM *e = BN_bin2bn(secret + off, 8u, NULL); off += 8u;
@@ -2013,34 +2420,15 @@ blood_tls_server *blood_tls_server_new(blood_tls_ctx *ctx,
         return NULL;
     }
     char suites_str[128];
-    uint16_t groups[3] = { 0x001du, 0x0017u, 0x0018u };
-    size_t groups_len = 3u;
+    uint16_t groups[MAX_GROUPS];
+    size_t groups_len = 0u;
     if ((alpn_len > 0u && alpn_wire == NULL) ||
         has_fallback > 1u ||
         (has_fallback == 1u && fallback_idx > (uint64_t)SIZE_MAX) ||
-        !format_ciphersuites(suite_codes, suite_count, suites_str, sizeof(suites_str))) {
+        !format_ciphersuites(suite_codes, suite_count, suites_str, sizeof(suites_str)) ||
+        !build_group_prefs(group_codes, group_count, groups, &groups_len)) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
         return NULL;
-    }
-    if (group_count > 0u) {
-        if (group_codes == NULL || group_count > 3u) {
-            set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-            return NULL;
-        }
-        for (size_t i = 0u; i < group_count; i++) {
-            if (map_group_id(group_codes[i]) == 0u) {
-                set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-                return NULL;
-            }
-            for (size_t j = 0u; j < i; j++) {
-                if (group_codes[j] == group_codes[i]) {
-                    set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-                    return NULL;
-                }
-            }
-            groups[i] = group_codes[i];
-        }
-        groups_len = group_count;
     }
 
     static const uint16_t SIGN_PREFS[6] = {
@@ -2230,6 +2618,7 @@ blood_tls_conn *blood_tls_server_accept(blood_tls_server *srv, raw_error *err) {
     c->server = srv;
     c->is_server = 1u;
     c->verify_err = X509_V_OK;
+    c->bypassed_verify_err = X509_V_OK;
     c->hs_phase = PHASE_CLIENT_HELLO;
     c->state = STATE_INIT;
 

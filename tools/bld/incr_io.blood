@@ -1,0 +1,1855 @@
+namespace bld
+
+// Incremental sidecar I/O, stat/SHA-256 delta detection, real-ELF write-window
+// containment, and preimage-checked in-place `pwrite` (`Fs.write_at` on
+// `OpenHow.ReadWriteNoFollow` under `ExclusiveNonBlocking` flock) for `bld --incr`.
+// Any missing/corrupt/stale sidecar, group/world-writable sidecar, symlink,
+// hardlink (`nlink > 1`), setuid/setgid/non-exec output, output-identity drift,
+// `ETXTBSY`, lock contention, protected-ELF-region overlap, preimage mismatch,
+// `write_at` failure, or post-patch `verify_emitted` failure returns `false` so
+// `bld` transparently falls back to an atomic full relink.
+//
+// Note: `bld` remains zero-FFI; `std.sys.Stat` does not expose `uid`/`geteuid`,
+// so sidecar trust checks mode bits (`mode & 0o022 == 0`) rather than owner UID.
+
+priv const MAX_DYN_READ_BYTES: u64 = 1_048_576
+priv const GOTPLT_HDR_LEN: u64 = 24
+
+priv struct RawStamp {
+    path: str,
+    file_len: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    inode: u64,
+    dev: u64,
+    sha256: [u8; 32],
+    /// Index into `inputs: Vec<ld.Input>` for `.Object` stamps, else `ldcore.NIL`.
+    input_idx: u32,
+    kind: linker.incr.StampKind,
+    as_needed: bool,
+}
+
+priv fn zero_sha() -> [u8; 32] {
+    [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+}
+
+/// Outcome of `remove_stale_head_if_pinned`: `Ready` (absent as expected or
+/// pinned entry removed and confirmed absent), `Drifted` (entry appeared,
+/// disappeared, or changed relative to the snapshot, or absence could not be
+/// confirmed because `stat_os` did not return `NotFound`), or `Failed`
+/// (directory, non-`NotFound` error from the pre-unlink `stat_os` of an
+/// expected entry, or failed unlink).
+@derive(Copy, Eq)
+priv enum StaleHeadRm {
+    Ready,
+    Drifted,
+    Failed,
+}
+
+/// Remove `path` only if its current `lstat` still matches the pre-inspection
+/// snapshot `expected` (`.None` requires confirmed `NotFound`). Unlike
+/// `remove_if_pinned`, this also clears an unchanged stale `0o022` file or
+/// symlink at `incr_path`, refusing directories and replacements observed at
+/// the final `stat_os` (cooperating publishers serialize under `PublishLock`;
+/// a non-cooperating writer still has the standard POSIX `stat_os`-to-`remove_os`
+/// window).
+priv fn remove_stale_head_if_pinned(path: str, expected: Option<std.sys.Stat>) -> StaleHeadRm needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path)
+    match expected {
+        .None => if path_is_not_found(path) { .Ready } else { .Drifted },
+        .Some(phs) => {
+            let cur = match try std.sys.Fs.stat_os(op) {
+                .Ok(s) => s,
+                .Err(e) => return if e.kind is .NotFound { .Drifted } else { .Failed },
+            }
+            if cur.kind != phs.kind || !stats_same_file(cur, phs)
+                || cur.len != phs.len || cur.modified.ns != phs.modified.ns
+                || cur.changed.ns != phs.changed.ns {
+                return .Drifted
+            }
+            if cur.kind == .Dir {
+                return .Failed
+            }
+            if (try std.sys.Fs.remove_os(op)) is .Err(_) {
+                return .Failed
+            }
+            if path_is_not_found(path) { .Ready } else { .Drifted }
+        }
+    }
+}
+
+priv fn record_output_id(mut state: linker.incr.State, st: std.sys.Stat) {
+    state.out_dev = st.dev
+    state.out_ino = st.inode
+    state.out_mtime_ns = st.modified.ns
+    state.out_ctime_ns = st.changed.ns
+    state.has_out_id = true
+}
+
+@derive(Copy)
+priv struct OutId {
+    has_out_id: bool,
+    dev: u64,
+    ino: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+@inline(always)
+priv fn out_id_of_view(state: linker.incr.StateView) -> OutId {
+    OutId {
+        has_out_id: state.has_out_id,
+        dev: state.out_dev,
+        ino: state.out_ino,
+        mtime_ns: state.out_mtime_ns,
+        ctime_ns: state.out_ctime_ns,
+    }
+}
+
+@inline(always)
+priv fn out_id_of_probe(probe: linker.incr.SidecarProbe) -> OutId {
+    OutId {
+        has_out_id: probe.has_out_id,
+        dev: probe.out_dev,
+        ino: probe.out_ino,
+        mtime_ns: probe.out_mtime_ns,
+        ctime_ns: probe.out_ctime_ns,
+    }
+}
+
+priv fn output_stat_ok_id(st: std.sys.Stat, oid: OutId, want_len: u64, check_nlink: bool) -> bool {
+    if st.kind != .File || st.len != want_len {
+        return false
+    }
+    if check_nlink && st.nlink > 1 {
+        return false
+    }
+    // Reject mode == 0, non-executable outputs, and setuid/setgid binaries.
+    if st.mode == 0 || (st.mode & 0o111) == 0 || (st.mode & 0o6000) != 0 {
+        return false
+    }
+    if !oid.has_out_id {
+        return false
+    }
+    st.dev == oid.dev
+        && st.inode == oid.ino
+        && st.modified.ns == oid.mtime_ns
+        && st.changed.ns == oid.ctime_ns
+}
+
+priv fn output_stat_ok(st: std.sys.Stat, state: linker.incr.StateView, want_len: u64, check_nlink: bool) -> bool {
+    output_stat_ok_id(st, out_id_of_view(state), want_len, check_nlink)
+}
+
+/// Sidecar-only durability policy (`--incr-no-sidecar-fsync`). Never affects
+/// `out_path` `fsync`, atomic temp+rename publication, or SHA-256 verification,
+/// and is intentionally excluded from `ld.options_hash`.
+@derive(Copy, Eq)
+priv enum SidecarSync {
+    Fsync,
+    NoFsync,
+}
+
+@inline(always)
+priv fn sidecar_sync_data(s: SidecarSync) -> bool {
+    s == .Fsync
+}
+
+@inline(always)
+priv fn elf_machine_for(target: linker.incr.Target) -> Option<u16> {
+    match target {
+        .ElfX64 => .Some(linker.elf.EM_X86_64),
+        .ElfArm64 => .Some(linker.elf.EM_AARCH64),
+        .MachArm64 => .None,
+    }
+}
+
+@inline(always)
+priv fn elf_relative_for(target: linker.incr.Target) -> Option<u32> {
+    match target {
+        .ElfX64 => .Some(linker.elf.R_X86_64_RELATIVE),
+        .ElfArm64 => .Some(linker.elf.R_AARCH64_RELATIVE),
+        .MachArm64 => .None,
+    }
+}
+
+/// Digest stored in `.Script` `InputStamp.content_sha256` capturing linker
+/// script lookup inputs (`--sysroot`, `-L` dirs, `cwd`, and lookup mode).
+///
+/// The fixed-width `v2` domain prefix invalidates earlier v14 sidecars that
+/// omitted `.AuxFile` sysroot-confinement tags on nested thin archives,
+/// without bumping `linker.incr.STATE_VERSION`.
+priv fn script_env_hash(sysroot: str, lib_dirs: [str], cwd: str, mode: ScriptEnvMode) -> [u8; 32] {
+    let buf: Vec<u8> = []
+    buf.push_bytes(b"bld.incr.elf-script-env.v2")
+    let sb = std.bytes.of_str(sysroot)
+    buf.push_u64_le(sb.len())
+    buf.push_bytes(sb.view_of())
+    buf.push_u64_le(lib_dirs.len())
+    for d in lib_dirs {
+        let db = std.bytes.of_str(d)
+        buf.push_u64_le(db.len())
+        buf.push_bytes(db.view_of())
+    }
+    let cb = std.bytes.of_str(cwd)
+    buf.push_u64_le(cb.len())
+    buf.push_bytes(cb.view_of())
+    buf.push(if mode.allow_so { 1 } else { 0 })
+    buf.push(if mode.whole_archive { 1 } else { 0 })
+    std.crypto.sha256(buf.view_of())
+}
+
+priv fn meta_stamp(path: str, kind: linker.incr.StampKind) -> RawStamp {
+    RawStamp {
+        path: path.clone(),
+        file_len: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        inode: 0,
+        dev: 0,
+        sha256: zero_sha(),
+        input_idx: linker.core.NIL,
+        kind,
+        as_needed: false,
+    }
+}
+
+priv fn is_trailing_stamp(k: linker.incr.StampKind) -> bool {
+    k == .AuxFile || k == .Absent || k == .Cwd
+}
+
+priv fn stamp_from_stat(
+    path: str,
+    st: std.sys.Stat,
+    sha256: [u8; 32],
+    input_idx: u32,
+    kind: linker.incr.StampKind,
+    as_needed: bool,
+) -> RawStamp {
+    RawStamp {
+        path: path.clone(),
+        file_len: st.len,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        inode: st.inode,
+        dev: st.dev,
+        sha256,
+        input_idx,
+        kind,
+        as_needed,
+    }
+}
+
+priv fn stat_matches(rec: linker.incr.InputStamp, st: std.sys.Stat) -> bool {
+    st.kind == .File
+        && st.len == rec.file_len
+        && st.modified.ns == rec.mtime_ns
+        && st.changed.ns == rec.ctime_ns
+        && st.inode == rec.inode
+        && st.dev == rec.dev
+}
+
+priv fn encode_sidecar_with_stamps(
+    mut state: linker.incr.State,
+    top_stamps: [RawStamp],
+    aux_stamps: [RawStamp],
+    input_file_ids: [u32],
+    threads: u32,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { CliError } {
+    state.stamps.clear()
+    state.stamps.reserve(top_stamps.len() + aux_stamps.len())
+    for rs in top_stamps {
+        let pb = std.bytes.of_str(rs.path)
+        let (po, pl) = linker.incr.push_str_bytes(mut state.strtab, pb.view_of()) catch {
+            e => fail CliError { msg: e.message(), code: 1 }
+        }
+        let fid = if rs.kind == .Object && rs.input_idx != linker.core.NIL && rs.input_idx.to_u64() < input_file_ids.len() {
+            input_file_ids[rs.input_idx.to_u64()]
+        } else {
+            linker.core.NIL
+        }
+        state.stamps.push(linker.incr.InputStamp {
+            file_len: rs.file_len, mtime_ns: rs.mtime_ns, ctime_ns: rs.ctime_ns,
+            inode: rs.inode, dev: rs.dev, content_sha256: rs.sha256,
+            path_off: po, path_len: pl, file_id: fid, kind: rs.kind, as_needed: rs.as_needed,
+        })
+    }
+    for rs in aux_stamps {
+        let pb = std.bytes.of_str(rs.path)
+        let (po, pl) = linker.incr.push_str_bytes(mut state.strtab, pb.view_of()) catch {
+            e => fail CliError { msg: e.message(), code: 1 }
+        }
+        let an = if rs.kind == .AuxFile { rs.as_needed } else { false }
+        state.stamps.push(linker.incr.InputStamp {
+            file_len: rs.file_len, mtime_ns: rs.mtime_ns, ctime_ns: rs.ctime_ns,
+            inode: rs.inode, dev: rs.dev, content_sha256: rs.sha256,
+            path_off: po, path_len: pl, file_id: linker.core.NIL, kind: rs.kind, as_needed: an,
+        })
+    }
+    state.encode_par(threads) catch {
+        e => fail CliError { msg: e.message(), code: 1 }
+    }
+}
+
+/// Advisory parent-directory `flock` (ordered by `(dev, inode, inode_hi)`) serializing
+/// cooperating `--incr` full and incremental publishers without stray lock files.
+priv struct PublishLock {
+    fd1: Option<std.os.Fd>,
+    fd2: Option<std.os.Fd>,
+    sidecar_dir_ok: bool,
+}
+
+priv fn release_publish_lock(move lk: PublishLock) needs { std.sys.Fs, std.sys.Stdio } {
+    let PublishLock { fd1, fd2, sidecar_dir_ok: _ } = move lk
+    match move fd2 {
+        .Some(f2) => close_fd_warn(move f2, "sidecar dir"),
+        .None => {},
+    }
+    match move fd1 {
+        .Some(f1) => close_fd_warn(move f1, "output dir"),
+        .None => {},
+    }
+}
+
+priv fn lock_dir_one(move fd1: std.os.Fd, d1: str, sidecar_dir_ok: bool) -> PublishLock needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if (try std.sys.Fs.lock(fd1, .Exclusive)) is .Err(_) {
+        close_fd_warn(move fd1, d1)
+        fail CliError { msg: "cannot lock output directory '$d1'", code: 1 }
+    }
+    PublishLock { fd1: .Some(move fd1), fd2: .None, sidecar_dir_ok }
+}
+
+priv fn acquire_publish_lock(out_path: str, incr_path: str) -> PublishLock needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let d1 = linker.host.path_dirname(out_path)
+    let .Ok(fd1) = try std.sys.Fs.open_os(std.path.OsPath.from_str(d1), .ReadNonBlock) else {
+        fail CliError { msg: "cannot open output directory '$d1'", code: 1 }
+    }
+    let .Ok(st1) = try std.sys.Fs.stat_fd(fd1) else {
+        close_fd_warn(move fd1, d1)
+        fail CliError { msg: "cannot stat output directory '$d1'", code: 1 }
+    }
+    if st1.kind != .Dir {
+        close_fd_warn(move fd1, d1)
+        fail CliError { msg: "output parent '$d1' is not a directory", code: 1 }
+    }
+    let d2 = linker.host.path_dirname(incr_path)
+    let .Ok(fd2) = try std.sys.Fs.open_os(std.path.OsPath.from_str(d2), .ReadNonBlock) else {
+        return lock_dir_one(move fd1, d1, false)?
+    }
+    let .Ok(st2) = try std.sys.Fs.stat_fd(fd2) else {
+        close_fd_warn(move fd2, d2)
+        return lock_dir_one(move fd1, d1, false)?
+    }
+    if st2.kind != .Dir {
+        close_fd_warn(move fd2, d2)
+        return lock_dir_one(move fd1, d1, false)?
+    }
+    if stats_same_file(st1, st2) {
+        close_fd_warn(move fd2, d2)
+        return lock_dir_one(move fd1, d1, true)?
+    }
+    let first_is_1 = st1.dev < st2.dev
+        || (st1.dev == st2.dev && (st1.inode < st2.inode || (st1.inode == st2.inode && st1.inode_hi < st2.inode_hi)))
+    let ok = if first_is_1 {
+        ((try std.sys.Fs.lock(fd1, .Exclusive)) is .Ok(_))
+            && ((try std.sys.Fs.lock(fd2, .Exclusive)) is .Ok(_))
+    } else {
+        ((try std.sys.Fs.lock(fd2, .Exclusive)) is .Ok(_))
+            && ((try std.sys.Fs.lock(fd1, .Exclusive)) is .Ok(_))
+    }
+    if !ok {
+        close_fd_warn(move fd2, d2)
+        close_fd_warn(move fd1, d1)
+        fail CliError { msg: "cannot lock publish directories '$d1' and '$d2'", code: 1 }
+    }
+    PublishLock { fd1: .Some(move fd1), fd2: .Some(move fd2), sidecar_dir_ok: true }
+}
+
+/// Encode and publish a fresh v14 Shape A sidecar after `incr_path` has been
+/// removed under `PublishLock`. Returns `true` iff it remains safe to reclaim a
+/// previously verified owned `.base` (i.e. no concurrent writer replaced
+/// `out_path` or `incr_path`).
+priv fn attach_and_save_sidecar(
+    incr_path: str,
+    base_path: str,
+    out_path: str,
+    out_st: std.sys.Stat,
+    mut state: linker.incr.State,
+    top_stamps: [RawStamp],
+    aux_stamps: [RawStamp],
+    input_file_ids: [u32],
+    seed: [u8; 16],
+    sc_sync: SidecarSync,
+    threads: u32,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+        fail incr_output_alias_err(w, out_path)
+    }
+    if out_st.kind != .File || out_st.len != state.image_len {
+        std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': published output '$out_path' changed before writing sidecar")
+        return path_is_not_found(incr_path)
+    }
+    record_output_id(mut state, out_st)
+    let enc = match try encode_sidecar_with_stamps(mut state, top_stamps, aux_stamps, input_file_ids, threads) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': ${e.msg}")
+            return path_is_not_found(incr_path)
+        }
+    }
+    match publish_sidecar_guarded(incr_path, base_path, out_path, out_st, enc.view_of(), .None, .None, seed, sc_sync) {
+        .Published => true,
+        .AliasErr { which } => fail incr_output_alias_err(which, out_path),
+        .OutReplaced | .HeadDrifted | .BaseDrifted => false,
+        .IoFailed { msg } => {
+            std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': $msg")
+            path_is_not_found(incr_path)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SidecarPolicy {
+    Save,
+    DropStale,
+    LeaveUntouched,
+}
+
+/// Stamp-capture outcome feeding `select_sidecar_policy` (2 B).
+@derive(Copy, Eq)
+priv struct SidecarSaveState {
+    pub stamps_overflowed: bool,
+    pub can_save: bool,
+}
+
+@inline(always)
+priv fn select_sidecar_policy(state: SidecarSaveState) -> SidecarPolicy {
+    if state.stamps_overflowed {
+        .LeaveUntouched
+    } else if state.can_save {
+        .Save
+    } else {
+        .DropStale
+    }
+}
+
+/// Policy, digest, and runtime settings for publishing a full `--incr` link (56 B).
+@derive(Copy)
+priv struct IncrFullPublish {
+    pub opts_hash: [u8; 32],
+    pub seed: [u8; 16],
+    pub threads: u32,
+    pub policy: SidecarPolicy,
+    pub sc_sync: SidecarSync,
+    pub show_stats: bool,
+}
+
+priv fn publish_incr_full_locked(
+    out_path: str,
+    incr_path: str,
+    move out_fd: std.os.Fd,
+    tmp_str: str,
+    sidecar_dir_ok: bool,
+    move st_opt: Option<linker.incr.State>,
+    spec: IncrFullPublish,
+    top_stamps: [RawStamp],
+    aux_stamps: [RawStamp],
+    input_file_ids: [u32],
+) -> () needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let policy = spec.policy
+    let sc_sync = spec.sc_sync
+    let threads = spec.threads
+    let opts_hash = spec.opts_hash
+    let show_stats = spec.show_stats
+    let seed = spec.seed
+    let tmp = std.path.OsPath.from_str(tmp_str)
+    let pair = incr_alias_pair_new(incr_path)
+    let base_path = pair.base.path.clone()
+    if incr_pair_aliases_path(pair, out_path) is .Some(w) {
+        close_fd_warn(move out_fd, tmp_str)
+        cleanup_tmp(tmp, tmp_str)
+        fail incr_output_alias_err(w, out_path)
+    }
+    if (try check_incr_pair_distinct_stamps(pair, top_stamps, .Full)) is .Err(e) {
+        close_fd_warn(move out_fd, tmp_str)
+        cleanup_tmp(tmp, tmp_str)
+        fail e
+    }
+    if (try check_incr_pair_distinct_stamps(pair, aux_stamps, .Full)) is .Err(e) {
+        close_fd_warn(move out_fd, tmp_str)
+        cleanup_tmp(tmp, tmp_str)
+        fail e
+    }
+    let dst = std.path.OsPath.from_str(out_path)
+    let prev_out_st: Option<std.sys.Stat> = match try std.sys.Fs.stat_os(dst) {
+        .Ok(ps) => if ps.kind == .File { .Some(ps) } else { .None },
+        .Err(_) => .None,
+    }
+    if (try std.sys.Fs.rename_os(tmp, dst)) is .Err(_) {
+        close_fd_warn(move out_fd, tmp_str)
+        cleanup_tmp(tmp, tmp_str)
+        fail CliError { msg: "failed renaming '$tmp_str' to '$out_path'", code: 1 }
+    }
+    // Output parent-directory sync is unconditional immediately after fresh-inode
+    // --incr rename, even if stat_fd or the post-rename alias check fails below.
+    let out_dir_synced = sync_dir_of(out_path)
+    let .Ok(out_st) = try std.sys.Fs.stat_fd(out_fd) else {
+        if !out_dir_synced {
+            std.sys.Stdio.eprintln("bld: warning: failed syncing output directory for '$out_path'")
+        }
+        close_fd_warn(move out_fd, out_path)
+        fail CliError { msg: "cannot stat published output '$out_path'", code: 1 }
+    }
+    // Alias-then-identity proof while holding `out_fd` open and `PublishLock` held.
+    if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+        if !out_dir_synced {
+            std.sys.Stdio.eprintln("bld: warning: failed syncing output directory for '$out_path'")
+        }
+        close_fd_warn(move out_fd, out_path)
+        fail incr_output_alias_err(w, out_path)
+    }
+    if !out_dir_synced {
+        close_fd_warn(move out_fd, out_path)
+        fail CliError { msg: "failed syncing output directory for '$out_path'", code: 1 }
+    }
+    let save_res: Result<(), CliError> = if !output_still_matches(out_path, out_st) {
+        .Ok(())
+    } else if policy == .LeaveUntouched {
+        std.sys.Stdio.eprintln("bld: warning: leaving incremental sidecar '$incr_path' untouched: input stamp cap exceeded")
+        .Ok(())
+    } else if !sidecar_dir_ok {
+        std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': sidecar directory unavailable")
+        .Ok(())
+    } else {
+        // Snapshot `incr_path` BEFORE inspecting `.base` so a non-cooperating
+        // writer replacing `incr_path` or `out_path` during inspection is never
+        // unlinked.
+        let head_snap_ok = true
+        let prev_head: Option<std.sys.Stat> = .None
+        match try std.sys.Fs.stat_os(std.path.OsPath.from_str(incr_path)) {
+            .Ok(hs) => { prev_head = .Some(hs) }
+            .Err(e) => { if !(e.kind is .NotFound) { head_snap_ok = false } }
+        }
+        if !head_snap_ok {
+            std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': cannot stat prior sidecar")
+            .Ok(())
+        } else {
+            let (owned_base, unowned_base) = inspect_reclaimable_base(incr_path, base_path, out_st, prev_out_st, opts_hash)
+            if incr_alias_stat_hit(incr_path, base_path, out_st) is .Some(w) {
+                .Err(incr_output_alias_err(w, out_path))
+            } else if !output_still_matches(out_path, out_st) {
+                .Ok(())
+            } else {
+                match remove_stale_head_if_pinned(incr_path, prev_head) {
+                    .Drifted => .Ok(()),
+                    .Failed => {
+                        std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '$incr_path': cannot remove stale sidecar")
+                        .Ok(())
+                    }
+                    .Ready => {
+                        if unowned_base && policy == .Save && (st_opt is .Some(_)) {
+                            std.sys.Stdio.eprintln("bld: warning: preserving unowned v14 sidecar base '$base_path'; delta sidecars stay disabled until it is removed")
+                        }
+                        let sr: Result<bool, CliError> = match move st_opt {
+                            .Some(st) => {
+                                if policy == .Save {
+                                    try attach_and_save_sidecar(incr_path, base_path, out_path, out_st, mut st, top_stamps, aux_stamps, input_file_ids, seed, sc_sync, threads)
+                                } else {
+                                    if show_stats {
+                                        std.sys.Stdio.eprintln("bld incr: skipping sidecar save (unresolved cwd, negative-lookup overflow, or stamp cap)")
+                                    }
+                                    .Ok(path_is_not_found(incr_path))
+                                }
+                            }
+                            .None => .Ok(path_is_not_found(incr_path)),
+                        }
+                        match sr {
+                            .Err(e) => .Err(e),
+                            .Ok(can_reclaim) => {
+                                let rec_base: Option<std.sys.Stat> = if can_reclaim { owned_base } else { .None }
+                                // Always require pre-sync under .Fsync when reclaiming an owned .base,
+                                // even if incr_path was already absent (an earlier head removal such as
+                                // an aborted stage_sidecar_before_write may not yet be durable).
+                                finish_base_reclaim(incr_path, base_path, out_path, out_st, rec_base, true, sc_sync)
+                                .Ok(())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cl = try std.sys.Fs.close(move out_fd)
+    match save_res {
+        .Err(e) => fail e,
+        .Ok(_) => {
+            if cl is .Err(_) {
+                fail CliError { msg: "failed closing output '$out_path'", code: 1 }
+            }
+        }
+    }
+}
+
+priv fn publish_incr_full(
+    out_path: str,
+    incr_path: str,
+    bytes: [u8],
+    move st_opt: Option<linker.incr.State>,
+    spec: IncrFullPublish,
+    top_stamps: [RawStamp],
+    aux_stamps: [RawStamp],
+    input_file_ids: [u32],
+) -> () needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    // Cheap pre-lock check (path + already-recorded input dev/inode, no
+    // per-stamp lstat) to reject obvious aliases before writing the temp file;
+    // the full per-stamp check runs once with a refreshed pair under `PublishLock`.
+    if !top_stamps.is_empty() || !aux_stamps.is_empty() {
+        let pre_pair = incr_alias_pair_new(incr_path)
+        check_incr_pair_distinct_stamps(pre_pair, top_stamps, .Fast)?
+        check_incr_pair_distinct_stamps(pre_pair, aux_stamps, .Fast)?
+    }
+    // Create, write, and sync temp output before locking or touching either path.
+    let (out_fd, tmp_str) = create_and_write_tmp(out_path, bytes, spec.seed, 0o755, true)?
+    let plock = match try acquire_publish_lock(out_path, incr_path) {
+        .Ok(lk) => lk,
+        .Err(e) => {
+            close_fd_warn(move out_fd, tmp_str)
+            cleanup_tmp(std.path.OsPath.from_str(tmp_str), tmp_str)
+            fail e
+        }
+    }
+    let sidecar_dir_ok = plock.sidecar_dir_ok
+    let res = try publish_incr_full_locked(
+        out_path, incr_path, move out_fd, tmp_str, sidecar_dir_ok,
+        move st_opt, spec, top_stamps, aux_stamps, input_file_ids,
+    )
+    release_publish_lock(move plock)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn read_changed_obj_fd(fd: std.os.Fd, max_bytes: u64) -> Option<(std.sys.Stat, Vec<u8>)> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if st.kind != .File || st.len > max_bytes { return .None }
+    let .Ok(data) = try std.sys.Fs.read_exact_at(fd, 0, st.len) else { return .None }
+    .Some((st, data))
+}
+
+priv fn read_changed_obj(path: str, max_bytes: u64) -> Option<(std.sys.Stat, Vec<u8>)> needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path)
+    let .Ok(pst) = try std.sys.Fs.stat_follow_os(op) else { return .None }
+    if pst.kind != .File { return .None }
+    let .Ok(fd) = try std.sys.Fs.open_os(op, .ReadNonBlock) else { return .None }
+    let got = read_changed_obj_fd(fd, max_bytes)
+    let cl = try std.sys.Fs.close(move fd)
+    if cl is .Err(_) { return .None }
+    got
+}
+
+/// Validated ELF64 LE program-header table span and `e_type` (24 B).
+@derive(Copy, Eq)
+priv struct ElfEhdrInfo {
+    pub phoff: u64,
+    pub phnum: u64,
+    pub e_type: u16,
+}
+
+/// Decode and bounds-check an ELF64 LE header's `e_type` and program-header table.
+priv fn decode_ehdr_info(hdr: [u8], header_len: u64, want_machine: u16) -> Option<ElfEhdrInfo> {
+    if hdr.len() < linker.elf.EHDR_SIZE {
+        return .None
+    }
+    let .Some(e_type) = linker.elf.peek_type(hdr) else {
+        return .None
+    }
+    if std.bytes.load_u16_le(hdr, 18) != want_machine {
+        return .None
+    }
+    let phoff = std.bytes.load_u64_le(hdr, 32)
+    let phentsize = std.bytes.load_u16_le(hdr, 54).to_u64()
+    let phnum = std.bytes.load_u16_le(hdr, 56).to_u64()
+    if phentsize != linker.elf.PHDR_SIZE || phoff < linker.elf.EHDR_SIZE {
+        return .None
+    }
+    let ph_bytes = phnum * linker.elf.PHDR_SIZE
+    if !linker.core.range_ok(header_len, phoff, ph_bytes)
+        || !linker.core.range_ok(hdr.len(), phoff, ph_bytes) {
+        return .None
+    }
+    .Some(ElfEhdrInfo { phoff, phnum, e_type })
+}
+
+/// ELF PIE and dynamic-interpreter flags from a sidecar header (2 B).
+@derive(Copy, Eq)
+priv struct ElfPieFlags {
+    pub is_pie: bool,
+    pub is_dyn_pie: bool,
+}
+
+/// True iff ELF `is_pie`/`is_dyn_pie` flags agree with `kind`.
+priv fn elf_probe_pie_ok(pie: ElfPieFlags, kind: linker.core.OutputKind) -> bool {
+    match kind {
+        .StaticExec => !pie.is_pie && !pie.is_dyn_pie,
+        .StaticPie => pie.is_pie && !pie.is_dyn_pie,
+        .DynamicPie => pie.is_pie && pie.is_dyn_pie,
+        .SharedLib => false,
+    }
+}
+
+/// Verify `e_type` (`ET_DYN` iff `is_pie`, else `ET_EXEC`) and `PT_INTERP`
+/// presence (`== is_dyn_pie`) on an ELF64 header decoded by `decode_ehdr_info`.
+priv fn ehdr_pie_matches(hdr: [u8], eh: ElfEhdrInfo, pie: ElfPieFlags) -> bool {
+    let want_type = if pie.is_pie { linker.elf.ET_DYN } else { linker.elf.ET_EXEC }
+    if eh.e_type != want_type { return false }
+    let saw_interp = for i in 0..eh.phnum {
+        if std.bytes.load_u32_le(hdr, eh.phoff + i * linker.elf.PHDR_SIZE) == linker.elf.PT_INTERP {
+            break true
+        }
+    } else {
+        false
+    }
+    saw_interp == pie.is_dyn_pie
+}
+
+priv fn verify_output_header_probe_fd(fd: std.os.Fd, probe: linker.incr.SidecarProbe, check_nlink: bool) -> bool needs { std.sys.Fs } {
+    let .Some(want_machine) = elf_machine_for(probe.target) else { return false }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if !output_stat_ok_id(st, out_id_of_probe(probe), probe.image_len, check_nlink) { return false }
+    if probe.header_len < linker.elf.EHDR_SIZE || probe.header_len > probe.image_len { return false }
+    let .Ok(hdr) = try std.sys.Fs.read_exact_at(fd, 0, probe.header_len) else { return false }
+    let .Some(eh) = decode_ehdr_info(hdr.view_of(), probe.header_len, want_machine) else {
+        return false
+    }
+    let pie = ElfPieFlags { is_pie: probe.is_pie, is_dyn_pie: probe.is_dyn_pie }
+    if !ehdr_pie_matches(hdr.view_of(), eh, pie) { return false }
+    linker.incr.window_tag(hdr.view_of()) == probe.header_tag
+}
+
+priv fn verify_output_header_probe(out_path: str, probe: linker.incr.SidecarProbe, check_nlink: bool) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(out_path)
+    let .Ok(pst) = try std.sys.Fs.stat_os(op) else { return false }
+    if pst.kind != .File { return false }
+    let .Ok(fd) = try std.sys.Fs.open_os(op, .ReadNonBlockNoFollow) else { return false }
+    let ok = verify_output_header_probe_fd(fd, probe, check_nlink)
+    let cl = try std.sys.Fs.close(move fd)
+    ok && (cl is .Ok(_))
+}
+
+priv fn span_hit(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 { return false }
+    if a_off <= b_off { b_off - a_off < a_len } else { a_off - b_off < b_len }
+}
+
+priv fn map_va_to_off(loads: [(u64, u64, u64)], image_len: u64, va: u64, len: u64) -> Option<u64> {
+    for ld_seg in loads {
+        let poff = ld_seg.0
+        let pva = ld_seg.1
+        let pfsz = ld_seg.2
+        if pva <= va && va - pva <= pfsz && len <= pfsz - (va - pva) {
+            let fo = poff + (va - pva)
+            if linker.core.range_ok(image_len, fo, len) { return .Some(fo) }
+        }
+    }
+    .None
+}
+
+/// Expected ELF image bounds and segment alignments checked against on-disk headers (40 B).
+@derive(Copy, Eq)
+priv struct ElfWriteLayout {
+    pub image_len: u64,
+    pub header_len: u64,
+    pub ro_align: u64,
+    pub rx_align: u64,
+    pub rw_align: u64,
+}
+
+/// Independently parse the real ELF64 headers, `PT_DYNAMIC`, and section headers
+/// from `fd` and reject any planned write touching protected metadata (even if
+/// the sidecar was crafted and re-hashed).
+priv fn validate_writes_against_elf(
+    fd: std.os.Fd,
+    hdr: [u8],
+    writes: [linker.incr.ByteWrite],
+    layout: ElfWriteLayout,
+    target: linker.incr.Target,
+    pie: ElfPieFlags,
+) -> bool needs { std.sys.Fs } {
+    let .Some(want_machine) = elf_machine_for(target) else { return false }
+    let .Some(want_rel) = elf_relative_for(target) else { return false }
+    let image_len = layout.image_len
+    let header_len = layout.header_len
+    let ro_align = layout.ro_align
+    let rx_align = layout.rx_align
+    let rw_align = layout.rw_align
+    let .Some(eh) = decode_ehdr_info(hdr, header_len, want_machine) else { return false }
+    if !ehdr_pie_matches(hdr, eh, pie) { return false }
+
+    let e_shoff = std.bytes.load_u64_le(hdr, 40)
+    let e_shentsize = std.bytes.load_u16_le(hdr, 58).to_u64()
+    let e_shnum = std.bytes.load_u16_le(hdr, 60).to_u64()
+    let e_shstrndx = std.bytes.load_u16_le(hdr, 62).to_u64()
+
+    let protected: Vec<(u64, u64)> = [(0, header_len)]
+    let loads: Vec<(u64, u64, u64)> = []
+    let rw_loads: Vec<(u64, u64, u64)> = []
+    let real_ro_al: u64 = 0
+    let real_rx_al: u64 = 0
+    let saw_relro = false
+    let relro_off: u64 = 0
+    let relro_va: u64 = 0
+    let saw_dyn = false
+    let dyn_off: u64 = 0
+    let dyn_sz: u64 = 0
+    for i in 0..eh.phnum {
+        let p = eh.phoff + i * linker.elf.PHDR_SIZE
+        let pt = std.bytes.load_u32_le(hdr, p)
+        let pfl = std.bytes.load_u32_le(hdr, p + 4)
+        let poff = std.bytes.load_u64_le(hdr, p + 8)
+        let pva = std.bytes.load_u64_le(hdr, p + 16)
+        let pfsz = std.bytes.load_u64_le(hdr, p + 32)
+        if pt == linker.elf.PT_LOAD {
+            if !linker.core.range_ok(image_len, poff, pfsz) { return false }
+            let pal = std.bytes.load_u64_le(hdr, p + 48)
+            if pal < linker.incr.PAGE_BYTES || !linker.core.is_pow2(pal) { return false }
+            let perm = pfl & (linker.elf.PF_R | linker.elf.PF_W | linker.elf.PF_X)
+            if perm == linker.elf.PF_R {
+                if real_ro_al == 0 || pal < real_ro_al { real_ro_al = pal }
+            } else if perm == (linker.elf.PF_R | linker.elf.PF_X) {
+                if real_rx_al == 0 || pal < real_rx_al { real_rx_al = pal }
+            } else if perm == (linker.elf.PF_R | linker.elf.PF_W) {
+                rw_loads.push((poff, pva, pal))
+            }
+            loads.push((poff, pva, pfsz))
+        } else if pt == linker.elf.PT_GNU_RELRO {
+            saw_relro = true
+            relro_off = poff
+            relro_va = pva
+        } else if pt == linker.elf.PT_PHDR || pt == linker.elf.PT_INTERP || pt == linker.elf.PT_DYNAMIC
+            || pt == linker.elf.PT_NOTE || pt == linker.elf.PT_GNU_EH_FRAME || pt == linker.elf.PT_GNU_PROPERTY {
+            if !linker.core.range_ok(image_len, poff, pfsz) { return false }
+            if pfsz > 0 { protected.push((poff, pfsz)) }
+            if pt == linker.elf.PT_DYNAMIC {
+                if saw_dyn || pfsz < linker.elf.DYN_SIZE || (pfsz % linker.elf.DYN_SIZE) != 0
+                    || pfsz > MAX_DYN_READ_BYTES {
+                    return false
+                }
+                saw_dyn = true
+                dyn_off = poff
+                dyn_sz = pfsz
+            }
+        }
+    }
+
+    // Reject crafted/re-hashed sidecars claiming a larger PT_LOAD.p_align than the real ELF.
+    let real_rw_al: u64 = 0
+    for rwl in rw_loads.view_of() {
+        if saw_relro && rwl.0 == relro_off && rwl.1 == relro_va { continue }
+        if real_rw_al == 0 || rwl.2 < real_rw_al { real_rw_al = rwl.2 }
+    }
+    if ro_align > real_ro_al || rx_align > real_rx_al || rw_align > real_rw_al {
+        return false
+    }
+
+    let rela_fo: u64 = 0
+    let rela_sz: u64 = 0
+    let saw_dt_sym = false
+    let dt_sym_fo: u64 = 0
+    if saw_dyn {
+        let .Ok(db) = try std.sys.Fs.read_exact_at(fd, dyn_off, dyn_sz) else { return false }
+        let rela_va: u64 = 0; let saw_rela = false
+        let jmp_va: u64 = 0; let jmp_sz: u64 = 0; let saw_jmp = false
+        let pltgot_va: u64 = 0; let saw_pltgot = false
+        let str_va: u64 = 0; let str_sz: u64 = 0; let saw_str = false
+        let sym_va: u64 = 0
+        let relr_va: u64 = 0; let relr_sz: u64 = 0; let saw_relr = false
+        let nd = dyn_sz / linker.elf.DYN_SIZE
+        for i in 0..nd {
+            let ep = i * linker.elf.DYN_SIZE
+            let tag = linker.core.bits_to_i64(std.bytes.load_u64_le(db.view_of(), ep))
+            let val = std.bytes.load_u64_le(db.view_of(), ep + 8)
+            if tag == linker.elf.DT_NULL { break }
+            if tag == linker.elf.DT_RELA { rela_va = val; saw_rela = true }
+            else if tag == linker.elf.DT_RELASZ { rela_sz = val }
+            else if tag == linker.elf.DT_JMPREL { jmp_va = val; saw_jmp = true }
+            else if tag == linker.elf.DT_PLTRELSZ { jmp_sz = val }
+            else if tag == linker.elf.DT_PLTGOT { pltgot_va = val; saw_pltgot = true }
+            else if tag == linker.elf.DT_STRTAB { str_va = val; saw_str = true }
+            else if tag == linker.elf.DT_STRSZ { str_sz = val }
+            else if tag == linker.elf.DT_SYMTAB { sym_va = val; saw_dt_sym = true }
+            else if tag == linker.elf.DT_RELR { relr_va = val; saw_relr = true }
+            else if tag == linker.elf.DT_RELRSZ { relr_sz = val }
+        }
+        if saw_rela || rela_sz > 0 {
+            if !saw_rela || (rela_sz % linker.elf.RELA_SIZE) != 0 { return false }
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, rela_va, rela_sz) else { return false }
+            rela_fo = fo
+        }
+        if saw_jmp || jmp_sz > 0 {
+            if !saw_jmp || (jmp_sz % linker.elf.RELA_SIZE) != 0 { return false }
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, jmp_va, jmp_sz) else { return false }
+            if jmp_sz > 0 { protected.push((fo, jmp_sz)) }
+        }
+        if saw_pltgot {
+            let gp_sz = GOTPLT_HDR_LEN + (jmp_sz / linker.elf.RELA_SIZE) * 8
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, pltgot_va, gp_sz) else { return false }
+            protected.push((fo, gp_sz))
+        }
+        if saw_str || str_sz > 0 {
+            if !saw_str { return false }
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, str_va, str_sz) else { return false }
+            if str_sz > 0 { protected.push((fo, str_sz)) }
+        }
+        if saw_relr || relr_sz > 0 {
+            if !saw_relr { return false }
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, relr_va, relr_sz) else { return false }
+            if relr_sz > 0 { protected.push((fo, relr_sz)) }
+        }
+        if saw_dt_sym {
+            let .Some(fo) = map_va_to_off(loads.view_of(), image_len, sym_va, linker.elf.SYM_SIZE) else { return false }
+            dt_sym_fo = fo
+            protected.push((fo, linker.elf.SYM_SIZE))
+        }
+    }
+
+    let sh_tbl_sz: u64 = 0
+    let sh_bytes: Vec<u8> = []
+    let saw_dynsym_sh = false
+    if e_shoff != 0 || e_shnum != 0 {
+        if e_shentsize != linker.elf.SHDR_SIZE || e_shnum == 0 || e_shoff < header_len { return false }
+        sh_tbl_sz = e_shnum * linker.elf.SHDR_SIZE
+        if !linker.core.range_ok(image_len, e_shoff, sh_tbl_sz) { return false }
+        let .Ok(sb) = try std.sys.Fs.read_exact_at(fd, e_shoff, sh_tbl_sz) else { return false }
+        for i in 0..e_shnum {
+            let sh = linker.elf.read_shdr(sb.view_of(), i * linker.elf.SHDR_SIZE)
+            let st = sh.sh_type
+            if st != linker.elf.SHT_NOBITS && sh.size > 0
+                && !linker.core.range_ok(image_len, sh.offset, sh.size) {
+                return false
+            }
+            if st == linker.elf.SHT_DYNSYM || st == linker.elf.SHT_GNU_HASH || st == linker.elf.SHT_GNU_VERSYM
+                || st == linker.elf.SHT_GNU_VERNEED || st == linker.elf.SHT_GNU_VERDEF || st == linker.elf.SHT_RELR
+                || st == linker.elf.SHT_DYNAMIC || st == linker.elf.SHT_NOTE || (i != 0 && i == e_shstrndx) {
+                if sh.size > 0 { protected.push((sh.offset, sh.size)) }
+                if st == linker.elf.SHT_DYNSYM && (!saw_dt_sym || sh.offset == dt_sym_fo) {
+                    saw_dynsym_sh = true
+                }
+            }
+        }
+        sh_bytes = move sb
+    }
+    if saw_dt_sym && !saw_dynsym_sh {
+        return false
+    }
+
+    let prev_end: u64 = header_len
+    for w in writes {
+        let wlen = w.data.len()
+        if wlen == 0 || w.file_off < prev_end || !linker.core.range_ok(image_len, w.file_off, wlen) {
+            return false
+        }
+        prev_end = w.file_off + wlen
+        for pr in protected.view_of() {
+            if span_hit(w.file_off, wlen, pr.0, pr.1) { return false }
+        }
+        if rela_sz > 0 && span_hit(w.file_off, wlen, rela_fo, rela_sz) {
+            // Only 8-byte `r_addend` writes to real `R_*_RELATIVE` (r_sym == 0) entries.
+            if wlen != 8 || w.file_off < rela_fo || w.file_off - rela_fo > rela_sz - 8 {
+                return false
+            }
+            if ((w.file_off - rela_fo) % linker.elf.RELA_SIZE) != 16 {
+                return false
+            }
+            let .Ok(ri_b) = try std.sys.Fs.read_exact_at(fd, w.file_off - 8, 8) else { return false }
+            if std.bytes.load_u64_le(ri_b.view_of(), 0) != want_rel.to_u64() {
+                return false
+            }
+        }
+        if sh_tbl_sz > 0 && span_hit(w.file_off, wlen, e_shoff, sh_tbl_sz) {
+            // Only 8-byte `sh_size` (+32) growth of non-alloc SHT_SYMTAB / SHT_STRTAB.
+            if wlen != 8 || w.file_off < e_shoff || w.file_off - e_shoff > sh_tbl_sz - 8 {
+                return false
+            }
+            let rel = w.file_off - e_shoff
+            if (rel % linker.elf.SHDR_SIZE) != 32 { return false }
+            let si = rel / linker.elf.SHDR_SIZE
+            if si == 0 || si == e_shstrndx { return false }
+            let sh = linker.elf.read_shdr(sh_bytes.view_of(), si * linker.elf.SHDR_SIZE)
+            let new_sz = std.bytes.load_u64_le(w.data.view_of(), 0)
+            if (sh.sh_type != linker.elf.SHT_SYMTAB && sh.sh_type != linker.elf.SHT_STRTAB)
+                || (sh.flags & linker.elf.SHF_ALLOC) != 0 {
+                return false
+            }
+            if new_sz < sh.size || !linker.core.range_ok(image_len, sh.offset, new_sz)
+                || span_hit(sh.offset, new_sz, e_shoff, sh_tbl_sz) {
+                return false
+            }
+            if sh.sh_type == linker.elf.SHT_SYMTAB && (new_sz % linker.elf.SYM_SIZE) != 0 {
+                return false
+            }
+            for ld_seg in loads.view_of() {
+                if span_hit(sh.offset, new_sz, ld_seg.0, ld_seg.2) { return false }
+            }
+            for j in 1..e_shnum {
+                if j == si { continue }
+                let jsh = linker.elf.read_shdr(sh_bytes.view_of(), j * linker.elf.SHDR_SIZE)
+                if jsh.sh_type == linker.elf.SHT_NOBITS { continue }
+                if span_hit(sh.offset, new_sz, jsh.offset, jsh.size) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn pwrite_all(fd: std.os.Fd, at: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < data.len() {
+        let .Ok(n) = try std.sys.Fs.write_at(fd, at + done, data[done..data.len()]) else {
+            return false
+        }
+        if n == 0 || n > data.len() - done {
+            return false
+        }
+        done += n
+    }
+    true
+}
+
+priv struct AppliedElfPatch {
+    out_st: std.sys.Stat,
+    retags: Vec<(u32, u64, u64)>,
+    stage: SidecarStage,
+}
+
+priv fn apply_plan_fd(
+    fd: std.os.Fd,
+    paths: IncrPaths,
+    pins: IncrSidecarPins,
+    base_fd: std.os.Fd,
+    plan: linker.incr.PatchPlan,
+    commit: linker.incr.StateCommit,
+    state: linker.incr.StateView,
+    options: linker.core.Options,
+    run: IncrRun,
+) -> Option<AppliedElfPatch> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let head_st = pins.head_st
+    let base_st_opt = pins.base_st_opt
+    let sc_sync = run.sc_sync
+    let threads = run.threads
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) {
+        return .None
+    }
+    if !state.target.is_elf() || state.header_len < linker.elf.EHDR_SIZE || state.header_len > plan.image_len {
+        return .None
+    }
+    if (try commit.validate_for_view(state, plan)) is .Err(_) {
+        return .None
+    }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if incr_alias_stat_hit(paths.incr_path, paths.alias_pair.base.path, st) is .Some(w) {
+        fail incr_output_alias_err(w, paths.out_path)
+    }
+    if !output_stat_ok(st, state, plan.image_len, true) || !output_still_matches(paths.out_path, st) {
+        return .None
+    }
+    if !validate_pinned_sidecars(paths.incr_path, paths.alias_pair.base.path, head_st, base_st_opt) {
+        return .None
+    }
+    let .Ok(hdr) = try std.sys.Fs.read_exact_at(fd, 0, state.header_len) else { return .None }
+    if linker.incr.window_tag(hdr.view_of()) != state.header_tag { return .None }
+    let pie = ElfPieFlags { is_pie: state.is_pie, is_dyn_pie: state.is_dyn_pie }
+    let layout = ElfWriteLayout {
+        image_len: plan.image_len,
+        header_len: state.header_len,
+        ro_align: state.ro_align,
+        rx_align: state.rx_align,
+        rw_align: state.rw_align,
+    }
+    if !validate_writes_against_elf(fd, hdr.view_of(), plan.writes.view_of(), layout, state.target, pie) {
+        return .None
+    }
+    // Verify every write window and retag slot preimage before mutating a single byte.
+    for w in plan.writes.view_of() {
+        let .Ok(cur) = try std.sys.Fs.read_exact_at(fd, w.file_off, w.data.len()) else { return .None }
+        if linker.incr.window_tag(cur.view_of()) != w.expected_tag { return .None }
+    }
+    let n_slots = state.n_slots()
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        if ri >= n_slots { return .None }
+        let rec = state.slot(ri)
+        if state.has_lazy_error() || rec.file_off < state.header_len || !linker.core.range_ok(plan.image_len, rec.file_off, rec.capacity) {
+            return .None
+        }
+        let .Ok(cur) = try std.sys.Fs.read_exact_at(fd, rec.file_off, rec.capacity) else { return .None }
+        if linker.incr.window_tag(cur.view_of()) != rec.tag { return .None }
+    }
+    let want_delta = state.can_encode_delta(commit, plan.retag_slots.len())
+    if state.has_lazy_error() { return .None }
+    if !want_delta && ((try state.verify_full_par(threads)) is .Err(_)) {
+        return .None
+    }
+    // Invalidate (or promote to `.base`) the old sidecar before the first
+    // in-place pwrite so a crash or partial write can never leave a stale
+    // sidecar paired with a half-patched file.
+    let stage = if !plan.writes.is_empty() {
+        if incr_alias_stat_hit(paths.incr_path, paths.alias_pair.base.path, st) is .Some(w) {
+            fail incr_output_alias_err(w, paths.out_path)
+        }
+        if !output_still_matches(paths.out_path, st) {
+            return .None
+        }
+        let .Some(sg) = stage_sidecar_before_write(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, head_st, base_st_opt, base_fd, want_delta, sc_sync) else {
+            return .None
+        }
+        sg
+    } else {
+        SidecarStage { head_removed: false, head_dir_synced: false, base_synced: false, use_delta: want_delta, active_base_st: base_st_opt }
+    }
+    // Declined promotion or failed .base fsync forces compaction: verify the
+    // full base before mutating a single output byte.
+    if want_delta && !stage.use_delta {
+        if (try state.verify_full_par(threads)) is .Err(_) {
+            cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+            return .None
+        }
+    }
+    // Perform bounded in-place pwrites.
+    for w in plan.writes.view_of() {
+        if !pwrite_all(fd, w.file_off, w.data.view_of()) {
+            cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+            return .None
+        }
+    }
+    // Refresh 128-bit tags for surviving caller slots patched by reverse relocations.
+    let retags: Vec<(u32, u64, u64)> = Vec.with_capacity(plan.retag_slots.len())
+    for rs in plan.retag_slots.view_of() {
+        let rec = state.slot(rs.to_u64())
+        if state.has_lazy_error() {
+            cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+            return .None
+        }
+        let .Ok(post) = try std.sys.Fs.read_exact_at(fd, rec.file_off, rec.capacity) else {
+            cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+            return .None
+        }
+        retags.push((rs, linker.incr.window_tag(post.view_of()), linker.incr.window_tag2(post.view_of())))
+    }
+    // Re-run the always-on ELF64 hardening and structural verifier on the patched image.
+    let .Ok(rmap) = try std.sys.Fs.mmap_ro_fd(fd) else {
+        cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+        return .None
+    }
+    let is_pic = options.kind != .StaticExec
+    let vres = try linker.elf.verify_emitted(rmap.view_of(), options.page_size, is_pic)
+    let mcl = try std.ReadMap.close(move rmap)
+    if vres is .Err(_) || mcl is .Err(_) {
+        cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+        return .None
+    }
+    // Output fsync is unconditional regardless of SidecarSync.
+    if (try std.sys.Fs.sync(fd, .Ordered)) is .Err(_) {
+        cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+        return .None
+    }
+    let .Ok(pst) = try std.sys.Fs.stat_fd(fd) else {
+        cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+        return .None
+    }
+    if pst.kind != .File || pst.len != plan.image_len {
+        cleanup_staged_base_after_abort(paths.incr_path, paths.alias_pair.base.path, paths.out_path, st, stage, sc_sync)
+        return .None
+    }
+    .Some(AppliedElfPatch { out_st: pst, retags, stage })
+}
+
+@derive(Copy)
+priv struct PatchCommitTimes {
+    t_wr: u64,
+    t_enc: u64,
+    enc_len: u64,
+    is_delta: bool,
+}
+
+priv fn commit_incr_patch_fd(
+    fd: std.os.Fd,
+    paths: IncrPaths,
+    pins: IncrSidecarPins,
+    base_fd: std.os.Fd,
+    plan: linker.incr.PatchPlan,
+    commit: linker.incr.StateCommit,
+    state: linker.incr.StateView,
+    sp_updates: [linker.incr.StampUpdate],
+    options: linker.core.Options,
+    run: IncrRun,
+) -> Result<PatchCommitTimes, str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let .Some(ap) = apply_plan_fd(fd, paths, pins, base_fd, plan, commit, state, options, run)? else {
+        return .Err(if state.has_lazy_error() { "CorruptSidecar" } else { "PreimageMismatch" })
+    }
+    let t_wr = std.perf.now_ns()
+    let is_empty = plan.writes.is_empty()
+    let AppliedElfPatch { out_st, retags, stage } = move ap
+    let pub_req = SidecarPublish {
+        incr_path: paths.incr_path.clone(), base_path: paths.alias_pair.base.path.clone(), out_path: paths.out_path.clone(),
+        out_st, head_st: pins.head_st, orig_base_st: pins.orig_base_st, header_tag: state.header_tag,
+        seed: run.seed, sc_sync: run.sc_sync, threads: run.threads, abort_on_stale: is_empty, fail_on_encode_err: true,
+    }
+    let pub_out = publish_committed_sidecar(
+        move pub_req, base_fd, move stage, state, plan, commit, retags.view_of(), sp_updates,
+    )
+    match pub_out {
+        .Done { t_enc, enc_len, is_delta } => .Ok(PatchCommitTimes { t_wr, t_enc, enc_len, is_delta }),
+        .AliasErr { err } => fail err,
+        .EncodeFailed => .Err("SidecarEncodeFailed"),
+        .CorruptBase => .Err("CorruptSidecar"),
+        .StaleHead => {
+            if is_empty {
+                .Err("PreimageMismatch")
+            } else {
+                std.sys.Stdio.eprintln("bld: warning: skipping incremental sidecar '${paths.incr_path}': sidecar changed concurrently")
+                .Ok(PatchCommitTimes { t_wr, t_enc: std.perf.now_ns(), enc_len: 0, is_delta: false })
+            }
+        }
+    }
+}
+
+/// Lock parent dirs in `(dev, inode, inode_hi)` order, then hold `out_fd` open and locked
+/// across in-place patching, sidecar encoding, and sidecar publication.
+priv fn commit_incr_patch(
+    paths: IncrPaths,
+    pins: IncrSidecarPins,
+    base_fd: std.os.Fd,
+    plan: linker.incr.PatchPlan,
+    commit: linker.incr.StateCommit,
+    state: linker.incr.StateView,
+    sp_updates: [linker.incr.StampUpdate],
+    options: linker.core.Options,
+    run: IncrRun,
+) -> Result<PatchCommitTimes, str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let .Ok(plock) = try acquire_publish_lock(paths.out_path, paths.incr_path) else {
+        return .Err("PreimageMismatch")
+    }
+    if !plock.sidecar_dir_ok {
+        release_publish_lock(move plock)
+        return .Err("PreimageMismatch")
+    }
+    let op = std.path.OsPath.from_str(paths.out_path)
+    let .Ok(pst) = try std.sys.Fs.stat_os(op) else {
+        release_publish_lock(move plock)
+        return .Err("PreimageMismatch")
+    }
+    if pst.kind != .File {
+        release_publish_lock(move plock)
+        return .Err("PreimageMismatch")
+    }
+    let .Ok(fd) = try std.sys.Fs.open_os(op, .ReadWriteNoFollow) else {
+        release_publish_lock(move plock)
+        return .Err("PreimageMismatch")
+    }
+    let res = try commit_incr_patch_fd(
+        fd, paths, pins, base_fd, plan, commit, state, sp_updates, options, run,
+    )
+    let cl = try std.sys.Fs.close(move fd)
+    release_publish_lock(move plock)
+    match res {
+        .Err(e) => fail e,
+        .Ok(inner) => match inner {
+            .Err(reason) => .Err(reason),
+            .Ok(ct) => if cl is .Err(_) { .Err("PreimageMismatch") } else { .Ok(ct) },
+        },
+    }
+}
+
+priv fn log_fallback(show_stats: bool, reason: str) needs { std.sys.Stdio } {
+    if show_stats {
+        std.sys.Stdio.eprintln("bld incr: fallback=$reason")
+    }
+}
+
+/// Validate that `probe.stamps` has `want_top` leading non-trailing stamps
+/// followed strictly by trailing stamps; returns a fallback reason on mismatch.
+priv fn check_probe_stamp_partition(probe: linker.incr.SidecarProbe, want_top: u64) -> Option<str> {
+    let n_top: u64 = 0
+    while n_top < probe.stamps.len() && !is_trailing_stamp(probe.stamps[n_top].kind) {
+        n_top += 1
+    }
+    for k in n_top..probe.stamps.len() {
+        if !is_trailing_stamp(probe.stamps[k].kind) {
+            return .Some("CorruptSidecar")
+        }
+    }
+    if n_top != want_top {
+        return .Some("InputsChanged")
+    }
+    .None
+}
+
+/// Verify trailing `Cwd` (exactly one), `Absent`, and auxiliary-file stamps.
+/// When `want_aux_digest` is `.Some(dig)`, auxiliary stamps must also match `dig`.
+priv fn check_probe_trailing_stamps(
+    probe: linker.incr.SidecarProbe,
+    n_top: u64,
+    alias_pair: IncrAliasPair,
+    cwd: str,
+    want_aux_digest: Option<[u8; 32]>,
+) -> Option<ProbeDecision> needs { std.sys.Fs } {
+    let cwd_count: u64 = 0
+    for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else {
+            return .Some(.Fallback { reason: "CorruptSidecar" })
+        }
+        if rec.kind == .Cwd {
+            cwd_count += 1
+            if cwd_count != 1 {
+                return .Some(.Fallback { reason: "CorruptSidecar" })
+            }
+            if pstr != cwd {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+        } else if rec.kind == .Absent {
+            if incr_pair_aliases_absent(alias_pair, pstr) is .Some(w) {
+                return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+            }
+            match try std.sys.Fs.stat_os(std.path.OsPath.from_str(pstr)) {
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => {}
+                        _ => return .Some(.Fallback { reason: "InputsChanged" }),
+                    }
+                }
+                .Ok(sb) => {
+                    if incr_pair_matches_lstat_or_follow(alias_pair, pstr, sb) is .Some(w) {
+                        return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+                    }
+                    return .Some(.Fallback { reason: "InputsChanged" })
+                }
+            }
+        } else {
+            let (alias_hit, st_opt) = incr_pair_check_and_stat(alias_pair, pstr)
+            if alias_hit is .Some(w) {
+                return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+            }
+            if want_aux_digest is .Some(dig) {
+                if !std.bytes.eq(rec.content_sha256[0..32], dig[0..32]) {
+                    return .Some(.Fallback { reason: "InputsChanged" })
+                }
+            }
+            let .Some(st) = st_opt else {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+            if !stat_matches(rec, st) {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+        }
+    }
+    if cwd_count != 1 {
+        return .Some(.Fallback { reason: "CorruptSidecar" })
+    }
+    .None
+}
+
+/// Revalidate ELF `.AuxFile` tag digests and real-path `--sysroot` confinement
+/// for script-expanded and thin-archive auxiliary stamps. Renaming a directory
+/// on the same filesystem and replacing it with a symlink leaves child stat
+/// fields unchanged, so `stat_matches` alone does not detect it.
+///
+/// Enforces the confinement tag recorded by the archive or script lookup owner.
+/// When `sysroot` is empty, only `zero_sha()` is accepted; when non-empty,
+/// unknown digests (including `zero_sha()`) and unresolved sysroot errors fail
+/// closed.
+priv fn elf_aux_in_sysroot(
+    probe: linker.incr.SidecarProbe,
+    n_top: u64,
+    sysroot: str,
+    cwd: str,
+    mut probe_rem: u64,
+) -> bool needs { std.sys.Fs } {
+    if sysroot.is_empty() {
+        let z = zero_sha()
+        for k in n_top..probe.stamps.len() {
+            let rec = probe.stamps[k]
+            if rec.kind != .Cwd && rec.kind != .Absent
+                && !std.bytes.eq(rec.content_sha256[0..32], z[0..32]) {
+                return false
+            }
+        }
+        return true
+    }
+    let unc = elf_aux_tag_hash(.Unconfined, "")
+    let need_sr = for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        if rec.kind == .Cwd || rec.kind == .Absent { continue }
+        if !std.bytes.eq(rec.content_sha256[0..32], unc[0..32]) { break true }
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(p) = try std.text.from_utf8_slice(raw_p) else { return false }
+        if p.is_empty() { return false }
+    } else { false }
+    if !need_sr { return true }
+    if !cwd.starts_with("/") { return false }
+    let sr_lookup = linker.host.join_cwd_if_rel(cwd, std.path.trim_dir_in(.Posix, sysroot))
+    if (try linker.host.charge_probe(mut probe_rem)) is .Err(_) { return false }
+    let sr_real: str = match linker.host.resolve_sysroot_state(sr_lookup) {
+        .Present { real } => real,
+        .Missing => "",
+        .Unresolved => return false,
+    }
+    let sr_missing = sr_real.is_empty()
+    let tags = elf_aux_tags_for(sr_real)
+    for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        if rec.kind == .Cwd || rec.kind == .Absent { continue }
+        let .Some(tag) = decode_elf_aux_tag(rec.content_sha256, tags) else { return false }
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else { return false }
+        if pstr.is_empty() { return false }
+        match tag {
+            .Unconfined => continue,
+            .SysrootMissing => if sr_missing { continue } else { return false },
+            .OutsideSysroot => {
+                if sr_missing { return false }
+                // `thin_ar_meta` skips real-path confinement when `sr_real == "/"`.
+                if sr_real == "/" { continue }
+            }
+            .InSysroot | .ArchiveInSysroot => if sr_missing { return false },
+        }
+        let p_lookup = linker.host.join_cwd_if_rel(cwd, pstr)
+        let .Some(r_p) = linker.host.resolve_path_budgeted(p_lookup, mut probe_rem) else { return false }
+        let ok = match tag {
+            .InSysroot => linker.host.is_strict_in_real_root(r_p, sr_real),
+            .ArchiveInSysroot => linker.host.lex_in_norm_root(r_p, sr_real),
+            .OutsideSysroot => !linker.host.lex_in_norm_root(r_p, sr_real),
+            .Unconfined | .SysrootMissing => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn check_elf_sidecar_probe(
+    probe: linker.incr.SidecarProbe,
+    alias_pair: IncrAliasPair,
+    want_target: linker.incr.Target,
+    out_path: str,
+    pending: [linker.host.PendingInput],
+    lib_dirs: [str],
+    sysroot: str,
+    allow_so: bool,
+    options: linker.core.Options,
+    seed: [u8; 16],
+) -> ProbeDecision needs { std.sys.Fs } {
+    let t_probe = std.perf.now_ns()
+    if probe.target != want_target {
+        return .Fallback { reason: "OptionsChanged" }
+    }
+    let want_oh = linker.driver.options_hash(options)
+    if !std.bytes.eq(probe.options_hash[0..32], want_oh[0..32]) {
+        return .Fallback { reason: "OptionsChanged" }
+    }
+    if !elf_probe_pie_ok(ElfPieFlags { is_pie: probe.is_pie, is_dyn_pie: probe.is_dyn_pie }, options.kind) {
+        return .Fallback { reason: "CorruptSidecar" }
+    }
+    let .Ok(cwd) = try std.sys.Fs.resolve(".") else {
+        return .Fallback { reason: "InputsChanged" }
+    }
+    if cwd.is_empty() {
+        return .Fallback { reason: "InputsChanged" }
+    }
+
+    // Count top-level (non-trailing) stamps in the leading prefix.
+    let n_top = pending.len()
+    if check_probe_stamp_partition(probe, n_top) is .Some(reason) {
+        return .Fallback { reason }
+    }
+
+    let senv_all = script_env_hashes_new(sysroot, lib_dirs, cwd)
+    let ar_lazy_hash = archive_mode_hash(false, sysroot)
+    let ar_whole_hash = archive_mode_hash(true, sysroot)
+    let cache = linker.host.LookupCache.new(seed)
+    let unused_neg = linker.host.NegSet.new(seed)
+    let probe_rem = linker.host.MAX_SEARCH_PROBES
+    let changes: Vec<linker.driver.ShardInput> = []
+    let sp_updates: Vec<linker.incr.StampUpdate> = []
+    let read_bytes: u64 = 0
+    for i in 0..n_top {
+        let p = pending[i]
+        let eff_allow_so = allow_so && !p.prefer_static
+        let senv = script_env_pick(senv_all, ScriptEnvMode { allow_so: eff_allow_so, whole_archive: p.whole_archive })
+        let .Ok(path) = try { if p.is_lib { linker.host.find_library(p.spec, lib_dirs, eff_allow_so, .Skip, mut unused_neg, mut cache, mut probe_rem)? } else { p.spec.clone() } } else {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        let (alias_hit, st_opt) = incr_pair_check_and_stat(alias_pair, path)
+        if alias_hit is .Some(w) {
+            return .AliasErr { err: incr_input_alias_err(w, path) }
+        }
+        let rec = probe.stamps[i]
+        let pb = std.bytes.of_str(path)
+        if rec.as_needed != p.as_needed || !std.bytes.eq(probe.str_at(rec.path_off, rec.path_len), pb.view_of()) {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        let .Some(st) = st_opt else {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        if rec.kind == .Script && !std.bytes.eq(rec.content_sha256[0..32], senv[0..32]) {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        if rec.kind == .Archive {
+            let want_ar = if p.whole_archive { ar_whole_hash } else { ar_lazy_hash }
+            if !std.bytes.eq(rec.content_sha256[0..32], want_ar[0..32]) {
+                return .Fallback { reason: "InputsChanged" }
+            }
+        }
+        if stat_matches(rec, st) {
+            continue
+        }
+        if rec.kind != .Object || rec.file_id == linker.core.NIL {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        let rem = linker.host.MAX_TOTAL_INPUT_BYTES - read_bytes
+        let .Some((fst, data)) = read_changed_obj(path, rem) else {
+            return .Fallback { reason: "InputsChanged" }
+        }
+        read_bytes += data.len()
+        let dig = std.crypto.sha256(data.view_of())
+        sp_updates.push(stamp_update_from_stat(i, fst, dig))
+        if std.bytes.eq(dig[0..32], rec.content_sha256[0..32]) {
+            continue
+        }
+        changes.push(linker.driver.ShardInput {
+            shard: rec.file_id,
+            input: .Bytes { label: path, data: move data, need: .Always },
+        })
+    }
+
+    // Verify script-expanded auxiliary files, absent probe paths, and CWD.
+    if check_probe_trailing_stamps(probe, n_top, alias_pair, cwd, .None) is .Some(dec) {
+        return dec
+    }
+    if !elf_aux_in_sysroot(probe, n_top, sysroot, cwd, mut probe_rem) {
+        return .Fallback { reason: "InputsChanged" }
+    }
+
+    // Pin sidecar `image_len`, identity, `e_machine`, and header tag to the real
+    // on-disk output before hashing/validating the sidecar body or planning.
+    if !verify_output_header_probe(out_path, probe, !changes.is_empty()) {
+        return .Fallback { reason: "PreimageMismatch" }
+    }
+    let t_stat = std.perf.now_ns()
+    if changes.is_empty() {
+        return .Noop { gen: probe.generation, t_probe, t_stat }
+    }
+    .Patch { changes, sp_updates, read_bytes, t_probe, t_stat }
+}
+
+/// Diagnostic reporting mode for an incremental link attempt.
+@derive(Copy, Eq)
+priv enum IncrLog {
+    Quiet,
+    Stats,
+    Time,
+    StatsAndTime,
+}
+
+@inline(always)
+priv fn incr_log_stats(log: IncrLog) -> bool {
+    log == .Stats || log == .StatsAndTime
+}
+
+@inline(always)
+priv fn incr_log_time(log: IncrLog) -> bool {
+    log == .Time || log == .StatsAndTime
+}
+
+/// Per-invocation runtime policy and start timestamp for `--incr` (32 B).
+@derive(Copy)
+priv struct IncrRun {
+    pub seed: [u8; 16],
+    pub t0: u64,
+    pub threads: u32,
+    pub sc_sync: SidecarSync,
+    pub log: IncrLog,
+}
+
+/// Monotonic nanosecond timestamps recorded before sidecar body decode finishes (24 B).
+@derive(Copy)
+priv struct IncrTimings {
+    pub t_sc: u64,
+    pub t_probe: u64,
+    pub t_stat: u64,
+}
+
+/// Output path, sidecar head path, and pre-resolved alias targets (including
+/// `alias_pair.base.path` for the reserved `.base` file) for `--incr`.
+priv struct IncrPaths {
+    pub out_path: str,
+    pub incr_path: str,
+    pub alias_pair: IncrAliasPair,
+}
+
+/// Pinned stat and open timestamp of the sidecar head paired with `IncrRun`.
+priv struct IncrHeadMeta {
+    pub st: std.sys.Stat,
+    pub t_sc: u64,
+    pub run: IncrRun,
+}
+
+/// Pinned `stat` snapshots of the opened sidecar head and optional `.base` file.
+priv struct IncrSidecarPins {
+    pub head_st: std.sys.Stat,
+    pub base_st_opt: Option<std.sys.Stat>,
+    pub orig_base_st: std.sys.Stat,
+}
+
+/// Shared pinned stats, runtime policy, and phase timestamps for applying a patch.
+priv struct IncrPatchMeta {
+    pub pins: IncrSidecarPins,
+    pub run: IncrRun,
+    pub tm: IncrTimings,
+}
+
+/// Changed object shards and updated stamps collected by a sidecar probe.
+priv struct IncrPatchBatch {
+    pub changes: Vec<linker.driver.ShardInput>,
+    pub sp_updates: Vec<linker.incr.StampUpdate>,
+    pub read_bytes: u64,
+}
+
+/// ELF-specific probe settings for an incremental link attempt.
+priv struct ElfIncrEnv {
+    pub sysroot: str,
+    pub want_target: linker.incr.Target,
+    pub allow_so: bool,
+}
+
+priv fn run_elf_patch_view(
+    state: linker.incr.StateView,
+    base_fd: std.os.Fd,
+    paths: IncrPaths,
+    meta: IncrPatchMeta,
+    move batch: IncrPatchBatch,
+    options: linker.core.Options,
+    t_dec_end: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let IncrPatchBatch { changes, sp_updates, read_bytes } = move batch
+    let run = meta.run
+    let show_stats = incr_log_stats(run.log)
+    let n_changed = changes.len()
+    let outcome = linker.driver.plan_incremental_delta_view(state, move changes, options)
+    let t_plan = std.perf.now_ns()
+    let (plan, commit) = match outcome {
+        .Patched { plan: p, commit: c } => (p, c),
+        .FullRelink { reason } => {
+            log_fallback(show_stats, "$reason")
+            return false
+        }
+    }
+    if !state.can_encode_delta(commit, plan.retag_slots.len()) {
+        if (try state.verify_full_par(run.threads)) is .Err(_) {
+            log_fallback(show_stats, "CorruptSidecar")
+            return false
+        }
+    }
+    let ct = match commit_incr_patch(
+        paths, meta.pins, base_fd, plan, commit, state, sp_updates.view_of(), options, run,
+    )? {
+        .Ok(v) => v,
+        .Err(reason) => {
+            log_fallback(show_stats, reason)
+            return false
+        }
+    }
+    let t_end = std.perf.now_ns()
+    if show_stats {
+        let sk = if ct.is_delta { "delta" } else { "base" }
+        std.sys.Stdio.eprintln("bld incr: mode=patched gen=${plan.from_generation}->${plan.to_generation} changed_shards=$n_changed read_bytes=${read_bytes}B atoms_written=${plan.atoms_written} atoms_moved=${plan.atoms_moved} atoms_added=${plan.atoms_added} rev_patched=${plan.rev_patched} writes=${plan.writes.len()} bytes_written=${plan.bytes_written}B dirty_pages=${plan.dirty_pages.len()} sidecar=${ct.enc_len}B sc_kind=$sk")
+    }
+    if incr_log_time(run.log) {
+        let tm = meta.tm
+        let dec_ns = (tm.t_probe - tm.t_sc) + (t_dec_end - tm.t_stat)
+        std.sys.Stdio.eprintln("bld time: mode=incr read=${(tm.t_sc - run.t0) / 1000}us decode=${dec_ns / 1000}us stat=${(tm.t_stat - tm.t_probe) / 1000}us plan=${(t_plan - t_dec_end) / 1000}us write=${(ct.t_wr - t_plan) / 1000}us sidecar=${(t_end - ct.t_wr) / 1000}us sc_enc=${(ct.t_enc - ct.t_wr) / 1000}us sc_pub=${(t_end - ct.t_enc) / 1000}us total=${(t_end - run.t0) / 1000}us")
+    }
+    true
+}
+
+priv fn run_elf_patch_delta(
+    head_raw: [u8],
+    base_raw: [u8],
+    base_fd: std.os.Fd,
+    bind: linker.incr.BaseBind,
+    paths: IncrPaths,
+    meta: IncrPatchMeta,
+    move batch: IncrPatchBatch,
+    options: linker.core.Options,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let show_stats = incr_log_stats(meta.run.log)
+    let base_st = meta.pins.orig_base_st
+    if stats_same_file(base_st, meta.pins.head_st) || base_st.len != bind.base_len {
+        log_fallback(show_stats, "CorruptSidecar")
+        return false
+    }
+    let state = match try open_delta_view_for_patch(base_raw, head_raw, bind, meta.run.threads) {
+        .Ok(v) => v,
+        .Err(r) => {
+            log_fallback(show_stats, "$r")
+            return false
+        }
+    }
+    let t_dec_end = std.perf.now_ns()
+    run_elf_patch_view(state, base_fd, paths, meta, move batch, options, t_dec_end)?
+}
+
+priv fn run_incr_elf_with_head(
+    head_raw: [u8],
+    head_fd: std.os.Fd,
+    head: IncrHeadMeta,
+    paths: IncrPaths,
+    pending: [linker.host.PendingInput],
+    lib_dirs: [str],
+    env: ElfIncrEnv,
+    options: linker.core.Options,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let run = head.run
+    let show_stats = incr_log_stats(run.log)
+    let probe = match try linker.incr.State.probe_manifest(head_raw) {
+        .Ok(p) => p,
+        .Err(r) => {
+            log_fallback(show_stats, "$r")
+            return false
+        }
+    }
+    let decision = check_elf_sidecar_probe(
+        probe, paths.alias_pair, env.want_target, paths.out_path,
+        pending, lib_dirs, env.sysroot, env.allow_so, options, run.seed,
+    )
+    let (changes, sp_updates, read_bytes, t_probe, t_stat) = match move decision {
+        .Fallback { reason } => {
+            log_fallback(show_stats, reason)
+            return false
+        }
+        .AliasErr { err } => fail err,
+        .Noop { gen, t_probe: tp, t_stat: ts } => {
+            let t_b0 = std.perf.now_ns()
+            if probe.base_bind is .Some(bind) {
+                if verify_delta_base_noop(paths.alias_pair.base.path, head.st, bind, probe) is .Some(reason) {
+                    log_fallback(show_stats, reason)
+                    return false
+                }
+            }
+            let t_end = std.perf.now_ns()
+            if show_stats {
+                std.sys.Stdio.eprintln("bld incr: mode=noop gen=$gen changed_shards=0 writes=0 bytes_written=0 dirty_pages=0")
+            }
+            if incr_log_time(run.log) {
+                let dec_ns = (tp - head.t_sc) + (t_end - t_b0)
+                std.sys.Stdio.eprintln("bld time: mode=noop read=${(head.t_sc - run.t0) / 1000}us decode=${dec_ns / 1000}us stat=${(ts - tp) / 1000}us total=${(t_end - run.t0) / 1000}us")
+            }
+            return true
+        }
+        .Patch { changes: ch, sp_updates: sp, read_bytes: rb, t_probe: tp, t_stat: ts } => (ch, sp, rb, tp, ts),
+    }
+    let tm = IncrTimings { t_sc: head.t_sc, t_probe, t_stat }
+    let batch = IncrPatchBatch { changes, sp_updates, read_bytes }
+    match probe.base_bind {
+        .None => {
+            let state = match try open_base_view_for_patch(head_raw, run.threads) {
+                .Ok(v) => v,
+                .Err(r) => {
+                    log_fallback(show_stats, "$r")
+                    return false
+                }
+            }
+            let t_dec_end = std.perf.now_ns()
+            let meta = IncrPatchMeta {
+                pins: IncrSidecarPins { head_st: head.st, base_st_opt: .None, orig_base_st: head.st },
+                run,
+                tm,
+            }
+            run_elf_patch_view(state, head_fd, paths, meta, move batch, options, t_dec_end)?
+        }
+        .Some(bind) => {
+            let .Some(base_sc) = open_sidecar(paths.alias_pair.base.path) else {
+                log_fallback(show_stats, "MissingSidecar")
+                return false
+            }
+            let OpenSidecar { buf: bbuf, st: bst, fd: bfd } = move base_sc
+            let meta = IncrPatchMeta {
+                pins: IncrSidecarPins { head_st: head.st, base_st_opt: .Some(bst), orig_base_st: bst },
+                run,
+                tm,
+            }
+            let r = match move bbuf {
+                .Mapped { map } => {
+                    let rr = try run_elf_patch_delta(
+                        head_raw, map.view_of(), bfd, bind, paths, meta, move batch, options,
+                    )
+                    close_one_map_warn(move map)
+                    rr
+                }
+                .Owned { data } => try run_elf_patch_delta(
+                    head_raw, data.view_of(), bfd, bind, paths, meta, move batch, options,
+                ),
+            }
+            close_fd_warn(move bfd, paths.alias_pair.base.path)
+            match r {
+                .Ok(ok) => ok,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+/// Attempt an incremental ELF link using `paths.incr_path` (and reserved
+/// `paths.alias_pair.base.path` when `FLAG_DELTA`). Returns `true` if `paths.out_path` is
+/// now up to date (no-op or patched in place), or `false` to run a full atomic
+/// relink. Fails with exit 2 if `incr_path` or `.base` aliases a resolved input,
+/// absent probe, aux file, or output.
+priv fn run_incremental_link(
+    paths: IncrPaths,
+    pending: [linker.host.PendingInput],
+    lib_dirs: [str],
+    sysroot: str,
+    allow_so: bool,
+    options: linker.core.Options,
+    run: IncrRun,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let show_stats = incr_log_stats(run.log)
+    let want_target: linker.incr.Target = match options.target {
+        .ElfX64 => .ElfX64,
+        .ElfArm64 => .ElfArm64,
+        _ => {
+            log_fallback(show_stats, "OptionsChanged(target)")
+            return false
+        }
+    }
+    if linker.driver.incr_ineligible_reason(options) is .Some(why) {
+        log_fallback(show_stats, "OptionsChanged($why)")
+        return false
+    }
+    let .Some(head_sc) = open_sidecar(paths.incr_path) else {
+        log_fallback(show_stats, "MissingSidecar")
+        return false
+    }
+    let t_sc = std.perf.now_ns()
+    let OpenSidecar { buf: hbuf, st: hst, fd: hfd } = move head_sc
+    let head = IncrHeadMeta { st: hst, t_sc, run }
+    let env = ElfIncrEnv { sysroot: sysroot.clone(), want_target, allow_so }
+    let res = match move hbuf {
+        .Mapped { map } => {
+            let rr = try run_incr_elf_with_head(
+                map.view_of(), hfd, head, paths, pending, lib_dirs, env, options,
+            )
+            close_one_map_warn(move map)
+            rr
+        }
+        .Owned { data } => try run_incr_elf_with_head(
+            data.view_of(), hfd, head, paths, pending, lib_dirs, env, options,
+        ),
+    }
+    close_fd_warn(move hfd, paths.incr_path)
+    match res {
+        .Ok(ok) => ok,
+        .Err(e) => fail e,
+    }
+}

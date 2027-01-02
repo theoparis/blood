@@ -1,0 +1,560 @@
+namespace linker.macho
+
+// Clean-room Mach-O dyld export trie encoder and bounded iterative decoder.
+// Wire format follows public Apple Mach-O export trie conventions:
+//   node := uleb128(terminal_size) terminal_payload[terminal_size]
+//           u8(child_count) (label_cstr uleb128(child_offset))[child_count]
+// Root sits at byte offset 0; output is zero-padded to an 8-byte multiple.
+
+priv const TRIE_MAX_RAW_BYTES: u64 = 67_108_864 // 64 MiB
+priv const MAX_TRIE_WORK_BYTES: u64 = 67_108_864 // 64 MiB
+priv const TRIE_MAX_EXPORTS: u64 = 4_000_000
+priv const TRIE_MAX_LAYOUT_PASSES: u64 = 64
+
+/// One symbol to encode into an `LC_DYLD_EXPORTS_TRIE` payload.
+priv struct ExportEntry {
+    priv name: Vec<u8>,
+    priv flags: u64,
+    priv value: u64,
+}
+
+/// One symbol decoded from an `LC_DYLD_EXPORTS_TRIE` payload.
+/// `name_off` and `name_len` slice into `DecodedTrie.names`.
+@derive(Copy, Eq, Show)
+priv struct DecodedExport {
+    priv name_off: u32,
+    priv name_len: u32,
+    priv flags: u64,
+    priv value: u64,
+    priv is_reexport: bool,
+}
+
+/// Flat-arena result of `decode_exports_trie`.
+priv struct DecodedTrie {
+    priv names: Vec<u8>,
+    priv entries: Vec<DecodedExport>,
+}
+
+@derive(Copy, Eq)
+priv struct TrieEdge {
+    label_entry: u32,
+    label_off: u32,
+    label_len: u32,
+    child: u32,
+}
+
+@derive(Copy, Eq)
+priv struct TrieNode {
+    flags: u64,
+    value: u64,
+    edge_start: u32,
+    edge_len: u32,
+    has_term: bool,
+}
+
+@derive(Copy, Eq)
+priv struct TrieWork {
+    node: u32,
+    lo: u32,
+    hi: u32,
+    depth: u32,
+}
+
+@derive(Copy, Eq)
+priv struct TrieDfsItem {
+    node_off: u32,
+    label_off: u32,
+    label_len: u32,
+    prev_prefix_len: u32,
+    is_exit: bool,
+}
+
+priv fn trie_empty_node() -> TrieNode {
+    TrieNode {
+        flags: 0,
+        value: 0,
+        edge_start: 0,
+        edge_len: 0,
+        has_term: false,
+    }
+}
+
+/// Stable sort of `0..entries.len()` by `ExportEntry.name`.
+priv fn trie_sort_indices(entries: [ExportEntry]) -> Vec<u32> {
+    let n = entries.len()
+    let ord: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        ord.push(i.to_u32())
+    }
+    ord.sort_by { a, b =>
+        std.bytes.cmp(entries[a.to_u64()].name.view_of(), entries[b.to_u64()].name.view_of())
+    }
+    ord
+}
+
+priv fn trie_node_size(nd: TrieNode, edges: [TrieEdge], offs: [u64]) -> u64 fails { linker.core.Error } {
+    let sz: u64 = 1 // uleb128(0) when non-terminal
+    if nd.has_term {
+        let tsz = uleb128_len(nd.flags) + uleb128_len(nd.value)
+        sz = uleb128_len(tsz) + tsz
+    }
+    // u8(child_count)
+    sz += 1
+    let es = nd.edge_start.to_u64()
+    let ee = es + nd.edge_len.to_u64()
+    for ei in es..ee {
+        let e = edges[ei]
+        let edge_sz = e.label_len.to_u64() + 1 + uleb128_len(offs[e.child.to_u64()])
+        let .Some(nxt) = linker.core.checked_add(sz, edge_sz) else {
+            fail linker.core.Error.limit("exports trie", "exports trie node size overflow")
+        }
+        sz = nxt
+    }
+    sz
+}
+
+/// Encode `entries` into a deterministic, 8-byte-padded Mach-O export trie.
+/// Returns an empty `Vec` when `entries` is empty.
+priv fn encode_exports_trie(entries: [ExportEntry], max_bytes: u64) -> Vec<u8> fails { linker.core.Error } {
+    let n = entries.len()
+    if n == 0 {
+        return []
+    }
+    if n > TRIE_MAX_EXPORTS {
+        fail linker.core.Error.limit("exports trie", "export entry count exceeds limit")
+    }
+    let allowed_flags = EXPORT_SYMBOL_FLAGS_KIND_MASK | EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION
+    let forbidden_mask = std.u64.MAX ^ allowed_flags
+    let name_bytes: u64 = 0
+    for i in 0..n {
+        let nm = entries[i].name.view_of()
+        if nm.is_empty() {
+            fail linker.core.Error.of(.MalformedObject, "exports trie", "exported symbol name is empty")
+        }
+        if nm.len() > linker.core.MAX_NAME_BYTES {
+            fail linker.core.Error.limit("exports trie", "exported symbol name exceeds limit")
+        }
+        if nm.len() > MAX_TRIE_WORK_BYTES - name_bytes {
+            fail linker.core.Error.limit("exports trie", "exports trie cumulative name bytes exceed limit")
+        }
+        name_bytes += nm.len()
+        if std.bytes.find_byte_opt(nm, 0) is .Some(_) {
+            fail linker.core.Error.of(.MalformedObject, "exports trie", "exported symbol name contains NUL byte")
+        }
+        let fl = entries[i].flags
+        if (fl & forbidden_mask) != 0 {
+            fail linker.core.Error.of(.Unsupported, "exports trie", "unsupported export symbol flags")
+        }
+        let kind = fl & EXPORT_SYMBOL_FLAGS_KIND_MASK
+        if kind != EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+            && kind != EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL
+            && kind != EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE {
+            fail linker.core.Error.of(.Unsupported, "exports trie", "unsupported export symbol kind")
+        }
+    }
+
+    let ord = trie_sort_indices(entries)
+    for i in 1..n {
+        let prev_nm = entries[ord[i - 1].to_u64()].name.view_of()
+        let cur_nm = entries[ord[i].to_u64()].name.view_of()
+        if std.bytes.eq(prev_nm, cur_nm) {
+            fail linker.core.Error.of(.DuplicateSymbol, linker.core.escape_bytes(cur_nm), "duplicate symbol in exports trie")
+        }
+    }
+
+    // Build compressed radix trie iteratively by splitting sorted [lo, hi) ranges.
+    // A compressed trie over n distinct non-empty strings has at most 2*n nodes.
+    let nodes: Vec<TrieNode> = Vec.with_capacity(n + 1)
+    let edges: Vec<TrieEdge> = Vec.with_capacity(n)
+    let work: Vec<TrieWork> = Vec.with_capacity(n + 1)
+    nodes.push(trie_empty_node())
+    work.push(TrieWork { node: 0, lo: 0, hi: n.to_u32(), depth: 0 })
+
+    let edge_label_bytes: u64 = 0
+    let wi: u64 = 0
+    while wi < work.len() {
+        let w = work[wi]
+        wi += 1
+        let ni = w.node.to_u64()
+        let cur = w.lo.to_u64()
+        let end = w.hi.to_u64()
+        let d = w.depth.to_u64()
+
+        if cur < end {
+            let ei0 = ord[cur].to_u64()
+            if entries[ei0].name.len() == d {
+                nodes[ni].has_term = true
+                nodes[ni].flags = entries[ei0].flags
+                nodes[ni].value = entries[ei0].value
+                cur += 1
+            }
+        }
+
+        let e_start = edges.len().to_u32()
+        let e_count: u32 = 0
+        while cur < end {
+            let first_ei = ord[cur].to_u64()
+            let first_nm = entries[first_ei].name.view_of()
+            let b0 = first_nm[d]
+            let grp_end = cur + 1
+            while grp_end < end && entries[ord[grp_end].to_u64()].name[d] == b0 {
+                grp_end += 1
+            }
+            let lcp = first_nm.len()
+            if grp_end > cur + 1 {
+                let last_nm = entries[ord[grp_end - 1].to_u64()].name.view_of()
+                let lim = if first_nm.len() < last_nm.len() { first_nm.len() } else { last_nm.len() }
+                lcp = d + 1
+                while lcp < lim && first_nm[lcp] == last_nm[lcp] {
+                    lcp += 1
+                }
+            }
+            let child_id = nodes.len().to_u32()
+            nodes.push(trie_empty_node())
+            let llen = lcp - d
+            if llen > MAX_TRIE_WORK_BYTES - edge_label_bytes {
+                fail linker.core.Error.limit("exports trie", "exports trie decode work budget exceeded")
+            }
+            edge_label_bytes += llen
+            edges.push(TrieEdge {
+                label_entry: first_ei.to_u32(),
+                label_off: d.to_u32(),
+                label_len: llen.to_u32(),
+                child: child_id,
+            })
+            work.push(TrieWork {
+                node: child_id,
+                lo: cur.to_u32(),
+                hi: grp_end.to_u32(),
+                depth: lcp.to_u32(),
+            })
+            e_count += 1
+            cur = grp_end
+        }
+        if e_count > 255 {
+            fail linker.core.Error.of(.Internal, "exports trie", "trie node exceeded 255 children")
+        }
+        nodes[ni].edge_start = e_start
+        nodes[ni].edge_len = e_count
+    }
+
+    // Fixed-point offset assignment (root = 0; offsets grow monotonically).
+    let n_nodes = nodes.len()
+    let offs: Vec<u64> = Vec.filled(n_nodes, 0)
+    let total: u64 = 0
+    let converged = false
+    let pass: u64 = 0
+    while pass < TRIE_MAX_LAYOUT_PASSES {
+        let changed = false
+        let cur_off: u64 = 0
+        for ni in 0..n_nodes {
+            if offs[ni] != cur_off {
+                offs[ni] = cur_off
+                changed = true
+            }
+            let sz = trie_node_size(nodes[ni], edges.view_of(), offs.view_of())?
+            let .Some(nxt) = linker.core.checked_add(cur_off, sz) else {
+                fail linker.core.Error.limit("exports trie", "exports trie size overflow")
+            }
+            if nxt > max_bytes {
+                fail linker.core.Error.limit("exports trie", "exports trie exceeds maximum size")
+            }
+            cur_off = nxt
+        }
+        total = cur_off
+        if !changed {
+            converged = true
+            break
+        }
+        pass += 1
+    }
+    if !converged {
+        fail linker.core.Error.limit("exports trie", "exports trie offset layout did not converge")
+    }
+
+    let .Some(padded) = linker.core.align_up(total, 8) else {
+        fail linker.core.Error.limit("exports trie", "exports trie padded size overflow")
+    }
+    if padded > max_bytes || padded > TRIE_MAX_RAW_BYTES {
+        fail linker.core.Error.limit("exports trie", "exports trie exceeds maximum size")
+    }
+    let .Some(w0) = linker.core.checked_add(name_bytes, edge_label_bytes) else {
+        fail linker.core.Error.limit("exports trie", "exports trie decode work budget exceeded")
+    }
+    let .Some(decode_work) = linker.core.checked_add(w0, total) else {
+        fail linker.core.Error.limit("exports trie", "exports trie decode work budget exceeded")
+    }
+    if decode_work > MAX_TRIE_WORK_BYTES {
+        fail linker.core.Error.limit("exports trie", "exports trie decode work budget exceeded")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(padded)
+    for ni in 0..n_nodes {
+        if out.len() != offs[ni] {
+            fail linker.core.Error.of(.Internal, "exports trie", "serialized node offset mismatch")
+        }
+        let nd = nodes[ni]
+        if nd.has_term {
+            let tsz = uleb128_len(nd.flags) + uleb128_len(nd.value)
+            push_uleb128(mut out, tsz)
+            push_uleb128(mut out, nd.flags)
+            push_uleb128(mut out, nd.value)
+        } else {
+            out.push(0)
+        }
+        out.push(nd.edge_len.to_u8())
+        let es = nd.edge_start.to_u64()
+        let ee = es + nd.edge_len.to_u64()
+        for ei in es..ee {
+            let e = edges[ei]
+            let nm = entries[e.label_entry.to_u64()].name.view_of()
+            let lo = e.label_off.to_u64()
+            let hi = lo + e.label_len.to_u64()
+            out.push_bytes(nm[lo..hi])
+            out.push(0)
+            push_uleb128(mut out, offs[e.child.to_u64()])
+        }
+    }
+    pad_zero(mut out, 8)?
+    if out.len() > max_bytes {
+        fail linker.core.Error.limit("exports trie", "exports trie exceeds maximum size")
+    }
+    out
+}
+
+@inline
+priv fn trie_bit_get(bits: [u8], idx: u64) -> bool {
+    let mask = (1u64 << (idx & 7)).to_u8()
+    (bits[idx >> 3] & mask) != 0
+}
+
+@inline
+priv fn trie_bit_set(mut bits: Vec<u8>, idx: u64, val: bool) {
+    let bi = idx >> 3
+    let bit = 1u64 << (idx & 7)
+    if val {
+        bits[bi] = bits[bi] | bit.to_u8()
+    } else {
+        bits[bi] = bits[bi] & (0xFFu64 ^ bit).to_u8()
+    }
+}
+
+@inline
+priv fn trie_charge_work(mut work_rem: u64, n: u64, label: str) -> () fails { linker.core.Error } {
+    if n > work_rem {
+        fail linker.core.Error.limit(label, "exports trie traversal work budget exceeded")
+    }
+    work_rem -= n
+}
+
+priv fn trie_parse_terminal(term: [u8], label: str) -> (u64, u64, bool) fails { linker.core.Error } {
+    let .Some((flags, tp)) = linker.core.read_uleb128(term, 0) else {
+        fail linker.core.Error.of(.MalformedDso, label, "invalid flags ULEB128 in exports trie")
+    }
+    let kind = flags & EXPORT_SYMBOL_FLAGS_KIND_MASK
+    if kind != EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+        && kind != EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL
+        && kind != EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE {
+        fail linker.core.Error.of(.MalformedDso, label, "invalid symbol kind in exports trie")
+    }
+    if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0 {
+        let .Some((ord, tp2)) = linker.core.read_uleb128(term, tp) else {
+            fail linker.core.Error.of(.MalformedDso, label, "invalid re-export ordinal in exports trie")
+        }
+        let nul = std.bytes.find_byte(term, tp2, term.len(), 0)
+        if nul == term.len() {
+            fail linker.core.Error.of(.MalformedDso, label, "unterminated re-export name in exports trie")
+        }
+        return (flags, ord, true)
+    }
+    if (flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) != 0 {
+        let .Some((stub_off, tp2)) = linker.core.read_uleb128(term, tp) else {
+            fail linker.core.Error.of(.MalformedDso, label, "invalid stub offset in exports trie")
+        }
+        let .Some((_, _)) = linker.core.read_uleb128(term, tp2) else {
+            fail linker.core.Error.of(.MalformedDso, label, "invalid resolver offset in exports trie")
+        }
+        return (flags, stub_off, false)
+    }
+    let .Some((val, _)) = linker.core.read_uleb128(term, tp) else {
+        fail linker.core.Error.of(.MalformedDso, label, "invalid symbol value in exports trie")
+    }
+    (flags, val, false)
+}
+
+/// Decode a Mach-O export trie using a bounded iterative DFS.
+/// Rejects cycles (`MalformedDso`) and DAG-amplification bombs (`LimitExceeded`)
+/// while allowing benign shared-suffix DAGs.
+priv fn decode_exports_trie(raw: [u8], max_exports: u64, label: str) -> DecodedTrie fails { linker.core.Error } {
+    if raw.is_empty() {
+        return DecodedTrie { names: [], entries: [] }
+    }
+    if raw.len() > TRIE_MAX_RAW_BYTES {
+        fail linker.core.Error.limit(label, "exports trie exceeds 64 MiB limit")
+    }
+    let clamped = if max_exports > TRIE_MAX_EXPORTS { TRIE_MAX_EXPORTS } else { max_exports }
+    let visit_cap = clamped * 4 + 1024
+
+    let on_stack: Vec<u8> = Vec.filled((raw.len() + 7) / 8, 0)
+    let names: Vec<u8> = []
+    let entries: Vec<DecodedExport> = []
+    let prefix: Vec<u8> = []
+    let stack: Vec<TrieDfsItem> = [
+        TrieDfsItem { node_off: 0, label_off: 0, label_len: 0, prev_prefix_len: 0, is_exit: false },
+    ]
+    let child_buf: Vec<TrieDfsItem> = []
+    let visits: u64 = 0
+    let depth: u64 = 0
+    let work_rem: u64 = MAX_TRIE_WORK_BYTES
+
+    while !stack.is_empty() {
+        let item = stack.pop() catch {
+            _ => fail linker.core.Error.of(.Internal, label, "exports trie DFS stack underflow")
+        }
+        let off = item.node_off.to_u64()
+        if item.is_exit {
+            trie_bit_set(mut on_stack, off, false)
+            depth -= 1
+            continue
+        }
+        if off >= raw.len() {
+            fail linker.core.Error.of(.MalformedDso, label, "exports trie node offset out of bounds")
+        }
+        if trie_bit_get(on_stack.view_of(), off) {
+            fail linker.core.Error.of(.MalformedDso, label, "cycle detected in exports trie")
+        }
+        if visits >= visit_cap {
+            fail linker.core.Error.limit(label, "exports trie node visit limit exceeded")
+        }
+        visits += 1
+        if depth > linker.core.MAX_NAME_BYTES {
+            fail linker.core.Error.limit(label, "exports trie depth exceeds limit")
+        }
+
+        let saved_len = item.prev_prefix_len.to_u64()
+        let llen = item.label_len.to_u64()
+        if llen > linker.core.MAX_NAME_BYTES - saved_len {
+            fail linker.core.Error.limit(label, "exported symbol name exceeds limit")
+        }
+        let cur_len = saved_len + llen
+        if llen > 0 {
+            trie_charge_work(mut work_rem, llen, label)?
+            if prefix.len() < cur_len {
+                prefix.resize_u8(cur_len, 0)
+            }
+            let lo = item.label_off.to_u64()
+            let dst = prefix.slice_mut(saved_len, cur_len)
+            let _ = std.slice.copy_from(mut dst, raw[lo..lo + llen])
+        }
+
+        let .Some((term_sz, p0)) = linker.core.read_uleb128(raw, off) else {
+            fail linker.core.Error.of(.MalformedDso, label, "invalid terminal size in exports trie")
+        }
+        trie_charge_work(mut work_rem, p0 - off, label)?
+        if term_sz > raw.len() - p0 {
+            fail linker.core.Error.of(.MalformedDso, label, "exports trie terminal exceeds buffer")
+        }
+        if term_sz > 0 {
+            trie_charge_work(mut work_rem, term_sz, label)?
+            let (flags, value, is_reexport) = trie_parse_terminal(raw[p0..p0 + term_sz], label)?
+            if cur_len == 0 {
+                fail linker.core.Error.of(.MalformedDso, label, "exports trie contains empty symbol name")
+            }
+            if entries.len() >= max_exports {
+                fail linker.core.Error.limit(label, "exports trie symbol count exceeds limit")
+            }
+            if cur_len > linker.core.MAX_POOL_BYTES - names.len() {
+                fail linker.core.Error.limit(label, "exports trie name bytes exceed limit")
+            }
+            trie_charge_work(mut work_rem, cur_len, label)?
+            let noff = names.len().to_u32()
+            names.push_bytes(prefix[0..cur_len])
+            entries.push(DecodedExport {
+                name_off: noff,
+                name_len: cur_len.to_u32(),
+                flags,
+                value,
+                is_reexport,
+            })
+        }
+
+        let p = p0 + term_sz
+        if p >= raw.len() {
+            fail linker.core.Error.of(.MalformedDso, label, "truncated child count in exports trie")
+        }
+        trie_charge_work(mut work_rem, 1, label)?
+        let nchild = raw[p].to_u64()
+        p += 1
+        if nchild == 0 {
+            continue
+        }
+
+        child_buf.clear()
+        let ci: u64 = 0
+        while ci < nchild {
+            if p >= raw.len() {
+                fail linker.core.Error.of(.MalformedDso, label, "truncated edge label in exports trie")
+            }
+            if work_rem == 0 {
+                fail linker.core.Error.limit(label, "exports trie traversal work budget exceeded")
+            }
+            let rem = raw.len() - p
+            let scan_len = if rem < work_rem { rem } else { work_rem }
+            let scan_end = p + scan_len
+            let nul = std.bytes.find_byte(raw, p, scan_end, 0)
+            if nul == scan_end {
+                if scan_len < rem {
+                    fail linker.core.Error.limit(label, "exports trie traversal work budget exceeded")
+                }
+                fail linker.core.Error.of(.MalformedDso, label, "unterminated edge label in exports trie")
+            }
+            let elen = nul - p
+            trie_charge_work(mut work_rem, elen + 1, label)?
+            if elen == 0 {
+                fail linker.core.Error.of(.MalformedDso, label, "empty edge label in exports trie")
+            }
+            if elen > linker.core.MAX_NAME_BYTES - cur_len {
+                fail linker.core.Error.limit(label, "exported symbol name exceeds limit")
+            }
+            let .Some((child_off, p_next)) = linker.core.read_uleb128(raw, nul + 1) else {
+                fail linker.core.Error.of(.MalformedDso, label, "invalid child offset in exports trie")
+            }
+            trie_charge_work(mut work_rem, p_next - (nul + 1), label)?
+            if child_off >= raw.len() {
+                fail linker.core.Error.of(.MalformedDso, label, "exports trie child offset out of bounds")
+            }
+            if child_off == 0 || child_off == off || trie_bit_get(on_stack.view_of(), child_off) {
+                fail linker.core.Error.of(.MalformedDso, label, "cycle detected in exports trie")
+            }
+            child_buf.push(TrieDfsItem {
+                node_off: child_off.to_u32(),
+                label_off: p.to_u32(),
+                label_len: elen.to_u32(),
+                prev_prefix_len: cur_len.to_u32(),
+                is_exit: false,
+            })
+            p = p_next
+            ci += 1
+        }
+
+        if stack.len() > visit_cap || nchild + 1 > visit_cap - stack.len() {
+            fail linker.core.Error.limit(label, "exports trie queued frame limit exceeded")
+        }
+        trie_bit_set(mut on_stack, off, true)
+        depth += 1
+        stack.push(TrieDfsItem {
+            node_off: off.to_u32(),
+            label_off: 0,
+            label_len: 0,
+            prev_prefix_len: saved_len.to_u32(),
+            is_exit: true,
+        })
+        let ri = child_buf.len()
+        while ri > 0 {
+            ri -= 1
+            stack.push(child_buf[ri])
+        }
+    }
+
+    DecodedTrie { names, entries }
+}

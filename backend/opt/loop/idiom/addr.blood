@@ -1,0 +1,1336 @@
+namespace backend.opt
+
+// Loop idiom recognition: replaces simple counted innermost loops (single-block
+// rotated or two-block unrotated) with Memset or Memcpy. Handles scalar and
+// vector stores, repeated-byte fills, indexed IVs, byte-stepping IVs, and
+// pointer-stepping rotated loops.
+
+// Maximum constant byte count (1 GiB) folded into a single memory idiom or
+// passed as an exact alias-query span.
+priv const LID_MAX_BYTES: u64 = 1073741824
+
+// Maximum total instruction count across header and body for any candidate
+// idiom loop (shared with the zero-allocation prefilter).
+priv const LID_MAX_INSTS: u64 = 64
+
+@derive(Copy, Eq, Show)
+priv enum LidBaseKind {
+    StackSlot,
+    PtrVal,
+    Global,
+}
+
+@derive(Copy, Show)
+priv struct LidAddr {
+    base_kind: LidBaseKind,
+    base_id: u32,
+    // Optional loop-invariant i64 byte offset (ir.NONE when absent).
+    inv_off: u32,
+    off: i32,
+    used_sext: bool,
+    scale_nuw: bool,
+    used_ptr: bool,
+}
+
+@derive(Copy, Show)
+priv struct LidIv {
+    has: bool,
+    val: backend.ir.Val,
+    ty: backend.ir.Ty,
+    start: u64,
+    step: u64,
+    nuw: bool,
+}
+
+@derive(Copy, Show)
+priv struct LidPtrPhi {
+    param: backend.ir.Val,
+    init: backend.ir.Val,
+    step: i64,
+    nuw: bool,
+}
+
+@derive(Copy, Show)
+priv struct LidFill {
+    is_const: bool,
+    byte_const: u64,
+    byte_val: backend.ir.Val,
+}
+
+
+@overflow(wrap)
+priv fn lid_wrap_add(a: u64, b: u64, mask: u64) -> u64 {
+    (a + b) & mask
+}
+
+priv fn lid_peel_single_pred_param(f: backend.ir.Func, cfg: backend.ir.FlowGraph, v: backend.ir.Val) -> backend.ir.Val {
+    let cur = f.peel_copy(v)
+    let hops: u64 = 0
+    while hops < 4 && cur.is_some() {
+        let ci = cur.idx()
+        if ci >= f.val_def.len() { break }
+        let d = f.val_def[ci]
+        if d.kind != .Param { break }
+        let bi = d.owner.to_u64()
+        if bi >= f.blocks.len() || bi >= cfg.block_count() { break }
+        if bi.to_u32() == f.entry.id { break }
+        let bpreds = cfg.preds(backend.ir.BlockId.from_idx(bi))
+        if bpreds.len() != 1 { break }
+        let eid = bpreds[0].edge
+        if eid.is_none() || eid.idx() >= f.edges.len() { break }
+        let pi = d.idx.to_u64()
+        if pi >= f.edges[eid.idx()].args_len.to_u64() { break }
+        if pi >= f.blocks[bi].params.len() || f.blocks[bi].params[pi].id != cur.id { break }
+        let next = f.peel_copy(f.edge_arg(eid, pi))
+        if next.id == cur.id { break }
+        cur = next
+        hops += 1
+    }
+    cur
+}
+
+priv fn lid_inst_in_list(iid: u32, list: Vec<backend.ir.InstId>) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == iid { return true }
+    }
+    false
+}
+
+priv fn lid_val_in_loop(f: backend.ir.Func, v: backend.ir.Val, hdr: backend.ir.BlockId, body: backend.ir.BlockId, loop_insts: Vec<backend.ir.InstId>) -> bool {
+    if v.is_none() || v.idx() >= f.val_def.len() { return false }
+    let rv = f.resolve(v)
+    if rv.is_none() || rv.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[rv.idx()]
+    if d.kind == .Param {
+        return d.owner == hdr.id || d.owner == body.id
+    }
+    if d.kind == .Inst {
+        return lid_inst_in_list(d.owner, loop_insts)
+    }
+    false
+}
+
+priv fn lid_is_elem_ty(ty: backend.ir.Ty) -> bool {
+    match ty {
+        .I8 | .I16 | .I32 | .I64 | .F32 | .F64 | .Ptr => true,
+        _ => ty.is_vec(),
+    }
+}
+
+priv fn lid_log2_sz(sz: u64) -> u64 {
+    if sz >= 2 && sz <= 32 && (sz & (sz - 1)) == 0 { std.u64.trailing_zeros(sz) } else { 0 }
+}
+
+priv fn lid_uniform_byte(ty: backend.ir.Ty, raw: u64) -> Option<u64> {
+    if ty == .Ptr {
+        if raw == 0 { return .Some(0) }
+        return .None
+    }
+    if ty.is_float() {
+        if (raw & ty.mask64()) == 0 { return .Some(0) }
+        return .None
+    }
+    if !ty.is_int() { return .None }
+    let w = ty.bytes().to_u64()
+    if w == 0 || w > 8 { return .None }
+    let b = raw & 0xFF
+    let exp = opt_splat_byte(b, w)
+    if (raw & ty.mask64()) == (exp & ty.mask64()) {
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn lid_is_iv_i64(f: backend.ir.Func, v: backend.ir.Val, iv: LidIv) -> (bool, bool) {
+    let rv = f.peel_copy(v)
+    if iv.ty == .I64 {
+        return (rv.id == iv.val.id, false)
+    }
+    if opt_def_inst(f, rv) is .Some(dp) {
+        let di = dp.1
+        if di.ty == .I64 && (di.op == .ZExt || di.op == .SExt) && di.a != backend.ir.NONE {
+            let av = f.peel_copy(backend.ir.Val { id: di.a })
+            if av.id == iv.val.id {
+                return (true, di.op == .SExt)
+            }
+        }
+    }
+    (false, false)
+}
+
+// Match `x << log2(elem_sz)` or `x * elem_sz` at `ty` (I32 or I64), returning
+// the copy-peeled `x` and whether `FLAG_NUW` is set.
+@inline(always)
+priv fn lid_match_scale_inst(f: backend.ir.Func, di: backend.ir.Inst, ty: backend.ir.Ty, elem_sz: u64) -> Option<(backend.ir.Val, bool)> {
+    if di.ty != ty || di.a == backend.ir.NONE || di.b == backend.ir.NONE { return .None }
+    let nuw = (di.flags & backend.ir.FLAG_NUW) != 0
+    if di.op == .Shl {
+        let shv = f.peel_copy(backend.ir.Val { id: di.b })
+        let .Some(k) = f.as_iconst(shv) else { return .None }
+        let sh_mask: u64 = if ty == .I32 { 31 } else { 63 }
+        if (k & sh_mask) != lid_log2_sz(elem_sz) { return .None }
+        return .Some((f.peel_copy(backend.ir.Val { id: di.a }), nuw))
+    }
+    if di.op == .IMul {
+        let av = f.peel_copy(backend.ir.Val { id: di.a })
+        let bvv = f.peel_copy(backend.ir.Val { id: di.b })
+        if f.as_iconst(bvv) == .Some(elem_sz) { return .Some((av, nuw)) }
+        if f.as_iconst(av) == .Some(elem_sz) { return .Some((bvv, nuw)) }
+    }
+    .None
+}
+
+// Match a dynamic PtrAdd index that is iv scaled by elem_sz.
+priv fn lid_match_scaled(f: backend.ir.Func, bv: backend.ir.Val, iv: LidIv, elem_sz: u64) -> (bool, bool, bool) {
+    if !iv.has || iv.step != 1 { return (false, false, false) }
+    if elem_sz == 1 {
+        let (ok, sext) = lid_is_iv_i64(f, bv, iv)
+        return (ok, sext, false)
+    }
+    let rv = f.peel_copy(bv)
+    let .Some((_, di)) = opt_def_inst(f, rv) else { return (false, false, false) }
+    if lid_match_scale_inst(f, di, .I64, elem_sz) is .Some(sc) {
+        let (ok, sext) = lid_is_iv_i64(f, sc.0, iv)
+        return (ok, sext, sc.1)
+    }
+    if di.op == .ZExt && di.ty == .I64 && iv.ty == .I32 && di.a != backend.ir.NONE {
+        // Also recognize zext(shl nuw iv, k) and zext(imul nuw iv, elem_sz).
+        let inner = f.peel_copy(backend.ir.Val { id: di.a })
+        if opt_def_inst(f, inner) is .Some(dp2) {
+            if lid_match_scale_inst(f, dp2.1, .I32, elem_sz) is .Some(sc2) {
+                if sc2.1 && sc2.0.id == iv.val.id {
+                    return (true, false, true)
+                }
+            }
+        }
+    }
+    (false, false, false)
+}
+
+priv fn lid_peel_i64_const(f: backend.ir.Func, v: backend.ir.Val) -> (backend.ir.Val, i64) {
+    let cur = f.peel_copy(v)
+    let off: i64 = 0
+    let steps: u64 = 0
+    while steps < 4 && cur.is_some() {
+        let .Some((_, di)) = opt_def_inst(f, cur) else { break }
+        if di.ty != .I64 || di.a == backend.ir.NONE || di.b == backend.ir.NONE { break }
+        if di.op == .IAdd {
+            let av = f.peel_copy(backend.ir.Val { id: di.a })
+            let bv = f.peel_copy(backend.ir.Val { id: di.b })
+            if f.as_iconst(bv) is .Some(k) {
+                let .Some(no) = opt_checked_add_i64(off, k.to_i64()) else { break }
+                off = no
+                cur = av
+                steps += 1
+                continue
+            }
+            if f.as_iconst(av) is .Some(k) {
+                let .Some(no) = opt_checked_add_i64(off, k.to_i64()) else { break }
+                off = no
+                cur = bv
+                steps += 1
+                continue
+            }
+        } else if di.op == .ISub {
+            let av = f.peel_copy(backend.ir.Val { id: di.a })
+            let bv = f.peel_copy(backend.ir.Val { id: di.b })
+            if f.as_iconst(bv) is .Some(k) {
+                let .Some(no) = opt_checked_sub_i64(off, k.to_i64()) else { break }
+                off = no
+                cur = av
+                steps += 1
+                continue
+            }
+        }
+        break
+    }
+    (cur, off)
+}
+
+priv fn lid_fits_i32(x: i64) -> bool {
+    let lo: i64 = -2147483648
+    let hi: i64 = 2147483647
+    x >= lo && x <= hi
+}
+
+priv fn lid_resolve_ptr_base(
+    f: backend.ir.Func,
+    v: backend.ir.Val,
+    start_off: i64,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+) -> Option<LidAddr> {
+    let off = start_off
+    let cur = f.peel_copy(v)
+    let steps: u64 = 0
+    while steps < 16 && cur.is_some() && cur.idx() < f.val_def.len() {
+        let d = f.val_def[cur.idx()]
+        if d.kind == .Param {
+            if lid_val_in_loop(f, cur, hdr, body, loop_insts) { return .None }
+            break
+        }
+        if d.kind == .Inst {
+            let oi = d.owner.to_u64()
+            if oi >= f.insts.len() { break }
+            let inst = f.insts[oi]
+            if inst.res != cur.id { break }
+            if inst.op == .Copy && inst.a != backend.ir.NONE {
+                cur = f.peel_copy(backend.ir.Val { id: inst.a })
+                steps += 1
+                continue
+            }
+            if inst.op == .PtrAdd && inst.a != backend.ir.NONE {
+                let .Some(o1) = opt_checked_add_i64(off, inst.c.to_i32().to_i64()) else { return .None }
+                if inst.b != backend.ir.NONE {
+                    let bv = f.peel_copy(backend.ir.Val { id: inst.b })
+                    let .Some(raw) = f.as_iconst(bv) else { break }
+                    let .Some(o2) = opt_checked_add_i64(o1, raw.to_i64()) else { return .None }
+                    off = o2
+                } else {
+                    off = o1
+                }
+                cur = f.peel_copy(backend.ir.Val { id: inst.a })
+                steps += 1
+                continue
+            }
+            if inst.op == .StackAddr {
+                let .Some(no) = opt_checked_add_i64(off, inst.b.to_i32().to_i64()) else { return .None }
+                if !lid_fits_i32(no) { return .None }
+                return .Some(LidAddr {
+                    base_kind: .StackSlot, base_id: inst.a, inv_off: backend.ir.NONE, off: no.to_i32(),
+                    used_sext: false, scale_nuw: false, used_ptr: false,
+                })
+            }
+            if inst.op == .GlobalAddr {
+                let .Some(no) = opt_checked_add_i64(off, inst.b.to_i32().to_i64()) else { return .None }
+                if !lid_fits_i32(no) { return .None }
+                return .Some(LidAddr {
+                    base_kind: .Global, base_id: inst.a, inv_off: backend.ir.NONE, off: no.to_i32(),
+                    used_sext: false, scale_nuw: false, used_ptr: false,
+                })
+            }
+        }
+        break
+    }
+    if cur.is_none() || !lid_fits_i32(off) { return .None }
+    if lid_val_in_loop(f, cur, hdr, body, loop_insts) { return .None }
+    .Some(LidAddr {
+        base_kind: .PtrVal, base_id: cur.id, inv_off: backend.ir.NONE, off: off.to_i32(),
+        used_sext: false, scale_nuw: false, used_ptr: false,
+    })
+}
+
+priv fn lid_find_ptr_phi(ptr_phis: [LidPtrPhi], param: backend.ir.Val) -> Option<LidPtrPhi> {
+    for i in 0..ptr_phis.len() {
+        if ptr_phis[i].param.id == param.id {
+            return .Some(ptr_phis[i])
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum LidPtrIndex {
+    Forward(LidIv),
+    Backward(backend.ir.Val, backend.ir.Ty, bool),
+}
+
+// Shared Copy/PtrAdd chain walker for forward and backward idiom address matching.
+priv fn lid_walk_ptr(
+    f: backend.ir.Func,
+    ptr: backend.ir.Val,
+    extra_off: i32,
+    index: LidPtrIndex,
+    ptr_phis: [LidPtrPhi],
+    elem_sz: u64,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+) -> Option<LidAddr> {
+    let rv = f.peel_copy(ptr)
+    if rv.is_none() { return .None }
+    let off: i64 = extra_off.to_i64()
+    let inv_off: u32 = backend.ir.NONE
+    let saw_dyn = false
+    let used_sext = false
+    let scale_nuw = false
+    let steps: u64 = 0
+
+    while steps < 16 && rv.is_some() && rv.idx() < f.val_def.len() {
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Param {
+            if !saw_dyn {
+                if lid_find_ptr_phi(ptr_phis, rv) is .Some(pp) {
+                    if pp.step.to_u64() != elem_sz { return .None }
+                    let .Some(base) = lid_resolve_ptr_base(f, pp.init, off, hdr, body, loop_insts) else { return .None }
+                    return .Some(LidAddr {
+                        base_kind: base.base_kind,
+                        base_id: base.base_id,
+                        inv_off: backend.ir.NONE,
+                        off: base.off,
+                        used_sext: false,
+                        scale_nuw: pp.nuw,
+                        used_ptr: true,
+                    })
+                }
+            }
+            break
+        }
+        if d.kind != .Inst { break }
+        let oi = d.owner.to_u64()
+        if oi >= f.insts.len() { break }
+        let inst = f.insts[oi]
+        if inst.res != rv.id { break }
+        if inst.op == .Copy && inst.a != backend.ir.NONE {
+            rv = f.peel_copy(backend.ir.Val { id: inst.a })
+            steps += 1
+            continue
+        }
+        if inst.op == .PtrAdd && inst.a != backend.ir.NONE {
+            let .Some(o1) = opt_checked_add_i64(off, inst.c.to_i32().to_i64()) else { return .None }
+            if inst.b == backend.ir.NONE {
+                off = o1
+                rv = f.peel_copy(backend.ir.Val { id: inst.a })
+                steps += 1
+                continue
+            }
+            let bv = f.peel_copy(backend.ir.Val { id: inst.b })
+            if f.as_iconst(bv) is .Some(raw) {
+                let .Some(o2) = opt_checked_add_i64(o1, raw.to_i64()) else { return .None }
+                off = o2
+                rv = f.peel_copy(backend.ir.Val { id: inst.a })
+                steps += 1
+                continue
+            }
+            if saw_dyn { break }
+            match index {
+                .Forward(iv) => {
+                    let (dyn_v, dyn_off) = lid_peel_i64_const(f, bv)
+                    let .Some(o_dyn) = opt_checked_add_i64(o1, dyn_off) else { return .None }
+                    off = o_dyn
+                    let (m0, s0, n0) = lid_match_iv_or_scaled(f, dyn_v, iv, elem_sz)
+                    let matched = m0
+                    if m0 {
+                        used_sext = s0
+                        scale_nuw = n0
+                    } else if opt_def_inst(f, dyn_v) is .Some(adp) {
+                        // Support iadd(inv, iv * elem_sz) where inv is a loop-invariant i64.
+                        let adi = adp.1
+                        if adi.op == .IAdd && adi.ty == .I64 && adi.a != backend.ir.NONE && adi.b != backend.ir.NONE {
+                            let aa = f.peel_copy(backend.ir.Val { id: adi.a })
+                            let ab = f.peel_copy(backend.ir.Val { id: adi.b })
+                            for side in 0..2 {
+                                let inv_v = if side == 0 { aa } else { ab }
+                                let idx_v = if side == 0 { ab } else { aa }
+                                if inv_v.is_some() && !lid_val_in_loop(f, inv_v, hdr, body, loop_insts) && f.ty_of(inv_v) == .I64 {
+                                    let (ok, sext, nuw) = lid_match_iv_or_scaled(f, idx_v, iv, elem_sz)
+                                    if ok {
+                                        used_sext = sext
+                                        scale_nuw = nuw
+                                        inv_off = inv_v.id
+                                        matched = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matched { return .None }
+                }
+                .Backward(j, pty, allow_zext_dec) => {
+                    let .Some(ms) = lid_match_bwd_scaled(f, bv, j, pty, elem_sz, allow_zext_dec) else { return .None }
+                    let .Some(o2) = opt_checked_add_i64(o1, ms.0) else { return .None }
+                    off = o2
+                    used_sext = ms.1
+                    scale_nuw = ms.2
+                }
+            }
+            saw_dyn = true
+            rv = f.peel_copy(backend.ir.Val { id: inst.a })
+            steps += 1
+            continue
+        }
+        break
+    }
+
+    if !saw_dyn || rv.is_none() { return .None }
+    let .Some(base) = lid_resolve_ptr_base(f, rv, off, hdr, body, loop_insts) else { return .None }
+    .Some(LidAddr {
+        base_kind: base.base_kind,
+        base_id: base.base_id,
+        inv_off: inv_off,
+        off: base.off,
+        used_sext: used_sext,
+        scale_nuw: scale_nuw,
+        used_ptr: false,
+    })
+}
+
+priv fn lid_match_ptr(
+    f: backend.ir.Func,
+    ptr: backend.ir.Val,
+    extra_off: i32,
+    iv: LidIv,
+    ptr_phis: Vec<LidPtrPhi>,
+    elem_sz: u64,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+) -> Option<LidAddr> {
+    lid_walk_ptr(f, ptr, extra_off, .Forward(iv), ptr_phis.view_of(), elem_sz, hdr, body, loop_insts)
+}
+
+@inline(always)
+priv fn lid_is_plain_mem(flags: u8) -> bool {
+    (flags & (backend.ir.MEM_DROPPABLE | backend.ir.MEM_NOTRAP)) == 0
+}
+
+// True when `dst` (as emitted by `lid_emit_addr`) cannot introduce an
+// uninitialized-pointer ProofViolation ahead of a plain load from `src`:
+// each dynamic component (`.PtrVal` base and optional `inv_off`) is either
+// already observed by `src` on iteration 0 or proven initialized via
+// `val_is_init`.
+priv fn lid_dst_addr_init_for_copy(m: backend.ir.Module, f: backend.ir.Func, dst: LidAddr, src: LidAddr) -> bool {
+    let same_base = dst.base_kind == src.base_kind && dst.base_id == src.base_id
+    if dst.base_kind == .PtrVal && !same_base {
+        if !val_is_init(m, f, dst.base_id, 6) { return false }
+    }
+    if dst.inv_off != backend.ir.NONE && dst.inv_off != src.inv_off {
+        if !val_is_init(m, f, dst.inv_off, 6) { return false }
+    }
+    true
+}
+
+priv fn lid_emit_addr(mut f: backend.ir.Func, addr: LidAddr, mut out: Vec<backend.ir.InstId>) -> backend.ir.Val {
+    match addr.base_kind {
+        .StackSlot => {
+            if addr.inv_off == backend.ir.NONE {
+                let (iid, v) = backend.ir.make1(mut f, .StackAddr, .Ptr, 0, 0, addr.base_id, addr.off.to_u32(), 0)
+                out.push(iid)
+                return v
+            }
+            let (sid, sv) = backend.ir.make1(mut f, .StackAddr, .Ptr, 0, 0, addr.base_id, 0, 0)
+            out.push(sid)
+            let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, sv.id, addr.inv_off, addr.off.to_u32())
+            out.push(pid)
+            pv
+        }
+        .Global => {
+            if addr.inv_off == backend.ir.NONE {
+                let (iid, v) = backend.ir.make1(mut f, .GlobalAddr, .Ptr, 0, 0, addr.base_id, addr.off.to_u32(), 0)
+                out.push(iid)
+                return v
+            }
+            let (gid, gv) = backend.ir.make1(mut f, .GlobalAddr, .Ptr, 0, 0, addr.base_id, 0, 0)
+            out.push(gid)
+            let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, gv.id, addr.inv_off, addr.off.to_u32())
+            out.push(pid)
+            pv
+        }
+        .PtrVal => {
+            let base = backend.ir.Val { id: addr.base_id }
+            if addr.inv_off == backend.ir.NONE && addr.off == 0 { return base }
+            let (iid, v) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, base.id, addr.inv_off, addr.off.to_u32())
+            out.push(iid)
+            v
+        }
+    }
+}
+
+priv fn lid_match_cmp(f: backend.ir.Func, cond: backend.ir.Val, target: backend.ir.Val, cont_on_true: bool) -> Option<(backend.ir.ICond, backend.ir.Val)> {
+    let rv = f.peel_copy(cond)
+    let .Some((_, di)) = opt_def_inst(f, rv) else { return .None }
+    if di.op != .ICmp || di.ty != .I1 || di.a == backend.ir.NONE || di.b == backend.ir.NONE { return .None }
+    let .Some(cc0) = backend.ir.ICond.decode(di.flags) else { return .None }
+    let cc = cc0
+    let lhs = f.peel_copy(backend.ir.Val { id: di.a })
+    let rhs = f.peel_copy(backend.ir.Val { id: di.b })
+    let bound = backend.ir.Val.none()
+    if lhs.id == target.id {
+        bound = rhs
+    } else if rhs.id == target.id {
+        cc = cc.swap()
+        bound = lhs
+    } else {
+        return .None
+    }
+    if !cont_on_true {
+        cc = cc.invert()
+    }
+    .Some((cc, bound))
+}
+
+priv fn lid_match_fill(
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    sv: backend.ir.Val,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+) -> Option<LidFill> {
+    let sv0 = f.peel_copy(sv)
+    if ty == .I8 {
+        if f.as_iconst(sv0) is .Some(b) {
+            return .Some(LidFill { is_const: true, byte_const: b & 0xFF, byte_val: backend.ir.Val.none() })
+        }
+        if !lid_val_in_loop(f, sv0, hdr, body, loop_insts) {
+            return .Some(LidFill { is_const: false, byte_const: 0, byte_val: sv0 })
+        }
+        return .None
+    }
+    if ty == .Ptr {
+        if f.as_iconst(sv0) is .Some(raw) {
+            if raw == 0 {
+                return .Some(LidFill { is_const: true, byte_const: 0, byte_val: backend.ir.Val.none() })
+            }
+        }
+        if opt_def_inst(f, sv0) is .Some(dp) {
+            let di = dp.1
+            if di.op == .IntToPtr && di.a != backend.ir.NONE {
+                let av = f.peel_copy(backend.ir.Val { id: di.a })
+                if f.as_iconst(av) is .Some(z) {
+                    if z == 0 {
+                        return .Some(LidFill { is_const: true, byte_const: 0, byte_val: backend.ir.Val.none() })
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if ty.is_float() {
+        if f.as_fconst(sv0) is .Some(bits) {
+            if bits == 0 {
+                return .Some(LidFill { is_const: true, byte_const: 0, byte_val: backend.ir.Val.none() })
+            }
+        }
+        return .None
+    }
+    if ty.is_int() {
+        if f.as_iconst(sv0) is .Some(raw) {
+            if lid_uniform_byte(ty, raw) is .Some(b) {
+                return .Some(LidFill { is_const: true, byte_const: b, byte_val: backend.ir.Val.none() })
+            }
+        }
+        return .None
+    }
+    if ty.is_vec() {
+        let .Some((_, di)) = opt_def_inst(f, sv0) else { return .None }
+        if di.op == .Vconst {
+            if di.ty != ty { return .None }
+            let cid = di.a.to_u64()
+            let nb = ty.bytes().to_u64()
+            if cid >= f.consts.len() { return .None }
+            if f.consts[cid].bytes.len() != nb || nb == 0 { return .None }
+            let b = f.consts[cid].bytes[0].to_u64()
+            for i in 0..nb {
+                if f.consts[cid].bytes[i].to_u64() != b { return .None }
+            }
+            return .Some(LidFill { is_const: true, byte_const: b, byte_val: backend.ir.Val.none() })
+        }
+        if di.op == .VSplat && di.a != backend.ir.NONE {
+            if di.ty != ty { return .None }
+            let lt = ty.lane_ty()
+            let sv2 = f.peel_copy(backend.ir.Val { id: di.a })
+            if lt.is_float() {
+                if f.as_fconst(sv2) is .Some(bits) {
+                    if bits == 0 {
+                        return .Some(LidFill { is_const: true, byte_const: 0, byte_val: backend.ir.Val.none() })
+                    }
+                }
+                return .None
+            }
+            if lt == .Ptr {
+                if f.as_iconst(sv2) is .Some(raw) {
+                    if raw == 0 {
+                        return .Some(LidFill { is_const: true, byte_const: 0, byte_val: backend.ir.Val.none() })
+                    }
+                }
+                return .None
+            }
+            if lt.is_int() {
+                if f.as_iconst(sv2) is .Some(raw) {
+                    if lid_uniform_byte(lt, raw) is .Some(b) {
+                        return .Some(LidFill { is_const: true, byte_const: b, byte_val: backend.ir.Val.none() })
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn lid_mem_loc(ai: AliasInfo, f: backend.ir.Func, addr: LidAddr, size: u64) -> MemLoc {
+    let exact = addr.inv_off == backend.ir.NONE
+    let off = if exact { addr.off.to_i64() } else { 0 }
+    let sz = if exact { size } else { 0 }
+    match addr.base_kind {
+        .StackSlot => MemLoc {
+            base: .Slot(backend.ir.SlotId { id: addr.base_id }),
+            off, size: sz, exact,
+        },
+        .Global => MemLoc {
+            base: .Global(backend.ir.GlobalId { id: addr.base_id }),
+            off, size: sz, exact,
+        },
+        .PtrVal => {
+            let loc = ai.loc(f, backend.ir.Val { id: addr.base_id }, addr.off, size)
+            if !exact {
+                return MemLoc { base: loc.base, off: 0, size: 0, exact: false }
+            }
+            loc
+        }
+    }
+}
+
+priv const LID_USE_MANY: u32 = 0xFFFF_FFFE
+
+// Per-round lazy alias and 2-block use summary. Every idiom candidate loop has
+// at most 2 blocks (`hdr` and `body`), so tracking up to 2 distinct reachable
+// user blocks per resolved `Val` (plus `LID_USE_MANY` for >= 3) answers
+// "is `v` used outside `{hdr, body}`?" in O(1) without rescanning the function.
+priv struct LidAiState {
+    has_ai: bool,
+    round_dirty: bool,
+    uses_valid: bool,
+    use_b0: Vec<u32>,
+    use_b1: Vec<u32>,
+    esc_vals: Vec<backend.ir.Val>,
+}
+
+priv fn lid_record_use(f: backend.ir.Func, raw: u32, bid: u32, nv: u64, mut b0: [u32], mut b1: [u32]) {
+    if raw == backend.ir.NONE { return }
+    let vi = raw.to_u64()
+    if vi >= nv { return }
+    if f.val_def[vi].kind == .Alias {
+        let rv = f.resolve(backend.ir.Val { id: raw })
+        if rv.is_none() { return }
+        vi = rv.idx()
+        if vi >= nv { return }
+    }
+    let cur0 = b0[vi]
+    if cur0 == bid || cur0 == LID_USE_MANY { return }
+    if cur0 == backend.ir.NONE {
+        b0[vi] = bid
+        b1[vi] = backend.ir.NONE
+        return
+    }
+    let cur1 = b1[vi]
+    if cur1 == bid { return }
+    if cur1 == backend.ir.NONE {
+        b1[vi] = bid
+    } else {
+        b0[vi] = LID_USE_MANY
+    }
+}
+
+priv fn lid_record_edge_uses(f: backend.ir.Func, eidx: u64, bid: u32, nv: u64, mut b0: [u32], mut b1: [u32]) {
+    let e = f.edges[eidx]
+    if e.args_len == 0 { return }
+    let s = e.args_start.to_u64()
+    let end = s + e.args_len.to_u64()
+    for i in s..end {
+        lid_record_use(f, f.pool[i], bid, nv, mut b0, mut b1)
+    }
+}
+
+priv fn lid_record_inst_uses(f: backend.ir.Func, inst: backend.ir.Inst, bid: u32, nv: u64, mut b0: [u32], mut b1: [u32]) {
+    match inst.op.use_shape() {
+        .Nullary => {}
+        .Unary => lid_record_use(f, inst.a, bid, nv, mut b0, mut b1),
+        .PtrAdd => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            if inst.b != backend.ir.NONE { lid_record_use(f, inst.b, bid, nv, mut b0, mut b1) }
+        }
+        .Binary => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            lid_record_use(f, inst.b, bid, nv, mut b0, mut b1)
+        }
+        .Ternary => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            lid_record_use(f, inst.b, bid, nv, mut b0, mut b1)
+            lid_record_use(f, inst.c, bid, nv, mut b0, mut b1)
+        }
+        .Call => {
+            let s = inst.b.to_u64()
+            let end = s + inst.c.to_u64()
+            for i in s..end { lid_record_use(f, f.pool[i], bid, nv, mut b0, mut b1) }
+        }
+        .CallIndirect => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            let s = inst.b.to_u64() + 1
+            let end = s + inst.c.to_u64()
+            for i in s..end { lid_record_use(f, f.pool[i], bid, nv, mut b0, mut b1) }
+        }
+        .Ret => {
+            let s = inst.a.to_u64()
+            let end = s + inst.b.to_u64()
+            for i in s..end { lid_record_use(f, f.pool[i], bid, nv, mut b0, mut b1) }
+        }
+        .Jump => lid_record_edge_uses(f, inst.a.to_u64(), bid, nv, mut b0, mut b1),
+        .BrIf => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            lid_record_edge_uses(f, inst.b.to_u64(), bid, nv, mut b0, mut b1)
+            lid_record_edge_uses(f, inst.c.to_u64(), bid, nv, mut b0, mut b1)
+        }
+        .Switch => {
+            lid_record_use(f, inst.a, bid, nv, mut b0, mut b1)
+            let sw_idx = inst.b.to_u64()
+            let nc = f.switches[sw_idx].cases.len()
+            for ci in 0..nc {
+                lid_record_edge_uses(f, f.switches[sw_idx].cases[ci].edge.idx(), bid, nv, mut b0, mut b1)
+            }
+            lid_record_edge_uses(f, f.switches[sw_idx].default_edge.idx(), bid, nv, mut b0, mut b1)
+        }
+    }
+}
+
+priv fn lid_ensure_uses(f: backend.ir.Func, flow: backend.ir.FlowGraph, mut ais: LidAiState) {
+    if ais.uses_valid { return }
+    let nv = f.val_def.len()
+    backend.ir.fill_u32(mut ais.use_b0, nv, backend.ir.NONE)
+    backend.ir.grow_u32(mut ais.use_b1, nv, backend.ir.NONE)
+    if nv > 0 {
+        let b0_v = std.mem.replace(mut ais.use_b0, [])
+        {
+            let b0: [u32] = b0_v.slice_mut(0, nv)
+            let b1: [u32] = ais.use_b1.slice_mut(0, nv)
+            let rpo = flow.rpo.view_of()
+            let blocks = f.blocks.view_of()
+            let ins = f.insts.view_of()
+            for ri in 0..rpo.len() {
+                let b = rpo[ri]
+                let bid = b.id
+                let binsts = blocks[b.idx()].insts.view_of()
+                for ii in 0..binsts.len() {
+                    lid_record_inst_uses(f, ins[binsts[ii].idx()], bid, nv, mut b0, mut b1)
+                }
+            }
+        }
+        ais.use_b0 = move b0_v
+    }
+    ais.uses_valid = true
+}
+
+priv fn lid_push_if_used_outside(f: backend.ir.Func, raw: u32, hdr: backend.ir.BlockId, body: backend.ir.BlockId, mut ais: LidAiState) {
+    if raw == backend.ir.NONE { return }
+    let vi = raw.to_u64()
+    if vi >= f.val_def.len() || vi >= ais.use_b0.len() { return }
+    let k = f.val_def[vi].kind
+    if k == .Alias || k == .Dead { return }
+    let c0 = ais.use_b0[vi]
+    if c0 == backend.ir.NONE { return }
+    let outside = if c0 == LID_USE_MANY {
+        true
+    } else if c0 != hdr.id && c0 != body.id {
+        true
+    } else {
+        let c1 = ais.use_b1[vi]
+        c1 != backend.ir.NONE && c1 != hdr.id && c1 != body.id
+    }
+    if outside {
+        ais.esc_vals.push(backend.ir.Val { id: raw })
+    }
+}
+
+priv fn lid_collect_outside_uses(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+    mut ais: LidAiState,
+) {
+    lid_ensure_uses(f, flow, mut ais)
+    ais.esc_vals.clear()
+    let hps = f.blocks[hdr.idx()].params.view_of()
+    for i in 0..hps.len() {
+        lid_push_if_used_outside(f, hps[i].id, hdr, body, mut ais)
+    }
+    if body != hdr {
+        let bps = f.blocks[body.idx()].params.view_of()
+        for i in 0..bps.len() {
+            lid_push_if_used_outside(f, bps[i].id, hdr, body, mut ais)
+        }
+    }
+    for i in 0..loop_insts.len() {
+        let inst = f.insts[loop_insts[i].idx()]
+        if inst.has_multi_res() {
+            let s = inst.res.to_u64()
+            let n = inst.res2.to_u64()
+            for j in 0..n {
+                lid_push_if_used_outside(f, f.pool[s + j], hdr, body, mut ais)
+            }
+        } else {
+            if inst.res != backend.ir.NONE { lid_push_if_used_outside(f, inst.res, hdr, body, mut ais) }
+            if inst.res2 != backend.ir.NONE { lid_push_if_used_outside(f, inst.res2, hdr, body, mut ais) }
+        }
+    }
+}
+
+priv fn lid_query_alias(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    mut ac: AnalysisCache,
+    mut ais: LidAiState,
+    dst: LidAddr,
+    src: LidAddr,
+    size: u64,
+    dst_tbaa: u32,
+    src_tbaa: u32,
+) -> AliasKind {
+    if !ais.has_ai {
+        if !ais.round_dirty {
+            ac.ensure_ai(m, f)
+        } else {
+            let tmp_flow = backend.ir.FlowGraph.compute(f)
+            ac.ai.compute_into_mode(m, f, tmp_flow, .BaseOnly)
+            ac.invalidate_ai()
+        }
+        ais.has_ai = true
+    }
+    let dloc = lid_mem_loc(ac.ai, f, dst, size)
+    let sloc = lid_mem_loc(ac.ai, f, src, size)
+    dloc.tbaa = dst_tbaa
+    sloc.tbaa = src_tbaa
+    ac.ai.query(m, dloc, sloc)
+}
+
+
+@derive(Copy, Eq)
+priv enum LidBranchArm {
+    Then,
+    Else,
+}
+
+@derive(Copy, Eq)
+priv enum LidSign {
+    Unsigned,
+    Signed,
+}
+
+priv fn lid_cond_proves_pos(f: backend.ir.Func, cond: backend.ir.Val, arm: LidBranchArm, val: backend.ir.Val, sign: LidSign) -> bool {
+    let cur = f.peel_copy(val)
+    let ns = sign
+    let steps: u64 = 0
+    while steps < 4 && cur.is_some() {
+        if lid_cond_proves_ge(f, cond, arm == .Then, cur, 1, ns) { return true }
+        let .Some((_, di)) = opt_def_inst(f, cur) else { break }
+        if (di.op != .ZExt && di.op != .SExt) || di.a == backend.ir.NONE { break }
+        let inner = f.peel_copy(backend.ir.Val { id: di.a })
+        if inner.is_none() { break }
+        let cty = f.ty_of(cur)
+        let ity = f.ty_of(inner)
+        let is_int = match ity {
+            .I1 | .I8 | .I16 | .I32 | .I64 => true,
+            _ => false,
+        }
+        if !is_int || ity.bits() >= cty.bits() { break }
+        // ZExt to a strictly wider integer is always non-negative, so inner != 0
+        // proves cur > 0 both unsigned and signed.
+        if di.op == .ZExt { ns = .Unsigned }
+        cur = inner
+        steps += 1
+    }
+    false
+}
+
+// Returns `(cond, taken)` when `edge` is one arm of a distinct-target `BrIf`
+// terminating `blk`.
+priv fn lid_brif_edge_cond(f: backend.ir.Func, blk: backend.ir.BlockId, edge: backend.ir.EdgeId) -> Option<(backend.ir.Val, bool)> {
+    let .Some(tid) = f.block_term(blk) else { return .None }
+    let t = f.insts[tid.idx()]
+    if t.op != .BrIf || t.a == backend.ir.NONE { return .None }
+    let et = backend.ir.EdgeId { id: t.b }
+    let ef = backend.ir.EdgeId { id: t.c }
+    if et.id == ef.id || et.idx() >= f.edges.len() || ef.idx() >= f.edges.len() { return .None }
+    if f.edges[et.idx()].target.id == f.edges[ef.idx()].target.id { return .None }
+    if edge.id == et.id { return .Some((backend.ir.Val { id: t.a }, true)) }
+    if edge.id == ef.id { return .Some((backend.ir.Val { id: t.a }, false)) }
+    .None
+}
+
+// True when `val >= lo` (under `sign`) is proved by a constant (for `lo == 1`)
+// or a guarding BrIf along the incoming preheader edge (up to 2 single-pred hops).
+priv fn lid_preheader_proves_ge(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    pre_blk: backend.ir.BlockId,
+    pre_edge: backend.ir.EdgeId,
+    val: backend.ir.Val,
+    lo: i64,
+    sign: LidSign,
+) -> bool {
+    if lo == 0 && sign == .Unsigned { return true }
+    let tv = f.peel_copy(val)
+    if lo == 1 {
+        if f.as_iconst(tv) is .Some(c) {
+            let ty = f.ty_of(tv)
+            if sign == .Signed { return ty.sext64(c) > 0 }
+            return (c & ty.mask64()) != 0
+        }
+    }
+    let cur_blk = pre_blk
+    let cur_edge = pre_edge
+    let hops: u64 = 0
+    while hops < 3 && !cur_blk.is_none() && !cur_edge.is_none() {
+        if lid_brif_edge_cond(f, cur_blk, cur_edge) is .Some(bc) {
+            let ok = if lo == 1 {
+                let arm: LidBranchArm = if bc.1 { .Then } else { .Else }
+                lid_cond_proves_pos(f, bc.0, arm, tv, sign)
+            } else {
+                lid_cond_proves_ge(f, bc.0, bc.1, tv, lo, sign)
+            }
+            if ok { return true }
+        }
+        if cur_blk.idx() >= flow.block_count() { return false }
+        let cpreds = flow.preds(cur_blk)
+        if cpreds.len() != 1 { return false }
+        let pe = cpreds[0]
+        if pe.pred.id == cur_blk.id { return false }
+        cur_blk = pe.pred
+        cur_edge = pe.edge
+        hops += 1
+    }
+    false
+}
+
+priv fn lid_cond_proves_ule(f: backend.ir.Func, cond: backend.ir.Val, taken: bool, val: backend.ir.Val, max_u: u64) -> bool {
+    let cur = f.peel_copy(val)
+    let steps: u64 = 0
+    while steps < 4 && cur.is_some() {
+        let cty = f.ty_of(cur)
+        if !lid_is_narrow_int(cty) && cty != .I64 { return false }
+        if lid_match_cmp(f, cond, cur, taken) is .Some(ci) {
+            if f.as_iconst(ci.1) is .Some(rc) {
+                let ru = rc & cty.mask64()
+                let ok = match ci.0 {
+                    .Eq | .Ule => ru <= max_u,
+                    .Ult => ru > 0 && ru - 1 <= max_u,
+                    _ => false,
+                }
+                if ok { return true }
+            }
+        }
+        let .Some((_, di)) = opt_def_inst(f, cur) else { break }
+        if di.op != .ZExt || di.a == backend.ir.NONE { break }
+        let inner = f.peel_copy(backend.ir.Val { id: di.a })
+        if inner.is_none() { break }
+        let ity = f.ty_of(inner)
+        if !lid_is_narrow_int(ity) || ity.bits() >= cty.bits() { break }
+        cur = inner
+        steps += 1
+    }
+    false
+}
+
+// True when unsigned `val <= max_u` is proved by `val`'s definition, a guarding
+// `BrIf` along up to 3 single-pred hops from `(pre_blk, pre_edge)`, or every
+// incoming edge of a non-entry block parameter (bounded by `depth`).
+priv fn lid_preheader_proves_ule(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    pre_blk: backend.ir.BlockId,
+    pre_edge: backend.ir.EdgeId,
+    val: backend.ir.Val,
+    max_u: u64,
+    depth: u32,
+) -> bool {
+    let tv = f.peel_copy(val)
+    if tv.is_none() || tv.idx() >= f.val_def.len() { return false }
+    if lid_val_ule_const(f, tv, max_u, .Unsigned, 2) { return true }
+    let cur_blk = pre_blk
+    let cur_edge = pre_edge
+    let hops: u64 = 0
+    while hops < 3 && !cur_blk.is_none() && !cur_edge.is_none() {
+        if lid_brif_edge_cond(f, cur_blk, cur_edge) is .Some(bc) {
+            if lid_cond_proves_ule(f, bc.0, bc.1, tv, max_u) { return true }
+        }
+        if cur_blk.idx() >= flow.block_count() { break }
+        let cpreds = flow.preds(cur_blk)
+        if cpreds.len() != 1 { break }
+        let pe = cpreds[0]
+        if pe.pred.id == cur_blk.id { break }
+        cur_blk = pe.pred
+        cur_edge = pe.edge
+        hops += 1
+    }
+    if depth == 0 { return false }
+    let d = f.val_def[tv.idx()]
+    if d.kind != .Param { return false }
+    let bi = d.owner.to_u64()
+    if bi >= f.blocks.len() || bi >= flow.block_count() { return false }
+    let owner_blk = backend.ir.BlockId.from_idx(bi)
+    if owner_blk.id == f.entry.id { return false }
+    let slot = d.idx.to_u64()
+    if slot >= f.blocks[bi].params.len() || f.blocks[bi].params[slot].id != tv.id { return false }
+    let preds = flow.preds(owner_blk)
+    if preds.len() == 0 || preds.len() > 8 { return false }
+    for i in 0..preds.len() {
+        let pe = preds[i]
+        if pe.pred.id == owner_blk.id { return false }
+        if pe.edge.is_none() || pe.edge.idx() >= f.edges.len() { return false }
+        if slot >= f.edges[pe.edge.idx()].args_len.to_u64() { return false }
+        let arg = f.edge_arg(pe.edge, slot)
+        if !lid_preheader_proves_ule(f, flow, pe.pred, pe.edge, arg, max_u, depth - 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lid_preheader_proves_pos(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    pre_blk: backend.ir.BlockId,
+    pre_edge: backend.ir.EdgeId,
+    val: backend.ir.Val,
+    need_signed: bool,
+) -> bool {
+    let sign: LidSign = if need_signed { .Signed } else { .Unsigned }
+    lid_preheader_proves_ge(f, flow, pre_blk, pre_edge, val, 1, sign)
+}
+
+priv fn lid_allow_escape_val(
+    f: backend.ir.Func,
+    v: backend.ir.Val,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    loop_insts: Vec<backend.ir.InstId>,
+    mut keep_consts: Vec<backend.ir.InstId>,
+) -> bool {
+    if !lid_val_in_loop(f, v, hdr, body, loop_insts) { return true }
+    let rv = f.resolve(v)
+    if rv.is_none() || rv.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[rv.idx()]
+    if d.kind != .Inst { return false }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() { return false }
+    let op = f.insts[oi].op
+    if op != .Iconst && op != .Fconst { return false }
+    if !lid_inst_in_list(d.owner, keep_consts) {
+        keep_consts.push(backend.ir.InstId { id: d.owner })
+    }
+    true
+}
+
+priv fn lid_no_loop_escape(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    mut ais: LidAiState,
+    hdr: backend.ir.BlockId,
+    body: backend.ir.BlockId,
+    exit_edge: backend.ir.EdgeId,
+    loop_insts: Vec<backend.ir.InstId>,
+    mut keep_consts: Vec<backend.ir.InstId>,
+) -> bool {
+    let ee = f.edges[exit_edge.idx()]
+    for ai2 in 0..ee.args_len.to_u64() {
+        let av = f.edge_arg(exit_edge, ai2)
+        if !lid_allow_escape_val(f, av, hdr, body, loop_insts, mut keep_consts) { return false }
+    }
+    lid_collect_outside_uses(f, flow, hdr, body, loop_insts, mut ais)
+    let ne = ais.esc_vals.len()
+    for i in 0..ne {
+        if !lid_allow_escape_val(f, ais.esc_vals[i], hdr, body, loop_insts, mut keep_consts) { return false }
+    }
+    true
+}
+
+// True when a runtime trip count `bound` (after clamping/guarding to positive
+// values; `sign == .Signed` means non-positive values are skipped or clamped to
+// 1 before scaling) provably satisfies `trip * elem_sz <= u64::MAX`.
+// Per-iteration `FLAG_NUW` on `i * elem_sz` is NOT sufficient: `i = 0` never
+// overflows before a faulting access, and `(2^63 - 1) * 2` fits in `u64` while
+// `2^63 * 2` wraps to 0.
+priv fn lid_scale_fits_u64(f: backend.ir.Func, bound: backend.ir.Val, elem_sz: u64, sign: LidSign) -> bool {
+    if elem_sz <= 1 { return true }
+    if elem_sz > 32 || (elem_sz & (elem_sz - 1)) != 0 { return false }
+    let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let max_trip: u64 = all_ones / elem_sz
+    let max_signed: u64 = 0x7FFF_FFFF_FFFF_FFFF
+    if sign == .Signed && max_signed <= max_trip { return true }
+    lid_val_ule_const(f, bound, max_trip, sign, 2)
+}
+
+priv fn lid_is_narrow_int(ty: backend.ir.Ty) -> bool {
+    match ty {
+        .I1 | .I8 | .I16 | .I32 => true,
+        _ => false,
+    }
+}
+
+priv fn lid_val_ule_const(f: backend.ir.Func, v: backend.ir.Val, max_trip: u64, sign: LidSign, depth: u32) -> bool {
+    let rv = f.peel_copy(v)
+    if rv.is_none() || rv.idx() >= f.val_def.len() { return false }
+    let ty = f.ty_of(rv)
+    let narrow = lid_is_narrow_int(ty)
+    if !narrow && ty != .I64 { return false }
+    let mask = ty.mask64()
+    if narrow && mask <= max_trip { return true }
+    if f.as_iconst(rv) is .Some(c) {
+        let cu = c & mask
+        if sign == .Signed && ty.sext64(cu) <= 0 { return true }
+        return cu <= max_trip
+    }
+    if depth == 0 { return false }
+    let .Some((did, di)) = opt_def_inst(f, rv) else { return false }
+    if !di.has_multi_res() {
+        if f.fact_of(did) is .Some(.URange(lo, hi)) {
+            if lo < hi && hi - 1 <= max_trip { return true }
+        }
+    }
+    let next = depth - 1
+    match di.op {
+        .ZExt => {
+            if di.a == backend.ir.NONE { return false }
+            let src = backend.ir.Val { id: di.a }
+            let src_ty = f.ty_of(src)
+            if !lid_is_narrow_int(src_ty) { return false }
+            src_ty.mask64() <= max_trip || lid_val_ule_const(f, src, max_trip, .Unsigned, next)
+        }
+        .SExt => {
+            if sign != .Signed || di.a == backend.ir.NONE { return false }
+            let src_ty = f.ty_of(backend.ir.Val { id: di.a })
+            // Positive values of a signed narrow integer are <= mask >> 1.
+            lid_is_narrow_int(src_ty) && (src_ty.mask64() >> 1) <= max_trip
+        }
+        .And | .UMin => {
+            if di.a == backend.ir.NONE || di.b == backend.ir.NONE { return false }
+            lid_val_ule_const(f, backend.ir.Val { id: di.a }, max_trip, .Unsigned, next) ||
+                lid_val_ule_const(f, backend.ir.Val { id: di.b }, max_trip, .Unsigned, next)
+        }
+        .LShr => {
+            if di.b == backend.ir.NONE { return false }
+            let .Some(k) = f.as_iconst(f.peel_copy(backend.ir.Val { id: di.b })) else { return false }
+            let sh = k & (ty.bits() - 1).to_u64()
+            (mask >> sh) <= max_trip
+        }
+        _ => false,
+    }
+}
+
+priv fn lid_emit_len(mut f: backend.ir.Func, cnt_iv: backend.ir.Val, iv_ty: backend.ir.Ty, elem_sz: u64, mut out: Vec<backend.ir.InstId>) -> backend.ir.Val {
+    let cnt_i64 = if iv_ty == .I32 {
+        let (zid, zv) = backend.ir.make1(mut f, .ZExt, .I64, 0, 0, cnt_iv.id, backend.ir.NONE, backend.ir.NONE)
+        out.push(zid)
+        zv
+    } else {
+        cnt_iv
+    }
+    if elem_sz == 1 {
+        return cnt_i64
+    }
+    let sh = lid_log2_sz(elem_sz)
+    let (sid, sv) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0, sh.to_u32(), 0, 0)
+    out.push(sid)
+    let (mid, mv) = backend.ir.make1(mut f, .Shl, .I64, 0, 0, cnt_i64.id, sv.id, backend.ir.NONE)
+    out.push(mid)
+    mv
+}
+
+priv fn lid_match_iv_or_scaled(f: backend.ir.Func, v: backend.ir.Val, iv: LidIv, elem_sz: u64) -> (bool, bool, bool) {
+    if iv.has && iv.step == elem_sz {
+        let (ok, sext) = lid_is_iv_i64(f, v, iv)
+        if ok { return (true, sext, false) }
+    }
+    lid_match_scaled(f, v, iv, elem_sz)
+}
+
+priv fn lid_collect_loop_insts(f: backend.ir.Func, hdr: backend.ir.BlockId, body: backend.ir.BlockId, is_rotated: bool) -> Option<Vec<backend.ir.InstId>> {
+    let hlen = f.blocks[hdr.idx()].insts.len()
+    let blen = if is_rotated { 0 } else { f.blocks[body.idx()].insts.len() }
+    if hlen + blen > LID_MAX_INSTS { return .None }
+    let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(hlen + blen)
+    for i in 0..hlen { out.push(f.blocks[hdr.idx()].insts[i]) }
+    if !is_rotated {
+        for i in 0..blen { out.push(f.blocks[body.idx()].insts[i]) }
+    }
+    .Some(move out)
+}
+
+priv fn lid_kill_except(mut f: backend.ir.Func, loop_insts: Vec<backend.ir.InstId>, keep_consts: Vec<backend.ir.InstId>) {
+    for i in 0..loop_insts.len() {
+        let iid = loop_insts[i]
+        if !lid_inst_in_list(iid.id, keep_consts) { f.kill_inst(iid) }
+    }
+}
+
+priv fn lid_alloc_jump(mut f: backend.ir.Func, eid: backend.ir.EdgeId) -> backend.ir.InstId {
+    f.alloc_inst(backend.ir.Inst { op: .Jump, ty: .Void, flags: 0, extra: 0, a: eid.id, b: backend.ir.NONE, c: backend.ir.NONE, res: backend.ir.NONE, res2: backend.ir.NONE })
+}
+
+priv fn lid_set_unreach(mut f: backend.ir.Func, blk: backend.ir.BlockId) {
+    let unr_id = f.alloc_inst(backend.ir.Inst { op: .Unreachable, ty: .Void, flags: 0, extra: 0, a: backend.ir.NONE, b: backend.ir.NONE, c: backend.ir.NONE, res: backend.ir.NONE, res2: backend.ir.NONE })
+    let new_body: Vec<backend.ir.InstId> = [unr_id]
+    f.blocks[blk.idx()].insts = move new_body
+}
+
+priv fn lid_emit_fill_byte(mut f: backend.ir.Func, fill: LidFill, mut out: Vec<backend.ir.InstId>) -> backend.ir.Val {
+    if !fill.is_const { return fill.byte_val }
+    let (bid, v) = backend.ir.make1(mut f, .Iconst, .I8, 0, 0, (fill.byte_const & 0xFF).to_u32(), 0, 0)
+    out.push(bid)
+    v
+}
+
+@derive(Copy)
+priv struct LidGuard {
+    priv const_bits: u64,
+    priv hdr: backend.ir.BlockId,
+    priv body: backend.ir.BlockId,
+    priv exit_edge: backend.ir.EdgeId,
+    priv val: backend.ir.Val,
+    priv ty: backend.ir.Ty,
+    priv cc: backend.ir.ICond,
+    priv const_lhs: bool,
+}
+
+@derive(Copy, Eq)
+priv enum LidEmitTail {
+    Guarded,
+    Direct,
+    DirectResolve,
+}
+
+priv fn lid_begin_emit(mut f: backend.ir.Func, loop_insts: Vec<backend.ir.InstId>, keep_consts: Vec<backend.ir.InstId>, guarded: bool) -> Vec<backend.ir.InstId> {
+    lid_kill_except(mut f, loop_insts, keep_consts)
+    let emit_seq: Vec<backend.ir.InstId> = []
+    if !guarded {
+        emit_seq.reserve(keep_consts.len())
+        for i in 0..keep_consts.len() { emit_seq.push(keep_consts[i]) }
+    }
+    emit_seq
+}
+
+// Finish a loop rewrite: reuse `g.body` as the guarded block so zero-trip loops
+// never touch possibly-NULL pointers, or jump straight from `g.hdr` to `g.exit_edge`
+// and mark any separate `g.body` unreachable.
+priv fn lid_finish_emit(mut f: backend.ir.Func, g: LidGuard, tail: LidEmitTail, keep_consts: Vec<backend.ir.InstId>, mut emit_seq: Vec<backend.ir.InstId>) {
+    if tail != .Guarded {
+        let jmp_id = lid_alloc_jump(mut f, g.exit_edge)
+        if tail == .DirectResolve { f.resolve_inst(jmp_id) }
+        emit_seq.push(jmp_id)
+        let empty: Vec<backend.ir.InstId> = []
+        f.blocks[g.hdr.idx()].insts = std.mem.replace(mut emit_seq, move empty)
+        if g.body != g.hdr { lid_set_unreach(mut f, g.body) }
+        return
+    }
+    let exit_edge2 = f.clone_edge(g.exit_edge)
+    let jmp_id = lid_alloc_jump(mut f, exit_edge2)
+    emit_seq.push(jmp_id)
+    let empty: Vec<backend.ir.InstId> = []
+    f.blocks[g.body.idx()].insts = std.mem.replace(mut emit_seq, move empty)
+    let new_hdr: Vec<backend.ir.InstId> = []
+    for i in 0..keep_consts.len() { new_hdr.push(keep_consts[i]) }
+    let (kid, kv) = backend.ir.make1(mut f, .Iconst, g.ty, 0, 0, backend.ir.u64_lo(g.const_bits), backend.ir.u64_hi(g.const_bits), 0)
+    new_hdr.push(kid)
+    let lhs = if g.const_lhs { kv.id } else { g.val.id }
+    let rhs = if g.const_lhs { g.val.id } else { kv.id }
+    let (cid, cv) = backend.ir.make1(mut f, .ICmp, .I1, g.cc.to_u8(), 0, lhs, rhs, backend.ir.NONE)
+    new_hdr.push(cid)
+    let e_body = f.add_edge(g.body, [])
+    let br_id = f.alloc_inst(backend.ir.Inst { op: .BrIf, ty: .Void, flags: 0, extra: 0, a: cv.id, b: e_body.id, c: g.exit_edge.id, res: backend.ir.NONE, res2: backend.ir.NONE })
+    new_hdr.push(br_id)
+    f.blocks[g.hdr.idx()].insts = move new_hdr
+}

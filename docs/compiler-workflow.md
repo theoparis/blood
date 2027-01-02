@@ -75,20 +75,22 @@ blood load --stage-only .
 | `--dev`, `--release` | Unoptimized build, or release (default) |
 | `--opt` | Optimization level |
 | `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
-| `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
-| `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
-| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
+| `--asan`, `--tsan`, `--ubsan` | One at a time; `--ubsan` covers only C/ObjC (Blood checks its own math and bounds) |
+| `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O/wasm32 add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
+| `--trap` | `blame` (default; exe exit 101), `brief` (release, no blame/symbols), `abort` (release exe/native cdylib/staticlib, trap, allows `--symbols`) |
+| `--frame-pointer` | Release-only, no `wasm32`/`--emit ir`: `non-leaf` (default), `all`, or `none` (no Apple ARM64; skips POSIX FP-chain walks). `--asan`/`--tsan` require `all` |
+| `--tune-cpu CPU` | Release-only, no `native`/`wasm32`/`--emit ir`: schedule for `CPU` (`-mtune=CPU` and IR `tune-cpu`) |
+| `--target-features=LIST` | Release-only, no `--emit ir`: once, comma-separated `+feat`/`-feat` tokens; use `=` when starting with `-` |
+| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` (native-only) renames hooks, hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
 
-On Linux and macOS, a program that runs with ASan skips the runtime's cache of freed blocks, so a read of a
-freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCACHE=0` doesn't turn the
-cache back on. `blood test --tsan` sets the switch for you; set it yourself to run a `--tsan` build.
+On Linux and macOS, ASan skips the freed-block cache so use-after-free is reported; `BLOOD_RT_NOCACHE=1` is
+unneeded and `=0` does not re-enable it. `blood test --tsan` sets it; set it manually for `--tsan` builds.
 
-Static libraries build for Linux (GNU and musl), bare `none-x64` (not freestanding yet), and Apple arm64:
-macOS 15, iOS 17.4, Mac Catalyst 17.4, tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator),
-or newer.
+Static libraries build for Linux, Android (API 28+), bare `none-x64` (not freestanding yet), and arm64 Apple:
+macOS 15, iOS 17.4, Mac Catalyst 17.4, tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in simulator), or newer.
 
 ## Look things up
 

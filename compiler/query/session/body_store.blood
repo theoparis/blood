@@ -1,15 +1,20 @@
-/// Indexed v14 close-cache `u-` bucket codec and `QuerySession`-free lazy unit-body reader.
+/// Indexed v16 close-cache `u-` bucket codec and `QuerySession`-free lazy unit-body/refs reader.
 ///
 /// Each non-empty `u-` file stores a leading authenticated `CloseFrameKind.Bucket` header frame
-/// (`0..hdr_len`, trailer `CloseBucketRef.digest`) containing `CloseBucketHeader { heads, chunks }`,
-/// followed by strictly contiguous `CloseFrameKind.UnitBody` chunk frames filling
-/// `hdr_len..file_len`. Within each aligned `CLOSE_BODY_GROUP_UNITS` (32-unit) group, packed
-/// `blood.Unit` bodies are coalesced up to `CLOSE_BODY_CHUNK_TARGET` (32 KiB uncompressed) and
-/// flushed at every group boundary: small units share zstd compression and one BLAKE3 trailer,
-/// `CloseBucketRef.digest` Merkle-covers every compressed and uncompressed byte with zero gaps or
-/// overlaps, `CloseBodyStore.load_verified` reads and inflates only requested chunks once via
-/// `read_at`, and dirty-bucket delta rewrites copy unchanged 32-unit groups verbatim while staying
-/// byte-identical to a fresh encode.
+/// (`0..hdr_len`, trailer `CloseBucketRef.digest`) containing
+/// `CloseBucketHeader { heads, chunks, ref_dict }`, followed by strictly contiguous
+/// `CloseFrameKind.UnitBody` chunk frames and an optional trailing uncompressed
+/// `CloseFrameKind.RefDict` frame (`flags == 0`, verified and sliced zero-copy) filling `hdr_len..file_len`.
+/// `RefDict` holds every `LinkUnit.refs` hash occurring at least twice in the bucket, sorted
+/// canonically in wire byte order by `blood.codec.external_ref_cmp`; inside
+/// `.UnitBody` chunks, repeated refs encode as varint `2 + idx` (leaving `0` for `.None` and `1`
+/// for an inline singleton 32-byte hash) while `refs_digest` stays over canonical
+/// `close_pack_resolved_refs` bytes. Within each aligned `CLOSE_BODY_GROUP_UNITS` (32-unit) group,
+/// packed `(blood.Unit, LinkUnit.refs)` payloads coalesce up to `CLOSE_BODY_CHUNK_TARGET` (32 KiB
+/// uncompressed) and flush at every group boundary; dirty-bucket delta rewrites copy unchanged
+/// 32-unit groups verbatim whenever `ref_dict` matches, staying byte-identical to a fresh encode.
+/// `CloseBodyStore.load_verified` coalesces adjacent `read_at` spans and verifies/inflates/unpacks
+/// across `Tasks.Live` once a batch meets `CLOSE_PAR_BUCKETS_MIN` and `CLOSE_PAR_UNITS_MIN`.
 namespace blood.query;
 
 /// Target uncompressed byte size of one `.UnitBody` chunk frame (32 KiB). A single unit larger than
@@ -18,6 +23,9 @@ priv const CLOSE_BODY_CHUNK_TARGET: u64 = 32_768u64
 /// Fixed unit-position alignment at which chunks always flush so dirty-bucket group reuse stays
 /// byte-identical to a fresh encode regardless of how a dirty unit's size changed.
 priv const CLOSE_BODY_GROUP_UNITS: u64 = 32u64
+/// Upfront element-capacity cap when unpacking dictionary-coded `LinkUnit.refs` (each entry is at
+/// least 1 wire byte vs 40 bytes in memory, so `bind.open_vec_buf`'s byte-ratio hint under-reserves).
+priv const CLOSE_REFS_PREALLOC_CAP: u64 = 65_536u64
 
 /// Whether a delta close decodes clean `u-` bucket bodies eagerly or reads only bucket headers.
 @derive(Copy, Eq)
@@ -32,6 +40,21 @@ pub enum BodyFault {
     Damaged
     /// An underlying filesystem operation failed with a non-`NotFound` error.
     Storage
+}
+
+/// Domain-separated BLAKE3 digest of `close_pack_resolved_refs` output bytes.
+@inline
+priv fn close_refs_digest_bytes(packed: [u8]) -> blood.Hash {
+    blood.digest(blood.CLOSE_REFS_DOMAIN, packed)
+}
+
+/// Canonical digest of a unit's resolved `LinkUnit.refs` table under `blood.CLOSE_REFS_DOMAIN`, reusing
+/// caller scratch `buf`. Shared by close-cache bucket encoding/validation and emit's cached
+/// scan-key lookup.
+pub fn resolved_refs_digest_into(refs: [Option<blood.Hash>], mut buf: Vec<u8>) -> blood.Hash {
+    buf.clear()
+    close_pack_resolved_refs(refs, mut buf.items)
+    close_refs_digest_bytes(buf.view_of())
 }
 
 /// ZSTD-compressed packed `blood.Unit` held in memory during a wide `drop_resident_checked` close
@@ -60,7 +83,7 @@ priv fn close_spill_raw_unit(
         return .None
     }
     let quote_refs: Vec<u32> = []
-    if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
+    if !collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
     let content_digest = raw_unit_content_digest_into(u, mut raw)
     let body_len = u.body.len().to_u32()
     let strings_len = u.strings.len().to_u32()
@@ -114,8 +137,8 @@ priv fn close_restore_spilled_units(mut program: ClosedBundle, move spilled: Map
     }
 }
 
-/// Handle to one packed `blood.Unit` slice inside a `CloseBodyStore` chunk frame, paired with the
-/// eager scalar metadata needed before body materialization.
+/// Handle to one packed `(blood.Unit, LinkUnit.refs)` slice inside a `CloseBodyStore` chunk frame,
+/// paired with the eager scalar metadata needed before body materialization.
 @derive(Copy, Eq, bind.Pack)
 pub struct LazyBodyRef {
     priv bucket: u8
@@ -126,13 +149,15 @@ pub struct LazyBodyRef {
     pub body_len: u32
     pub strings_len: u32
     pub urefs_len: u32
+    pub refs_len: u32
 }
 
-/// Lazy handle plus strictly ascending `QuoteDef` ref slot indices carried on an unmaterialized
-/// `FinalUnit` or `DirectFnUnit` so ref resolution and post-load validation match eager decoding.
+/// Lazy handle, `resolved_refs_digest_into` digest of the deferred `LinkUnit.refs`, and strictly
+/// ascending `QuoteDef` ref slot indices carried on an unmaterialized `FinalUnit` or `DirectFnUnit`.
 @derive(bind.Pack)
 pub struct LazyUnitBody {
     pub handle: LazyBodyRef
+    pub refs_digest: blood.Hash
     pub quote_refs: Vec<u32>
 }
 
@@ -159,16 +184,6 @@ pub fn FinalUnit.body_len(fu: FinalUnit) -> u64 {
         .Some(lb) => lb.handle.body_len.to_u64()
         .None => fu.unit.unit.body.len()
     }
-}
-
-/// Amortized O(1) membership test for strictly ascending `quote_refs` probed at non-decreasing `idx`.
-@inline
-pub fn quote_ref_at_cursor(quote_refs: [u32], idx: u64, mut cursor: u64) -> bool {
-    if quote_refs.is_empty() { return false }
-    while cursor < quote_refs.len() && quote_refs[cursor].to_u64() < idx {
-        cursor += 1u64
-    }
-    cursor < quote_refs.len() && quote_refs[cursor].to_u64() == idx
 }
 
 /// O(1) check for whether `p` still holds a `CloseBodyStore` (always `false` on eager bundles).
@@ -210,7 +225,7 @@ pub fn ClosedBundle.materialize_units(
         }
     }
     if need.is_empty() { return }
-    let res: Result<Vec<blood.Unit>, BodyFault> = match p.body_store {
+    let res: Result<Vec<(blood.Unit, Vec<Option<blood.Hash>>)>, BodyFault> = match p.body_store {
         .Some(store) => try store.load_verified(items.view_of())
         .None => .Err(.Damaged)
     }
@@ -226,8 +241,9 @@ pub fn ClosedBundle.materialize_units(
         }
     }
     let k: u64 = 0u64
-    for u in move loaded {
+    for (u, refs) in move loaded {
         p.units[need[k]].unit.unit = move u
+        p.units[need[k]].unit.refs = move refs
         k += 1u64
     }
 }
@@ -257,9 +273,10 @@ priv struct CloseBodyBucket {
     priv hdr_len: u32
     priv file_len: u32
     priv chunks: Vec<CloseBodyChunkSpan>
+    priv ref_dict: Option<CloseBodyChunkSpan>
 }
 
-/// Immutable, `QuerySession`-free reader for on-demand `.UnitBody` chunk frames in v14 close-cache
+/// Immutable, `QuerySession`-free reader for on-demand `.UnitBody` and `.RefDict` frames in v16 close-cache
 /// `u-` bucket files. Retains only bucket paths, manifest-authenticated size bounds, and each
 /// verified bucket header's chunk table (so `LazyBodyRef` stays compact and `Copy`).
 pub struct CloseBodyStore {
@@ -288,21 +305,60 @@ priv fn close_chunk_spans_of(hdr_len: u32, chunks: [CloseBodyChunk]) -> Vec<Clos
     out
 }
 
-/// Registers one verified clean bucket's chunk table into `s` (callers omit dirty buckets that a
-/// same-process `close_commit_pending_write` may unlink).
+priv fn close_ref_dict_span_of(
+    hdr_len: u32, spans: [CloseBodyChunkSpan], ref_dict: Option<CloseBodyChunk>,
+) -> Option<CloseBodyChunkSpan> {
+    let .Some(dc) = ref_dict else { return .None }
+    let off = if spans.is_empty() {
+        hdr_len.to_u64()
+    } else {
+        let last = spans[spans.len() - 1u64]
+        last.offset.to_u64() + last.raw_len.to_u64()
+    }
+    .Some(CloseBodyChunkSpan {
+        offset: off.to_u32(), raw_len: dc.raw_len, plain_len: dc.plain_len, digest: dc.digest,
+    })
+}
+
+@inline
+priv fn close_span_in_bounds(sp: CloseBodyChunkSpan, hdr_len: u32, file_len: u32) -> bool {
+    sp.raw_len.to_u64() >= CLOSE_FRAME_MIN &&
+        sp.plain_len.to_u64() <= QUERY_UNPACK_LIMIT &&
+        sp.offset >= hdr_len &&
+        sp.offset <= file_len &&
+        sp.raw_len <= file_len - sp.offset
+}
+
+@inline
+priv fn close_ref_dict_plain_len_ok(plen: u64) -> bool {
+    plen > 0u64 && plen % 32u64 == 0u64 && plen <= QUERY_UNPACK_LIMIT &&
+        plen / 32u64 <= std.u32.MAX_U64 - 2u64
+}
+
+@inline
+priv fn close_ref_dict_lens_ok(rlen: u64, plen: u64) -> bool {
+    close_ref_dict_plain_len_ok(plen) &&
+        rlen == CLOSE_FRAME_HEADER + plen + CLOSE_FRAME_TRAILER
+}
+
+/// Registers one verified clean bucket's chunk table and optional trailing `.RefDict` span into `s`
+/// (callers omit dirty buckets that a same-process `close_commit_pending_write` may unlink).
 priv fn close_body_store_insert(
     mut s: CloseBodyStore, dir: str, key: str, bucket: u64, bref: CloseBucketRef,
-    chunks: [CloseBodyChunk],
+    chunks: [CloseBodyChunk], ref_dict: Option<CloseBodyChunk>,
 ) {
     if bucket >= s.buckets.len() || bref.count == 0u32 || !close_bucket_ref_in_bounds(bref) {
         return
     }
+    let spans = close_chunk_spans_of(bref.hdr_len, chunks)
+    let dict_span = close_ref_dict_span_of(bref.hdr_len, spans.view_of(), ref_dict)
     s.buckets[bucket] = .Some(CloseBodyBucket {
         path: close_bucket_path(dir, key, bucket, bref.digest),
         digest: bref.digest,
         hdr_len: bref.hdr_len,
         file_len: bref.file_len,
-        chunks: close_chunk_spans_of(bref.hdr_len, chunks),
+        chunks: move spans,
+        ref_dict: dict_span,
     })
 }
 
@@ -320,7 +376,7 @@ priv enum CloseInvalidateReason {
 }
 
 priv fn close_invalidate_manifest(
-    s: CloseBodyStore, reason: CloseInvalidateReason, refs: [LazyBodyRef],
+    s: CloseBodyStore, reason: CloseInvalidateReason, items: [LazyUnitBody],
 ) -> bool needs { std.sys.Fs } {
     let .Some((disk_dir, key)) = s.writable_key else { return false }
     let cdir = "$disk_dir/close-cache"
@@ -338,34 +394,59 @@ priv fn close_invalidate_manifest(
         }
         .ProbeRefs => {
             let checked = Vec.filled<bool>(s.buckets.len(), false)
-            let bad_file = for r in refs {
-                let bi = r.bucket.to_u64()
+            let matched = Vec.filled<bool>(s.buckets.len(), false)
+            let bad_file = for it in items {
+                let bi = it.handle.bucket.to_u64()
                 if bi >= s.buckets.len() || checked[bi] { continue }
                 checked[bi] = true
                 let .Some(sb) = s.buckets[bi] else { continue }
-                if close_manifest_matches_store_bucket(m, bi, sb) &&
-                    !close_file_matches_bucket(sb.path, m.buckets[bi])
-                {
-                    break true
-                }
+                if !close_manifest_matches_store_bucket(m, bi, sb) { continue }
+                if !close_file_matches_bucket(sb.path, m.buckets[bi]) { break true }
+                matched[bi] = true
             } else { false }
-            bad_file || for r in refs {
-                let bi = r.bucket.to_u64()
-                if bi >= s.buckets.len() { continue }
-                let .Some(sb) = s.buckets[bi] else { continue }
-                if close_manifest_matches_store_bucket(m, bi, sb) &&
-                    (try close_load_many(s, [r])) is .Err(.Missing | .Damaged)
-                {
-                    break true
+            if bad_file {
+                true
+            } else {
+                // Group matching items by bucket and probe each bucket once through `close_load_many`
+                // so shared chunks and the trailing `.RefDict` are read and verified once under
+                // `close-cache.lock`, while a `.Storage` fault on one bucket cannot mask
+                // `.Missing`/`.Damaged` on another. (`close_load_many` reads only `handle` and
+                // `refs_digest`, so `quote_refs` need not be cloned.)
+                let groups: Vec<Vec<LazyUnitBody>> = [Vec.new<LazyUnitBody>() for _ in 0..s.buckets.len()]
+                for it in items {
+                    let bi = it.handle.bucket.to_u64()
+                    if bi < matched.len() && matched[bi] {
+                        groups[bi].push(LazyUnitBody {
+                            handle: it.handle, refs_digest: it.refs_digest, quote_refs: [],
+                        })
+                    }
                 }
-            } else { false }
+                for bi in 0..groups.len() {
+                    if groups[bi].is_empty() { continue }
+                    if (try close_load_many(s, groups[bi].view_of())) is .Err(.Missing | .Damaged) {
+                        break true
+                    }
+                } else { false }
+            }
         }
     }
     if !broken { return false }
     (try std.sys.Fs.remove(mpath)).is_ok()
 }
 
-priv fn close_collect_quote_refs_into(urefs: [blood.UnitRef], mut out: Vec<u32>) -> bool {
+/// Amortized O(1) membership test for strictly ascending `quote_refs` probed at non-decreasing `idx`.
+@inline
+pub fn quote_ref_at_cursor(quote_refs: [u32], idx: u64, mut cursor: u64) -> bool {
+    if quote_refs.is_empty() { return false }
+    while cursor < quote_refs.len() && quote_refs[cursor].to_u64() < idx {
+        cursor += 1u64
+    }
+    cursor < quote_refs.len() && quote_refs[cursor].to_u64() == idx
+}
+
+/// Collects strictly ascending `QuoteDef` slot indices from `urefs` into `out`; returns `false`
+/// when `urefs.len()` exceeds `u32::MAX`.
+pub fn collect_quote_refs_into(urefs: [blood.UnitRef], mut out: Vec<u32>) -> bool {
     out.clear()
     if urefs.len() > std.u32.MAX.to_u64() { return false }
     for i in 0..urefs.len() {
@@ -395,6 +476,7 @@ priv fn close_lazy_ref_of(bucket: u8, h: CloseBucketHead) -> LazyBodyRef {
         body_len: h.body_len,
         strings_len: h.strings_len,
         urefs_len: h.urefs_len,
+        refs_len: h.refs_len,
     }
 }
 
@@ -418,7 +500,7 @@ priv fn close_flush_body_chunk(
 
 priv fn close_reuse_group_matches(
     rg: CloseReuseGroup, units: [FinalUnit], idxs: [u64], g_lo: u64, g_hi: u64,
-    prior_len: u64, bodies_len: u64,
+    prior_len: u64, bodies_len: u64, mut raw: Vec<u8>,
 ) -> bool {
     let gn = g_hi - g_lo
     if rg.units.len() != gn || rg.chunks.is_empty() { return false }
@@ -437,7 +519,9 @@ priv fn close_reuse_group_matches(
         let ru = rg.units[k]
         if ru.unit_index != uidx ||
             !ru.content_digest.eq(fu.content_digest) ||
-            !ru.unit_hash.eq(fu.unit.unit.hash)
+            !ru.unit_hash.eq(fu.unit.unit.hash) ||
+            ru.refs_len.to_u64() != fu.unit.refs.len() ||
+            !ru.refs_digest.eq(resolved_refs_digest_into(fu.unit.refs.view_of(), mut raw))
         {
             return false
         }
@@ -445,11 +529,92 @@ priv fn close_reuse_group_matches(
     true
 }
 
-/// Encodes one v14 `u-` bucket file from borrowed `units[idxs]`, reusing caller-owned `raw`,
-/// `bodies`, and `scratch` buffers. Units are partitioned into aligned `CLOSE_BODY_GROUP_UNITS`
-/// groups and coalesced into `.UnitBody` chunks up to `CLOSE_BODY_CHUNK_TARGET` uncompressed bytes;
-/// when `reuse` supplies a matching all-clean prior group, its framed chunks are copied verbatim.
-/// Rejects any lazy unit or zero `content_digest`. Returns `(file_bytes, hdr_digest, hdr_len)`.
+/// Collects every `LinkUnit.refs` hash occurring at least twice across `units[idxs]`, sorted
+/// canonically by `blood.codec.external_ref_cmp` so frequency shifts and singleton edits leave dictionary indices
+/// (and verbatim 32-unit group reuse) intact.
+priv fn close_build_ref_dict(
+    units: [FinalUnit], idxs: [u64],
+) -> Option<(Vec<blood.Hash>, Map<blood.Hash, u32>)> {
+    let seen = Map.new<blood.Hash, u8>()
+    let dict: Vec<blood.Hash> = []
+    for uidx in idxs {
+        if uidx >= units.len() { return .None }
+        let fu = units[uidx]
+        if fu.is_lazy() { return .None }
+        for item in fu.unit.refs {
+            let .Some(h) = item else { continue }
+            match seen.lookup(h) {
+                .None => { seen.insert(h, 1u8) }
+                .Some(1u8) => { seen.insert(h, 2u8); dict.push(h) }
+                .Some(_) => ()
+            }
+        }
+    }
+    if dict.is_empty() { return .Some(([], Map.new())) }
+    if dict.len() > QUERY_UNPACK_LIMIT / 32u64 || !close_ref_dict_plain_len_ok(dict.len() * 32u64) {
+        return .None
+    }
+    // cache-key: order-independent: canonicalizes the bucket's repeated-ref dictionary set
+    dict.sort_unstable_by(|a: blood.Hash, b: blood.Hash| -> Ordering { blood.codec.external_ref_cmp(a, b) })
+    let dict_idx = Map.with_capacity<blood.Hash, u32>(dict.len())
+    for i in 0..dict.len() { dict_idx.insert(dict[i], i.to_u32()) }
+    .Some((move dict, move dict_idx))
+}
+
+/// Packs `refs` against the bucket's repeated-hash dictionary: varint `0` = `.None`, `1` = inline
+/// 32-byte raw hash (singletons), `2 + idx` = `dict[idx]`.
+priv fn close_pack_dict_refs(
+    refs: [Option<blood.Hash>], dict_idx: Map<blood.Hash, u32>, mut out: buf<u8>,
+) {
+    bind.Pack.pack(refs.len(), mut out)
+    let has_dict = !dict_idx.is_empty()
+    for item in refs {
+        match item {
+            .None => bind.Pack.pack(0u64, mut out)
+            .Some(h) => {
+                if has_dict && dict_idx.lookup(h) is .Some(di) {
+                    bind.Pack.pack(di.to_u64() + 2u64, mut out)
+                } else {
+                    bind.Pack.pack(1u64, mut out)
+                    close_pack_raw_hash(h, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn close_unpack_dict_refs(
+    bytes: [u8], mut r: bind.Reader, dict_plain: [u8], want_len: u64,
+) -> Vec<Option<blood.Hash>> fails { std.Malformed } {
+    let count = bind.open_vec_header<Option<blood.Hash>>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if count != want_len || r.at > bytes.len || count > bytes.len - r.at {
+        fail std.Malformed { at: r.at }
+    }
+    let out: Vec<Option<blood.Hash>> = Vec.with_capacity(std.num.min<u64>(count, CLOSE_REFS_PREALLOC_CAP))
+    let dict_len = dict_plain.len() / 32u64
+    for _ in 0..count {
+        let tag: u64 = bind.Pack.unpack(bytes, mut r)?
+        if tag == 0u64 {
+            out.push(.None)
+        } else if tag == 1u64 {
+            out.push(.Some(close_unpack_raw_hash(bytes, mut r)?))
+        } else {
+            let di = tag - 2u64
+            if di >= dict_len { fail std.Malformed { at: r.at } }
+            out.push(.Some(blood.codec.slice_hash_at_checked(dict_plain, di * 32u64)?))
+        }
+    }
+    out
+}
+
+/// Encodes one v16 `u-` bucket file from borrowed `units[idxs]`, reusing caller-owned `raw`,
+/// `bodies`, and `scratch` buffers. Repeated `LinkUnit.refs` hashes are deduplicated into an
+/// optional trailing uncompressed `.RefDict` frame; units are partitioned into aligned
+/// `CLOSE_BODY_GROUP_UNITS` groups and coalesced into `.UnitBody` chunks up to
+/// `CLOSE_BODY_CHUNK_TARGET` uncompressed bytes. When `reuse` has an identical `ref_dict` and a
+/// matching all-clean prior group, its framed chunks are copied verbatim. Rejects any lazy unit or
+/// zero `content_digest`. Returns `(file_bytes, hdr_digest, hdr_len)`.
 priv fn close_encode_bucket_with(
     units: [FinalUnit],
     idxs: [u64],
@@ -460,8 +625,30 @@ priv fn close_encode_bucket_with(
     spilled: Map<blood.Hash, SpilledRawUnit> = Map.new(),
 ) -> Option<(Vec<u8>, blood_core.ContentDigest, u32)> {
     if idxs.len() > std.u32.MAX.to_u64() { return .None }
+    // cache-key: order-independent: canonicalizes the repeated-ref dictionary set; per-unit refs order and refs_digest are unchanged
+    let (dict, dict_idx) = close_build_ref_dict(units, idxs) ?? return .None
+    let dict_frame: Vec<u8> = []
+    let ref_dict: Option<CloseBodyChunk> = if dict.is_empty() {
+        .None
+    } else {
+        let dplain = dict.len() * 32u64
+        raw.clear()
+        raw.reserve(dplain)
+        for h in dict { blood.codec.put_hash(mut raw, h) }
+        let encoded = close_frame_encode_into(
+            .RefDict, raw.view_of(), mut scratch, mut dict_frame,
+        )
+        vec_scratch_release(mut raw, dplain)
+        let (dflen, ddig) = encoded ?? return .None
+        .Some(CloseBodyChunk { raw_len: dflen.to_u32(), plain_len: dplain.to_u32(), digest: ddig })
+    }
+    let can_reuse = match reuse {
+        .Some(prior) => prior.ref_dict == ref_dict
+        .None => false
+    }
     bodies.clear()
     let heads_raw: Vec<u8> = []
+    let rbuf: Vec<u8> = []
     let chunk_plain: Vec<u8> = Vec.with_capacity(CLOSE_BODY_CHUNK_TARGET)
     let chunks: Vec<CloseBodyChunk> = []
     let quote_refs: Vec<u32> = []
@@ -472,9 +659,9 @@ priv fn close_encode_bucket_with(
     while g_lo < idxs.len() {
         let g_hi = std.num.min<u64>(g_lo + CLOSE_BODY_GROUP_UNITS, idxs.len())
         let copied = false
-        if reuse is .Some(prior) && g_idx < prior.groups.len() {
+        if can_reuse && reuse is .Some(prior) && g_idx < prior.groups.len() {
             if prior.groups[g_idx] is .Some(rg) &&
-                close_reuse_group_matches(rg, units, idxs, g_lo, g_hi, prior.raw.len(), bodies.len())
+                close_reuse_group_matches(rg, units, idxs, g_lo, g_hi, prior.raw.len(), bodies.len(), mut raw)
             {
                 let cbase = chunks.len()
                 if rg.chunks.len() > std.u32.MAX.to_u64() - cbase { return .None }
@@ -491,13 +678,15 @@ priv fn close_encode_bucket_with(
                     let fu = units[uidx]
                     if fu.is_lazy() || close_hash_is_zero(fu.content_digest) { return .None }
                     let u = fu.unit.unit
-                    if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() {
+                    if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() ||
+                        fu.unit.refs.len() > std.u32.MAX.to_u64()
+                    {
                         return .None
                     }
-                    if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
+                    if !collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
                     let ru = rg.units[k]
                     close_pack_bucket_head(
-                        uidx, fu, quote_refs.view_of(),
+                        uidx, fu, ru.refs_digest, quote_refs.view_of(),
                         (cbase + ru.rel_chunk.to_u64()).to_u32(), ru.in_off, ru.in_len,
                         mut heads_raw,
                     )
@@ -511,6 +700,7 @@ priv fn close_encode_bucket_with(
                 if uidx >= units.len() { return .None }
                 let fu = units[uidx]
                 if fu.is_lazy() || close_hash_is_zero(fu.content_digest) { return .None }
+                if fu.unit.refs.len() > std.u32.MAX.to_u64() { return .None }
                 let ulen: u64 = 0u64
                 let sp_body_len: u32 = 0u32
                 let sp_str_len: u32 = 0u32
@@ -518,7 +708,6 @@ priv fn close_encode_bucket_with(
                 let used_spill = false
                 if fu.unit.unit.body.len() == 0 && !spilled.is_empty() && spilled.get_view(fu.content) is .Some(sp) {
                     if !cold_blob_decompress_into(sp.blob, mut decomp_scratch, mut raw) { return .None }
-                    ulen = raw.len()
                     sp_body_len = sp.body_len
                     sp_str_len = sp.strings_len
                     sp_urefs_len = sp.urefs_len
@@ -530,11 +719,13 @@ priv fn close_encode_bucket_with(
                     if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() {
                         return .None
                     }
-                    if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
+                    if !collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
                     raw.clear()
                     close_pack_raw_unit(u, mut raw.items)
-                    ulen = raw.len()
                 }
+                close_pack_dict_refs(fu.unit.refs.view_of(), dict_idx, mut raw.items)
+                let refs_digest = resolved_refs_digest_into(fu.unit.refs.view_of(), mut rbuf)
+                ulen = raw.len()
                 if ulen == 0u64 || ulen > QUERY_UNPACK_LIMIT { return .None }
                 if !chunk_plain.is_empty() &&
                     (chunk_plain.len() >= CLOSE_BODY_CHUNK_TARGET ||
@@ -565,15 +756,15 @@ priv fn close_encode_bucket_with(
                 if used_spill {
                     close_pack_bucket_head_prefix(
                         uidx, fu.id, fu.content, fu.content_digest, fu.unit.unit.hash,
-                        sp_body_len, sp_str_len, sp_urefs_len,
-                        quote_refs.view_of(), fu.unit.refs.view_of(), fu.unit.symbol, mut heads_raw.items,
+                        sp_body_len, sp_str_len, sp_urefs_len, fu.unit.refs.len().to_u32(), refs_digest,
+                        quote_refs.view_of(), fu.unit.symbol, mut heads_raw.items,
                     )
                     close_pack_origin(fu.unit.origin, mut heads_raw)
                     close_pack_unit_tail(fu.unit.inst_digest, fu.unit.stub_marks, mut heads_raw.items)
                     close_pack_bucket_head_body_ref(ci, in_off, ulen.to_u32(), mut heads_raw.items)
                 } else {
                     close_pack_bucket_head(
-                        uidx, fu, quote_refs.view_of(), ci, in_off, ulen.to_u32(), mut heads_raw,
+                        uidx, fu, refs_digest, quote_refs.view_of(), ci, in_off, ulen.to_u32(), mut heads_raw,
                     )
                 }
             }
@@ -585,6 +776,7 @@ priv fn close_encode_bucket_with(
         g_idx += 1u64
     }
     bind.Pack.pack(chunks, mut heads_raw.items)
+    bind.Pack.pack(ref_dict, mut heads_raw.items)
     if heads_raw.len() > QUERY_UNPACK_LIMIT { return .None }
     let total_plain = heads_raw.len()
     for ch in chunks {
@@ -592,24 +784,34 @@ priv fn close_encode_bucket_with(
         if plen > QUERY_UNPACK_LIMIT - total_plain { return .None }
         total_plain += plen
     }
+    if ref_dict is .Some(dc) {
+        let dplen = dc.plain_len.to_u64()
+        if dplen > QUERY_UNPACK_LIMIT - total_plain { return .None }
+        total_plain += dplen
+    }
     let (hdr_frame, hdr_digest) = close_frame_encode_with(
         .Bucket, heads_raw.view_of(), mut scratch,
     ) ?? return .None
     let hdr_len = hdr_frame.len()
-    if hdr_len > QUERY_UNPACK_LIMIT || bodies.len() > QUERY_UNPACK_LIMIT - hdr_len {
+    if hdr_len > QUERY_UNPACK_LIMIT ||
+        bodies.len() > QUERY_UNPACK_LIMIT - hdr_len ||
+        dict_frame.len() > QUERY_UNPACK_LIMIT - hdr_len - bodies.len()
+    {
         return .None
     }
-    let out: Vec<u8> = Vec.with_capacity(hdr_len + bodies.len())
+    let out: Vec<u8> = Vec.with_capacity(hdr_len + bodies.len() + dict_frame.len())
     out.push_bytes(hdr_frame.view_of())
     out.push_bytes(bodies.view_of())
+    if !dict_frame.is_empty() { out.push_bytes(dict_frame.view_of()) }
     .Some((move out, hdr_digest, hdr_len.to_u32()))
 }
 
-/// Single verifier and decoder for a v14 `u-` bucket's leading `.Bucket` header frame. Validates
+/// Single verifier and decoder for a v16 `u-` bucket's leading `.Bucket` header frame. Validates
 /// `hdr_bytes.len() == hdr_len`, frame digest `expected`, `heads.len() == count`, strictly non-zero
-/// `content_digest`, strictly contiguous `.UnitBody` chunk frames summing to `file_len`,
-/// aggregate plaintext (`hdr_plain + sum(plain_len)`) within `QUERY_UNPACK_LIMIT`, and
-/// strictly monotonic, gap-free coverage of every chunk's `plain_len` by `heads`.
+/// `content_digest`, strictly contiguous `.UnitBody` chunk frames plus optional trailing `.RefDict`
+/// frame summing to `file_len`, aggregate plaintext (`hdr_plain + sum(plain_len) + dict_plain`)
+/// within `QUERY_UNPACK_LIMIT`, and strictly monotonic, gap-free coverage of every chunk's
+/// `plain_len` by `heads`.
 priv fn close_decode_bucket_header_with(
     hdr_bytes: [u8],
     expected: blood_core.ContentDigest,
@@ -629,7 +831,7 @@ priv fn close_decode_bucket_header_with(
     ) ?? return .None
     if hdr.heads.len() != count.to_u64() { return .None }
     if count == 0u32 {
-        if !hdr.chunks.is_empty() || hl != fl { return .None }
+        if !hdr.chunks.is_empty() || hdr.ref_dict is .Some(_) || hl != fl { return .None }
         return .Some((hdr_plain_len, move hdr))
     }
     if hdr.chunks.is_empty() || hdr.chunks.len() > hdr.heads.len() { return .None }
@@ -639,6 +841,17 @@ priv fn close_decode_bucket_header_with(
         let rlen = ch.raw_len.to_u64()
         let plen = ch.plain_len.to_u64()
         if rlen < CLOSE_FRAME_MIN || plen == 0u64 || plen > QUERY_UNPACK_LIMIT - total_plain || rlen > fl - cur {
+            return .None
+        }
+        total_plain += plen
+        cur += rlen
+    }
+    if hdr.ref_dict is .Some(dc) {
+        let rlen = dc.raw_len.to_u64()
+        let plen = dc.plain_len.to_u64()
+        if !close_ref_dict_lens_ok(rlen, plen) ||
+            plen > QUERY_UNPACK_LIMIT - total_plain || rlen > fl - cur
+        {
             return .None
         }
         total_plain += plen
@@ -687,33 +900,51 @@ priv fn close_inflate_body_chunk_into(
         plain.len() == want_plain_len.to_u64()
 }
 
-/// Unpacks one `blood.Unit` slice from an already-verified chunk payload and checks its eager
-/// scalar invariants.
+/// Verifies one uncompressed `.RefDict` frame (`flags == 0`) so callers can slice its payload
+/// `frame[CLOSE_FRAME_HEADER..CLOSE_FRAME_HEADER + want_plain_len]` without copying.
+priv fn close_verify_ref_dict(
+    frame: [u8], want_plain_len: u32, want_digest: blood_core.ContentDigest,
+) -> bool {
+    let plen = want_plain_len.to_u64()
+    if !close_ref_dict_lens_ok(frame.len(), plen) || frame[0] != 0u8 { return false }
+    if close_frame_plain_len(frame) != .Some(plen) { return false }
+    close_frame_verify(.RefDict, frame, .Some(want_digest)) is .Some(_)
+}
+
+/// Unpacks one `(blood.Unit, LinkUnit.refs)` slice from an already-verified chunk payload using the
+/// bucket's verified `dict_plain` bytes, checking eager scalar invariants and canonical `refs_digest`.
 priv fn close_unpack_unit_slice(
     slice: [u8],
+    dict_plain: [u8],
     want_hash: blood.Hash,
     want_body_len: u32,
     want_strings_len: u32,
     want_urefs_len: u32,
-) -> Option<blood.Unit> {
+    want_refs_len: u32,
+    want_refs_digest: blood.Hash,
+    mut rbuf: Vec<u8>,
+) -> Option<(blood.Unit, Vec<Option<blood.Hash>>)> {
     let res = try {
         let r = query_reader_within(slice, QUERY_UNPACK_LIMIT)?
         let u = close_unpack_raw_unit(slice, mut r)?
+        let refs = close_unpack_dict_refs(slice, mut r, dict_plain, want_refs_len.to_u64())?
         bind.finished(slice, r)?
-        u
+        (u, refs)
     }
-    let .Ok(u) = move res else { return .None }
+    let .Ok((u, refs)) = move res else { return .None }
     if !u.hash.eq(want_hash) ||
         u.body.len() != want_body_len.to_u64() ||
         u.strings.len() != want_strings_len.to_u64() ||
-        u.refs.len() != want_urefs_len.to_u64()
+        u.refs.len() != want_urefs_len.to_u64() ||
+        refs.len() != want_refs_len.to_u64() ||
+        !resolved_refs_digest_into(refs.view_of(), mut rbuf).eq(want_refs_digest)
     {
         return .None
     }
-    .Some(move u)
+    .Some((move u, move refs))
 }
 
-/// Eagerly verifies and decodes one full v14 `u-` bucket file into `(total_plain_len, items)`.
+/// Eagerly verifies and decodes one full v16 `u-` bucket file into `(total_plain_len, items)`.
 priv fn close_decode_bucket_with(
     raw: [u8],
     expected: blood_core.ContentDigest,
@@ -729,18 +960,31 @@ priv fn close_decode_bucket_with(
     let (hdr_plain, hdr) = close_decode_bucket_header_with(
         raw[0..hl], expected, hdr_len, file_len, count, mut scratch, mut plain,
     ) ?? return .None
-    let CloseBucketHeader { heads, chunks } = move hdr
+    let CloseBucketHeader { heads, chunks, ref_dict } = move hdr
     let spans = close_chunk_spans_of(hdr_len, chunks.view_of())
+    let dict_span = close_ref_dict_span_of(hdr_len, spans.view_of(), ref_dict)
     let total_plain = hdr_plain
     for sp in spans { total_plain = std.u64.saturating_add(total_plain, sp.plain_len.to_u64()) }
+    let dict_plain: [u8] = match dict_span {
+        .Some(ds) => {
+            let doff = ds.offset.to_u64()
+            let dlen = ds.raw_len.to_u64()
+            let dplen = ds.plain_len.to_u64()
+            if !close_verify_ref_dict(raw[doff..doff + dlen], ds.plain_len, ds.digest) { return .None }
+            total_plain = std.u64.saturating_add(total_plain, dplen)
+            raw[doff + CLOSE_FRAME_HEADER..doff + CLOSE_FRAME_HEADER + dplen]
+        }
+        .None => b""
+    }
+    let rbuf: Vec<u8> = []
     let items: Vec<CloseBucketItem> = Vec.with_capacity(heads.len())
     let cur_chunk: Option<u32> = .None
     let cur_peak: u64 = 0u64
     for h in move heads {
         let CloseBucketHead {
             unit_index, id, content, content_digest, unit_hash,
-            body_len, strings_len, urefs_len, quote_refs,
-            refs, symbol, origin, inst_digest, stub_marks,
+            body_len, strings_len, urefs_len, refs_len, refs_digest, quote_refs,
+            symbol, origin, inst_digest, stub_marks,
             chunk, in_off, in_len,
         } = move h
         if cur_chunk != .Some(chunk) {
@@ -760,10 +1004,10 @@ priv fn close_decode_bucket_with(
         let uo = in_off.to_u64()
         let ul = in_len.to_u64()
         let decoded = close_unpack_unit_slice(
-            plain.view_of()[uo..uo + ul],
-            unit_hash, body_len, strings_len, urefs_len,
+            plain.view_of()[uo..uo + ul], dict_plain,
+            unit_hash, body_len, strings_len, urefs_len, refs_len, refs_digest, mut rbuf,
         )
-        let .Some(u) = move decoded else {
+        let .Some((u, refs)) = move decoded else {
             vec_scratch_release(mut plain, cur_peak)
             return .None
         }
@@ -784,9 +1028,9 @@ priv fn close_decode_bucket_with(
     .Some((total_plain, move items))
 }
 
-/// Verifies that `path` holds a v14 `u-` bucket matching `bref`: checks exact file length, verifies
+/// Verifies that `path` holds a v16 `u-` bucket matching `bref`: checks exact file length, verifies
 /// and unpacks the leading `.Bucket` header frame, and verifies every contiguous `.UnitBody` chunk
-/// frame trailer and declared `plain_len` without inflating any chunk.
+/// frame and optional trailing `.RefDict` frame trailer and declared `plain_len` without inflating.
 priv fn close_file_matches_bucket(path: str, bref: CloseBucketRef) -> bool needs { std.sys.Fs } {
     if bref.count == 0u32 || !close_bucket_ref_in_bounds(bref) { return false }
     let fl = bref.file_len.to_u64()
@@ -806,6 +1050,12 @@ priv fn close_file_matches_bucket(path: str, bref: CloseBucketRef) -> bool needs
         let frame = bytes[cur..cur + rlen]
         if close_frame_verify(.UnitBody, frame, .Some(ch.digest)) is .None { return false }
         if close_frame_plain_len(frame) != .Some(ch.plain_len.to_u64()) { return false }
+        cur += rlen
+    }
+    if hdr.ref_dict is .Some(dc) {
+        let rlen = dc.raw_len.to_u64()
+        let frame = bytes[cur..cur + rlen]
+        if !close_verify_ref_dict(frame, dc.plain_len, dc.digest) { return false }
         cur += rlen
     }
     cur == fl
@@ -875,6 +1125,8 @@ priv fn close_build_body_reuse(
                     unit_index: h.unit_index,
                     content_digest: h.content_digest,
                     unit_hash: h.unit_hash,
+                    refs_len: h.refs_len,
+                    refs_digest: h.refs_digest,
                     rel_chunk: (h.chunk.to_u64() - c_lo).to_u32(),
                     in_off: h.in_off,
                     in_len: h.in_len,
@@ -889,7 +1141,7 @@ priv fn close_build_body_reuse(
         }
         g_lo = g_hi
     }
-    .Some(CloseBodyReuse { raw: move raw, groups: move groups })
+    .Some(CloseBodyReuse { raw: move raw, ref_dict: hdr.ref_dict, groups: move groups })
 }
 
 priv fn close_open_bucket_fd(path: str, want_len: u64) -> std.os.Fd needs { std.sys.Fs } fails { BodyFault } {
@@ -942,123 +1194,295 @@ priv fn close_read_bucket_header_bytes(
     std.bytes.Bytes.into_vec(move buf)
 }
 
-/// Loads, verifies, and unpacks every requested unit body in `refs` order. Opens each touched `u-`
-/// bucket file once, reads and inflates each requested `.UnitBody` chunk once in ascending chunk
-/// order via `read_at`, and deduplicates identical handles within the same call.
-priv fn close_load_many(
-    s: CloseBodyStore, refs: [LazyBodyRef],
-) -> Vec<blood.Unit> needs { std.sys.Fs } fails { BodyFault } {
-    if refs.is_empty() { return [] }
+/// One contiguous byte range read from a `u-` bucket file, coalescing adjacent requested
+/// `.UnitBody` chunks (and the trailing `.RefDict` frame when adjacent) into one `read_at`.
+priv struct CloseRawRun {
+    priv file_off: u32
+    priv bytes: Vec<u8>
+}
+
+priv struct CloseBucketLoadJob {
+    priv bucket: u64
+    priv order: Vec<u64>
+    priv runs: Vec<CloseRawRun>
+    priv need_dict: bool
+}
+
+priv fn close_push_coalesced_range(mut ranges: Vec<(u64, u64)>, off: u64, len: u64) {
+    if !ranges.is_empty() {
+        let li = ranges.len() - 1u64
+        let (po, pl) = ranges[li]
+        if po + pl == off && len <= QUERY_UNPACK_LIMIT - pl {
+            ranges[li] = (po, pl + len)
+            return
+        }
+    }
+    ranges.push((off, len))
+}
+
+priv fn close_read_bucket_load_job(
+    bi: u64, b: CloseBodyBucket, items: [LazyUnitBody], move order: Vec<u64>,
+) -> CloseBucketLoadJob needs { std.sys.Fs } fails { BodyFault } {
+    if order.len() > 1u64 {
+        // cache-key: order-independent: orders read_at requests by (chunk, in_off); each slice is hashed alone and placed at slots[idx]
+        order.sort_by(|a: u64, c: u64| -> Ordering {
+            items[a].handle.chunk.cmp(items[c].handle.chunk)
+                .then(items[a].handle.in_off.cmp(items[c].handle.in_off))
+                .then(a.cmp(c))
+        })
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let prev_chunk: Option<u32> = .None
+    let need_dict = false
+    for idx in order {
+        let r = items[idx].handle
+        if r.refs_len > 0u32 { need_dict = true }
+        if prev_chunk != .Some(r.chunk) {
+            let sp = b.chunks[r.chunk.to_u64()]
+            close_push_coalesced_range(mut ranges, sp.offset.to_u64(), sp.raw_len.to_u64())
+            prev_chunk = .Some(r.chunk)
+        }
+    }
+    if need_dict {
+        if b.ref_dict is .Some(ds) {
+            if !close_span_in_bounds(ds, b.hdr_len, b.file_len) ||
+                !close_ref_dict_lens_ok(ds.raw_len.to_u64(), ds.plain_len.to_u64())
+            {
+                fail BodyFault.Damaged
+            }
+            close_push_coalesced_range(mut ranges, ds.offset.to_u64(), ds.raw_len.to_u64())
+        } else {
+            need_dict = false
+        }
+    }
+    let fd = close_open_bucket_fd(b.path, b.file_len.to_u64())?
+    defer std.sys.close_quiet(move fd)
+    let runs: Vec<CloseRawRun> = Vec.with_capacity(ranges.len())
+    for (roff, rlen) in ranges {
+        let buf = std.bytes.Bytes.with_capacity(std.num.min<u64>(rlen, CLOSE_READ_PREALLOC_CAP))
+        close_read_fd_range(fd, roff, rlen, mut buf)?
+        runs.push(CloseRawRun { file_off: roff.to_u32(), bytes: std.bytes.Bytes.into_vec(move buf) })
+    }
+    CloseBucketLoadJob { bucket: bi, order: move order, runs: move runs, need_dict }
+}
+
+@inline
+priv fn close_locate_run(runs: [CloseRawRun], sp: CloseBodyChunkSpan, mut run_i: u64) -> Option<(u64, u64)> {
+    let off = sp.offset.to_u64()
+    let len = sp.raw_len.to_u64()
+    while run_i < runs.len() {
+        let ro = runs[run_i].file_off.to_u64()
+        let rl = runs[run_i].bytes.len()
+        if off < ro { return .None }
+        let rel = off - ro
+        if rel <= rl && len <= rl - rel { return .Some((run_i, rel)) }
+        run_i += 1u64
+    }
+    .None
+}
+
+/// Pure verifier/decoder for one [[CloseBucketLoadJob]], shared by serial and parallel
+/// [[close_load_many_with_workers]]. Deduplicates identical `(handle, refs_digest)` requests.
+priv fn close_decode_loaded_bucket(
+    job: CloseBucketLoadJob,
+    b: CloseBodyBucket,
+    items: [LazyUnitBody],
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut plain: Vec<u8>,
+    mut rbuf: Vec<u8>,
+) -> Option<Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)>> {
+    let dict_plain: [u8] = if job.need_dict {
+        let .Some(ds) = b.ref_dict else { return .None }
+        if job.runs.is_empty() { return .None }
+        let di_cur = job.runs.len() - 1u64
+        let (dri, drel) = close_locate_run(job.runs.view_of(), ds, mut di_cur) ?? return .None
+        let dframe = job.runs[dri].bytes.view_of()[drel..drel + ds.raw_len.to_u64()]
+        if !close_verify_ref_dict(dframe, ds.plain_len, ds.digest) { return .None }
+        dframe[CLOSE_FRAME_HEADER..CLOSE_FRAME_HEADER + ds.plain_len.to_u64()]
+    } else {
+        b""
+    }
+    let out: Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)> = Vec.with_capacity(job.order.len())
+    let cur_chunk: Option<u32> = .None
+    let cur_peak: u64 = 0u64
+    let prev_idx: Option<u64> = .None
+    let run_i: u64 = 0u64
+    for idx in job.order {
+        let r = items[idx].handle
+        if prev_idx is .Some(pi) && items[pi].handle == r && items[pi].refs_digest.eq(items[idx].refs_digest) {
+            let li = out.len() - 1u64
+            // hand: clone until callers share duplicate lazy-load outputs by reference
+            let dup = (idx, out[li].1.clone(), out[li].2.clone())
+            out.push(move dup)
+            continue
+        }
+        if cur_chunk != .Some(r.chunk) {
+            if cur_chunk is .Some(_) { vec_scratch_release(mut plain, cur_peak) }
+            let sp = b.chunks[r.chunk.to_u64()]
+            let (ri, rel) = close_locate_run(job.runs.view_of(), sp, mut run_i) ?? return .None
+            let frame = job.runs[ri].bytes.view_of()[rel..rel + sp.raw_len.to_u64()]
+            if !close_inflate_body_chunk_into(frame, sp.plain_len, sp.digest, mut scratch, mut plain) {
+                vec_scratch_release(mut plain, sp.plain_len.to_u64())
+                return .None
+            }
+            cur_chunk = .Some(r.chunk)
+            cur_peak = sp.plain_len.to_u64()
+        }
+        let uo = r.in_off.to_u64()
+        let ul = r.in_len.to_u64()
+        let decoded = close_unpack_unit_slice(
+            plain.view_of()[uo..uo + ul], dict_plain,
+            r.unit_hash, r.body_len, r.strings_len, r.urefs_len,
+            r.refs_len, items[idx].refs_digest, mut rbuf,
+        )
+        let .Some((u, refs)) = move decoded else {
+            vec_scratch_release(mut plain, cur_peak)
+            return .None
+        }
+        out.push((idx, move u, move refs))
+        prev_idx = .Some(idx)
+    }
+    vec_scratch_release(mut plain, cur_peak)
+    .Some(move out)
+}
+
+priv fn close_decode_loaded_slice(
+    s: CloseBodyStore, items: [LazyUnitBody], jobs: [CloseBucketLoadJob], sl: WorkSlice,
+) -> Option<Vec<Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)>>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    let rbuf: Vec<u8> = []
+    let out: Vec<Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)>> = Vec.with_capacity(sl.hi - sl.lo)
+    for ji in sl.lo..sl.hi {
+        let job = jobs[ji]
+        let .Some(b) = s.buckets[job.bucket] else { return .None }
+        let rows = close_decode_loaded_bucket(
+            job, b, items, mut scratch, mut plain, mut rbuf,
+        ) ?? return .None
+        out.push(move rows)
+    }
+    .Some(move out)
+}
+
+/// Loads, verifies, and unpacks every requested `(blood.Unit, LinkUnit.refs)` in `items` order.
+/// Opens each touched `u-` bucket file once, coalesces adjacent requested `.UnitBody` chunks (and
+/// the trailing `.RefDict` frame when any requested unit has `refs_len > 0`) into minimal `read_at`
+/// calls, and runs pure verification/inflation/unpacking across up to `max_workers` `Tasks.Live`
+/// threads once the batch meets `CLOSE_PAR_BUCKETS_MIN` and `CLOSE_PAR_UNITS_MIN`.
+priv fn close_load_many_with_workers(
+    s: CloseBodyStore, items: [LazyUnitBody], max_workers: u64,
+) -> Vec<(blood.Unit, Vec<Option<blood.Hash>>)> needs { std.sys.Fs } fails { BodyFault } {
+    if items.is_empty() { return [] }
     let groups: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..s.buckets.len()]
-    for i in 0..refs.len() {
-        let r = refs[i]
+    let active: u64 = 0u64
+    for i in 0..items.len() {
+        let r = items[i].handle
         let bi = r.bucket.to_u64()
         if bi >= s.buckets.len() { fail BodyFault.Damaged }
         let .Some(b) = s.buckets[bi] else { fail BodyFault.Damaged }
         let ci = r.chunk.to_u64()
         if ci >= b.chunks.len() { fail BodyFault.Damaged }
         let sp = b.chunks[ci]
-        if sp.raw_len.to_u64() < CLOSE_FRAME_MIN ||
-            sp.plain_len.to_u64() > QUERY_UNPACK_LIMIT ||
-            sp.offset < b.hdr_len ||
-            sp.offset > b.file_len ||
-            sp.raw_len > b.file_len - sp.offset ||
+        if !close_span_in_bounds(sp, b.hdr_len, b.file_len) ||
             r.in_len == 0u32 ||
             r.in_off > sp.plain_len ||
             r.in_len > sp.plain_len - r.in_off
         {
             fail BodyFault.Damaged
         }
+        if groups[bi].is_empty() { active += 1u64 }
         groups[bi].push(i)
     }
-    let slots: Vec<Option<blood.Unit>> = [Option<blood.Unit>.None for _ in 0..refs.len()]
-    let raw = std.bytes.Bytes.new()
-    let scratch = std.compress.zstd.DecompressScratch.new()
-    let plain: Vec<u8> = []
-    for bi in 0..groups.len() {
-        if groups[bi].is_empty() { continue }
-        let .Some(b) = s.buckets[bi] else { fail BodyFault.Damaged }
-        let order = std.mem.take(mut groups[bi])
-        if order.len() > 1u64 {
-            order.sort_by(|a: u64, c: u64| -> Ordering {
-                refs[a].chunk.cmp(refs[c].chunk)
-                    .then(refs[a].in_off.cmp(refs[c].in_off))
-                    .then(a.cmp(c))
-            })
-        }
-        let fd = close_open_bucket_fd(b.path, b.file_len.to_u64())?
-        defer std.sys.close_quiet(move fd)
-        let cur_chunk: Option<u32> = .None
-        let cur_peak: u64 = 0u64
-        let prev_idx: Option<u64> = .None
-        for idx in order {
-            let r = refs[idx]
-            if prev_idx is .Some(pi) && refs[pi] == r {
-                let dup: Option<blood.Unit> = match slots[pi] {
-                    .Some(prev_u) => .Some(prev_u.clone())
-                    .None => .None
+    let slots: Vec<Option<(blood.Unit, Vec<Option<blood.Hash>>)>> = [Option<(blood.Unit, Vec<Option<blood.Hash>>)>.None for _ in 0..items.len()]
+    let ran_par = false
+    if max_workers > 1u64 && active >= CLOSE_PAR_BUCKETS_MIN && items.len() >= CLOSE_PAR_UNITS_MIN {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            let width = std.num.min<u64>(std.tasks.Tasks.width(), max_workers)
+            if width > 1u64 {
+                ran_par = true
+                let jobs: Vec<CloseBucketLoadJob> = Vec.with_capacity(active)
+                // Stop reading at the first bucket fault, then verify already-read earlier buckets
+                // first so lowest-bucket fault ordering matches the serial path.
+                let read_fault: Option<BodyFault> = .None
+                for bi in 0..groups.len() {
+                    if groups[bi].is_empty() { continue }
+                    let .Some(b) = s.buckets[bi] else { read_fault = .Some(.Damaged); break }
+                    let order = std.mem.take(mut groups[bi])
+                    // cache-key: order-independent: orders read_at requests by (chunk, in_off); each slice is verified alone and placed at slots[idx]
+                    match try close_read_bucket_load_job(bi, b, items, move order) {
+                        .Ok(job) => jobs.push(move job)
+                        .Err(fault) => { read_fault = .Some(fault); break }
+                    }
                 }
-                if dup is .Some(_) {
-                    slots[idx] = move dup
-                    continue
+                if !jobs.is_empty() {
+                    let slices = work_slices(jobs.len(), width)
+                    let parts: Vec<Option<Vec<Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)>>>> =
+                        std.tasks.par_map(slices.view_of(), |sl: WorkSlice| -> Option<Vec<Vec<(u64, blood.Unit, Vec<Option<blood.Hash>>)>>> {
+                            close_decode_loaded_slice(s, items, jobs.view_of(), sl)
+                        })
+                    jobs = []
+                    for part in move parts {
+                        let .Some(brows) = move part else { fail BodyFault.Damaged }
+                        for rows in move brows {
+                            for (idx, u, refs) in move rows { slots[idx] = .Some((move u, move refs)) }
+                        }
+                    }
                 }
+                if read_fault is .Some(fault) { fail fault }
             }
-            if cur_chunk != .Some(r.chunk) {
-                if cur_chunk is .Some(_) { vec_scratch_release(mut plain, cur_peak) }
-                let sp = b.chunks[r.chunk.to_u64()]
-                close_read_fd_range(fd, sp.offset.to_u64(), sp.raw_len.to_u64(), mut raw)?
-                let ok = close_inflate_body_chunk_into(
-                    raw.view_of(), sp.plain_len, sp.digest, mut scratch, mut plain,
-                )
-                pack_scratch_release(mut raw)
-                if !ok {
-                    vec_scratch_release(mut plain, sp.plain_len.to_u64())
-                    fail BodyFault.Damaged
-                }
-                cur_chunk = .Some(r.chunk)
-                cur_peak = sp.plain_len.to_u64()
-            }
-            let uo = r.in_off.to_u64()
-            let ul = r.in_len.to_u64()
-            let decoded = close_unpack_unit_slice(
-                plain.view_of()[uo..uo + ul],
-                r.unit_hash, r.body_len, r.strings_len, r.urefs_len,
-            )
-            let .Some(u) = move decoded else { fail BodyFault.Damaged }
-            slots[idx] = .Some(move u)
-            prev_idx = .Some(idx)
         }
-        vec_scratch_release(mut plain, cur_peak)
     }
-    let out: Vec<blood.Unit> = Vec.with_capacity(refs.len())
+    if !ran_par {
+        let scratch = std.compress.zstd.DecompressScratch.new()
+        let plain: Vec<u8> = []
+        let rbuf: Vec<u8> = []
+        for bi in 0..groups.len() {
+            if groups[bi].is_empty() { continue }
+            let .Some(b) = s.buckets[bi] else { fail BodyFault.Damaged }
+            let order = std.mem.take(mut groups[bi])
+            // cache-key: order-independent: orders read_at requests by (chunk, in_off); each slice is verified alone and placed at slots[idx]
+            let job = close_read_bucket_load_job(bi, b, items, move order)?
+            let rows = close_decode_loaded_bucket(
+                job, b, items, mut scratch, mut plain, mut rbuf,
+            ) ?? fail BodyFault.Damaged
+            for (idx, u, refs) in move rows { slots[idx] = .Some((move u, move refs)) }
+        }
+    }
+    let out: Vec<(blood.Unit, Vec<Option<blood.Hash>>)> = Vec.with_capacity(items.len())
     for slot in move slots {
-        let .Some(u) = move slot else { fail BodyFault.Damaged }
-        out.push(move u)
+        let .Some(pair) = move slot else { fail BodyFault.Damaged }
+        out.push(move pair)
     }
     out
 }
 
-/// Single checked batch loader for both `ClosedBundle` and emission: loads every requested body in
-/// `items` order, checks cardinality and `quote_refs` parity against each decoded `blood.Unit`, and
-/// on `Missing`, `Damaged`, or a `quote_refs` mismatch removes a writable close-cache manifest under
-/// `close-cache.lock` when it still references the broken bucket. `Storage` faults never evict.
+priv fn close_load_many(
+    s: CloseBodyStore, items: [LazyUnitBody],
+) -> Vec<(blood.Unit, Vec<Option<blood.Hash>>)> needs { std.sys.Fs } fails { BodyFault } {
+    close_load_many_with_workers(s, items, CLOSE_ENCODE_WORKERS_MAX)?
+}
+
+/// Single checked batch loader for both `ClosedBundle` and emission: loads every requested
+/// `(blood.Unit, LinkUnit.refs)` in `items` order, checks cardinality, `refs_digest`, and
+/// `quote_refs` parity against each decoded payload, and on `Missing`, `Damaged`, or a mismatch
+/// removes a writable close-cache manifest under `close-cache.lock` when it still references the
+/// broken bucket. `Storage` faults never evict.
 pub fn CloseBodyStore.load_verified(
     s: CloseBodyStore, items: [LazyUnitBody],
-) -> Vec<blood.Unit> needs { std.sys.Fs } fails { BodyFault } {
+) -> Vec<(blood.Unit, Vec<Option<blood.Hash>>)> needs { std.sys.Fs } fails { BodyFault } {
     if items.is_empty() { return [] }
-    let refs: Vec<LazyBodyRef> = [it.handle for it in items]
-    let loaded = match try close_load_many(s, refs.view_of()) {
+    let loaded = match try close_load_many(s, items) {
         .Ok(v) => move v
         .Err(fault) => {
             if fault is .Missing | .Damaged {
-                let _ = close_invalidate_manifest(s, .ProbeRefs, refs.view_of())
+                let _ = close_invalidate_manifest(s, .ProbeRefs, items)
             }
             fail fault
         }
     }
     if loaded.len() != items.len() { fail BodyFault.Damaged }
     for k in 0..items.len() {
-        if !close_quote_refs_match(loaded[k].refs.view_of(), items[k].quote_refs.view_of()) {
+        if !close_quote_refs_match(loaded[k].0.refs.view_of(), items[k].quote_refs.view_of()) {
             let _ = close_invalidate_manifest(s, .BucketMismatch { bucket: items[k].handle.bucket }, [])
             fail BodyFault.Damaged
         }

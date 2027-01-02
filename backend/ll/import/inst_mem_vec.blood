@@ -1,0 +1,2449 @@
+namespace backend.ll
+
+// Memory, GEP, atomic, aggregate, vector element, and shufflevector instruction lowering.
+
+priv fn lli_fact_target_inst(f: backend.ir.Func, val: backend.ir.Val, want_ty: backend.ir.Ty) -> Option<backend.ir.InstId> {
+    let .Some(did) = f.def_inst(val) else { return .None }
+    if did.idx() >= f.insts.len() { return .None }
+    let di = f.insts[did.idx()]
+    if di.op != .Load && di.op != .Call && di.op != .CallIndirect { return .None }
+    if di.op != .Load && (di.flags & backend.ir.CALL_MUSTTAIL) != 0 { return .None }
+    if di.has_multi_res() || di.res != val.id || di.ty != want_ty { return .None }
+    .Some(did)
+}
+
+// Attach a non-wrapping unsigned `!range` (already gated on `noundef` and `!CALL_MUSTTAIL`)
+// to `Func`'s compact `ValFact` side table; fall back to `Assume` for wrapping/signed
+// ranges or results not directly produced by a `Load`/`Call`/`CallIndirect`.
+priv fn lli_attach_range_fact(ctx: ImportState, mut f: backend.ir.Func, blk: backend.ir.BlockId, tid: u32, v: LliVal, rng: LliRangeMeta) {
+    if !rng.valid { return }
+    if lli_small_int_width(ctx.types, tid) != 0 || lli_is_half_ty(ctx, tid) { return }
+    let .Some(it) = lli_to_ir_ty(ctx.types, tid) else { return }
+    if it != .I8 && it != .I16 && it != .I32 && it != .I64 { return }
+    if v is .Scalar(val) {
+        let mask = it.mask64()
+        let lo = rng.lo & mask
+        let hi = rng.hi & mask
+        if lo < hi {
+            if lli_fact_target_inst(f, val, it) is .Some(did) {
+                f.set_fact(did, .URange(lo, hi))
+                return
+            }
+        }
+    }
+    lli_emit_range_assume(ctx, mut f, blk, tid, v, rng)
+}
+
+// Attach `!nonnull` (already gated on `noundef`) to `Func`'s compact `ValFact` side table,
+// falling back to `Assume` if `v` is not directly defined by a `Load`/`Call`/`CallIndirect`.
+priv fn lli_attach_nonnull_fact(types: LliTypeTable, mut f: backend.ir.Func, blk: backend.ir.BlockId, tid: u32, v: LliVal) {
+    let .Some(it) = lli_to_ir_ty(types, tid) else { return }
+    if it != .Ptr { return }
+    if v is .Scalar(val) {
+        if lli_fact_target_inst(f, val, .Ptr) is .Some(did) {
+            f.set_fact(did, .NonNull)
+            return
+        }
+    }
+    lli_emit_nonnull_assume(types, mut f, blk, tid, v)
+}
+
+priv const LLI_PENDING_LINEAR_MAX: u64 = 8
+priv const LLI_PENDING_EMIT_CAP: u8 = 4
+priv const LLI_POISON_WALK_DEPTH: u8 = 4
+priv const LLI_POISON_WALK_MAX: u64 = 16
+
+priv fn lli_pending_fact_push(mut fctx: ImportFuncState, pf: LliPendingFact) {
+    let idx = fctx.pending_facts.len()
+    if idx == LLI_PENDING_LINEAR_MAX {
+        for i in 0..idx {
+            let vid = fctx.pending_facts[i].val.id
+            fctx.pending_by_val.insert(vid, i.to_u32())
+        }
+    }
+    fctx.pending_facts.push(pf)
+    if idx >= LLI_PENDING_LINEAR_MAX {
+        fctx.pending_by_val.insert(pf.val.id, idx.to_u32())
+    }
+}
+
+priv fn lli_pending_fact_find(fctx: ImportFuncState, vid: u32) -> u32 {
+    let n = fctx.pending_facts.len()
+    if n <= LLI_PENDING_LINEAR_MAX {
+        for i in 0..n {
+            if fctx.pending_facts[i].val.id == vid { return i.to_u32() }
+        }
+        return backend.ir.NONE
+    }
+    fctx.pending_by_val.lookup(vid) ?? backend.ir.NONE
+}
+
+priv fn lli_find_def_pos(f: backend.ir.Func, blk: backend.ir.BlockId, did: backend.ir.InstId) -> u32 {
+    let bi = blk.idx()
+    if bi >= f.blocks.len() { return backend.ir.NONE }
+    let n = f.blocks[bi].insts.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if f.blocks[bi].insts[i].id == did.id { return i.to_u32() }
+        if n - i >= 8 { break }
+    }
+    backend.ir.NONE
+}
+
+// Record a `!range` metadata attachment lacking `noundef` as a deferred poison fact.
+// It is never emitted unconditionally; only an immediate-UB-on-poison sink may realize it.
+priv fn lli_record_pending_range(
+    ctx: ImportState,
+    f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    tid: u32,
+    v: LliVal,
+    rng: LliRangeMeta,
+) {
+    if !rng.valid { return }
+    if lli_small_int_width(ctx.types, tid) != 0 || lli_is_half_ty(ctx, tid) { return }
+    let .Some(it) = lli_to_ir_ty(ctx.types, tid) else { return }
+    if it != .I8 && it != .I16 && it != .I32 && it != .I64 { return }
+    let .Scalar(val) = v else { return }
+    if val.is_none() { return }
+    let mask = it.mask64()
+    let lo = rng.lo & mask
+    let hi = rng.hi & mask
+    if lo == hi { return }
+    if lo > hi && it.sext64(lo) >= it.sext64(hi) { return }
+    let .Some(did) = lli_fact_target_inst(f, val, it) else { return }
+    let def_pos = lli_find_def_pos(f, blk, did)
+    lli_pending_fact_push(mut fctx, LliPendingFact {
+        lo,
+        hi,
+        val,
+        def_inst: did,
+        def_blk: blk,
+        def_pos,
+        tid,
+        last_emit_blk: backend.ir.NONE,
+        emit_count: 0,
+        nonnull: false,
+        done: false,
+    })
+}
+
+// Record a `!nonnull` metadata attachment lacking `noundef` as a deferred poison fact.
+priv fn lli_record_pending_nonnull(
+    types: LliTypeTable,
+    f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    tid: u32,
+    v: LliVal,
+) {
+    let .Some(it) = lli_to_ir_ty(types, tid) else { return }
+    if it != .Ptr { return }
+    let .Scalar(val) = v else { return }
+    if val.is_none() { return }
+    let .Some(did) = lli_fact_target_inst(f, val, .Ptr) else { return }
+    let def_pos = lli_find_def_pos(f, blk, did)
+    lli_pending_fact_push(mut fctx, LliPendingFact {
+        lo: 0,
+        hi: 0,
+        val,
+        def_inst: did,
+        def_blk: blk,
+        def_pos,
+        tid,
+        last_emit_blk: backend.ir.NONE,
+        emit_count: 0,
+        nonnull: true,
+        done: false,
+    })
+}
+
+// True iff every instruction strictly after `def_pos` in `blk` (up to the current
+// end of `blk`, right before the sink) cannot trap, diverge, or perform an
+// observable side effect, so reaching `def_inst` guarantees reaching the sink.
+priv fn lli_block_tail_guaranteed_transfer(f: backend.ir.Func, blk: backend.ir.BlockId, def_pos: u32, def_inst: backend.ir.InstId) -> bool {
+    if def_pos == backend.ir.NONE { return false }
+    let bi = blk.idx()
+    if bi >= f.blocks.len() { return false }
+    let dp = def_pos.to_u64()
+    let ni = f.blocks[bi].insts.len()
+    if dp >= ni || f.blocks[bi].insts[dp].id != def_inst.id { return false }
+    let start = dp + 1
+    for i in start..ni {
+        let iid = f.blocks[bi].insts[i]
+        if iid.is_none() || iid.idx() >= f.insts.len() { return false }
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume || inst.op == .LifetimeStart || inst.op == .LifetimeEnd {
+            continue
+        }
+        if inst.op == .Load {
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 || (inst.flags & backend.ir.MEM_NOTRAP) == 0 {
+                return false
+            }
+            continue
+        }
+        if !inst.op.is_pure_notrap() { return false }
+    }
+    true
+}
+
+priv fn lli_materialize_pending_fact(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    pf_idx: u64,
+) {
+    let pf = fctx.pending_facts[pf_idx]
+    if pf.done || pf.last_emit_blk == blk.id { return }
+    let in_def_blk = blk.id == pf.def_blk.id
+    if in_def_blk && (pf.nonnull || pf.lo < pf.hi) {
+        if f.fact_of(pf.def_inst) is .None &&
+           lli_block_tail_guaranteed_transfer(f, blk, pf.def_pos, pf.def_inst) {
+            if pf.nonnull {
+                f.set_fact(pf.def_inst, .NonNull)
+            } else {
+                f.set_fact(pf.def_inst, .URange(pf.lo, pf.hi))
+            }
+            if f.fact_of(pf.def_inst) is .Some(_) {
+                fctx.pending_facts[pf_idx].done = true
+                return
+            }
+        }
+    }
+    if pf.emit_count >= LLI_PENDING_EMIT_CAP { return }
+    if pf.nonnull {
+        lli_emit_nonnull_assume(ctx.types, mut f, blk, pf.tid, .Scalar(pf.val))
+    } else {
+        let rng = LliRangeMeta { valid: true, lo: pf.lo, hi: pf.hi }
+        lli_emit_range_assume(ctx, mut f, blk, pf.tid, .Scalar(pf.val), rng)
+    }
+    fctx.pending_facts[pf_idx].last_emit_blk = blk.id
+    fctx.pending_facts[pf_idx].emit_count = pf.emit_count + 1
+    if in_def_blk {
+        fctx.pending_facts[pf_idx].done = true
+    }
+}
+
+// Walk backward from an immediate-UB-on-poison sink operand through scalar IR ops
+// that unconditionally propagate LLVM poison. Returns remaining node budget.
+priv fn lli_flush_poison_walk(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    v: backend.ir.Val,
+    depth: u8,
+    budget: u64,
+) -> u64 {
+    if v.is_none() || budget == 0 { return budget }
+    let vi = v.idx()
+    if vi >= f.val_def.len() { return budget }
+    let rem = budget - 1
+    let pfi = lli_pending_fact_find(fctx, v.id)
+    if pfi != backend.ir.NONE {
+        lli_materialize_pending_fact(ctx, mut f, mut fctx, blk, pfi.to_u64())
+        return rem
+    }
+    if depth >= LLI_POISON_WALK_DEPTH || rem == 0 { return rem }
+    // Never follow ValDefKind.Alias or block params (phi).
+    let d = f.val_def[vi]
+    if d.kind != .Inst { return rem }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() { return rem }
+    let inst = f.insts[oi]
+    if inst.ty.is_vec() { return rem }
+    let nd = depth + 1
+    match inst.op {
+        .ICmp | .IAdd | .ISub | .IMul | .And | .Or | .Xor | .Shl | .LShr | .AShr | .PtrAdd => {
+            let a = backend.ir.Val { id: inst.a }
+            let b = backend.ir.Val { id: inst.b }
+            let r1 = lli_flush_poison_walk(ctx, mut f, mut fctx, blk, a, nd, rem)
+            if b.id != a.id && r1 > 0 {
+                lli_flush_poison_walk(ctx, mut f, mut fctx, blk, b, nd, r1)
+            } else {
+                r1
+            }
+        }
+        .Trunc | .ZExt | .SExt | .PtrToInt | .IntToPtr | .Select => {
+            // For .Select, only the condition (inst.a) unconditionally propagates poison.
+            let a = backend.ir.Val { id: inst.a }
+            lli_flush_poison_walk(ctx, mut f, mut fctx, blk, a, nd, rem)
+        }
+        _ => rem,
+    }
+}
+
+@inline(always)
+priv fn lli_flush_poison_sink(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    v: backend.ir.Val,
+) {
+    if fctx.pending_facts.is_empty() { return }
+    let _ = lli_flush_poison_walk(ctx, mut f, mut fctx, blk, v, 0, LLI_POISON_WALK_MAX)
+}
+
+// Insert a `.Copy` barrier so the backward poison-propagation walk never crosses
+// an LLVM `freeze`. Only invoked when `pending_facts` is non-empty.
+priv fn lli_freeze_barrier(mut pool: Vec<backend.ir.Val>, mut f: backend.ir.Func, blk: backend.ir.BlockId, v: LliVal) -> LliVal fails { Error } {
+    match v {
+        .Scalar(sv) => {
+            if sv.is_none() { return v }
+            let ty = f.ty_of(sv)
+            if ty.is_vec() || ty.is_float() { return v }
+            .Scalar(f.unary(blk, .Copy, ty, sv))
+        }
+        .Multi(start, len) => {
+            let s = start.to_u64()
+            let n = len.to_u64()
+            let needs_barrier = for i in 0..n {
+                let ev = pool[s + i]
+                if !ev.is_none() {
+                    let ty = f.ty_of(ev)
+                    if !ty.is_vec() && !ty.is_float() { break true }
+                }
+            } else {
+                false
+            }
+            if !needs_barrier { return v }
+            let lim = backend.ir.NONE.to_u64()
+            let plen = pool.len()
+            if plen >= lim || n >= lim - plen {
+                fail .Unsupported { item: "", at: 0, what: "freeze aggregate exceeds multi_pool limit" }
+            }
+            let out_start = plen.to_u32()
+            for i in 0..n {
+                let ev = pool[s + i]
+                if ev.is_none() {
+                    pool.push(ev)
+                } else {
+                    let ty = f.ty_of(ev)
+                    if ty.is_vec() || ty.is_float() {
+                        pool.push(ev)
+                    } else {
+                        pool.push(f.unary(blk, .Copy, ty, ev))
+                    }
+                }
+            }
+            .Multi(out_start, len)
+        }
+        _ => v,
+    }
+}
+
+// Record every SSA value inside a `freeze` operand. Returns true if the operand
+// is slot-backed (`.Slot`), whose contents live in memory and cannot be sliced
+// purely through SSA defs.
+priv fn lli_record_frozen(pool: [backend.ir.Val], mut out: Vec<backend.ir.Val>, v: LliVal) -> bool {
+    match v {
+        .Scalar(sv) => { if !sv.is_none() { out.push(sv) } }
+        .Vec64(sv) => { if !sv.is_none() { out.push(sv) } }
+        .MaskVec(sv, _) => { if !sv.is_none() { out.push(sv) } }
+        .VecPair(a, b) => {
+            if !a.is_none() { out.push(a) }
+            if !b.is_none() { out.push(b) }
+        }
+        .MaskPair(a, b) => {
+            if !a.is_none() { out.push(a) }
+            if !b.is_none() { out.push(b) }
+        }
+        .Multi(start, len) => {
+            let s = start.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                let ev = pool[s + i]
+                if !ev.is_none() { out.push(ev) }
+            }
+        }
+        .RawAbi(start, len) => {
+            let s = start.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                let ev = pool[s + i]
+                if !ev.is_none() { out.push(ev) }
+            }
+        }
+        .Slot(_) => { return true }
+        .Empty => {}
+    }
+    false
+}
+
+// Strip only LLVM-poison-sourced proof flags (nuw/nsw/exact/inbounds), keeping
+// FLAG_DIV_SAFE (division by zero is immediate UB in LLVM, not poison) and all
+// non-proof semantic bits (MEM_VOLATILE, atomic orderings, CALL_*, predicates).
+@inline(always)
+priv fn lli_strip_poison_flags(op: backend.ir.Op, flags: u8) -> u8 {
+    let stripped = op.strip_proof_flags(flags)
+    if stripped == flags { return flags }
+    stripped | (flags & backend.ir.FLAG_DIV_SAFE)
+}
+
+@inline(always)
+priv fn lli_enqueue_frozen(mut seen: Vec<bool>, mut work: Vec<u32>, vid: u32) {
+    if vid == backend.ir.NONE { return }
+    let vi = vid.to_u64()
+    if vi < seen.len() && !seen[vi] {
+        seen[vi] = true
+        work.push(vid)
+    }
+}
+
+priv fn lli_entry_param_is_noundef(def: LliFuncDef, pidx: u64) -> bool {
+    let cursor: u64 = 0
+    for i in 0..def.params.len() {
+        let fc = def.params[i].flat_count.to_u64()
+        if pidx < cursor + fc {
+            return def.params[i].noundef
+        }
+        cursor += fc
+    }
+    false
+}
+
+// Conservatively strip poison-derived proof flags across every function in the
+// imported module when a `freeze` slice reaches memory, a call, a `.Slot`, or
+// a non-`noundef` entry parameter. Scoped to this module; cross-TU `freeze` of
+// a non-`noundef` value in LTO/ThinLTO must be handled at the LTO boundary.
+priv fn lli_strip_module_poison_proofs(mut m: backend.ir.Module) {
+    for fi in 0..m.funcs.len() {
+        let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f0) = body_opt else { continue }
+        let f = f0
+        for ii in 0..f.insts.len() {
+            let inst = f.insts[ii]
+            let nf = lli_strip_poison_flags(inst.op, inst.flags)
+            if nf != inst.flags {
+                f.insts[ii].flags = nf
+            }
+        }
+        m.funcs[fi].body = .Some(move f)
+    }
+}
+
+// Strip LLVM-poison-sourced proof flags (nuw/nsw/exact/inbounds) on the
+// backward SSA slice of every `freeze` operand once all blocks and phi edge
+// arguments are populated. Returns true if the slice reaches memory, a call,
+// or a non-`noundef` entry parameter so the caller strips the whole module.
+priv fn lli_strip_frozen_proofs(mut f: backend.ir.Func, fctx: ImportFuncState, def: LliFuncDef) -> bool {
+    let nvals = f.val_def.len()
+    if nvals == 0 { return false }
+    let seen = Vec.filled<bool>(nvals, false)
+    let seen_inst = Vec.filled<bool>(f.insts.len(), false)
+    let work: Vec<u32> = Vec.with_capacity<u32>(fctx.frozen_vals.len())
+    for i in 0..fctx.frozen_vals.len() {
+        lli_enqueue_frozen(mut seen, mut work, fctx.frozen_vals[i].id)
+    }
+    let uses: Vec<backend.ir.Val> = []
+    let in_head: Vec<u32> = []
+    let in_next: Vec<u32> = []
+    let head: u64 = 0
+    while head < work.len() {
+        let vid = work[head]
+        head += 1
+        let d = f.val_def[vid.to_u64()]
+        if d.kind == .Alias {
+            lli_enqueue_frozen(mut seen, mut work, d.owner)
+        } else if d.kind == .Param {
+            if d.owner == f.entry.id {
+                if !lli_entry_param_is_noundef(def, d.idx.to_u64()) {
+                    return true
+                }
+                continue
+            }
+            let nb = f.blocks.len()
+            let bi = d.owner.to_u64()
+            if bi >= nb { continue }
+            if in_head.is_empty() {
+                let ne = f.edges.len()
+                in_head = Vec.filled<u32>(nb, backend.ir.NONE)
+                in_next = Vec.filled<u32>(ne, backend.ir.NONE)
+                for ei in 0..ne {
+                    let tb = f.edges[ei].target.idx()
+                    if tb < nb {
+                        let prev = in_head[tb]
+                        in_next[ei] = prev
+                        in_head[tb] = ei.to_u32()
+                    }
+                }
+            }
+            let pidx = d.idx.to_u64()
+            let cur = in_head[bi]
+            while cur != backend.ir.NONE {
+                let ei = cur.to_u64()
+                let e = f.edges[ei]
+                if pidx < e.args_len.to_u64() {
+                    let aid = f.pool[e.args_start.to_u64() + pidx]
+                    lli_enqueue_frozen(mut seen, mut work, aid)
+                }
+                cur = in_next[ei]
+            }
+        } else if d.kind == .Inst {
+            let oi = d.owner.to_u64()
+            if oi >= f.insts.len() || seen_inst[oi] { continue }
+            seen_inst[oi] = true
+            let inst = f.insts[oi]
+            let op = inst.op
+            // Poison data can propagate through memory and calls and be exposed
+            // later by store-to-load forwarding or inlining; escalate to a
+            // module-wide strip. (Unconditional ValFact/Assume are only emitted
+            // with noundef, and pending facts are blocked by lli_freeze_barrier.)
+            if op == .Load || op == .AtomicLoad || op == .AtomicRmw || op == .AtomicCas ||
+               op == .Call || op == .CallIndirect || op == .DynAlloca ||
+               op.may_read_mem() || op.may_write_mem() {
+                return true
+            }
+            let nf = lli_strip_poison_flags(op, inst.flags)
+            if nf != inst.flags {
+                f.insts[oi].flags = nf
+            }
+            uses.clear()
+            f.inst_uses(backend.ir.InstId.from_idx(oi), mut uses)
+            for ui_k in 0..uses.len() {
+                lli_enqueue_frozen(mut seen, mut work, uses[ui_k].id)
+            }
+        }
+    }
+    false
+}
+
+priv fn lli_block_ends_with_musttail(f: backend.ir.Func, blk: backend.ir.BlockId) -> bool {
+    let bi = blk.idx()
+    if bi >= f.blocks.len() { return false }
+    let n = f.blocks[bi].insts.len()
+    let i = n
+    while i > 0 && n - i < 4 {
+        i -= 1
+        let iid = f.blocks[bi].insts[i]
+        if iid.is_none() || iid.idx() >= f.insts.len() { return false }
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Bitcast || inst.op == .Copy { continue }
+        return (inst.op == .Call || inst.op == .CallIndirect) && (inst.flags & backend.ir.CALL_MUSTTAIL) != 0
+    }
+    false
+}
+
+priv fn lli_is_i32_ty(types: LliTypeTable, tid: u32) -> bool {
+    let t = types.tys[lli_resolve_ty(types, tid).to_u64()]
+    t.kind == .Int && t.a == 32
+}
+
+priv fn lli_parse_shuffle_mask_elem(mut ctx: ImportState, m: backend.ir.Module, limit: u64) -> u32 fails { Error } {
+    let et = lli_parse_ty(mut ctx)?
+    if !lli_is_i32_ty(ctx.types, et) {
+        fail lli_malformed(ctx.lex, "shufflevector mask element must have type i32")
+    }
+    if lli_eat_kw(mut ctx.lex, "undef") || lli_eat_kw(mut ctx.lex, "poison") {
+        return backend.ir.NONE
+    }
+    let cv = lli_eval_const_scalar(mut ctx, m, et)?
+    let sv = cv.lo.to_i32()
+    if sv == -1 { return backend.ir.NONE }
+    if sv < -1 {
+        fail lli_malformed(ctx.lex, "shufflevector mask index $sv out of bounds (limit $limit)")
+    }
+    let idx = sv.to_u32()
+    if idx.to_u64() >= limit {
+        fail lli_malformed(ctx.lex, "shufflevector mask index $idx out of bounds (limit $limit)")
+    }
+    idx
+}
+
+/// Parse a shuffle mask using `ir.NONE` for `undef`, `poison`, and `-1`
+/// so valid wide-vector lane indices 255..511 never collide with the `u8` `0xFF` sentinel.
+/// Rejects any other index outside `0..2*in_lanes` as malformed.
+priv fn lli_parse_shuffle_mask_u32(mut ctx: ImportState, m: backend.ir.Module, lanes: u32, in_lanes: u32) -> Vec<u32> fails { Error } {
+    let n = lanes.to_u64()
+    let limit = in_lanes.to_u64() * 2
+    if lli_eat_kw(mut ctx.lex, "zeroinitializer") {
+        if n > 0 && limit == 0 {
+            fail lli_malformed(ctx.lex, "shufflevector mask index 0 out of bounds (limit 0)")
+        }
+        return Vec.filled<u32>(n, 0)
+    }
+    if lli_eat_kw(mut ctx.lex, "undef") || lli_eat_kw(mut ctx.lex, "poison") {
+        return Vec.filled<u32>(n, backend.ir.NONE)
+    }
+    if lli_eat_kw(mut ctx.lex, "splat") {
+        lli_expect(mut ctx.lex, .LParen, "'(' after splat")?
+        let idx = lli_parse_shuffle_mask_elem(mut ctx, m, limit)?
+        lli_expect(mut ctx.lex, .RParen, "')'")?
+        return Vec.filled<u32>(n, idx)
+    }
+    lli_expect(mut ctx.lex, .LAngle, "'<' for shuffle mask")?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        if i > 0 { lli_expect(mut ctx.lex, .Comma, "','")? }
+        out.push(lli_parse_shuffle_mask_elem(mut ctx, m, limit)?)
+    }
+    lli_expect(mut ctx.lex, .RAngle, "'>'")?
+    out
+}
+
+priv fn lli_parse_shuffle_mask(mut ctx: ImportState, m: backend.ir.Module, lanes: u32, in_lanes: u32) -> Vec<u8> fails { Error } {
+    let wide = lli_parse_shuffle_mask_u32(mut ctx, m, lanes, in_lanes)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(wide.len())
+    for idx in wide {
+        if idx == backend.ir.NONE {
+            out.push(0xFF)
+        } else if idx >= 255 {
+            fail lli_unsup(ctx.lex, "shufflevector mask index $idx exceeds u8 mask range")
+        } else {
+            out.push(idx.to_u8())
+        }
+    }
+    out
+}
+
+priv fn lli_pack_shuffle_out(
+    mut ctx: ImportState,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    lane_ty: backend.ir.Ty,
+    out_lanes: u32,
+    out_vals: [backend.ir.Val],
+) -> LliVal fails { Error } {
+    if backend.ir.Ty.vec(lane_ty, out_lanes) is .Some(out_ty) {
+        let acc = lli_emit_vconst_fill(mut f, blk, out_ty, 0)
+        for i in 0..out_vals.len() {
+            acc = backend.ir.emit1(mut f, blk, .VInsertLane, out_ty, 0, i.to_u8(), acc.id, out_vals[i].id, backend.ir.NONE)
+        }
+        return .Scalar(acc)
+    }
+    if lli_vec64_container_from_lane(lane_ty, out_lanes) is .Some(octy) {
+        let acc = lli_emit_vconst_fill(mut f, blk, octy, 0)
+        for i in 0..out_vals.len() {
+            acc = backend.ir.emit1(mut f, blk, .VInsertLane, octy, 0, i.to_u8(), acc.id, out_vals[i].id, backend.ir.NONE)
+        }
+        return .Vec64(acc)
+    }
+    if lli_vec512_half_from_lane(lane_ty, out_lanes) is .Some(ohty) {
+        let h = ohty.lanes().to_u64()
+        let lo = lli_emit_vconst_fill(mut f, blk, ohty, 0)
+        let hi = lo
+        for i in 0..h {
+            lo = backend.ir.emit1(mut f, blk, .VInsertLane, ohty, 0, i.to_u8(), lo.id, out_vals[i].id, backend.ir.NONE)
+            hi = backend.ir.emit1(mut f, blk, .VInsertLane, ohty, 0, i.to_u8(), hi.id, out_vals[h + i].id, backend.ir.NONE)
+        }
+        return .VecPair(lo, hi)
+    }
+    if out_lanes > LLI_MAX_SMALL_VEC_LANES {
+        fail lli_unsup(ctx.lex, "unsupported shufflevector output lane count $out_lanes")
+    }
+    lli_multi_from_slice(mut ctx.multi_pool, out_vals)
+}
+
+priv fn lli_shuffle_splat_scalar(mut f: backend.ir.Func, blk: backend.ir.BlockId, src_v: backend.ir.Val, src_l: u32, lt: backend.ir.Ty) -> backend.ir.Val {
+    let rv = f.resolve(src_v)
+    let d = f.val_def[rv.idx()]
+    if d.kind == .Inst {
+        let si = f.insts[d.owner.to_u64()]
+        if si.op == .VInsertLane && si.extra.to_u32() == src_l {
+            return backend.ir.Val { id: si.b }
+        }
+    }
+    backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, src_l.to_u8(), src_v.id, backend.ir.NONE, backend.ir.NONE)
+}
+
+@derive(Copy, Eq, Show)
+priv enum LliPoisonMode {
+    Any,
+    Zero,
+}
+
+priv fn lli_shuffle_from_two(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    hty: backend.ir.Ty,
+    lo: backend.ir.Val,
+    hi: backend.ir.Val,
+    mask: [u8],
+    start: u64,
+    h: u64,
+    base_idx: u64,
+    mode: LliPoisonMode,
+) -> backend.ir.Val {
+    let span = h * 2
+    let all_poison = true
+    let is_lo = true
+    let is_hi = true
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk == 0xFF || mu < base_idx || mu - base_idx >= span {
+            if mode == .Zero {
+                is_lo = false
+                is_hi = false
+            }
+        } else {
+            all_poison = false
+            let rel = mu - base_idx
+            if rel != i { is_lo = false }
+            if rel != h + i { is_hi = false }
+        }
+    }
+    if all_poison { return lli_emit_vconst_fill(mut f, blk, hty, 0) }
+    if is_lo { return lo }
+    if is_hi { return hi }
+    let sub: Vec<u8> = Vec.with_capacity<u8>(h)
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk == 0xFF || mu < base_idx || mu - base_idx >= span {
+            sub.push(0xFF)
+        } else {
+            sub.push((mu - base_idx).to_u8())
+        }
+    }
+    let cid = f.add_const(move sub)
+    backend.ir.emit1(mut f, blk, .VShuffle, hty, 0, 0, lo.id, hi.id, cid.id)
+}
+
+priv fn lli_shuffle_used_halves(mask: [u8], start: u64, h: u64) -> u64 {
+    let h4 = h * 4
+    let one: u64 = 1
+    let used: u64 = 0
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk != 0xFF && mu < h4 {
+            used = used | (one << (mu / h))
+        }
+    }
+    used
+}
+
+priv fn lli_shuffle_is_id_half(mask: [u8], start: u64, h: u64, q: u64, mode: LliPoisonMode) -> bool {
+    let base = q * h
+    let h4 = h * 4
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk == 0xFF || mu >= h4 {
+            if mode == .Zero { return false }
+        } else if mu != base + i {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lli_shuffle_pick_two(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    hty: backend.ir.Ty,
+    a: backend.ir.Val,
+    b: backend.ir.Val,
+    qa: u64,
+    qb: u64,
+    mask: [u8],
+    start: u64,
+    h: u64,
+) -> backend.ir.Val {
+    let h4 = h * 4
+    let sub: Vec<u8> = Vec.with_capacity<u8>(h)
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk == 0xFF || mu >= h4 {
+            sub.push(0xFF)
+        } else {
+            let q = mu / h
+            let sl = mu % h
+            if q == qa {
+                sub.push(sl.to_u8())
+            } else if q == qb {
+                sub.push((h + sl).to_u8())
+            } else {
+                sub.push(0xFF)
+            }
+        }
+    }
+    let cid = f.add_const(move sub)
+    backend.ir.emit1(mut f, blk, .VShuffle, hty, 0, 0, a.id, b.id, cid.id)
+}
+
+priv fn lli_shuffle_half_val(s0: backend.ir.Val, s1: backend.ir.Val, s2: backend.ir.Val, s3: backend.ir.Val, q: u64) -> backend.ir.Val {
+    if q == 0 { s0 } else if q == 1 { s1 } else if q == 2 { s2 } else { s3 }
+}
+
+/// Select `h` lanes from up to 4 equal-width vectors using only `VShuffle` (never reads unused `s_q`).
+priv fn lli_shuffle_half_from_four(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    hty: backend.ir.Ty,
+    s0: backend.ir.Val,
+    s1: backend.ir.Val,
+    s2: backend.ir.Val,
+    s3: backend.ir.Val,
+    mask: [u8],
+    start: u64,
+    h: u64,
+    mode: LliPoisonMode,
+) -> backend.ir.Val {
+    let used = lli_shuffle_used_halves(mask, start, h)
+    if used == 0 { return lli_emit_vconst_fill(mut f, blk, hty, 0) }
+    let cnt: u64 = 0
+    let q0: u64 = 0
+    let q1: u64 = 0
+    let one: u64 = 1
+    let n4: u64 = 4
+    for q in 0..n4 {
+        if (used & (one << q)) != 0 {
+            if cnt == 0 { q0 = q } else if cnt == 1 { q1 = q }
+            cnt += 1
+        }
+    }
+    if cnt == 1 {
+        let hv = lli_shuffle_half_val(s0, s1, s2, s3, q0)
+        if lli_shuffle_is_id_half(mask, start, h, q0, mode) { return hv }
+        return lli_shuffle_pick_two(mut f, blk, hty, hv, hv, q0, q0, mask, start, h)
+    }
+    if cnt == 2 {
+        let ha = lli_shuffle_half_val(s0, s1, s2, s3, q0)
+        let hb = lli_shuffle_half_val(s0, s1, s2, s3, q1)
+        return lli_shuffle_pick_two(mut f, blk, hty, ha, hb, q0, q1, mask, start, h)
+    }
+    // 3 or 4 halves referenced: both {0, 1} and {2, 3} contain at least one used half.
+    let u0 = (used & 1) != 0
+    let u1 = (used & 2) != 0
+    let lo_a = if u0 { s0 } else { s1 }
+    let lo_b = if u1 { s1 } else { s0 }
+    let lo_qa: u64 = if u0 { 0 } else { 1 }
+    let lo_qb: u64 = if u1 { 1 } else { 0 }
+    let left = lli_shuffle_pick_two(mut f, blk, hty, lo_a, lo_b, lo_qa, lo_qb, mask, start, h)
+    let u2 = (used & 4) != 0
+    let u3 = (used & 8) != 0
+    let hi_a = if u2 { s2 } else { s3 }
+    let hi_b = if u3 { s3 } else { s2 }
+    let hi_qa: u64 = if u2 { 2 } else { 3 }
+    let hi_qb: u64 = if u3 { 3 } else { 2 }
+    let right = lli_shuffle_pick_two(mut f, blk, hty, hi_a, hi_b, hi_qa, hi_qb, mask, start, h)
+    let h2 = h * 2
+    let h4 = h * 4
+    let mm: Vec<u8> = Vec.with_capacity<u8>(h)
+    for i in 0..h {
+        let mk = mask[start + i]
+        let mu = mk.to_u64()
+        if mk == 0xFF || mu >= h4 {
+            mm.push(0xFF)
+        } else if mu < h2 {
+            mm.push(i.to_u8())
+        } else {
+            mm.push((h + i).to_u8())
+        }
+    }
+    let cid = f.add_const(move mm)
+    backend.ir.emit1(mut f, blk, .VShuffle, hty, 0, 0, left.id, right.id, cid.id)
+}
+
+priv fn lli_shuffle_256_to_128(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    out_ty: backend.ir.Ty,
+    v1x: backend.ir.Val,
+    v2x: backend.ir.Val,
+    mask: [u8],
+    start: u64,
+    mode: LliPoisonMode,
+) -> backend.ir.Val {
+    let h = out_ty.lanes().to_u64()
+    let used = lli_shuffle_used_halves(mask, start, h)
+    if used == 0 { return lli_emit_vconst_fill(mut f, blk, out_ty, 0) }
+    let s0 = if (used & 1) != 0 { backend.ir.emit1(mut f, blk, .VExtractHalf, out_ty, 0, 0, v1x.id, backend.ir.NONE, backend.ir.NONE) } else { backend.ir.Val.none() }
+    let s1 = if (used & 2) != 0 { backend.ir.emit1(mut f, blk, .VExtractHalf, out_ty, 0, 1, v1x.id, backend.ir.NONE, backend.ir.NONE) } else { backend.ir.Val.none() }
+    let s2 = if (used & 4) != 0 { backend.ir.emit1(mut f, blk, .VExtractHalf, out_ty, 0, 0, v2x.id, backend.ir.NONE, backend.ir.NONE) } else { backend.ir.Val.none() }
+    let s3 = if (used & 8) != 0 { backend.ir.emit1(mut f, blk, .VExtractHalf, out_ty, 0, 1, v2x.id, backend.ir.NONE, backend.ir.NONE) } else { backend.ir.Val.none() }
+    lli_shuffle_half_from_four(mut f, blk, out_ty, s0, s1, s2, s3, mask, start, h, mode)
+}
+
+priv fn lli_shuffle_128_to_256(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    in_ty: backend.ir.Ty,
+    out_ty: backend.ir.Ty,
+    v1x: backend.ir.Val,
+    v2x: backend.ir.Val,
+    mask: [u8],
+    start: u64,
+) -> backend.ir.Val {
+    let h = in_ty.lanes().to_u64()
+    let lo = lli_shuffle_from_two(mut f, blk, in_ty, v1x, v2x, mask, start, h, 0, .Any)
+    let hi = lli_shuffle_from_two(mut f, blk, in_ty, v1x, v2x, mask, start + h, h, 0, .Any)
+    backend.ir.emit1(mut f, blk, .VConcat, out_ty, 0, 0, lo.id, hi.id, backend.ir.NONE)
+}
+
+priv fn lli_shuffle_512_to_128(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    out_ty: backend.ir.Ty,
+    s0: backend.ir.Val,
+    s1: backend.ir.Val,
+    s2: backend.ir.Val,
+    s3: backend.ir.Val,
+    mask: [u8],
+) -> backend.ir.Val {
+    let h = out_ty.lanes().to_u64()
+    let h4 = h * 4
+    let h8 = h * 8
+    let use_lo = false
+    let use_hi = false
+    for i in 0..h {
+        let mk = mask[i]
+        let mu = mk.to_u64()
+        if mk != 0xFF && mu < h8 {
+            if mu < h4 { use_lo = true } else { use_hi = true }
+        }
+    }
+    if !use_lo && !use_hi { return lli_emit_vconst_fill(mut f, blk, out_ty, 0) }
+    if !use_hi {
+        return lli_shuffle_256_to_128(mut f, blk, out_ty, s0, s1, mask, 0, .Any)
+    }
+    let hi_m: Vec<u8> = Vec.with_capacity<u8>(h)
+    for i in 0..h {
+        let mk = mask[i]
+        let mu = mk.to_u64()
+        if mk != 0xFF && mu >= h4 && mu < h8 {
+            hi_m.push((mu - h4).to_u8())
+        } else {
+            hi_m.push(0xFF)
+        }
+    }
+    if !use_lo {
+        return lli_shuffle_256_to_128(mut f, blk, out_ty, s2, s3, hi_m.view_of(), 0, .Any)
+    }
+    let lo_m: Vec<u8> = Vec.with_capacity<u8>(h)
+    let mm: Vec<u8> = Vec.with_capacity<u8>(h)
+    for i in 0..h {
+        let mk = mask[i]
+        let mu = mk.to_u64()
+        if mk != 0xFF && mu < h4 {
+            lo_m.push(mk)
+            mm.push(i.to_u8())
+        } else if mk != 0xFF && mu < h8 {
+            lo_m.push(0xFF)
+            mm.push((h + i).to_u8())
+        } else {
+            lo_m.push(0xFF)
+            mm.push(0xFF)
+        }
+    }
+    let left = lli_shuffle_256_to_128(mut f, blk, out_ty, s0, s1, lo_m.view_of(), 0, .Any)
+    let right = lli_shuffle_256_to_128(mut f, blk, out_ty, s2, s3, hi_m.view_of(), 0, .Any)
+    let cid = f.add_const(move mm)
+    backend.ir.emit1(mut f, blk, .VShuffle, out_ty, 0, 0, left.id, right.id, cid.id)
+}
+
+priv fn lli_shuffle_256_to_64(mut f: backend.ir.Func, blk: backend.ir.BlockId, octy: backend.ir.Ty, v1x: backend.ir.Val, v2x: backend.ir.Val, mask: [u8]) -> LliVal {
+    let n = octy.lanes().to_u64()
+    let k = n / 2
+    let padded: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..k { padded.push(mask[i]) }
+    for _ in k..n { padded.push(0xFF) }
+    .Vec64(lli_shuffle_256_to_128(mut f, blk, octy, v1x, v2x, padded.view_of(), 0, .Zero))
+}
+
+priv fn lli_shuffle_64_to_256(mut f: backend.ir.Func, blk: backend.ir.BlockId, icty: backend.ir.Ty, out_ty: backend.ir.Ty, v1x: backend.ir.Val, v2x: backend.ir.Val, mask: [u8]) -> LliVal {
+    let n = icty.lanes().to_u64()
+    let k = n / 2
+    let out_n = out_ty.lanes().to_u64()
+    let remapped: Vec<u8> = Vec.with_capacity<u8>(out_n)
+    for i in 0..out_n {
+        let mk = mask[i]
+        let mu = mk.to_u64()
+        if mk == 0xFF {
+            remapped.push(0xFF)
+        } else if mu < k {
+            remapped.push(mk)
+        } else if mu < n {
+            remapped.push((mu + k).to_u8())
+        } else {
+            remapped.push(0xFF)
+        }
+    }
+    .Scalar(lli_shuffle_128_to_256(mut f, blk, icty, out_ty, v1x, v2x, remapped.view_of(), 0))
+}
+
+// Consume `, ptr` (without trailing `addrspace`) in one check for opaque-pointer IR.
+@inline(always)
+@overflow(wrap)
+priv fn lli_eat_comma_ptr(mut cur: LliCursor) -> bool {
+    let pos = cur.pos
+    let ok = {
+        let toks = cur.toks.view_of()
+        let ntok = toks.len()
+        if pos + 1 >= ntok || (toks[pos].meta & LLI_TOK_KIND_MASK) != LLI_TAG_COMMA {
+            false
+        } else {
+            let pt = toks[pos + 1]
+            if pt.meta != lli_word_meta(3) {
+                false
+            } else {
+                let sb: [u8] = cur.src
+                let s = pt.start.to_u64()
+                if sb[s + 2] != 'r' || sb[s] != 'p' || sb[s + 1] != 't' {
+                    false
+                } else if pos + 2 < ntok {
+                    let nt = toks[pos + 2]
+                    !(nt.meta == lli_word_meta(9) && sb[nt.start.to_u64()] == 'a')
+                } else {
+                    true
+                }
+            }
+        }
+    }
+    if !ok { return false }
+    cur.pos = pos + 2
+    true
+}
+
+// Peek `, ptr %<num>, (i32|i64) 0, i32 <0..999999>` with no further GEP indices,
+// returning `(ptr_val_id, field_idx)` or `(ir.NONE, 0)`. Trailing `, !<meta>` stays allowed.
+@inline
+@overflow(wrap)
+priv fn lli_peek_gep_struct_field(cur: LliCursor, fctx: ImportFuncState) -> (u32, u64) {
+    let pos = cur.pos
+    let toks = cur.toks.view_of()
+    let ntok = toks.len()
+    if pos + 8 >= ntok { return (backend.ir.NONE, 0) }
+    if pos + 9 < ntok && (toks[pos + 9].meta & LLI_TOK_KIND_MASK) == LLI_TAG_COMMA &&
+       (pos + 10 >= ntok || (toks[pos + 10].meta & LLI_TOK_KIND_MASK) != LLI_TAG_META) {
+        return (backend.ir.NONE, 0)
+    }
+    let w = toks[pos..pos + 9]
+    let (cm, w3) = (lli_tag_meta(LLI_TAG_COMMA, 1), lli_word_meta(3))
+    if w[0].meta != cm || w[1].meta != w3 || (w[2].meta & LLI_TOK_NUM_BIT) == 0 ||
+       w[3].meta != cm || w[4].meta != w3 || w[5].meta != lli_word_meta(1) ||
+       w[6].meta != cm || w[7].meta != w3 || !lli_meta_is_plain_tag(w[8].meta, LLI_TAG_WORD) {
+        return (backend.ir.NONE, 0)
+    }
+    let (klen, ks) = ((w[8].meta >> LLI_TOK_LEN_SHIFT).to_u64(), w[8].start.to_u64())
+    if klen == 0 || klen > 6 { return (backend.ir.NONE, 0) }
+    let sb: [u8] = cur.src
+    // Lexer invariants: w[1], w[4], w[7] (len 3) each precede a non-empty token, so start + 4 <= sb.len().
+    let (ps, i0s, z0s, i1s) = (w[1].start.to_u64(), w[4].start.to_u64(), w[5].start.to_u64(), w[7].start.to_u64())
+    if (std.bytes.load_u32_le(sb, ps) & 0x00FF_FFFF) != 0x0072_7470 ||
+       sb[z0s] != '0' ||
+       (std.bytes.load_u32_le(sb, i1s) & 0x00FF_FFFF) != 0x0032_3369 {
+        return (backend.ir.NONE, 0)
+    }
+    let t0 = std.bytes.load_u32_le(sb, i0s) & 0x00FF_FFFF
+    if (t0 != 0x0032_3369 && t0 != 0x0034_3669) || sb[ks] - '0' > 9 { return (backend.ir.NONE, 0) }
+    let .Some(fidx) = lli_parse_plain_dec(cur.src, ks, klen) else { return (backend.ir.NONE, 0) }
+    (lli_lookup_num_scalar_tok(fctx, w[2], LLI_TID_PTR), fidx)
+}
+
+priv fn lli_gep_add_scaled(mut f: backend.ir.Func, blk: backend.ir.BlockId, dyn: backend.ir.Val, iv: backend.ir.Val, stride: u64) -> backend.ir.Val {
+    let i64v = lli_coerce_to_i64(mut f, blk, iv, true)
+    let term = if stride == 1 { i64v }
+        else if lli_is_pow2(stride) {
+            let sh = f.iconst(blk, .I64, lli_ctz64(stride))
+            f.bin(blk, .Shl, .I64, i64v, sh)
+        } else {
+            let sc = f.iconst(blk, .I64, stride)
+            f.bin(blk, .IMul, .I64, i64v, sc)
+        }
+    if dyn.is_none() { term } else { f.bin(blk, .IAdd, .I64, dyn, term) }
+}
+
+@inline(always)
+priv fn lli_ptr_mem_as_flags(ctx: ImportState, tid: u32) -> u8 fails { Error } {
+    let space = lli_ptr_addr_space(ctx.types, tid)
+    if space <= 255 {
+        if backend.ir.mem_flags_for_addr_space(space.to_u8()) is .Some(fl) {
+            return fl
+        }
+    }
+    fail lli_unsup(ctx.lex, "unsupported pointer addrspace($space)")
+}
+
+@overflow(wrap)
+priv fn lli_lower_gep(mut ctx: ImportState, m: backend.ir.Module, mut f: backend.ir.Func, fctx: ImportFuncState, blk: backend.ir.BlockId) -> backend.ir.Val fails { Error } {
+    let inb = lli_parse_gep_flags(mut ctx.lex)?
+    let base_tid = lli_parse_ty(mut ctx)?
+    let btu = base_tid.to_u64()
+    if !lli_is_prim_tid(base_tid) && btu < ctx.types.layout.align.len() && ctx.types.layout.align[btu] != 0 {
+        let crt = lli_resolve_ty(ctx.types, base_tid)
+        let ct = ctx.types.tys[crt.to_u64()]
+        if ct.kind == .Struct {
+            let (pvid, fidx) = lli_peek_gep_struct_field(ctx.lex, fctx)
+            if pvid != backend.ir.NONE && fidx < ct.c.to_u64() {
+                let (foff, _) = lli_struct_field_off(ctx, crt, fidx)?
+                if foff <= 2147483647 {
+                    ctx.lex.pos += 9
+                    lli_set_res_tid(mut ctx, LLI_TID_PTR)
+                    if foff == 0 { return backend.ir.Val { id: pvid } }
+                    let fl: u8 = if inb && ctx.opts.trust_nowrap { backend.ir.FLAG_INBOUNDS } else { 0 }
+                    return backend.ir.emit1(mut f, blk, .PtrAdd, .Ptr, fl, 0, pvid, backend.ir.NONE, foff.to_u32())
+                }
+            }
+        }
+    }
+    let ptr_tid: u32 = if lli_eat_comma_ptr(mut ctx.lex) {
+        LLI_TID_PTR
+    } else {
+        lli_expect_tag(mut ctx.lex, LLI_TAG_COMMA, "',' in getelementptr")?
+        lli_parse_ty(mut ctx)?
+    }
+    if ptr_tid != LLI_TID_PTR && (lli_to_ir_ty(ctx.types, ptr_tid) ?? .Void) != .Ptr {
+        if lli_resolve_vec(ctx.types, ptr_tid) is .Some(_) {
+            fail lli_unsup(ctx.lex, "vector getelementptr is not supported")
+        }
+        fail lli_malformed(ctx.lex, "getelementptr base must be a pointer")
+    }
+    lli_set_res_tid(mut ctx, ptr_tid)
+    let base = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, ptr_tid, "gep base")?
+    let const_off: i64 = 0
+    let dyn = backend.ir.Val.none()
+    let cur_tid = base_tid
+    let first = true
+    while lli_tag(ctx.lex, 0) == LLI_TAG_COMMA && lli_tag(ctx.lex, 1) != LLI_TAG_META {
+        ctx.lex.pos += 1
+        if lli_cur_meta(ctx.lex) == lli_word_meta(7) { let _ = lli_eat_kw(mut ctx.lex, "inrange") }
+        let itid = lli_parse_ty(mut ctx)?
+        lli_check_gep_index_ty(ctx, itid)?
+        let ity = lli_need_ir_ty(ctx, itid, "gep index")?
+        let isw = lli_small_int_width(ctx.types, itid)
+        let iv = backend.ir.Val.none()
+        let c_opt: Option<u64> = .None
+        let parsed_lit = false
+        if lli_is_word_int_tid(itid) {
+            let nt = lli_tok(ctx.lex, 0)
+            if (nt.meta & LLI_TOK_KIND_MASK) == LLI_TAG_WORD {
+                let raw_len = lli_meta_raw_len(nt.meta)
+                if raw_len == 1 {
+                    let d0 = ctx.lex.src.byte(nt.start.to_u64()) - '0'
+                    if d0 <= 9 {
+                        ctx.lex.pos += 1
+                        c_opt = .Some(d0.to_u64() & ity.mask64())
+                        parsed_lit = true
+                    }
+                } else if raw_len > 1 && raw_len <= 18 {
+                    if lli_parse_plain_dec(ctx.lex.src, nt.start.to_u64(), raw_len.to_u64()) is .Some(dv) {
+                        ctx.lex.pos += 1
+                        c_opt = .Some(dv & ity.mask64())
+                        parsed_lit = true
+                    }
+                }
+            }
+        }
+        if !parsed_lit {
+            iv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, itid, "gep index")?
+            c_opt = f.as_iconst(iv)
+        }
+        if first {
+            let (sz, _) = lli_ty_layout(ctx, cur_tid)?
+            if c_opt is .Some(raw) {
+                let idx_s = if isw != 0 { lli_narrow_sext64(raw, isw) } else { ity.sext64(raw) }
+                const_off = const_off + idx_s * sz.to_i64()
+            } else if sz != 0 {
+                let sv = if isw != 0 { lli_small_sext(mut f, blk, iv, isw) } else { iv }
+                dyn = lli_gep_add_scaled(mut f, blk, dyn, sv, sz)
+            }
+            first = false
+        } else {
+            let crt = lli_resolve_ty(ctx.types, cur_tid)
+            let ct = ctx.types.tys[crt.to_u64()]
+            if ct.kind == .Struct {
+                if ity != .I32 || isw != 0 {
+                    fail lli_malformed(ctx.lex, "struct getelementptr index must be i32")
+                }
+                let .Some(raw) = c_opt else {
+                    fail lli_malformed(ctx.lex, "struct getelementptr index must be constant")
+                }
+                let fidx = ity.sext64(raw)
+                if fidx < 0 { fail lli_malformed(ctx.lex, "negative struct getelementptr index") }
+                let (foff, ft) = lli_struct_field_off(ctx, crt, fidx.to_u64())?
+                const_off = const_off + foff.to_i64()
+                cur_tid = ft
+            } else if ct.kind == .Array || ct.kind == .Vec {
+                let (esz, _) = lli_ty_layout(ctx, ct.b)?
+                if c_opt is .Some(raw) {
+                    let idx_s = if isw != 0 { lli_narrow_sext64(raw, isw) } else { ity.sext64(raw) }
+                    const_off = const_off + idx_s * esz.to_i64()
+                } else if esz != 0 {
+                    let sv = if isw != 0 { lli_small_sext(mut f, blk, iv, isw) } else { iv }
+                    dyn = lli_gep_add_scaled(mut f, blk, dyn, sv, esz)
+                }
+                cur_tid = ct.b
+            } else {
+                fail lli_malformed(ctx.lex, "getelementptr indexing non-aggregate type")
+            }
+        }
+    }
+    if const_off == 0 && dyn.is_none() { return base }
+    if const_off < -2147483648 || const_off > 2147483647 {
+        let cv = f.iconst(blk, .I64, const_off.to_u64())
+        dyn = if dyn.is_none() { cv } else { f.bin(blk, .IAdd, .I64, dyn, cv) }
+        const_off = 0
+    }
+    let fl: u8 = if inb && ctx.opts.trust_nowrap { backend.ir.FLAG_INBOUNDS } else { 0 }
+    backend.ir.emit1(mut f, blk, .PtrAdd, .Ptr, fl, 0, base.id, dyn.id, const_off.to_i32().to_u32())
+}
+
+// Parse a 1..6-digit decimal metadata ID from an LLI_TAG_META token (never carries LLI_TOK_NUM_BIT).
+@inline
+@overflow(wrap)
+priv fn lli_parse_short_tbaa_id(sb: [u8], meta: u32, vs: u64) -> u64 {
+    let vraw = meta >> LLI_TOK_LEN_SHIFT
+    if vraw == 0 || vraw > 6 { return LLI_NO_META }
+    let d0 = sb[vs] - '0'
+    if d0 > 9 { return LLI_NO_META }
+    let acc: u64 = d0.to_u64()
+    for k in 1..vraw.to_u64() {
+        let dk = sb[vs + k] - '0'
+        if dk > 9 { return LLI_NO_META }
+        acc = acc * 10 + dk.to_u64()
+    }
+    acc
+}
+
+// Peek `, ptr %<num>, align <1|2|4|8>` and an optional sole `, !tbaa !<meta>` in one
+// 10-token window, returning `(ptr_val_id, align_log2, advance, tbaa_md)`.
+// Within 10 tokens of EOF, returns `ir.NONE` so the caller uses the general path.
+@inline(always)
+@overflow(wrap)
+priv fn lli_peek_ptr_align(cur: LliCursor, fctx: ImportFuncState, use_tbaa: bool) -> (u32, u8, u8, u64) {
+    let pos = cur.pos
+    let toks = cur.toks.view_of()
+    if pos + 10 > toks.len() { return (backend.ir.NONE, 0, 0, LLI_NO_META) }
+    let w = toks[pos..pos + 10]
+    let cm = lli_tag_meta(LLI_TAG_COMMA, 1)
+    let m2 = w[2].meta
+    if w[0].meta != cm || w[1].meta != lli_word_meta(3) || (m2 & LLI_TOK_NUM_BIT) == 0 ||
+       w[3].meta != cm || w[4].meta != lli_word_meta(5) || w[5].meta != lli_word_meta(1) {
+        return (backend.ir.NONE, 0, 0, LLI_NO_META)
+    }
+    let sb: [u8] = cur.src
+    let (ps, ks, as_) = (w[1].start.to_u64(), w[4].start.to_u64(), w[5].start.to_u64())
+    // Lexer invariants: w[1] (len 3) precedes w[2] (%N) so ps + 4 <= sb.len();
+    // w[4] has len 5 (read sb[ks + 4] first to cover load_u32_le); w[5] has len 1.
+    if (std.bytes.load_u32_le(sb, ps) & 0x00FF_FFFF) != 0x0072_7470 ||
+       sb[ks + 4] != 'n' || std.bytes.load_u32_le(sb, ks) != 0x6769_6C61 {
+        return (backend.ir.NONE, 0, 0, LLI_NO_META)
+    }
+    let dm1 = sb[as_] - '1'
+    let a = dm1 + 1
+    if (dm1 & (a | 0xF8)) != 0 { return (backend.ir.NONE, 0, 0, LLI_NO_META) }
+    let adv: u8 = 6
+    let md: u64 = LLI_NO_META
+    // Single-byte punctuation is always packed with len 1 and quoted = false (lli_push_punct).
+    if w[6].meta == cm {
+        let m8 = w[8].meta
+        let m9 = w[9].meta
+        if w[7].meta != lli_tag_meta(LLI_TAG_META, 4) ||
+           (m8 & LLI_TOK_KIND_MASK) != LLI_TAG_META ||
+           m9 == cm ||
+           std.bytes.load_u32_le(sb, w[7].start.to_u64()) != 0x6161_6274 {
+            return (backend.ir.NONE, 0, 0, LLI_NO_META)
+        }
+        if !use_tbaa {
+            if m9 == lli_tag_meta(LLI_TAG_LPAREN, 1) { return (backend.ir.NONE, 0, 0, LLI_NO_META) }
+        } else {
+            md = lli_parse_short_tbaa_id(sb, m8, w[8].start.to_u64())
+            if md == LLI_NO_META { return (backend.ir.NONE, 0, 0, LLI_NO_META) }
+        }
+        adv = 9
+    }
+    let pvid = lli_lookup_num_scalar_tok(fctx, w[2], LLI_TID_PTR)
+    if pvid == backend.ir.NONE { return (backend.ir.NONE, 0, 0, LLI_NO_META) }
+    // For a in {1, 2, 4, 8}, (a >> 1) - (a >> 3) yields {0, 1, 2, 3}.
+    (pvid, (a >> 1) - (a >> 3), adv, md)
+}
+
+// Consume `, ptr %<num>, align <1|2|4|8>` and an optional sole `, !tbaa !<u64>`.
+// Leaves `cur.pos` unchanged and returns `ir.NONE` on any other form or trailing metadata.
+@inline(always)
+@overflow(wrap)
+priv fn lli_eat_ptr_align_tbaa(mut cur: LliCursor, fctx: ImportFuncState, use_tbaa: bool) -> (u32, u8, u64) {
+    let (pvid, al2, adv, tbaa_md) = lli_peek_ptr_align(cur, fctx, use_tbaa)
+    if pvid != backend.ir.NONE { cur.pos += adv.to_u64() }
+    (pvid, al2, tbaa_md)
+}
+
+priv fn lli_need_atomic_ty(ctx: ImportState, tid: u32, what: str) -> backend.ir.Ty fails { Error } {
+    if lli_small_int_width(ctx.types, tid) != 0 {
+        fail lli_unsup(ctx.lex, "unsupported odd-width integer $what")
+    }
+    let it = lli_need_ir_ty(ctx, tid, what)?
+    match it {
+        .I8 | .I16 | .I32 | .I64 | .Ptr => it,
+        _ => fail lli_unsup(ctx.lex, "unsupported type for $what"),
+    }
+}
+
+priv fn lli_parse_atomic_align_log2(mut ctx: ImportState, it: backend.ir.Ty, what: str) -> u8 fails { Error } {
+    let al = lli_parse_opt_align(mut ctx.lex)?
+    let nat = it.bytes().to_u64()
+    if al == 0 {
+        return lli_align_log2(nat)
+    }
+    if !lli_is_pow2(al) {
+        fail lli_unsup(ctx.lex, "$what alignment $al must be a power of 2")
+    }
+    if al < nat {
+        fail lli_unsup(ctx.lex, "under-aligned $what (align $al < $nat)")
+    }
+    lli_align_log2(al)
+}
+
+@inline(always)
+priv fn lli_parse_mem_align_log2(mut ctx: ImportState, ty: u32) -> u8 fails { Error } {
+    let al = lli_parse_opt_align(mut ctx.lex)?
+    if al > 0 {
+        if !lli_is_pow2(al) {
+            fail lli_malformed(ctx.lex, "alignment must be a power of 2")
+        }
+        return lli_align_log2(al)
+    }
+    let (_, na) = lli_ty_layout(ctx, ty)?
+    lli_align_log2(na)
+}
+
+priv fn lli_parse_mem_head_slow(mut ctx: ImportState) -> (bool, bool, u32) fails { Error } {
+    let m0 = lli_cur_meta(ctx.lex)
+    let is_atomic = m0 == lli_word_meta(6) && lli_eat_kw(mut ctx.lex, "atomic")
+    let m1 = if is_atomic { lli_cur_meta(ctx.lex) } else { m0 }
+    let is_vol = m1 == lli_word_meta(8) && lli_eat_kw(mut ctx.lex, "volatile")
+    (is_atomic, is_vol, lli_parse_ty_slow(mut ctx, 0)?)
+}
+
+priv fn lli_apply_load_meta_facts(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    ty: u32,
+    res: LliVal,
+    meta: LliInstMeta,
+) {
+    if meta.noundef {
+        if meta.rng.valid { lli_attach_range_fact(ctx, mut f, blk, ty, res, meta.rng) }
+        if meta.nonnull { lli_attach_nonnull_fact(ctx.types, mut f, blk, ty, res) }
+    } else {
+        if meta.rng.valid { lli_record_pending_range(ctx, f, mut fctx, blk, ty, res, meta.rng) }
+        if meta.nonnull { lli_record_pending_nonnull(ctx.types, f, mut fctx, blk, ty, res) }
+    }
+}
+
+@overflow(wrap)
+priv fn lli_lower_mem_inst(
+    mut ctx: ImportState,
+    mut m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    op_k: LliOp,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    if op_k == .Load {
+        let pty = lli_peek_ty_prim(ctx.lex)
+        if pty != backend.ir.NONE {
+            ctx.lex.pos += 1
+            if lli_is_plain_scalar_tid(pty) && fctx.pending_facts.is_empty() {
+                let (pvid, al2, tbaa_md) = lli_eat_ptr_align_tbaa(mut ctx.lex, fctx, ctx.opts.use_tbaa)
+                if pvid != backend.ir.NONE {
+                    let inst_idx = f.insts.len()
+                    let lv = f.load(blk, lli_prim_ir_ty(pty), backend.ir.Val { id: pvid }, 0, backend.ir.MEM_DROPPABLE, al2)
+                    if tbaa_md != LLI_NO_META { lli_tbaa_attach_at(mut ctx, mut m, mut f, inst_idx, false, tbaa_md, fctx.est_insts) }
+                    lli_set_res_tid(mut ctx, pty)
+                    return .Scalar(lv)
+                }
+            }
+        }
+        let (is_atomic, is_vol, ty) = if pty != backend.ir.NONE { (false, false, pty) } else { lli_parse_mem_head_slow(mut ctx)? }
+        lli_set_res_tid(mut ctx, ty)
+        let pt: u32 = if lli_eat_comma_ptr(mut ctx.lex) {
+            LLI_TID_PTR
+        } else {
+            lli_expect_tag(mut ctx.lex, LLI_TAG_COMMA, "',' in load")?
+            lli_parse_ty(mut ctx)?
+        }
+        let pv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, pt, "load ptr")?
+        if !fctx.pending_facts.is_empty() {
+            let (lsz, _) = lli_ty_layout(ctx, ty)?
+            if lsz > 0 {
+                lli_flush_poison_sink(ctx, mut f, mut fctx, blk, pv)
+            }
+        }
+        if is_atomic {
+            if lli_ptr_mem_as_flags(ctx, pt)? != 0 {
+                fail lli_unsup(ctx.lex, "non-zero-address-space atomic load is not supported")
+            }
+            // IR atomics carry TR_ALWAYS | OPB_READ | OPB_WRITE and are never deleted,
+            // merged, CSE'd, or hoisted, preserving volatile semantics in this backend
+            // (FK_ATOMIC stores only AtomicOrd, so ll.export does not re-emit volatile).
+            lli_skip_syncscope(mut ctx.lex)?
+            let ord = lli_parse_atomic_ord(mut ctx.lex)?
+            let it = lli_need_atomic_ty(ctx, ty, "atomic load")?
+            let al2 = lli_parse_atomic_align_log2(mut ctx, it, "atomic load")?
+            res = .Scalar(backend.ir.emit1(mut f, blk, .AtomicLoad, it, ord.to_u8(), al2, pv.id, backend.ir.NONE, backend.ir.NONE))
+        } else {
+            let al2 = lli_parse_mem_align_log2(mut ctx, ty)?
+            let fl: u8 = (if is_vol { backend.ir.MEM_VOLATILE } else { backend.ir.MEM_DROPPABLE }) | lli_ptr_mem_as_flags(ctx, pt)?
+            if lli_is_plain_scalar_tid(ty) {
+                let it = lli_prim_ir_ty(ty)
+                if !is_vol && lli_tag(ctx.lex, 0) == LLI_TAG_COMMA {
+                    let meta = lli_parse_trailing_meta(mut ctx)?
+                    let inst_idx = f.insts.len()
+                    res = .Scalar(f.load(blk, it, pv, 0, fl, al2))
+                    if meta.tbaa_md != LLI_NO_META {
+                        lli_tbaa_attach_at(mut ctx, mut m, mut f, inst_idx, false, meta.tbaa_md, fctx.est_insts)
+                    }
+                    lli_apply_load_meta_facts(ctx, mut f, mut fctx, blk, ty, res, meta)
+                } else {
+                    res = .Scalar(f.load(blk, it, pv, 0, fl, al2))
+                }
+            } else if !is_vol && lli_tag(ctx.lex, 0) == LLI_TAG_COMMA {
+                let meta = lli_parse_trailing_meta(mut ctx)?
+                let inst_start = f.insts.len()
+                res = lli_load_ty(mut ctx, mut f, blk, ty, pv, 0, fl, al2)?
+                if meta.tbaa_md != LLI_NO_META {
+                    lli_tbaa_attach_single(mut ctx, mut m, mut f, inst_start, .Load, meta.tbaa_md, fctx.est_insts)
+                }
+                lli_apply_load_meta_facts(ctx, mut f, mut fctx, blk, ty, res, meta)
+            } else {
+                res = lli_load_ty(mut ctx, mut f, blk, ty, pv, 0, fl, al2)?
+            }
+        }
+    } else if op_k == .Store {
+        let pty = lli_peek_ty_prim(ctx.lex)
+        let vv: LliVal = .Empty
+        let have_vv = false
+        if pty != backend.ir.NONE {
+            let vpos = ctx.lex.pos + 1
+            ctx.lex.pos = vpos
+            if lli_is_plain_scalar_tid(pty) && fctx.pending_facts.is_empty() {
+                let sv_id: u32 = backend.ir.NONE
+                if vpos < ctx.lex.toks.len() {
+                    let vt = ctx.lex.toks[vpos]
+                    if (vt.meta & LLI_TOK_NUM_BIT) != 0 {
+                        let sv = lli_lookup_num_scalar_tok(fctx, vt, pty)
+                        if sv != backend.ir.NONE && f.val_ty[sv.to_u64()] == lli_prim_ir_ty(pty) {
+                            ctx.lex.pos = vpos + 1
+                            sv_id = sv
+                            vv = .Scalar(backend.ir.Val { id: sv })
+                        }
+                    }
+                }
+                if sv_id == backend.ir.NONE {
+                    vv = lli_parse_operand(mut ctx, m, mut f, fctx, blk, pty)?
+                    if vv is .Scalar(sv0) { sv_id = sv0.id }
+                }
+                if sv_id != backend.ir.NONE {
+                    let (pvid, al2, tbaa_md) = lli_eat_ptr_align_tbaa(mut ctx.lex, fctx, ctx.opts.use_tbaa)
+                    if pvid != backend.ir.NONE {
+                        let inst_idx = f.insts.len()
+                        let _ = f.store(blk, backend.ir.Val { id: pvid }, backend.ir.Val { id: sv_id }, 0, backend.ir.MEM_DROPPABLE, al2)
+                        if tbaa_md != LLI_NO_META { lli_tbaa_attach_at(mut ctx, mut m, mut f, inst_idx, true, tbaa_md, fctx.est_insts) }
+                        return .Empty
+                    }
+                }
+                have_vv = true
+            }
+        }
+        let (is_atomic, is_vol, ty) = if pty != backend.ir.NONE { (false, false, pty) } else { lli_parse_mem_head_slow(mut ctx)? }
+        if !have_vv { vv = lli_parse_operand(mut ctx, m, mut f, fctx, blk, ty)? }
+        let pt: u32 = if lli_eat_comma_ptr(mut ctx.lex) {
+            LLI_TID_PTR
+        } else {
+            lli_expect_tag(mut ctx.lex, LLI_TAG_COMMA, "',' in store")?
+            lli_parse_ty(mut ctx)?
+        }
+        let pv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, pt, "store ptr")?
+        if !fctx.pending_facts.is_empty() {
+            let (ssz, _) = lli_ty_layout(ctx, ty)?
+            if ssz > 0 {
+                lli_flush_poison_sink(ctx, mut f, mut fctx, blk, pv)
+            }
+        }
+        if is_atomic {
+            if lli_ptr_mem_as_flags(ctx, pt)? != 0 {
+                fail lli_unsup(ctx.lex, "non-zero-address-space atomic store is not supported")
+            }
+            lli_skip_syncscope(mut ctx.lex)?
+            let ord = lli_parse_atomic_ord(mut ctx.lex)?
+            let it = lli_need_atomic_ty(ctx, ty, "atomic store")?
+            let al2 = lli_parse_atomic_align_log2(mut ctx, it, "atomic store")?
+            let sv = lli_val_as_scalar(ctx, vv, "atomic store val")?
+            let _ = backend.ir.emit0(mut f, blk, .AtomicStore, it, ord.to_u8(), al2, pv.id, sv.id, backend.ir.NONE)
+        } else {
+            let al2 = lli_parse_mem_align_log2(mut ctx, ty)?
+            let fl: u8 = (if is_vol { backend.ir.MEM_VOLATILE } else { backend.ir.MEM_DROPPABLE }) | lli_ptr_mem_as_flags(ctx, pt)?
+            if lli_is_plain_scalar_tid(ty) && vv is .Scalar(sv0) {
+                if !is_vol && ctx.opts.use_tbaa && lli_tag(ctx.lex, 0) == LLI_TAG_COMMA {
+                    let meta = lli_parse_trailing_meta(mut ctx)?
+                    let inst_idx = f.insts.len()
+                    let _ = f.store(blk, pv, sv0, 0, fl, al2)
+                    if meta.tbaa_md != LLI_NO_META {
+                        lli_tbaa_attach_at(mut ctx, mut m, mut f, inst_idx, true, meta.tbaa_md, fctx.est_insts)
+                    }
+                } else {
+                    let _ = f.store(blk, pv, sv0, 0, fl, al2)
+                }
+            } else if lli_tag(ctx.lex, 0) == LLI_TAG_COMMA && ctx.opts.use_tbaa && !is_vol {
+                let meta = lli_parse_trailing_meta(mut ctx)?
+                let inst_start = f.insts.len()
+                lli_store_ty(ctx, mut f, blk, ty, vv, pv, 0, fl, al2)?
+                if meta.tbaa_md != LLI_NO_META {
+                    lli_tbaa_attach_single(mut ctx, mut m, mut f, inst_start, .Store, meta.tbaa_md, fctx.est_insts)
+                }
+            } else {
+                lli_store_ty(ctx, mut f, blk, ty, vv, pv, 0, fl, al2)?
+            }
+        }
+    } else if op_k == .Gep {
+        res = .Scalar(lli_lower_gep(mut ctx, m, mut f, fctx, blk)?)
+    } else {
+        return lli_lower_mem_other(mut ctx, m, mut f, fctx, blk, op_k)?
+    }
+    res
+}
+
+@overflow(wrap)
+priv fn lli_lower_mem_other(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    op_k: LliOp,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    if op_k == .Alloca {
+        let am0 = lli_cur_meta(ctx.lex)
+        if am0 == lli_word_meta(8) && lli_is_kw(ctx.lex, 0, "inalloca") {
+            fail lli_unsup(ctx.lex, "unsupported 'alloca inalloca'")
+        }
+        if am0 == lli_word_meta(10) && lli_is_kw(ctx.lex, 0, "swifterror") {
+            fail lli_unsup(ctx.lex, "unsupported 'alloca swifterror'")
+        }
+        let ty = lli_parse_ty(mut ctx)?
+        let (esz, eal) = lli_ty_layout(ctx, ty)?
+        let count: u64 = 1
+        let dyn_cnt = backend.ir.Val.none()
+        let has_explicit_align = false
+        let explicit_align: u64 = 0
+        let alloca_tid = LLI_TID_PTR
+        while lli_tag(ctx.lex, 0) == LLI_TAG_COMMA && lli_tag(ctx.lex, 1) != LLI_TAG_META {
+            ctx.lex.pos += 1
+            let cm = lli_cur_meta(ctx.lex)
+            if cm == lli_word_meta(5) && lli_eat_kw(mut ctx.lex, "align") {
+                explicit_align = lli_parse_u64_tok(mut ctx.lex)?
+                has_explicit_align = true
+            } else if cm == lli_word_meta(9) && lli_eat_kw(mut ctx.lex, "addrspace") {
+                alloca_tid = lli_parse_ptr_addrspace(mut ctx)?
+            } else {
+                let ct = lli_parse_ty(mut ctx)?
+                let cv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, ct, "alloca count")?
+                if cv.id == backend.ir.NONE {
+                    fail lli_malformed(ctx.lex, "alloca count operand is missing")
+                }
+                if f.as_iconst(cv) is .Some(cn) {
+                    count = cn
+                    dyn_cnt = backend.ir.Val.none()
+                } else {
+                    dyn_cnt = cv
+                }
+            }
+        }
+        lli_set_res_tid(mut ctx, alloca_tid)
+        let is_static = dyn_cnt.id == backend.ir.NONE && f.entry.is_some() && blk.id == f.entry.id
+        if !is_static {
+            let rtk = ctx.types.tys[lli_resolve_ty(ctx.types, ty).to_u64()].kind
+            if rtk == .Void || rtk == .Label || rtk == .Metadata || rtk == .Token || rtk == .Opaque {
+                fail lli_malformed(ctx.lex, "dynamic alloca of unsized type")
+            }
+            let bytes = backend.ir.Val.none()
+            if dyn_cnt.id != backend.ir.NONE {
+                let cty = f.ty_of(dyn_cnt)
+                if !cty.is_int64_or_less() {
+                    fail lli_unsup(ctx.lex, "dynamic alloca count must be an integer of at most 64 bits")
+                }
+                let cnt64 = if cty == .I64 { dyn_cnt } else { f.unary(blk, .ZExt, .I64, dyn_cnt) }
+                bytes = if esz == 1 {
+                    cnt64
+                } else if esz == 0 {
+                    f.iconst(blk, .I64, 0)
+                } else {
+                    let esz_v = f.iconst(blk, .I64, esz)
+                    f.bin(blk, .IMul, .I64, cnt64, esz_v)
+                }
+            } else {
+                let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                if esz != 0 && count > max_u64 / esz {
+                    fail lli_unsup(ctx.lex, "dynamic alloca size overflows u64")
+                }
+                bytes = f.iconst(blk, .I64, esz * count)
+            }
+            if has_explicit_align {
+                let _ = lli_check_slot_align(ctx.lex, explicit_align, "dynamic alloca")?
+            }
+            let al = if has_explicit_align && explicit_align > eal { explicit_align } else { eal }
+            let al2 = lli_check_slot_align(ctx.lex, al, "dynamic alloca")?
+            let no = backend.ir.NONE
+            res = .Scalar(backend.ir.emit1(mut f, blk, .DynAlloca, .Ptr, 0, al2, bytes.id, no, no))
+        } else {
+            let al = if has_explicit_align && explicit_align != 0 { explicit_align } else { eal }
+            let (slot_sz, al2) = lli_check_slot_layout(ctx.lex, esz, count, al, "alloca")?
+            let slot = f.add_slot(slot_sz, al2)
+            res = .Scalar(f.stack_addr(blk, slot, 0))
+        }
+    } else if op_k == .AtomicRmw {
+        let _ = lli_eat_kw(mut ctx.lex, "volatile")
+        let rname = lli_tok_raw(ctx.lex, 0)
+        let .Some(rop) = backend.ir.RmwOp.parse(rname) else {
+            fail lli_unsup(ctx.lex, "unsupported atomicrmw op '$rname'")
+        }
+        ctx.lex.pos += 1
+        let pt = lli_parse_ty(mut ctx)?
+        if lli_ptr_mem_as_flags(ctx, pt)? != 0 {
+            fail lli_unsup(ctx.lex, "unsupported atomicrmw on non-generic address space")
+        }
+        let pv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, pt, "atomicrmw ptr")?
+        lli_expect(mut ctx.lex, .Comma, "','")?
+        let vt = lli_parse_ty(mut ctx)?
+        lli_set_res_tid(mut ctx, vt)
+        let it = lli_need_atomic_ty(ctx, vt, "atomicrmw")?
+        let vv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, vt, "atomicrmw val")?
+        lli_skip_syncscope(mut ctx.lex)?
+        let ord = lli_parse_atomic_ord(mut ctx.lex)?
+        let _ = lli_parse_atomic_align_log2(mut ctx, it, "atomicrmw")?
+        res = .Scalar(backend.ir.emit1(mut f, blk, .AtomicRmw, it, ord.to_u8(), rop.to_u8(), pv.id, vv.id, backend.ir.NONE))
+    } else if op_k == .CmpXchg {
+        // Lowering weak cmpxchg to strong CAS is sound in C11/LLVM (zero spurious failures is valid).
+        let _ = lli_eat_kw(mut ctx.lex, "weak")
+        let _ = lli_eat_kw(mut ctx.lex, "volatile")
+        let pt = lli_parse_ty(mut ctx)?
+        if lli_ptr_mem_as_flags(ctx, pt)? != 0 {
+            fail lli_unsup(ctx.lex, "unsupported cmpxchg on non-generic address space")
+        }
+        let pv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, pt, "cmpxchg ptr")?
+        lli_expect(mut ctx.lex, .Comma, "','")?
+        let ct = lli_parse_ty(mut ctx)?
+        let cas_tid = lli_intern_struct_pair(mut ctx.types, ct, LLI_TID_I1)
+        lli_set_res_tid(mut ctx, cas_tid)
+        let it = lli_need_atomic_ty(ctx, ct, "cmpxchg")?
+        let cv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, ct, "cmpxchg cmp")?
+        lli_expect(mut ctx.lex, .Comma, "','")?
+        let nt = lli_parse_ty(mut ctx)?
+        if lli_need_atomic_ty(ctx, nt, "cmpxchg")? != it {
+            fail lli_unsup(ctx.lex, "cmpxchg operand type mismatch")
+        }
+        let nv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, nt, "cmpxchg new")?
+        lli_skip_syncscope(mut ctx.lex)?
+        let sord = lli_parse_atomic_ord(mut ctx.lex)?
+        let ford = lli_parse_atomic_ord(mut ctx.lex)?
+        let _ = lli_parse_atomic_align_log2(mut ctx, it, "cmpxchg")?
+        let (old, ok) = backend.ir.emit2(mut f, blk, .AtomicCas, it, .I1, sord.to_u8(), ford.to_u8(), pv.id, cv.id, nv.id)
+        res = lli_multi_pair(mut ctx.multi_pool, old, ok)
+    } else if op_k == .Fence {
+        lli_skip_syncscope(mut ctx.lex)?
+        let ord = lli_parse_atomic_ord(mut ctx.lex)?
+        let _ = backend.ir.emit0(mut f, blk, .Fence, .Void, ord.to_u8(), 0, backend.ir.NONE, backend.ir.NONE, backend.ir.NONE)
+    }
+    res
+}
+
+priv fn lli_lower_agg_inst(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    op_k: LliOp,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    if op_k == .ExtractValue {
+        let atid = lli_parse_ty(mut ctx)?
+        let av = lli_parse_operand(mut ctx, m, mut f, fctx, blk, atid)?
+        let idxs: Vec<u64> = []
+        while lli_kind(ctx.lex, 0) == .Comma && lli_kind(ctx.lex, 1) != .Meta {
+            ctx.lex.pos += 1
+            idxs.push(lli_parse_u64_tok(mut ctx.lex)?)
+        }
+        let (sub_tid, byte_off, flat_start) = lli_agg_sub_path(ctx, atid, idxs)?
+        lli_set_res_tid(mut ctx, sub_tid)
+        if av is .Slot(slot) {
+            let p = f.stack_addr(blk, slot, 0)
+            let al2 = lli_mem_align_log2(f.slots[slot.idx()].align_log2)
+            res = lli_load_ty(mut ctx, mut f, blk, sub_tid, p, byte_off, backend.ir.MEM_DROPPABLE, al2)?
+        } else {
+            let flat: Vec<backend.ir.Val> = []
+            lli_val_to_flat(ctx, av, mut flat)?
+            let cnt = lli_flat_count(ctx, sub_tid)?
+            if flat_start > flat.len() || cnt > flat.len() - flat_start {
+                fail lli_malformed(ctx.lex, "extractvalue field count mismatch")
+            }
+            let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(cnt)
+            for i in 0..cnt { out.push(flat[flat_start + i]) }
+            res = lli_pack_flat(mut ctx, sub_tid, out)
+        }
+    } else if op_k == .InsertValue {
+        let atid = lli_parse_ty(mut ctx)?
+        lli_set_res_tid(mut ctx, atid)
+        let av = lli_parse_operand(mut ctx, m, mut f, fctx, blk, atid)?
+        lli_expect(mut ctx.lex, .Comma, "','")?
+        let etid = lli_parse_ty(mut ctx)?
+        let ev = lli_parse_operand(mut ctx, m, mut f, fctx, blk, etid)?
+        let idxs: Vec<u64> = []
+        while lli_kind(ctx.lex, 0) == .Comma && lli_kind(ctx.lex, 1) != .Meta {
+            ctx.lex.pos += 1
+            idxs.push(lli_parse_u64_tok(mut ctx.lex)?)
+        }
+        let (sub_tid, byte_off, flat_start) = lli_agg_sub_path(ctx, atid, idxs)?
+        if !lli_ty_eq(mut ctx.types, etid, sub_tid) {
+            fail lli_malformed(ctx.lex, "insertvalue element type mismatch")
+        }
+        if av is .Slot(src_slot) {
+            let (dst_slot, sz, al2) = lli_alloc_slot_for_ty(ctx, mut f, atid)?
+            let dst = f.stack_addr(blk, dst_slot, 0)
+            if sz > 0 {
+                let src = f.stack_addr(blk, src_slot, 0)
+                let ln = f.iconst(blk, .I64, sz)
+                let _ = backend.ir.emit0(mut f, blk, .Memcpy, .Void, backend.ir.MEM_DROPPABLE, al2, dst.id, src.id, ln.id)
+            }
+            lli_store_ty(ctx, mut f, blk, sub_tid, ev, dst, byte_off, backend.ir.MEM_DROPPABLE, al2)?
+            res = .Slot(dst_slot)
+        } else {
+            let flat: Vec<backend.ir.Val> = []
+            lli_val_to_flat(ctx, av, mut flat)?
+            let eflat: Vec<backend.ir.Val> = []
+            lli_val_to_flat(ctx, ev, mut eflat)?
+            let cnt = eflat.len()
+            let want = lli_flat_count(ctx, sub_tid)?
+            if cnt != want || flat_start > flat.len() || cnt > flat.len() - flat_start {
+                fail lli_malformed(ctx.lex, "insertvalue field count mismatch")
+            }
+            for i in 0..cnt {
+                flat[flat_start + i] = eflat[i]
+            }
+            res = lli_pack_flat(mut ctx, atid, flat)
+        }
+    }
+    res
+}
+
+priv fn lli_extract_elem_vec64(mut f: backend.ir.Func, blk: backend.ir.BlockId, cty: backend.ir.Ty, vx: backend.ir.Val, iv: backend.ir.Val) -> LliVal {
+    let lt = cty.lane_ty()
+    let lanes = cty.lanes().to_u64() / 2
+    if f.as_iconst(iv) is .Some(idx) {
+        if idx < lanes {
+            return .Scalar(backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, idx.to_u8(), vx.id, backend.ir.NONE, backend.ir.NONE))
+        }
+        return .Scalar(lli_zero_ir_val(mut f, blk, lt))
+    }
+    let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+    let acc = lli_zero_ir_val(mut f, blk, lt)
+    for k in 0..lanes {
+        let kc = f.iconst(blk, .I64, k)
+        let cond = f.icmp(blk, .Eq, idx64, kc)
+        let lv = backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, k.to_u8(), vx.id, backend.ir.NONE, backend.ir.NONE)
+        acc = f.select(blk, cond, lv, acc)
+    }
+    .Scalar(acc)
+}
+
+priv fn lli_insert_elem_vec64(mut f: backend.ir.Func, blk: backend.ir.BlockId, cty: backend.ir.Ty, vx: backend.ir.Val, ev: backend.ir.Val, iv: backend.ir.Val) -> LliVal {
+    let lt = cty.lane_ty()
+    let lanes = cty.lanes().to_u64() / 2
+    if f.as_iconst(iv) is .Some(idx) {
+        if idx < lanes {
+            return .Vec64(backend.ir.emit1(mut f, blk, .VInsertLane, cty, 0, idx.to_u8(), vx.id, ev.id, backend.ir.NONE))
+        }
+        return .Vec64(vx)
+    }
+    let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+    let acc = lli_emit_vconst_fill(mut f, blk, cty, 0)
+    for k in 0..lanes {
+        let kc = f.iconst(blk, .I64, k)
+        let cond = f.icmp(blk, .Eq, idx64, kc)
+        let old = backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, k.to_u8(), vx.id, backend.ir.NONE, backend.ir.NONE)
+        let nl = f.select(blk, cond, ev, old)
+        acc = backend.ir.emit1(mut f, blk, .VInsertLane, cty, 0, k.to_u8(), acc.id, nl.id, backend.ir.NONE)
+    }
+    .Vec64(acc)
+}
+
+priv fn lli_clamped_lane_ptr(mut f: backend.ir.Func, blk: backend.ir.BlockId, sp: backend.ir.Val, iv: backend.ir.Val, lanes: u64, lt: backend.ir.Ty) -> backend.ir.Val {
+    let i64v = lli_coerce_to_i64(mut f, blk, iv, false)
+    let maxv = f.iconst(blk, .I64, lanes - 1)
+    let cl = f.bin(blk, .UMin, .I64, i64v, maxv)
+    let lb = lt.bytes().to_u64()
+    let offv = if lb == 1 { cl } else {
+        let sh = f.iconst(blk, .I64, lli_ctz64(lb))
+        f.bin(blk, .Shl, .I64, cl, sh)
+    }
+    f.ptr_add(blk, sp, offv, 0)
+}
+
+@derive(Copy)
+priv enum LliVecElemKind {
+    Mask(u32),
+    Vec64(backend.ir.Ty),
+    Vec512(backend.ir.Ty),
+    Small(LliSmallVecInfo),
+    Plain(backend.ir.Ty),
+}
+
+priv fn lli_classify_vec_elem_ty(ctx: ImportState, vtid: u32, what: str) -> LliVecElemKind fails { Error } {
+    if lli_is_mask_vec(ctx.types, vtid) is .Some(lanes) { return .Mask(lanes) }
+    if lli_vec64_container(ctx.types, vtid) is .Some(cty) { return .Vec64(cty) }
+    if lli_vec512_half_ty(ctx.types, vtid) is .Some(hty) { return .Vec512(hty) }
+    if lli_small_vec_info(ctx.types, vtid) is .Some(sv) { return .Small(sv) }
+    .Plain(lli_need_ir_ty(ctx, vtid, what)?)
+}
+
+priv fn lli_spill_pair64(mut f: backend.ir.Func, blk: backend.ir.BlockId, lo: backend.ir.Val, hi: backend.ir.Val) -> backend.ir.Val {
+    let slot = f.add_slot(64, 5)
+    let sp = f.stack_addr(blk, slot, 0)
+    let _ = f.store(blk, sp, lo, 0, 0, 5)
+    let _ = f.store(blk, sp, hi, 32, 0, 5)
+    sp
+}
+
+priv fn lli_lower_extract_elem(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    let vtid = lli_parse_ty(mut ctx)?
+    let .Some((_, vt0)) = lli_resolve_vec(ctx.types, vtid) else {
+        fail lli_malformed(ctx.lex, "extractelement requires vector operand")
+    }
+    lli_set_res_tid(mut ctx, vt0.b)
+    let vk = lli_classify_vec_elem_ty(ctx, vtid, "extractelement")?
+    let vv = lli_parse_operand(mut ctx, m, mut f, fctx, blk, vtid)?
+    let plain_v = backend.ir.Val.none()
+    if vk is .Plain(_) { plain_v = lli_val_as_scalar(ctx, vv, "extractelement vec")? }
+    lli_expect(mut ctx.lex, .Comma, "','")?
+    let itid = lli_parse_ty(mut ctx)?
+    let iv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, itid, "extractelement idx")?
+    if vk is .Mask(lanes) {
+        if lli_is_mask_pair(lanes) {
+            let (mlo, mhi) = lli_val_as_mask_pair(ctx.lex, vv, "extractelement")?
+            if f.as_iconst(iv) is .Some(idx) {
+                if idx < 32 {
+                    res = .Scalar(lli_mask_lane_bool(ctx.lex, mut f, blk, mlo, 32, idx)?)
+                } else if idx < lanes.to_u64() {
+                    res = .Scalar(lli_mask_lane_bool(ctx.lex, mut f, blk, mhi, lanes - 32, idx - 32)?)
+                } else {
+                    res = .Scalar(f.iconst(blk, .I1, 0))
+                }
+            } else {
+                let sp = lli_spill_pair64(mut f, blk, mlo, mhi)
+                let i64v = lli_coerce_to_i64(mut f, blk, iv, false)
+                let maxv = f.iconst(blk, .I64, (lanes - 1).to_u64())
+                let cl = f.bin(blk, .UMin, .I64, i64v, maxv)
+                let ep = f.ptr_add(blk, sp, cl, 0)
+                let lv = f.load(blk, .I8, ep, 0, 0, 0)
+                let z = f.iconst(blk, .I8, 0)
+                let nz = f.icmp(blk, .Ne, lv, z)
+                if lanes == 64 {
+                    res = .Scalar(nz)
+                } else {
+                    let lenv = f.iconst(blk, .I64, lanes.to_u64())
+                    let inb = f.icmp(blk, .Ult, i64v, lenv)
+                    let z1 = f.iconst(blk, .I1, 0)
+                    res = .Scalar(f.select(blk, inb, nz, z1))
+                }
+            }
+        } else {
+            let .MaskVec(mv, _) = vv else {
+                fail lli_malformed(ctx.lex, "expected mask vector operand for extractelement")
+            }
+            if f.as_iconst(iv) is .Some(idx) {
+                if idx < lanes.to_u64() {
+                    res = .Scalar(lli_mask_lane_bool(ctx.lex, mut f, blk, mv, lanes, idx)?)
+                } else {
+                    res = .Scalar(f.iconst(blk, .I1, 0))
+                }
+            } else {
+                let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+                let acc = f.iconst(blk, .I1, 0)
+                for k in 0..lanes.to_u64() {
+                    let kc = f.iconst(blk, .I64, k)
+                    let cond = f.icmp(blk, .Eq, idx64, kc)
+                    let b = lli_mask_lane_bool(ctx.lex, mut f, blk, mv, lanes, k)?
+                    acc = f.select(blk, cond, b, acc)
+                }
+                res = .Scalar(acc)
+            }
+        }
+    } else if vk is .Vec64(cty) {
+        let vx = lli_val_as_vec64(ctx.lex, vv, "extractelement vec")?
+        res = lli_extract_elem_vec64(mut f, blk, cty, vx, iv)
+    } else if vk is .Vec512(hty) {
+        let (vlo, vhi) = lli_val_as_pair(ctx, vv, "extractelement vec")?
+        let lt = hty.lane_ty()
+        let h = hty.lanes().to_u64()
+        if f.as_iconst(iv) is .Some(idx) {
+            if idx < h {
+                res = .Scalar(backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, idx.to_u8(), vlo.id, backend.ir.NONE, backend.ir.NONE))
+            } else if idx < h * 2 {
+                res = .Scalar(backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, (idx - h).to_u8(), vhi.id, backend.ir.NONE, backend.ir.NONE))
+            } else {
+                res = .Scalar(lli_zero_ir_val(mut f, blk, lt))
+            }
+        } else {
+            let sp = lli_spill_pair64(mut f, blk, vlo, vhi)
+            let ep = lli_clamped_lane_ptr(mut f, blk, sp, iv, h * 2, lt)
+            res = .Scalar(f.load(blk, lt, ep, 0, 0, lt.align_log2()))
+        }
+    } else if vk is .Small(sv) {
+        let vals = lli_sv_flat(ctx, vv, sv, "extractelement vec")?
+        if f.as_iconst(iv) is .Some(idx) {
+            if idx < sv.lanes.to_u64() {
+                res = .Scalar(vals[idx])
+            } else {
+                res = .Scalar(lli_zero_ir_val(mut f, blk, sv.elem_ty))
+            }
+        } else {
+            let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+            let acc = lli_zero_ir_val(mut f, blk, sv.elem_ty)
+            for k in 0..sv.lanes.to_u64() {
+                let kc = f.iconst(blk, .I64, k)
+                let cond = f.icmp(blk, .Eq, idx64, kc)
+                acc = f.select(blk, cond, vals[k], acc)
+            }
+            res = .Scalar(acc)
+        }
+    } else if vk is .Plain(vt) {
+        let lt = vt.lane_ty()
+        let lanes = vt.lanes().to_u64()
+        if f.as_iconst(iv) is .Some(idx) {
+            if idx < lanes {
+                res = .Scalar(backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, idx.to_u8(), plain_v.id, backend.ir.NONE, backend.ir.NONE))
+            } else {
+                res = .Scalar(lli_zero_ir_val(mut f, blk, lt))
+            }
+        } else {
+            let slot = f.add_slot(vt.bytes(), vt.align_log2())
+            let sp = f.stack_addr(blk, slot, 0)
+            let _ = f.store(blk, sp, plain_v, 0, 0, vt.align_log2())
+            let ep = lli_clamped_lane_ptr(mut f, blk, sp, iv, lanes, lt)
+            res = .Scalar(f.load(blk, lt, ep, 0, 0, lt.align_log2()))
+        }
+    }
+    res
+}
+
+priv fn lli_lower_insert_elem(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    let vtid = lli_parse_ty(mut ctx)?
+    lli_set_res_tid(mut ctx, vtid)
+    let vk = lli_classify_vec_elem_ty(ctx, vtid, "insertelement")?
+    let vv = lli_parse_operand(mut ctx, m, mut f, fctx, blk, vtid)?
+    let plain_v = backend.ir.Val.none()
+    if vk is .Plain(_) { plain_v = lli_val_as_scalar(ctx, vv, "insertelement vec")? }
+    lli_expect(mut ctx.lex, .Comma, "','")?
+    let etid = lli_parse_ty(mut ctx)?
+    let ev = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, etid, "insertelement elem")?
+    lli_expect(mut ctx.lex, .Comma, "','")?
+    let itid = lli_parse_ty(mut ctx)?
+    let iv = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, itid, "insertelement idx")?
+    if vk is .Mask(lanes) {
+        if lli_is_mask_pair(lanes) {
+            let (mlo, mhi) = lli_val_as_mask_pair(ctx.lex, vv, "insertelement")?
+            let ext = f.unary(blk, .SExt, .I8, ev)
+            if f.as_iconst(iv) is .Some(idx) {
+                if idx < 32 {
+                    let nlo = backend.ir.emit1(mut f, blk, .VInsertLane, .I8x32, 0, idx.to_u8(), mlo.id, ext.id, backend.ir.NONE)
+                    res = .MaskPair(nlo, mhi)
+                } else if idx < lanes.to_u64() {
+                    let nhi = backend.ir.emit1(mut f, blk, .VInsertLane, .I8x32, 0, (idx - 32).to_u8(), mhi.id, ext.id, backend.ir.NONE)
+                    res = .MaskPair(mlo, nhi)
+                } else {
+                    res = .MaskPair(mlo, mhi)
+                }
+            } else {
+                let sp = lli_spill_pair64(mut f, blk, mlo, mhi)
+                let i64v = lli_coerce_to_i64(mut f, blk, iv, false)
+                let maxv = f.iconst(blk, .I64, (lanes - 1).to_u64())
+                let cl = f.bin(blk, .UMin, .I64, i64v, maxv)
+                let ep = f.ptr_add(blk, sp, cl, 0)
+                let wv = if lanes == 64 {
+                    ext
+                } else {
+                    let old = f.load(blk, .I8, ep, 0, 0, 0)
+                    let lenv = f.iconst(blk, .I64, lanes.to_u64())
+                    let inb = f.icmp(blk, .Ult, i64v, lenv)
+                    f.select(blk, inb, ext, old)
+                }
+                let _ = f.store(blk, ep, wv, 0, 0, 0)
+                let nlo = f.load(blk, .I8x32, sp, 0, 0, 5)
+                let nhi = f.load(blk, .I8x32, sp, 32, 0, 5)
+                res = .MaskPair(nlo, nhi)
+            }
+        } else {
+            let .MaskVec(mv, _) = vv else {
+                fail lli_malformed(ctx.lex, "expected mask vector operand for insertelement")
+            }
+            let mt = f.ty_of(mv)
+            let lt = mt.lane_ty()
+            let ext = f.unary(blk, .SExt, lt, ev)
+            if f.as_iconst(iv) is .Some(idx) {
+                if idx < lanes.to_u64() {
+                    let nmv = backend.ir.emit1(mut f, blk, .VInsertLane, mt, 0, idx.to_u8(), mv.id, ext.id, backend.ir.NONE)
+                    res = .MaskVec(nmv, lanes)
+                } else {
+                    res = .MaskVec(mv, lanes)
+                }
+            } else {
+                let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+                let acc = lli_emit_vconst_fill(mut f, blk, mt, 0)
+                for k in 0..lanes.to_u64() {
+                    let kc = f.iconst(blk, .I64, k)
+                    let cond = f.icmp(blk, .Eq, idx64, kc)
+                    let old = backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, k.to_u8(), mv.id, backend.ir.NONE, backend.ir.NONE)
+                    let nl = f.select(blk, cond, ext, old)
+                    acc = backend.ir.emit1(mut f, blk, .VInsertLane, mt, 0, k.to_u8(), acc.id, nl.id, backend.ir.NONE)
+                }
+                res = .MaskVec(acc, lanes)
+            }
+        }
+    } else if vk is .Vec64(cty) {
+        let vx = lli_val_as_vec64(ctx.lex, vv, "insertelement vec")?
+        res = lli_insert_elem_vec64(mut f, blk, cty, vx, ev, iv)
+    } else if vk is .Vec512(hty) {
+        let (vlo, vhi) = lli_val_as_pair(ctx, vv, "insertelement vec")?
+        let h = hty.lanes().to_u64()
+        if f.as_iconst(iv) is .Some(idx) {
+            if idx < h {
+                let nlo = backend.ir.emit1(mut f, blk, .VInsertLane, hty, 0, idx.to_u8(), vlo.id, ev.id, backend.ir.NONE)
+                res = .VecPair(nlo, vhi)
+            } else if idx < h * 2 {
+                let nhi = backend.ir.emit1(mut f, blk, .VInsertLane, hty, 0, (idx - h).to_u8(), vhi.id, ev.id, backend.ir.NONE)
+                res = .VecPair(vlo, nhi)
+            } else {
+                res = .VecPair(vlo, vhi)
+            }
+        } else {
+            let lt = hty.lane_ty()
+            let sp = lli_spill_pair64(mut f, blk, vlo, vhi)
+            let ep = lli_clamped_lane_ptr(mut f, blk, sp, iv, h * 2, lt)
+            let _ = f.store(blk, ep, ev, 0, 0, lt.align_log2())
+            let nlo = f.load(blk, hty, sp, 0, 0, 5)
+            let nhi = f.load(blk, hty, sp, 32, 0, 5)
+            res = .VecPair(nlo, nhi)
+        }
+    } else if vk is .Small(sv) {
+        let vals = lli_sv_flat(ctx, vv, sv, "insertelement vec")?
+        let out: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(sv.lanes.to_u64())
+        let idx64 = lli_coerce_to_i64(mut f, blk, iv, false)
+        for k in 0..sv.lanes.to_u64() {
+            if f.as_iconst(iv) is .Some(cidx) {
+                if cidx == k { out.push(ev) } else { out.push(vals[k]) }
+            } else {
+                let kc = f.iconst(blk, .I64, k)
+                let cond = f.icmp(blk, .Eq, idx64, kc)
+                out.push(f.select(blk, cond, ev, vals[k]))
+            }
+        }
+        res = lli_multi_from_slice(mut ctx.multi_pool, out)
+    } else if vk is .Plain(vt) {
+        let lanes = vt.lanes().to_u64()
+        if f.as_iconst(iv) is .Some(idx) {
+            if idx < lanes {
+                res = .Scalar(backend.ir.emit1(mut f, blk, .VInsertLane, vt, 0, idx.to_u8(), plain_v.id, ev.id, backend.ir.NONE))
+            } else {
+                res = .Scalar(plain_v)
+            }
+        } else {
+            let lt = vt.lane_ty()
+            let slot = f.add_slot(vt.bytes(), vt.align_log2())
+            let sp = f.stack_addr(blk, slot, 0)
+            let _ = f.store(blk, sp, plain_v, 0, 0, vt.align_log2())
+            let ep = lli_clamped_lane_ptr(mut f, blk, sp, iv, lanes, lt)
+            let _ = f.store(blk, ep, ev, 0, 0, lt.align_log2())
+            res = .Scalar(f.load(blk, vt, sp, 0, 0, vt.align_log2()))
+        }
+    }
+    res
+}
+
+priv fn lli_check_shuffle_operands(ctx: ImportState, vt1: u32, vt2: u32) fails { Error } {
+    let t1 = ctx.types.tys[lli_resolve_ty(ctx.types, vt1).to_u64()]
+    let t2 = ctx.types.tys[lli_resolve_ty(ctx.types, vt2).to_u64()]
+    if t1.kind != .Vec || t2.kind != .Vec {
+        fail lli_malformed(ctx.lex, "shufflevector requires vector operands")
+    }
+    if t1.a != t2.a {
+        fail lli_malformed(ctx.lex, "shufflevector operand lane count mismatch (${t1.a} vs ${t2.a})")
+    }
+    let e1 = ctx.types.tys[lli_resolve_ty(ctx.types, t1.b).to_u64()]
+    let e2 = ctx.types.tys[lli_resolve_ty(ctx.types, t2.b).to_u64()]
+    if e1.kind != e2.kind || e1.a != e2.a {
+        fail lli_malformed(ctx.lex, "shufflevector operand element type mismatch")
+    }
+}
+
+priv fn lli_shuffle_mask_vec(
+    cur: LliCursor,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    v1: LliVal,
+    v2: LliVal,
+    in_lanes: u32,
+    out_lanes: u32,
+    mask: [u8],
+) -> LliVal fails { Error } {
+    let bools: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(out_lanes.to_u64())
+    for i in 0..out_lanes.to_u64() {
+        let mk = mask[i]
+        if mk != 0xFF && mk.to_u32() < in_lanes * 2 {
+            let ku = mk.to_u32()
+            let src_v = if ku < in_lanes { v1 } else { v2 }
+            let src_l = if ku < in_lanes { ku } else { ku - in_lanes }
+            bools.push(lli_mask_val_lane_bool(cur, mut f, blk, src_v, in_lanes, src_l.to_u64())?)
+        } else {
+            bools.push(f.iconst(blk, .I1, 0))
+        }
+    }
+    lli_pack_mask_scalars(cur, mut f, blk, out_lanes, bools)?
+}
+
+priv fn lli_shuffle_128_to_64(mut f: backend.ir.Func, blk: backend.ir.BlockId, cty: backend.ir.Ty, v1x: backend.ir.Val, v2x: backend.ir.Val, mask: [u8]) -> LliVal {
+    let n = cty.lanes().to_u64()
+    let k = n / 2
+    let is_hi1 = for i in 0..k {
+        if mask[i].to_u64() != k + i { break false }
+    } else {
+        true
+    }
+    let is_hi2 = if is_hi1 {
+        false
+    } else {
+        for i in 0..k {
+            if mask[i].to_u64() != n + k + i { break false }
+        } else {
+            true
+        }
+    }
+    if is_hi1 || is_hi2 {
+        let src = if is_hi1 { v1x } else { v2x }
+        let z = lli_emit_vconst_fill(mut f, blk, cty, 0)
+        let hm: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..k { hm.push((k + i).to_u8()) }
+        for i in 0..k { hm.push((n + i).to_u8()) }
+        let cid = f.add_const(move hm)
+        return .Vec64(backend.ir.emit1(mut f, blk, .VShuffle, cty, 0, 0, src.id, z.id, cid.id))
+    }
+    let out_m: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..k {
+        let mk = mask[i]
+        if mk != 0xFF && mk.to_u64() < n * 2 {
+            out_m.push(mk)
+        } else {
+            out_m.push(0xFF)
+        }
+    }
+    for _ in k..n { out_m.push(0xFF) }
+    let cid = f.add_const(move out_m)
+    .Vec64(backend.ir.emit1(mut f, blk, .VShuffle, cty, 0, 0, v1x.id, v2x.id, cid.id))
+}
+
+priv fn lli_shuffle_from_64(mut f: backend.ir.Func, blk: backend.ir.BlockId, cty: backend.ir.Ty, v1x: backend.ir.Val, v2x: backend.ir.Val, mask: [u8], to_128: bool) -> LliVal {
+    let n = cty.lanes().to_u64()
+    let k = n / 2
+    let active = if to_128 { n } else { k }
+    let out_m: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..active {
+        let mk = mask[i]
+        if mk == 0xFF {
+            out_m.push(0xFF)
+        } else if mk.to_u64() < k {
+            out_m.push(mk)
+        } else if mk.to_u64() < n {
+            out_m.push((mk.to_u64() + k).to_u8())
+        } else {
+            out_m.push(0xFF)
+        }
+    }
+    for _ in active..n { out_m.push(0xFF) }
+    let cid = f.add_const(move out_m)
+    let rv = backend.ir.emit1(mut f, blk, .VShuffle, cty, 0, 0, v1x.id, v2x.id, cid.id)
+    if to_128 { .Scalar(rv) } else { .Vec64(rv) }
+}
+
+priv fn lli_lower_shuffle(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+) -> LliVal fails { Error } {
+    let res: LliVal = .Empty
+    let vt1 = lli_parse_ty(mut ctx)?
+    let v1 = lli_parse_operand(mut ctx, m, mut f, fctx, blk, vt1)?
+    lli_expect(mut ctx.lex, .Comma, "','")?
+    let vt2 = lli_parse_ty(mut ctx)?
+    let v2 = lli_parse_operand(mut ctx, m, mut f, fctx, blk, vt2)?
+    lli_check_shuffle_operands(ctx, vt1, vt2)?
+    lli_expect(mut ctx.lex, .Comma, "','")?
+    let mtid = lli_parse_ty(mut ctx)?
+    let mt = ctx.types.tys[lli_resolve_ty(ctx.types, mtid).to_u64()]
+    if mt.kind != .Vec { fail lli_malformed(ctx.lex, "shufflevector mask must be a vector") }
+    if !lli_is_i32_ty(ctx.types, mt.b) {
+        fail lli_malformed(ctx.lex, "shufflevector mask must have i32 element type")
+    }
+    let out_lanes = mt.a
+    if out_lanes != 0 {
+        let elem_tid = ctx.types.tys[lli_resolve_ty(ctx.types, vt1).to_u64()].b
+        let rtid = lli_intern_vec_ty(mut ctx.types, out_lanes, elem_tid)
+        lli_set_res_tid(mut ctx, rtid)
+    }
+    if lli_is_mask_vec(ctx.types, vt1) is .Some(in_lanes) {
+        if in_lanes == 0 || in_lanes > 64 {
+            fail lli_unsup(ctx.lex, "unsupported mask vector <$in_lanes x i1>")
+        }
+        if out_lanes == 0 || out_lanes > 64 {
+            fail lli_unsup(ctx.lex, "unsupported shufflevector output mask <$out_lanes x i1>")
+        }
+        let mask = lli_parse_shuffle_mask(mut ctx, m, out_lanes, in_lanes)?
+        return lli_shuffle_mask_vec(ctx.lex, mut f, blk, v1, v2, in_lanes, out_lanes, mask)?
+    }
+    if out_lanes == 0 || out_lanes > LLI_MAX_SMALL_VEC_LANES {
+        fail lli_unsup(ctx.lex, "unsupported shufflevector output lane count $out_lanes")
+    }
+    let t1_lanes = ctx.types.tys[lli_resolve_ty(ctx.types, vt1).to_u64()].a
+    if t1_lanes > 64 {
+        let .Some(sv) = lli_small_vec_info(ctx.types, vt1) else {
+            fail lli_unsup(ctx.lex, "unsupported shufflevector input lane count $t1_lanes")
+        }
+        let wmask = lli_parse_shuffle_mask_u32(mut ctx, m, out_lanes, t1_lanes)?
+        let a_vals = lli_extract_vec_lanes(ctx, mut f, blk, vt1, v1, "shufflevector v1")?
+        let b_vals = lli_extract_vec_lanes(ctx, mut f, blk, vt2, v2, "shufflevector v2")?
+        let zero_lane = lli_zero_ir_val(mut f, blk, sv.elem_ty)
+        let out_vals: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(out_lanes.to_u64())
+        let total = sv.lanes * 2
+        for i in 0..out_lanes.to_u64() {
+            let mk = wmask[i]
+            if mk != backend.ir.NONE && mk < total {
+                if mk < sv.lanes { out_vals.push(a_vals[mk.to_u64()]) }
+                else { out_vals.push(b_vals[(mk - sv.lanes).to_u64()]) }
+            } else {
+                out_vals.push(zero_lane)
+            }
+        }
+        return lli_pack_shuffle_out(mut ctx, mut f, blk, sv.elem_ty, out_lanes, out_vals.view_of())?
+    }
+    let mask = lli_parse_shuffle_mask(mut ctx, m, out_lanes, t1_lanes)?
+    let v64_in = lli_vec64_container(ctx.types, vt1)
+    let h512_in = lli_vec512_half_ty(ctx.types, vt1)
+    let sv1 = lli_small_vec_info(ctx.types, vt1)
+    let it_opt = lli_to_ir_ty(ctx.types, vt1)
+    let lane_ty_opt = lli_vec_elem_ty(ctx.types, vt1)
+    let .Some(lane_ty) = lane_ty_opt else {
+        fail lli_malformed(ctx.lex, "shufflevector requires a vector operand")
+    }
+    let in_lanes: u32 = 0
+    if v64_in is .Some(cty) {
+        in_lanes = cty.lanes() / 2
+    } else if h512_in is .Some(hty) {
+        in_lanes = hty.lanes() * 2
+    } else if sv1 is .Some(sv) {
+        in_lanes = sv.lanes
+    } else if it_opt is .Some(it) {
+        if it.is_vec() {
+            in_lanes = it.lanes()
+        } else {
+            fail lli_malformed(ctx.lex, "shufflevector requires a vector operand")
+        }
+    } else {
+        fail lli_malformed(ctx.lex, "shufflevector requires a vector operand")
+    }
+    let out_native = backend.ir.Ty.vec(lane_ty, out_lanes)
+    let v64_out = lli_vec64_container_from_lane(lane_ty, out_lanes)
+    let h512_out = lli_vec512_half_from_lane(lane_ty, out_lanes)
+    let in_native: Option<backend.ir.Ty> = .None
+    if sv1 is .Some(_) {
+        in_native = .None
+    } else if it_opt is .Some(it) {
+        if it.is_vec() { in_native = .Some(it) }
+    }
+    let fast_native = false
+    if in_native is .Some(_) {
+        if out_native is .Some(_) { fast_native = true }
+    }
+    if fast_native {
+        let .Some(it) = in_native else { fail lli_malformed(ctx.lex, "expected native shufflevector input") }
+        let .Some(out_ty) = out_native else { fail lli_malformed(ctx.lex, "expected native shufflevector output") }
+        let v1x = lli_val_as_scalar(ctx, v1, "shufflevector v1")?
+        let v2x = lli_val_as_scalar(ctx, v2, "shufflevector v2")?
+        // Detect splat pattern (all lanes equal to a single valid lane k).
+        let splat_k: u8 = if out_lanes > 0 { mask[0] } else { 0xFF }
+        let is_splat = if splat_k == 0xFF || splat_k.to_u32() >= in_lanes * 2 {
+            false
+        } else {
+            for i in 1..mask.len() { if mask[i] != splat_k { break false } } else { true }
+        }
+        if is_splat {
+            let ku = splat_k.to_u32()
+            let src_v = if ku < in_lanes { v1x } else { v2x }
+            let src_l = if ku < in_lanes { ku } else { ku - in_lanes }
+            let scalar = backend.ir.Val.none()
+            let rv = f.resolve(src_v)
+            let d = f.val_def[rv.idx()]
+            if d.kind == .Inst {
+                let si = f.insts[d.owner.to_u64()]
+                if si.op == .VInsertLane && si.extra.to_u32() == src_l {
+                    scalar = backend.ir.Val { id: si.b }
+                }
+            }
+            if scalar.is_none() {
+                scalar = backend.ir.emit1(mut f, blk, .VExtractLane, it.lane_ty(), 0, src_l.to_u8(), src_v.id, backend.ir.NONE, backend.ir.NONE)
+            }
+            res = .Scalar(f.unary(blk, .VSplat, out_ty, scalar))
+        } else if out_lanes == in_lanes {
+            let cid = f.add_const(move mask)
+            res = .Scalar(backend.ir.emit1(mut f, blk, .VShuffle, it, 0, 0, v1x.id, v2x.id, cid.id))
+        } else if it.bytes() == 32 && out_ty.bytes() == 16 && it.lane_ty() == out_ty.lane_ty() {
+            res = .Scalar(lli_shuffle_256_to_128(mut f, blk, out_ty, v1x, v2x, mask.view_of(), 0, .Any))
+        } else if it.bytes() == 16 && out_ty.bytes() == 32 && it.lane_ty() == out_ty.lane_ty() {
+            res = .Scalar(lli_shuffle_128_to_256(mut f, blk, it, out_ty, v1x, v2x, mask.view_of(), 0))
+        } else {
+            let lt = it.lane_ty()
+            let acc = lli_emit_vconst_fill(mut f, blk, out_ty, 0)
+            for i in 0..mask.len() {
+                let mk = mask[i]
+                if mk != 0xFF && mk.to_u32() < in_lanes * 2 {
+                    let ku = mk.to_u32()
+                    let src_v = if ku < in_lanes { v1x } else { v2x }
+                    let src_l = if ku < in_lanes { ku } else { ku - in_lanes }
+                    let lv = backend.ir.emit1(mut f, blk, .VExtractLane, lt, 0, src_l.to_u8(), src_v.id, backend.ir.NONE, backend.ir.NONE)
+                    acc = backend.ir.emit1(mut f, blk, .VInsertLane, out_ty, 0, i.to_u8(), acc.id, lv.id, backend.ir.NONE)
+                }
+            }
+            res = .Scalar(acc)
+        }
+    } else {
+        let handled_shuf = false
+        if v64_in is .Some(icty) {
+            if v64_out is .Some(_) {
+                let v1x = lli_val_as_vec64(ctx.lex, v1, "shufflevector v1")?
+                let v2x = lli_val_as_vec64(ctx.lex, v2, "shufflevector v2")?
+                res = lli_shuffle_from_64(mut f, blk, icty, v1x, v2x, mask.view_of(), false)
+                handled_shuf = true
+            } else if out_native is .Some(out_ty) {
+                if out_ty == icty {
+                    let v1x = lli_val_as_vec64(ctx.lex, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_vec64(ctx.lex, v2, "shufflevector v2")?
+                    res = lli_shuffle_from_64(mut f, blk, icty, v1x, v2x, mask.view_of(), true)
+                    handled_shuf = true
+                } else if out_ty.bytes() == 32 && out_ty.lane_ty() == icty.lane_ty() {
+                    let v1x = lli_val_as_vec64(ctx.lex, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_vec64(ctx.lex, v2, "shufflevector v2")?
+                    res = lli_shuffle_64_to_256(mut f, blk, icty, out_ty, v1x, v2x, mask.view_of())
+                    handled_shuf = true
+                }
+            }
+        } else if v64_out is .Some(octy) {
+            if in_native is .Some(it) {
+                if it == octy {
+                    let v1x = lli_val_as_scalar(ctx, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_scalar(ctx, v2, "shufflevector v2")?
+                    res = lli_shuffle_128_to_64(mut f, blk, octy, v1x, v2x, mask.view_of())
+                    handled_shuf = true
+                } else if it.bytes() == 32 && it.lane_ty() == octy.lane_ty() {
+                    let v1x = lli_val_as_scalar(ctx, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_scalar(ctx, v2, "shufflevector v2")?
+                    res = lli_shuffle_256_to_64(mut f, blk, octy, v1x, v2x, mask.view_of())
+                    handled_shuf = true
+                }
+            }
+        } else if h512_in is .Some(hty) {
+            let h = hty.lanes().to_u64()
+            if out_native is .Some(out_ty) {
+                if out_ty == hty {
+                    let (s0, s1) = lli_val_as_pair(ctx, v1, "shufflevector v1")?
+                    let (s2, s3) = lli_val_as_pair(ctx, v2, "shufflevector v2")?
+                    let rv = lli_shuffle_half_from_four(mut f, blk, hty, s0, s1, s2, s3, mask.view_of(), 0, h, .Any)
+                    res = .Scalar(rv)
+                    handled_shuf = true
+                } else if out_ty.bytes() == 16 && out_ty.lane_ty() == hty.lane_ty() {
+                    let (s0, s1) = lli_val_as_pair(ctx, v1, "shufflevector v1")?
+                    let (s2, s3) = lli_val_as_pair(ctx, v2, "shufflevector v2")?
+                    let rv = lli_shuffle_512_to_128(mut f, blk, out_ty, s0, s1, s2, s3, mask.view_of())
+                    res = .Scalar(rv)
+                    handled_shuf = true
+                }
+            } else if h512_out is .Some(_) {
+                let (s0, s1) = lli_val_as_pair(ctx, v1, "shufflevector v1")?
+                let (s2, s3) = lli_val_as_pair(ctx, v2, "shufflevector v2")?
+                let splat_k: u8 = if out_lanes > 0 { mask[0] } else { 0xFF }
+                let is_splat = if splat_k == 0xFF || splat_k.to_u64() >= h * 4 {
+                    false
+                } else {
+                    for i in 1..mask.len() { if mask[i] != splat_k { break false } } else { true }
+                }
+                if is_splat {
+                    let ku = splat_k.to_u64()
+                    let q = ku / h
+                    let sl = (ku % h).to_u32()
+                    let src_v = if q == 0 { s0 } else if q == 1 { s1 } else if q == 2 { s2 } else { s3 }
+                    let scalar = lli_shuffle_splat_scalar(mut f, blk, src_v, sl, lane_ty)
+                    let sp = f.unary(blk, .VSplat, hty, scalar)
+                    res = .VecPair(sp, sp)
+                } else {
+                    let rlo = lli_shuffle_half_from_four(mut f, blk, hty, s0, s1, s2, s3, mask.view_of(), 0, h, .Any)
+                    let rhi = lli_shuffle_half_from_four(mut f, blk, hty, s0, s1, s2, s3, mask.view_of(), h, h, .Any)
+                    res = .VecPair(rlo, rhi)
+                }
+                handled_shuf = true
+            }
+        } else if in_native is .Some(it) {
+            if h512_out is .Some(ohty) {
+                if it == ohty {
+                    let v1x = lli_val_as_scalar(ctx, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_scalar(ctx, v2, "shufflevector v2")?
+                    let h = ohty.lanes().to_u64()
+                    let rlo = lli_shuffle_from_two(mut f, blk, ohty, v1x, v2x, mask.view_of(), 0, h, 0, .Any)
+                    let rhi = lli_shuffle_from_two(mut f, blk, ohty, v1x, v2x, mask.view_of(), h, h, 0, .Any)
+                    res = .VecPair(rlo, rhi)
+                    handled_shuf = true
+                } else if it.bytes() == 16 && it.lane_ty() == ohty.lane_ty() {
+                    let v1x = lli_val_as_scalar(ctx, v1, "shufflevector v1")?
+                    let v2x = lli_val_as_scalar(ctx, v2, "shufflevector v2")?
+                    let h = ohty.lanes().to_u64()
+                    let rlo = lli_shuffle_128_to_256(mut f, blk, it, ohty, v1x, v2x, mask.view_of(), 0)
+                    let rhi = lli_shuffle_128_to_256(mut f, blk, it, ohty, v1x, v2x, mask.view_of(), h)
+                    res = .VecPair(rlo, rhi)
+                    handled_shuf = true
+                }
+            }
+        }
+        if !handled_shuf {
+            let a_vals = lli_extract_vec_lanes(ctx, mut f, blk, vt1, v1, "shufflevector v1")?
+            let b_vals = lli_extract_vec_lanes(ctx, mut f, blk, vt2, v2, "shufflevector v2")?
+            let zero_lane = lli_zero_ir_val(mut f, blk, lane_ty)
+            let out_vals: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(out_lanes.to_u64())
+            for i in 0..out_lanes.to_u64() {
+                let mk = mask[i]
+                if mk != 0xFF && mk.to_u32() < in_lanes * 2 {
+                    let ku = mk.to_u32()
+                    if ku < in_lanes { out_vals.push(a_vals[ku.to_u64()]) }
+                    else { out_vals.push(b_vals[(ku - in_lanes).to_u64()]) }
+                } else {
+                    out_vals.push(zero_lane)
+                }
+            }
+            res = lli_pack_shuffle_out(mut ctx, mut f, blk, lane_ty, out_lanes, out_vals.view_of())?
+        }
+    }
+    res
+}

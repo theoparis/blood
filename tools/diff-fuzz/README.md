@@ -4,7 +4,7 @@ Deterministic cross-backend differential fuzzer for Blood, implemented as a stan
 
 ## What it does
 
-- Generates seeded, well-typed, terminating, side-effect-free Blood programs covering all eight integer widths (`i8`–`i64`, `u8`–`u64`), wrapping arithmetic, bitwise and masked shift operations, guarded division/remainder, short-circuit booleans, transparent and wrapped single-field scalar newtypes, mixed-alignment and nested structs, non-Copy structs passed by `move`, `mut` borrows, enums with unit/tuple/named payloads, exhaustive `match` and `is` patterns, `Option<T>` and `??`, fixed arrays with in-place mutation (`for x in mut arr`), tuples, bounded `for`/`while`/stateful `loop`, fuel-bounded recursion, `fails` / `fail` / `?` / `try ... catch`, second-class non-escaping closures, and (with `--fork-pct`) deterministic-value `scope`/`fork` blocks covering plain, heap `str`/`Vec<u8>`, linear, ZST linear, failing, generic `?Discard`, nested, and looped forks under `std.tasks.PoolTasks`.
+- Generates seeded, well-typed, terminating, side-effect-free Blood programs covering all eight integer widths (`i8`–`i64`, `u8`–`u64`), wrapping arithmetic, bitwise and masked shift operations, guarded division/remainder, short-circuit booleans, transparent and wrapped single-field scalar newtypes, mixed-alignment and nested structs, non-Copy structs passed by `move`, `mut` borrows, enums with unit/tuple/named payloads, exhaustive `match` and `is` patterns, `Option<T>` and `??`, fixed arrays with in-place mutation (`for x in mut arr`), tuples, bounded `for`/`while`/stateful `loop`, fuel-bounded recursion, `fails` / `fail` / `?` / `try ... catch`, second-class non-escaping closures, and (with `--fork-pct`) deterministic-value `scope`/`fork` blocks covering plain, heap `str`/`Vec<u8>`, linear, ZST linear, failing, generic `?Discard`, nested, and looped forks under `std.tasks.Tasks.Live`.
 - Batches `--batch K` cases into one package (`case_0`..`case_{K-1}` with `test "t_i" { assert case_i() == 0u64 }`) and executes them through `blood --json test` with verdict caching disabled (`BLOOD_NO_VERDICT_CACHE=1`).
 - Compares normalized outcomes (exact `u64` value, trap kind, failure, timeout, crash, gap, or refusal) across `--modes` (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `guarded`).
 - When a batch crashes, times out, or fails `blood check`, binary-searches to the offending seed(s). When a case disagrees across backends, re-runs it in isolation and runs a deterministic block-and-statement `ddmin` shrinker, writing `repro-seed-<S>.blood` and `repro-seed-<S>.json` to `--out` (failures that vanish or change kind when split or isolated are saved separately as `repro-batch-seed-<S>-<len>.{blood,json}`, with `check_error` set on `batch_only:check_rejected`; when no matched seed in that subtree can be reclassified, summary failure counts overlap with isolated failures and can exceed `generated` or `compile_ok`).
@@ -27,7 +27,7 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 # Fuzz a specific seed range with intentional traps (15%) and warm-vs-cold edit checks
 /tmp/diff-fuzz --seeds 100..120 --trap-pct 15 --edit-mode --out /tmp/repros
 
-# Fuzz fork/scope cleanup across native backends (vm cannot run PoolTasks)
+# Fuzz fork/scope cleanup across native backends (vm cannot run Tasks.Live)
 /tmp/diff-fuzz --compiler "$(which blood)" --seed 1 --count 20 --batch 5 --fork-pct 100 --modes llvm-dev,llvm-rel,x64,guarded --out /tmp/repros
 
 # Run the incremental-vs-fresh corpus and 2 seeded 8-step chains across 4 workers
@@ -50,7 +50,7 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--timeout SEC` | unset | Timeout in seconds, `>= 1`, capped at `3600` (defaults to `15` for cross-backend, `60` for `--incremental`; `0` exits `2`). Under `--incremental`, each subprocess gets its own budget rather than a shared step deadline: the compiler gets `SEC`, and each built executable run, C-driver compile, and C-driver run gets `min(SEC, 30)`. In cross-backend mode, `SEC` is passed to `blood test --timeout` and each batch invocation gets `min(SEC * slots + 30, 3600)` (with `SEC` and `slots` capped at `3600`). |
 | `--out DIR` | temp dir | Output directory for `repro-seed-<S>.{blood,json}` and `repro-batch-seed-<S>-<len>.{blood,json}` (or a newly created `<case-id>[-N]/{repro.json,replay.sh,step-NN/}` under `--incremental`, never deleting existing directories). |
 | `--trap-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting an intentional trap. |
-| `--fork-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting `scope`/`fork` blocks (under `std.tasks.PoolTasks`; cannot include `vm`). |
+| `--fork-pct PCT` | `0` | Percentage (`0..=100`) of cases emitting `scope`/`fork` blocks (under `std.tasks.Tasks.Live`; cannot include `vm`). |
 | `--max-shrink-steps N` | `60` | Maximum oracle evaluations while shrinking one reproducer. |
 | `--edit-mode` | `false` | Mutate one helper constant and compare warm vs cold stores. |
 | `--incremental` | `false` | Run the incremental-vs-fresh edit-history corpus and seeded chains (Linux, macOS, and FreeBSD only; exits `2` on other hosts). |

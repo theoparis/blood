@@ -15,7 +15,7 @@ pub fn main() needs { std.sys.Stdio } fails { lua.Error, std.sys.IoError } {
 
     // Reusable compiled chunk and persistent VM with custom limits
     let chunk = lua.compile("print('hi', x); x = x + 1; return x")?
-    let vm = lua.Vm.with_limits(lua.Limits { max_steps: 100_000 })?
+    let vm = lua.Vm.new(limits: lua.Limits { max_steps: 100_000 })?
     vm.set_global("x", .Num(10.0))?
     assert vm.run(chunk)? == .Num(11.0)
     assert vm.run(chunk)? == .Num(12.0)
@@ -26,13 +26,16 @@ pub fn main() needs { std.sys.Stdio } fails { lua.Error, std.sys.IoError } {
 
 ### Hash-key randomization
 
-Because `pkg/lua` is `caps: []` and cannot read OS randomness, `Vm.new()`, `Vm.with_limits()`, and
-`eval()` use a deterministic default SipHash-1-3 key. Callers feeding untrusted table or string
-keys should construct the VM with a random key for collision resistance:
+Because `pkg/lua` is `caps: []` and cannot read OS randomness, `Vm.new()` (when `hash_key` is
+`.None`) and `eval()` use a deterministic default SipHash-1-3 key. Callers feeding untrusted table
+or string keys should construct the VM with a random key for collision resistance:
 
 ```blood
 let key = std.crypto.SipKey.random()?
-let vm = lua.Vm.with_hash_key(key, lua.Limits { max_steps: 100_000 })?
+let vm = lua.Vm.new(lua.Vm.Options {
+    limits: lua.Limits { max_steps: 100_000 },
+    hash_key: .Some(key),
+})?
 ```
 
 `Vm.collect()` derives each new GC epoch key from the stored root key via SipHash-1-3 without

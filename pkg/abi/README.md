@@ -5,6 +5,8 @@
 ## Files
 
 - `bridge_derive.blood`, `crossing.blood` — derive expansion and ABI crossing checks
+- `c/rules.blood` (`namespace abi.c`): shared C11 scalar spellings and `@repr(transparent)` struct-wrapping rules
+- `c/syntax.blood` (`namespace abi.c`): shared C/C++ lexical, identifier, guard, declarator, and prelude helpers
 - `c_header.blood`, `c_layout.blood`, `c_names.blood`, `c_proto.blood` — C11 layout, naming, prototypes, and header emission
 - `shader_decl.blood`, `type_spell.blood` — shader buffer/struct declarations and type spelling
 

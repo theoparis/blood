@@ -59,9 +59,11 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   singleton `other` (emitting `range_empty_span()` when `whole == [k, k]`, trimming a matching
   endpoint when `whole.lo < whole.hi`, and leaving other spans unchanged) and maps `None` to
   `range_empty_span()` only for the remaining comparisons. `law_compare` in
-  `compiler/check/sig/law.blood` trims a matching `domain` endpoint for `BinOp.Ne` when
-  `domain.hi > domain.lo` and otherwise returns `None`, which `law_clauses_into` records as
-  `SigLawClause.Unread` (along with `None` from `uspan_cmp_bound`).
+  `compiler/check/sig/law.blood` returns `Some(range_empty_span())` for `BinOp.Ne` on a singleton
+  `domain` and for empty `uspan_cmp_bound` or `law_meet` results (stored as inverted
+  `SigLawClause.InSpan { lo: 1, hi: 0 }`), trims a matching `domain` endpoint for `BinOp.Ne` when
+  `domain.hi > domain.lo`, and returns `None` (`SigLawClause.Unread`) for interior `BinOp.Ne` and
+  non-relational or out-of-domain comparisons.
 
 ## Code the prover can follow
 

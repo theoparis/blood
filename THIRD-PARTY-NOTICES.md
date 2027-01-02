@@ -10,7 +10,11 @@ Unicode character data and property tables used by `std/unicode.blood`, `std/uni
 `std/url/idna/data.blood`, and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
 Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)
 (copied into each packaged tool release archive).
-This notice also covers the normalization tables in `std/text/norm_data.blood`.
+This notice also covers the normalization tables in `std/text/norm_data.blood`, the UCD property
+and case-folding tables in `pkg/fuzzy/ucd.blood`, `pkg/md/flank.blood`, and
+`pkg/md/reference.blood`, the emoji property ranges in `pkg/ui/terminal/render.blood`, the
+line-break and property tables in `pkg/ui/tokens/text.blood`, and the bracket-mirroring subset in
+`pkg/vt/protocol/bidi.blood`.
 
 ## notcurses — Apache License 2.0
 
@@ -230,7 +234,9 @@ tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
 The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
 (`xdg-shell-client-protocol.h`, `xdg-shell-protocol.c`,
 `xdg-decoration-unstable-v1-client-protocol.h`, `xdg-decoration-unstable-v1-protocol.c`,
-`cursor-shape-v1-client-protocol.h`, and `cursor-shape-v1-protocol.c`) are produced from
+`cursor-shape-v1-client-protocol.h`, `cursor-shape-v1-protocol.c`,
+`viewporter-client-protocol.h`, `viewporter-protocol.c`,
+`fractional-scale-v1-client-protocol.h`, and `fractional-scale-v1-protocol.c`) are produced from
 upstream `wayland-protocols` XML definitions and retain their upstream MIT headers.
 
 - `xdg-shell`: Copyright © 2008-2013 Kristian Høgsberg; Copyright © 2013 Rafael Antognolli;
@@ -238,8 +244,53 @@ upstream `wayland-protocols` XML definitions and retain their upstream MIT heade
   Copyright © 2015-2017 Samsung Electronics Co., Ltd; Copyright © 2015-2017 Red Hat Inc.
 - `xdg-decoration-unstable-v1`: Copyright © 2018 Simon Ser
 - `cursor-shape-v1`: Copyright 2018 The Chromium Authors; Copyright 2023 Simon Ser
+- `viewporter`: Copyright © 2013-2016 Collabora, Ltd.
+- `fractional-scale-v1`: Copyright © 2022 Kenny Levinsen
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
+
+## wayland-protocols (text-input-unstable-v3) - HPND-sell-variant
+
+The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
+(`text-input-unstable-v3-client-protocol.h` and `text-input-unstable-v3-protocol.c`),
+included by `pkg/ui/linux/shell_linux.h` and `pkg/ui/linux/protocols_linux.c`, are produced with
+`wayland-scanner` 1.22.0 from upstream `wayland-protocols` 1.45
+(`unstable/text-input/text-input-unstable-v3.xml`) and retain their upstream header.
+
+- Copyright (c) 2012, 2013 Intel Corporation
+- Copyright (c) 2015, 2016 Jan Arne Petersen
+- Copyright (c) 2017, 2018 Red Hat, Inc.
+- Copyright (c) 2018 Purism SPC
+- Licensed under the permissive notice below (HPND-sell-variant)
+- Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
+
+```text
+Copyright (c) 2012, 2013 Intel Corporation
+Copyright (c) 2015, 2016 Jan Arne Petersen
+Copyright (c) 2017, 2018 Red Hat, Inc.
+Copyright (c) 2018       Purism SPC
+
+Permission to use, copy, modify, distribute, and sell this
+software and its documentation for any purpose is hereby granted
+without fee, provided that the above copyright notice appear in
+all copies and that both that copyright notice and this permission
+notice appear in supporting documentation, and that the name of
+the copyright holders not be used in advertising or publicity
+pertaining to distribution of the software without specific,
+written prior permission.  The copyright holders make no
+representations about the suitability of this software for any
+purpose.  It is provided "as is" without express or implied
+warranty.
+
+THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS, IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
+SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
 
 ## wlr-protocols (wlr-layer-shell) — HPND-sell-variant
 

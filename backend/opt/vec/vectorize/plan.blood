@@ -1,0 +1,1331 @@
+namespace backend.opt
+
+// Loop vectorizer legality, demand-driven op classification, VF/UF selection,
+// alias/dependence checks, and base-pointer grouping.
+
+priv fn lv_is_supported_vec_icmp(f: backend.ir.Func, inst: backend.ir.Inst, need_bits: u32, vf: u32, wbits: u32, is_a64: bool) -> bool {
+    if inst.op != .ICmp || inst.ty != .I1 { return false }
+    let .Some(ic) = backend.ir.ICond.decode(inst.flags) else { return false }
+    let aty = f.ty_of(backend.ir.Val { id: inst.a })
+    if !aty.is_int() || aty.bits() != need_bits { return false }
+    if lv_vec_ty_vf(aty, vf, wbits) is .None { return false }
+    if aty == .I64 && !is_a64 {
+        if ic == .Ult || ic == .Ule || ic == .Ugt || ic == .Uge { return false }
+    }
+    true
+}
+
+priv fn lv_is_supported_vec_fcmp(f: backend.ir.Func, inst: backend.ir.Inst, need_bits: u32, vf: u32, wbits: u32) -> bool {
+    if inst.op != .FCmp || inst.ty != .I1 { return false }
+    if !(backend.ir.FCond.decode(inst.flags) is .Some(_)) { return false }
+    let aty = f.ty_of(backend.ir.Val { id: inst.a })
+    if (aty != .F32 && aty != .F64) || aty.bits() != need_bits { return false }
+    lv_vec_ty_vf(aty, vf, wbits) is .Some(_)
+}
+
+priv fn lv_is_supported_vec_cmp(f: backend.ir.Func, inst: backend.ir.Inst, need_bits: u32, vf: u32, wbits: u32, is_a64: bool) -> bool {
+    lv_is_supported_vec_icmp(f, inst, need_bits, vf, wbits, is_a64) ||
+        lv_is_supported_vec_fcmp(f, inst, need_bits, vf, wbits)
+}
+
+priv fn lv_is_known_nonneg_i32(f: backend.ir.Func, v0: backend.ir.Val) -> bool {
+    let v = f.resolve(v0)
+    if v.is_none() || f.ty_of(v) != .I32 { return false }
+    if f.as_iconst(v) is .Some(raw) { return (raw & 0x8000_0000) == 0 }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst { return false }
+    let inst = f.insts[d.owner.to_u64()]
+    match inst.op {
+        .URem => {
+            if f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(raw) {
+                let dv = raw & 0xFFFF_FFFF
+                dv != 0 && dv <= 0x8000_0000
+            } else { false }
+        }
+        .And => {
+            if f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(raw) {
+                if (raw & 0x8000_0000) == 0 { return true }
+            }
+            if f.as_iconst(backend.ir.Val { id: inst.a }) is .Some(raw) {
+                return (raw & 0x8000_0000) == 0
+            }
+            false
+        }
+        .LShr => {
+            if f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(raw) {
+                (raw & 31) >= 1
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+priv fn lv_is_supported_vec_udivrem(f: backend.ir.Func, inst: backend.ir.Inst, dst_vty: backend.ir.Ty, is_a64: bool) -> bool {
+    if is_a64 || inst.ty != .I32 { return false }
+    if dst_vty != .I32x4 && dst_vty != .I32x8 { return false }
+    let .Some(raw) = f.as_iconst(backend.ir.Val { id: inst.b }) else { return false }
+    let d = raw & 0xFFFF_FFFF
+    if d == 0 { return false }
+    if d == 1 || (d & (d - 1)) == 0 { return true }
+    let (_, add, s) = magic_u(32, d)
+    !add && s < 32
+}
+
+@derive(Copy, Eq)
+priv enum LvOpKind {
+    Copy,
+    IntUnary,
+    Unary,
+    Widen,
+    UDivRem,
+    IntBinary,
+    FpBinary,
+    Cmp,
+    Select,
+    Fma,
+    Trunc,
+    Unsupported,
+}
+
+// Single per-op classification driving legality, demand traversal, countdown
+// arity, pre-emit type validation, and vector/wide emission.
+priv fn lv_op_kind(op: backend.ir.Op) -> LvOpKind {
+    match op {
+        .Copy => .Copy,
+        .INeg | .Not => .IntUnary,
+        .Bitcast | .SIToFP | .UIToFP | .FPToSISat | .FPToUISat |
+        .FNeg | .FAbs | .FSqrt => .Unary,
+        .ZExt | .SExt => .Widen,
+        .UDiv | .URem => .UDivRem,
+        .IAdd | .ISub | .And | .Or | .Xor | .IMul |
+        .UAddSat | .USubSat | .SAddSat | .SSubSat |
+        .UMin | .UMax | .SMin | .SMax |
+        .Shl | .LShr | .AShr => .IntBinary,
+        .FAdd | .FSub | .FMul | .FDiv | .FMin | .FMax => .FpBinary,
+        .ICmp | .FCmp => .Cmp,
+        .Select => .Select,
+        .FFma => .Fma,
+        .Trunc => .Trunc,
+        _ => .Unsupported,
+    }
+}
+
+priv fn lv_is_supported_wide64_op(f: backend.ir.Func, inst: backend.ir.Inst) -> bool {
+    if inst.ty != .I64 { return false }
+    let k = lv_op_kind(inst.op)
+    (k == .Copy || k == .IntUnary || k == .IntBinary) && lv_is_supported_vec_op(f, inst, 4, 256, false)
+}
+
+priv fn lv_is_supported_wide32_op(f: backend.ir.Func, inst: backend.ir.Inst, half_vf: u32, wbits: u32, is_a64: bool) -> bool {
+    if inst.ty != .I32 && inst.ty != .F32 { return false }
+    let k = lv_op_kind(inst.op)
+    if k == .Widen || k == .UDivRem { return false }
+    lv_is_supported_vec_op(f, inst, half_vf, wbits, is_a64)
+}
+
+priv fn lv_is_supported_vec_op(f: backend.ir.Func, inst: backend.ir.Inst, vf: u32, wbits: u32, is_a64: bool) -> bool {
+    let .Some(dst_vty) = lv_vec_ty_vf(inst.ty, vf, wbits) else { return false }
+    let is_int_lane = inst.ty == .I8 || inst.ty == .I16 || inst.ty == .I32 || inst.ty == .I64
+    let is_fp_lane = inst.ty == .F32 || inst.ty == .F64
+    match lv_op_kind(inst.op) {
+        .Copy => true,
+        .IntUnary => is_int_lane,
+        .Unary => {
+            match inst.op {
+                .Bitcast => {
+                    let st = f.ty_of(backend.ir.Val { id: inst.a })
+                    st.bits() == inst.ty.bits() && (lv_vec_ty_vf(st, vf, wbits) is .Some(_))
+                }
+                .SIToFP | .UIToFP => {
+                    let av = backend.ir.Val { id: inst.a }
+                    let ty_ok = f.ty_of(av) == .I32 && (
+                        (inst.ty == .F32 && (dst_vty == .F32x4 || dst_vty == .F32x8)) ||
+                        (inst.ty == .F64 && dst_vty == .F64x4)
+                    )
+                    ty_ok && (inst.op == .SIToFP || lv_is_known_nonneg_i32(f, av))
+                }
+                .FPToSISat | .FPToUISat => {
+                    f.ty_of(backend.ir.Val { id: inst.a }) == .F32 && inst.ty == .I32 &&
+                        (dst_vty == .I32x4 || dst_vty == .I32x8)
+                }
+                _ => is_fp_lane,
+            }
+        }
+        .Widen => {
+            let st = f.ty_of(backend.ir.Val { id: inst.a })
+            if !st.is_int() || !inst.ty.is_int() { return false }
+            let .Some(src_vty) = lv_vec_ty_vf(st, vf, wbits) else { return false }
+            src_vty.is_vec_int() && dst_vty.is_vec_int() &&
+                src_vty.bits() == 128 && dst_vty.bits() == 256 &&
+                src_vty.lanes() == dst_vty.lanes() &&
+                dst_vty.lane_ty().bits() == 2 * src_vty.lane_ty().bits()
+        }
+        .UDivRem => lv_is_supported_vec_udivrem(f, inst, dst_vty, is_a64),
+        .IntBinary => {
+            match inst.op {
+                .IMul => inst.ty == .I16 || inst.ty == .I32 || (inst.ty == .I64 && !is_a64 && wbits >= 128),
+                .UAddSat | .USubSat | .SAddSat | .SSubSat => inst.ty == .I8 || inst.ty == .I16,
+                .UMin | .UMax | .SMin | .SMax => inst.ty == .I8 || inst.ty == .I16 || inst.ty == .I32,
+                .Shl | .LShr | .AShr => {
+                    let ok_ty = inst.ty == .I16 || inst.ty == .I32 || (inst.op != .AShr && inst.ty == .I64)
+                    ok_ty && (f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(_))
+                }
+                _ => is_int_lane,
+            }
+        }
+        .FpBinary => is_fp_lane && (is_a64 || (inst.op != .FMin && inst.op != .FMax)),
+        .Fma => is_fp_lane,
+        .Select => f.ty_of(backend.ir.Val { id: inst.a }) == .I1,
+        .Cmp | .Trunc | .Unsupported => false,
+    }
+}
+
+priv fn lv_peel_trunc_i64_to_i8(f: backend.ir.Func, body: backend.ir.BlockId, inst_in_body: [u32], v0: backend.ir.Val) -> Option<backend.ir.Val> {
+    let v = f.resolve(v0)
+    if v.is_none() || f.ty_of(v) != .I8 { return .None }
+    if !lv_def_in_body(f, body, inst_in_body, v) { return .None }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst { return .None }
+    let inst = f.insts[d.owner.to_u64()]
+    if inst.op != .Trunc { return .None }
+    let src = f.resolve(backend.ir.Val { id: inst.a })
+    let sty = f.ty_of(src)
+    if sty == .I64 { return .Some(src) }
+    if sty == .I32 && lv_def_in_body(f, body, inst_in_body, src) {
+        let d2 = f.val_def[src.idx()]
+        if d2.kind == .Inst {
+            let i2 = f.insts[d2.owner.to_u64()]
+            if i2.op == .Trunc {
+                let src2 = f.resolve(backend.ir.Val { id: i2.a })
+                if f.ty_of(src2) == .I64 { return .Some(src2) }
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn lv_const_trip(iv_ty: backend.ir.Ty, pred: backend.ir.ICond, init_raw: u64, lim_raw: u64) -> Option<u64> {
+    let mask = iv_ty.mask64()
+    let iu = init_raw & mask
+    let lu = lim_raw & mask
+    let is_ = iv_ty.sext64(iu)
+    let ls = iv_ty.sext64(lu)
+    match pred {
+        .Ult => if iu < lu { .Some((lu - iu) & mask) } else { .Some(0) },
+        .Slt => if is_ < ls { .Some((lu - iu) & mask) } else { .Some(0) },
+        .Ne => if iu != lu { .Some((lu - iu) & mask) } else { .Some(0) },
+        .Ule => {
+            if lu == mask { return .None }
+            if iu <= lu { .Some(((lu + 1) - iu) & mask) } else { .Some(0) }
+        }
+        .Sle => {
+            let smax: i64 = if iv_ty == .I32 { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF }
+            if ls == smax { return .None }
+            if is_ <= ls { .Some(((lu + 1) - iu) & mask) } else { .Some(0) }
+        }
+        _ => .None,
+    }
+}
+
+// Conservative provable upper bound on the loop's trip count (used for 128-bit
+// VF fallback and capping UF; runtime vec_guard still enforces exact bounds).
+priv fn lv_upper_bound_trip(f: backend.ir.Func, sh: LvLoopShape) -> Option<u64> {
+    if sh.ptr_step != 0 || sh.limit_bias.is_some() || sh.out_pred_count != 1 || sh.sole_out_edge.is_none() { return .None }
+    let init_cand = f.resolve(f.edge_arg(sh.sole_out_edge, sh.iv_idx))
+    let .Some(iraw) = f.as_iconst(init_cand) else { return .None }
+    if f.as_iconst(sh.limit) is .Some(lraw) {
+        return lv_const_trip(sh.iv_ty, sh.pred, iraw, lraw)
+    }
+    let mask = sh.iv_ty.mask64()
+    if (iraw & mask) != 0 { return .None }
+    let signed_pred = sh.pred == .Slt || sh.pred == .Sle
+    let .Some(ub) = opt_clamp_upper_bound(f, sh.limit, sh.iv_ty, signed_pred, 5) else { return .None }
+    if sh.pred == .Ule || sh.pred == .Sle {
+        if ub == mask { return .None }
+        return .Some(ub + 1)
+    }
+    .Some(ub)
+}
+
+// Proven constant trip count and raw limit for a guardless straight-line plan.
+@derive(Copy, Eq)
+priv struct LvStraight {
+    priv trip: u64,
+    priv limit_raw: u64,
+}
+
+// Validated vectorization plan: reductions, secondary IVs, memory ops,
+// demand-driven op classification, VF/UF, trip bounds, and alias checks.
+priv struct LvPlan {
+    priv wbits: u32,
+    priv is_a64: bool,
+    priv reds: Vec<LvRed>,
+    priv sec_ivs: Vec<LvSecIv>,
+    priv mem_ops: Vec<LvMemOp>,
+    priv max_elem_bits: u32,
+    priv vf: u32,
+    priv uf: u32,
+    priv step_u: u64,
+    priv uses_sext_iv: bool,
+    priv uses_zext_iv: bool,
+    // Max log2 element-stride multiplier across mem_ops (0 = unit/inv, 1 = stride-2, 2 = stride-4).
+    priv max_stride_shift: u32,
+    priv has_stride_gap: bool,
+    priv is_mixed_width: bool,
+    priv wide_mode: LvWideMode,
+    priv iv_used: bool,
+    priv need_vec: Vec<bool>,
+    priv need_wide: Vec<bool>,
+    priv aff_truncs: Vec<Option<LvAffineIv>>,
+    priv sec_used: Vec<bool>,
+    // Bitmask per `sec_ivs[si]` for I32 step-1 secondary IVs used in addresses: LV_SEC_EXT_UNSIGNED | LV_SEC_EXT_SIGNED.
+    priv sec_addr_ext: Vec<u8>,
+    priv compute_ops: u64,
+    priv const_init_raw: Option<u64>,
+    priv const_limit_raw: Option<u64>,
+    priv const_trip: Option<u64>,
+    priv trip_multiple: bool,
+    priv straight: Option<LvStraight>,
+    priv rt_checks: Vec<LvRtCheck>,
+    priv base_keys: Vec<LvBaseKey>,
+    priv base_stride: Vec<LvStrideKind>,
+    priv base_elem_log2: Vec<u32>,
+}
+
+priv fn lv_is_red_op(op: backend.ir.Op, pty: backend.ir.Ty, wbits: u32, is_a64: bool) -> bool {
+    if op == .IAdd || op == .Xor || op == .Or || op == .And { return true }
+    if op == .UMin || op == .UMax || op == .SMin || op == .SMax {
+        if pty == .I8 || pty == .I16 || pty == .I32 { return true }
+        // I64 min/max: NEON lowers I64x2 directly (cmhi/cmgt + bsl); x64 AVX2
+        // has no vpmin/maxq so emit.blood uses signed-biased ICmp(Sgt) + VBlend
+        // (vpcmpgtq + vpblendvb) at 256 bits without scalarizing.
+        if pty == .I64 { return is_a64 || wbits == 256 }
+    }
+    false
+}
+
+// Classify remaining body params (invariant, secondary linear IV, or integer
+// associative reduction) and verify exit args and outside uses are producible.
+priv fn lv_classify_params_and_exits(
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    sh: LvLoopShape,
+    mut plan: LvPlan,
+) -> bool {
+    let body = sh.body
+    let bi = body.idx()
+    let ni = sh.ni
+    let uses_buf: Vec<backend.ir.Val> = []
+    for pi in 0..sh.nparams {
+        if pi == sh.iv_idx || sh.inv_params[pi] { continue }
+        let p = f.blocks[bi].params[pi]
+        let pty = f.ty_of(p)
+        let bv = f.resolve(f.edge_arg(sh.e_back, pi))
+        if !lv_def_in_body(f, body, sh.inst_in_body.view_of(), bv) { return false }
+        if pty == .Ptr {
+            let .Some(ps) = match_ptr_iv_step(f, p, bv) else { return false }
+            if ps.step == 0 { return false }
+            plan.sec_ivs.push(LvSecIv { param_idx: pi, param: p, next_val: bv, step: ps.step, ty: .Ptr })
+            continue
+        }
+        // Strictly reject FP (and non-8/16/32/64-bit int) reductions and IVs.
+        if pty != .I8 && pty != .I16 && pty != .I32 && pty != .I64 { return false }
+        let bd = f.val_def[bv.idx()]
+        if bd.kind != .Inst { return false }
+        let rid = backend.ir.InstId { id: bd.owner }
+        let rinst = f.insts[rid.idx()]
+        if (pty == .I32 || pty == .I64) && rinst.ty == pty {
+            if match_int_iv_step_inst(f, p, rinst, false) is .Some(ms) {
+                plan.sec_ivs.push(LvSecIv { param_idx: pi, param: p, next_val: bv, step: ms.step, ty: pty })
+                continue
+            }
+        }
+        if !lv_is_red_op(rinst.op, pty, plan.wbits, plan.is_a64) || rinst.ty != pty { return false }
+        let ra = f.resolve(backend.ir.Val { id: rinst.a })
+        let rb = f.resolve(backend.ir.Val { id: rinst.b })
+        let rhs = backend.ir.Val.none()
+        if ra == p && rb != p {
+            rhs = rb
+        } else if rb == p && ra != p {
+            rhs = ra
+        } else {
+            return false
+        }
+        // Verify `p` is used ONLY in `rid`, and `bv` is used ONLY in `term_id` (not even in cond).
+        for ii in 0..(ni - 1) {
+            if !sh.is_live[ii] { continue }
+            let iid = f.blocks[bi].insts[ii]
+            if iid == rid { continue }
+            uses_buf.clear()
+            f.inst_uses(iid, mut uses_buf)
+            for ui in 0..uses_buf.len() {
+                let uv = f.resolve(uses_buf[ui])
+                if uv == p || uv == bv { return false }
+            }
+        }
+        if sh.cond_v == p || sh.cond_v == bv { return false }
+        // `p` must not appear on `e_back` or `e_exit`; `bv` only on `e_back[pi]` and `e_exit`.
+        let eb_len = f.edges[sh.e_back.idx()].args_len.to_u64()
+        for ai_i in 0..eb_len {
+            let av = f.resolve(f.edge_arg(sh.e_back, ai_i))
+            if av == p { return false }
+            if ai_i != pi && av == bv { return false }
+        }
+        let ee_len = f.edges[sh.e_exit.idx()].args_len.to_u64()
+        for ai_i in 0..ee_len {
+            let av = f.resolve(f.edge_arg(sh.e_exit, ai_i))
+            if av == p { return false }
+        }
+        plan.reds.push(LvRed { param_idx: pi, param: p, next_val: bv, inst_id: rid, rhs_val: rhs, op: rinst.op, ty: pty })
+    }
+
+    // Verify all e_exit edge args can be produced at vec_exit.
+    let ee_len0 = f.edges[sh.e_exit.idx()].args_len.to_u64()
+    for ai_i in 0..ee_len0 {
+        let av = f.resolve(f.edge_arg(sh.e_exit, ai_i))
+        let ok = av == sh.iv_next || av == sh.iv ||
+            (lv_find_red_by_next(plan.reds.view_of(), av) is .Some(_)) ||
+            (lv_find_sec_by_next(plan.sec_ivs.view_of(), av) is .Some(_)) ||
+            (lv_find_sec_by_param(plan.sec_ivs.view_of(), av) is .Some(_)) ||
+            lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), av)
+        if !ok { return false }
+    }
+
+    // Verify all body-defined values used in reachable blocks outside body can be
+    // materialized in the preheader (invariants) or threaded via exit_blk params.
+    let has_varying_out = false
+    for oi in 0..sh.out_vals.len() {
+        let uv = sh.out_vals[oi]
+        if lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), uv) { continue }
+        let ok = uv == sh.iv_next || uv == sh.iv ||
+            (lv_find_red_by_next(plan.reds.view_of(), uv) is .Some(_)) ||
+            (lv_find_sec_by_next(plan.sec_ivs.view_of(), uv) is .Some(_)) ||
+            (lv_find_sec_by_param(plan.sec_ivs.view_of(), uv) is .Some(_))
+        if !ok { return false }
+        has_varying_out = true
+    }
+    if has_varying_out {
+        // Require exit_blk to have body as its unique reachable predecessor.
+        let ep_cnt: u64 = 0
+        let eps = flow.preds(sh.exit_blk)
+        for i in 0..eps.len() {
+            let pe = eps[i]
+            if flow.is_reachable(pe.pred) {
+                ep_cnt += 1
+                if pe.pred != body { return false }
+            }
+        }
+        if ep_cnt != 1 { return false }
+    }
+    true
+}
+
+priv fn lv_same_base_lin(a: LvAddr, b: LvAddr) -> bool {
+    lv_base_key_of(a) == lv_base_key_of(b)
+}
+
+priv fn lv_is_s2_elem_ty(ty: backend.ir.Ty) -> bool {
+    ty == .F32 || ty == .F64 || ty == .I32 || ty == .I64
+}
+
+// Pair stride-2 loads/stores at `(off, off + eb)` and stride-4 loads at
+// `(off, off + 2*eb)` on the same base and direction. Gapped loads set
+// `has_stride_gap` so the vector loop stops at `<= trip - 1` and stays in bounds.
+priv fn lv_pair_strided(mut plan: LvPlan) -> bool {
+    if plan.max_stride_shift == 0 { return true }
+    let nmem = plan.mem_ops.len()
+    for mi in 0..nmem {
+        let sk = plan.mem_ops[mi].stride
+        if lv_stride_shift(sk) == 0 || plan.mem_ops[mi].pair_mate != backend.ir.NONE { continue }
+        let is_st = plan.mem_ops[mi].is_store
+        let is_s4 = lv_stride_is_s4(sk)
+        let ty = plan.mem_ops[mi].ty
+        let eb = ty.bytes().to_i64()
+        let delta = if is_s4 { 2 * eb } else { eb }
+        let ai = plan.mem_ops[mi].addr
+        let pi = plan.mem_ops[mi].inst_pos
+        let mate = nmem
+        for mj in (mi + 1)..nmem {
+            if plan.mem_ops[mj].pair_mate != backend.ir.NONE { continue }
+            if plan.mem_ops[mj].stride != sk || plan.mem_ops[mj].is_store != is_st || plan.mem_ops[mj].ty != ty { continue }
+            let aj = plan.mem_ops[mj].addr
+            if !lv_same_base_lin(ai, aj) { continue }
+            if aj.lin.const_off != ai.lin.const_off + delta && ai.lin.const_off != aj.lin.const_off + delta {
+                continue
+            }
+            let pj = plan.mem_ops[mj].inst_pos
+            // Loads hoist to `pi` (check no intervening store to `aj`);
+            // stores sink to `pj` (check no intervening load/store to `ai`).
+            let blocked = for mk in 0..nmem {
+                let pk = plan.mem_ops[mk].inst_pos
+                if pk <= pi || pk >= pj { continue }
+                if !is_st && !plan.mem_ops[mk].is_store { continue }
+                let tgt = if is_st { ai } else { aj }
+                let ak = plan.mem_ops[mk].addr
+                if lv_same_base_lin(ak, tgt) && ak.lin.const_off == tgt.lin.const_off {
+                    break true
+                }
+            } else { false }
+            if !blocked {
+                mate = mj
+                break
+            }
+        }
+        if mate < nmem {
+            let i_odd = plan.mem_ops[mi].addr.lin.const_off > plan.mem_ops[mate].addr.lin.const_off
+            plan.mem_ops[mi].pair_mate = mate.to_u32()
+            plan.mem_ops[mi].pair_is_odd = i_odd
+            plan.mem_ops[mate].pair_mate = mi.to_u32()
+            plan.mem_ops[mate].pair_is_odd = !i_odd
+            if is_s4 { plan.has_stride_gap = true }
+        } else if is_st || sk != .Stride2 {
+            return false
+        } else {
+            plan.has_stride_gap = true
+        }
+    }
+    true
+}
+
+priv fn lv_combine_proof_flags(mem_ops: [LvMemOp]) -> Option<MemProofGroup> {
+    if mem_ops.is_empty() { return .Some(.Plain) }
+    let grp = opt_mem_proof_group(mem_ops[0].flags)
+    for mi in 1..mem_ops.len() {
+        let .Some(ng) = opt_combine_mem_proof_group(grp, opt_mem_proof_group(mem_ops[mi].flags)) else {
+            return .None
+        }
+        grp = ng
+    }
+    .Some(grp)
+}
+
+// Decompose all live Load/Store instructions and return (min_elem_bits, max_elem_bits).
+priv fn lv_collect_mem_ops(f: backend.ir.Func, sh: LvLoopShape, mut plan: LvPlan) -> Option<(u32, u32)> {
+    let body = sh.body
+    let bi = body.idx()
+    let wbits = plan.wbits
+    let min_elem_bits: u32 = 0
+    let max_elem_bits: u32 = 0
+    let unit_count: u64 = 0
+    let rb = lv_rev_bound_of(f, sh)
+    let nsec = plan.sec_ivs.len()
+    backend.ir.fill_u8(mut plan.sec_addr_ext, nsec, 0)
+    for ii in 0..(sh.ni - 1) {
+        if !sh.is_live[ii] { continue }
+        let iid = f.blocks[bi].insts[ii]
+        let inst = f.insts[iid.idx()]
+        if inst.op != .Load && inst.op != .Store { continue }
+        let is_store = inst.op == .Store
+        if lv_vec_ty(inst.ty, wbits) is .None { return .None }
+        let ptr = backend.ir.Val { id: inst.a }
+        let off = if is_store { inst.c.to_i32() } else { inst.b.to_i32() }
+        let .Some(addr) = lv_decomp_ptr(
+            f, sh, plan.sec_ivs.view_of(), rb, ptr, off, 0,
+        ) else {
+            return .None
+        }
+        if addr.lin.const_off < -0x4000_0000 || addr.lin.const_off > 0x4000_0000 { return .None }
+        let eb = inst.ty.bytes().to_i64()
+        let st = addr.lin.stride
+        let stride: LvStrideKind = if st == eb {
+            .Forward
+        } else if !is_store && st == 0 - eb {
+            .Reverse
+        } else if (st == 2 * eb || st == 0 - 2 * eb) && lv_is_s2_elem_ty(inst.ty) {
+            if st < 0 { .RevStride2 } else { .Stride2 }
+        } else if !is_store && (st == 4 * eb || st == 0 - 4 * eb) && (inst.ty == .F32 || inst.ty == .I32) {
+            if st < 0 { .RevStride4 } else { .Stride4 }
+        } else if !is_store && st == 0 {
+            .Invariant
+        } else {
+            return .None
+        }
+        if stride != .Invariant {
+            let sh_lg = lv_stride_shift(stride)
+            if sh_lg > plan.max_stride_shift { plan.max_stride_shift = sh_lg }
+            unit_count += 1
+            if addr.lin.iv_slot == 0 {
+                if sh.iv_ty == .I32 && addr.lin.ext_kind == .Plain { return .None }
+                if addr.lin.ext_kind == .Signed { plan.uses_sext_iv = true }
+                if addr.lin.ext_kind == .Unsigned { plan.uses_zext_iv = true }
+            } else {
+                let si = addr.lin.iv_slot.to_u64() - 1
+                if plan.sec_ivs[si].ty == .I32 {
+                    let bit: u8 = match addr.lin.ext_kind {
+                        .Plain => return .None,
+                        .Unsigned => LV_SEC_EXT_UNSIGNED,
+                        .Signed => LV_SEC_EXT_SIGNED,
+                    }
+                    plan.sec_addr_ext[si] = plan.sec_addr_ext[si] | bit
+                }
+            }
+        }
+        let bits = inst.ty.bits()
+        if max_elem_bits == 0 {
+            min_elem_bits = bits
+            max_elem_bits = bits
+        } else {
+            if bits < min_elem_bits { min_elem_bits = bits }
+            if bits > max_elem_bits { max_elem_bits = bits }
+        }
+        plan.mem_ops.push(LvMemOp {
+            inst_pos: ii,
+            inst_id: iid,
+            is_store,
+            stride,
+            pair_is_odd: false,
+            pair_mate: backend.ir.NONE,
+            ty: inst.ty,
+            flags: inst.flags,
+            align_log2: inst.extra,
+            addr,
+            base_group: 0,
+        })
+    }
+    if unit_count == 0 || max_elem_bits == 0 { return .None }
+    // Reject mixed plain/proved accesses across all live ops (including
+    // .Invariant loads hoisted into vec_ph). Keep per-op MEM_NOTRAP when all
+    // ops are proved; gapped and paired stride-2 emitters narrow their own flags.
+    if lv_combine_proof_flags(plan.mem_ops.view_of()) is .None { return .None }
+    if !lv_pair_strided(mut plan) { return .None }
+    for ri in 0..plan.reds.len() {
+        let rb = plan.reds[ri].ty.bits()
+        if rb < min_elem_bits { min_elem_bits = rb }
+        if rb > max_elem_bits { max_elem_bits = rb }
+    }
+    .Some((min_elem_bits, max_elem_bits))
+}
+
+priv fn lv_configure_vf(mut plan: LvPlan, min_elem_bits: u32, max_elem_bits: u32, mode: LvWideMode) -> bool {
+    if plan.max_stride_shift != 0 && mode != .Plain { return false }
+    let wbits = plan.wbits
+    plan.wide_mode = mode
+    plan.max_elem_bits = max_elem_bits
+    plan.is_mixed_width = min_elem_bits != max_elem_bits
+    plan.iv_used = false
+    plan.compute_ops = 0
+    plan.need_vec.clear()
+    plan.need_wide.clear()
+    plan.aff_truncs.clear()
+    plan.sec_used.clear()
+    match mode {
+        .Plain | .Wide64ToI32 => {
+            let vf = wbits / max_elem_bits
+            if vf == 0 || min_elem_bits * vf < 128 { return false }
+            for mi in 0..plan.mem_ops.len() {
+                if lv_vec_ty_vf(plan.mem_ops[mi].ty, vf, wbits) is .None { return false }
+            }
+            for ri in 0..plan.reds.len() {
+                if lv_vec_ty_vf(plan.reds[ri].ty, vf, wbits) is .None { return false }
+            }
+            plan.vf = vf
+            true
+        }
+        .Wide32ToI16 => {
+            if min_elem_bits != 16 || max_elem_bits != 32 { return false }
+            let vf = wbits / 16
+            if vf != 8 && vf != 16 { return false }
+            for ri in 0..plan.reds.len() {
+                if plan.reds[ri].ty != .I16 { return false }
+            }
+            for mi in 0..plan.mem_ops.len() {
+                let mt = plan.mem_ops[mi].ty
+                if mt.bits() == 16 {
+                    if lv_vec_ty_vf(mt, vf, wbits) is .None { return false }
+                } else if mt.bits() == 32 && !plan.mem_ops[mi].is_store && !lv_stride_is_rev(plan.mem_ops[mi].stride) {
+                    if lv_vec_ty(mt, wbits) is .None { return false }
+                } else {
+                    return false
+                }
+            }
+            plan.vf = vf
+            plan.is_mixed_width = true
+            true
+        }
+        .Wide64ToI8 => {
+            if plan.is_a64 || wbits != 256 || min_elem_bits != 8 || max_elem_bits != 8 { return false }
+            if !plan.reds.is_empty() { return false }
+            for mi in 0..plan.mem_ops.len() {
+                if !plan.mem_ops[mi].is_store || plan.mem_ops[mi].stride == .Invariant || plan.mem_ops[mi].ty != .I8 {
+                    return false
+                }
+            }
+            plan.vf = 8
+            plan.is_mixed_width = true
+            true
+        }
+    }
+}
+
+// Demand-driven classification for mixed-width I64 compute feeding Trunc(I64 -> I32/I8).
+priv fn lv_classify_wide64(
+    f: backend.ir.Func,
+    sh: LvLoopShape,
+    mut plan: LvPlan,
+    mut wl64: Vec<backend.ir.Val>,
+) -> bool {
+    while wl64.len() > 0 {
+        let .Some(v0) = wl64.try_pop() else { break }
+        let v = f.resolve(v0)
+        if f.ty_of(v) != .I64 { return false }
+        if lv_is_inv(f, sh.body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), v) {
+            continue
+        }
+        let d = f.val_def[v.idx()]
+        if d.kind == .Param {
+            if lv_find_sec_by_param_idx(plan.sec_ivs.view_of(), d.idx.to_u64()) is .Some(si) {
+                if plan.sec_ivs[si].ty != .I64 { return false }
+                plan.sec_used[si] = true
+                continue
+            }
+            return false
+        }
+        if d.kind != .Inst { return false }
+        let pos = sh.inst_in_body[d.owner.to_u64()]
+        if pos == backend.ir.NONE { return false }
+        let pi = pos.to_u64()
+        if plan.need_wide[pi] { continue }
+        let inst = f.insts[d.owner.to_u64()]
+        if !lv_is_supported_wide64_op(f, inst) { return false }
+        wl64.push(f.resolve(backend.ir.Val { id: inst.a }))
+        if lv_op_kind(inst.op) == .IntBinary {
+            wl64.push(f.resolve(backend.ir.Val { id: inst.b }))
+        }
+        plan.need_wide[pi] = true
+        if inst.op != .Copy { plan.compute_ops += 1 }
+    }
+    true
+}
+
+// Demand-driven classification for 32-bit (F32/I32) compute pairs feeding I16 narrowing.
+priv fn lv_classify_wide32(
+    f: backend.ir.Func,
+    sh: LvLoopShape,
+    mut plan: LvPlan,
+    mut wl32: Vec<backend.ir.Val>,
+) -> bool {
+    let body = sh.body
+    let wbits = plan.wbits
+    let half_vf = plan.vf / 2
+    while wl32.len() > 0 {
+        let .Some(v0) = wl32.try_pop() else { break }
+        let v = f.resolve(v0)
+        let vt = f.ty_of(v)
+        if vt != .I32 && vt != .F32 { return false }
+        if lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), v) {
+            continue
+        }
+        let d = f.val_def[v.idx()]
+        if d.kind != .Inst { return false }
+        let pos = sh.inst_in_body[d.owner.to_u64()]
+        if pos == backend.ir.NONE { return false }
+        let pi = pos.to_u64()
+        if plan.need_wide[pi] { continue }
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.op == .Load {
+            plan.need_wide[pi] = true
+            continue
+        }
+        if !lv_is_supported_wide32_op(f, inst, half_vf, wbits, plan.is_a64) { return false }
+        if !lv_push_demand_operands(f, sh, mut plan, inst, true, mut wl32) { return false }
+        plan.need_wide[pi] = true
+        if inst.op != .Copy { plan.compute_ops += 1 }
+    }
+    true
+}
+
+priv fn lv_push_demand_operands(
+    f: backend.ir.Func,
+    sh: LvLoopShape,
+    mut plan: LvPlan,
+    inst: backend.ir.Inst,
+    is_wide: bool,
+    mut wl: Vec<backend.ir.Val>,
+) -> bool {
+    match lv_op_kind(inst.op) {
+        .Select => {
+            let cv = f.resolve(backend.ir.Val { id: inst.a })
+            if !lv_is_inv(f, sh.body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), cv) {
+                let scd = f.val_def[cv.idx()]
+                if scd.kind != .Inst { return false }
+                let cpos_u = sh.inst_in_body[scd.owner.to_u64()]
+                if cpos_u == backend.ir.NONE { return false }
+                let scinst = f.insts[scd.owner.to_u64()]
+                let vf = if is_wide { plan.vf / 2 } else { plan.vf }
+                if !lv_is_supported_vec_cmp(f, scinst, inst.ty.bits(), vf, plan.wbits, plan.is_a64) { return false }
+                let cpi = cpos_u.to_u64()
+                let seen = if is_wide { plan.need_wide[cpi] } else { plan.need_vec[cpi] }
+                if !seen {
+                    if is_wide { plan.need_wide[cpi] = true } else { plan.need_vec[cpi] = true }
+                    plan.compute_ops += 1
+                    wl.push(f.resolve(backend.ir.Val { id: scinst.a }))
+                    wl.push(f.resolve(backend.ir.Val { id: scinst.b }))
+                }
+            }
+            wl.push(f.resolve(backend.ir.Val { id: inst.b }))
+            wl.push(f.resolve(backend.ir.Val { id: inst.c }))
+        }
+        .Fma => {
+            wl.push(f.resolve(backend.ir.Val { id: inst.a }))
+            wl.push(f.resolve(backend.ir.Val { id: inst.b }))
+            wl.push(f.resolve(backend.ir.Val { id: inst.c }))
+        }
+        .Copy | .IntUnary | .Unary | .Widen | .UDivRem => {
+            wl.push(f.resolve(backend.ir.Val { id: inst.a }))
+        }
+        .IntBinary | .FpBinary => {
+            wl.push(f.resolve(backend.ir.Val { id: inst.a }))
+            wl.push(f.resolve(backend.ir.Val { id: inst.b }))
+        }
+        .Cmp | .Trunc | .Unsupported => return false,
+    }
+    true
+}
+
+priv fn lv_classify_demand_wide64_i8(f: backend.ir.Func, sh: LvLoopShape, mut plan: LvPlan) -> bool {
+    let wl64: Vec<backend.ir.Val> = []
+    for mi in 0..plan.mem_ops.len() {
+        let inst = f.insts[plan.mem_ops[mi].inst_id.idx()]
+        let .Some(src64) = lv_peel_trunc_i64_to_i8(f, sh.body, sh.inst_in_body.view_of(), backend.ir.Val { id: inst.b }) else {
+            return false
+        }
+        wl64.push(src64)
+        plan.compute_ops += 1
+    }
+    lv_classify_wide64(f, sh, mut plan, mut wl64)
+}
+
+// Demand-driven classification of instructions that must be vectorized.
+priv fn lv_classify_demand(f: backend.ir.Func, sh: LvLoopShape, mut plan: LvPlan) -> bool {
+    let body = sh.body
+    let wbits = plan.wbits
+    let vf = plan.vf
+    let max_elem_bits = plan.max_elem_bits
+    backend.ir.fill_bool(mut plan.need_vec, sh.ni, false)
+    backend.ir.fill_bool(mut plan.need_wide, sh.ni, false)
+    for _ in 0..sh.ni { plan.aff_truncs.push(.None) }
+    let nsec = plan.sec_ivs.len()
+    backend.ir.fill_bool(mut plan.sec_used, nsec, false)
+    if plan.wide_mode == .Wide64ToI8 {
+        return lv_classify_demand_wide64_i8(f, sh, mut plan)
+    }
+    let is_wide32 = plan.wide_mode == .Wide32ToI16
+    let allow_wide64 = !is_wide32 && plan.max_stride_shift == 0 && !plan.is_a64 && wbits == 256 && max_elem_bits == 32
+    let wl: Vec<backend.ir.Val> = []
+    let wl_wide: Vec<backend.ir.Val> = []
+    for mi in 0..plan.mem_ops.len() {
+        if plan.mem_ops[mi].is_store {
+            let inst = f.insts[plan.mem_ops[mi].inst_id.idx()]
+            wl.push(f.resolve(backend.ir.Val { id: inst.b }))
+        }
+    }
+    for ri in 0..plan.reds.len() {
+        wl.push(plan.reds[ri].rhs_val)
+    }
+    while wl.len() > 0 {
+        let .Some(v0) = wl.try_pop() else { break }
+        let v = f.resolve(v0)
+        if lv_is_inv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), v) {
+            let vt = f.ty_of(v)
+            if lv_vec_ty_vf(vt, vf, wbits) is .None { return false }
+            if vt.bits() != max_elem_bits { plan.is_mixed_width = true }
+            continue
+        }
+        let d = f.val_def[v.idx()]
+        if d.kind == .Param {
+            let pidx = d.idx.to_u64()
+            if pidx == sh.iv_idx {
+                if sh.ptr_step != 0 || (lv_vec_ty_vf(sh.iv_ty, vf, wbits) is .None) { return false }
+                if sh.iv_ty.bits() != max_elem_bits { plan.is_mixed_width = true }
+                plan.iv_used = true
+                continue
+            }
+            if lv_find_sec_by_param_idx(plan.sec_ivs.view_of(), pidx) is .Some(si) {
+                if plan.sec_ivs[si].ty == .Ptr || (lv_vec_ty_vf(plan.sec_ivs[si].ty, vf, wbits) is .None) { return false }
+                if plan.sec_ivs[si].ty.bits() != max_elem_bits { plan.is_mixed_width = true }
+                plan.sec_used[si] = true
+                continue
+            }
+            return false
+        }
+        if d.kind != .Inst { return false }
+        let pos = sh.inst_in_body[d.owner.to_u64()]
+        if pos == backend.ir.NONE { return false }
+        let pi = pos.to_u64()
+        if plan.need_vec[pi] { continue }
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.op == .Load {
+            if lv_vec_ty_vf(inst.ty, vf, wbits) is .None { return false }
+            plan.need_vec[pi] = true
+            continue
+        }
+        if inst.op == .Trunc && inst.ty.is_int() && (lv_vec_ty_vf(inst.ty, vf, wbits) is .Some(_)) {
+            let src = f.resolve(backend.ir.Val { id: inst.a })
+            if f.ty_of(src) == sh.iv_ty && inst.ty.bits() < sh.iv_ty.bits() {
+                if lv_match_affine_iv(f, body, sh.inst_in_body.view_of(), sh.inv_params.view_of(), sh.iv, src) is .Some(aff) {
+                    plan.aff_truncs[pi] = .Some(aff)
+                    plan.need_vec[pi] = true
+                    if inst.ty.bits() != max_elem_bits { plan.is_mixed_width = true }
+                    plan.compute_ops += 1
+                    continue
+                }
+            }
+        }
+        if is_wide32 && inst.ty == .I16 &&
+           (inst.op == .Trunc || inst.op == .FPToSISat || inst.op == .FPToUISat) {
+            let src = f.resolve(backend.ir.Val { id: inst.a })
+            let sty = f.ty_of(src)
+            let is_narrow = (inst.op == .Trunc && sty == .I32) ||
+                (inst.op != .Trunc && sty == .F32)
+            if is_narrow {
+                wl_wide.push(src)
+                plan.need_vec[pi] = true
+                plan.compute_ops += 1
+                continue
+            }
+        }
+        if inst.op == .Trunc && inst.ty == .I32 && allow_wide64 {
+            let src = f.resolve(backend.ir.Val { id: inst.a })
+            if f.ty_of(src) != .I64 { return false }
+            wl_wide.push(src)
+            plan.need_vec[pi] = true
+            plan.wide_mode = .Wide64ToI32
+            plan.compute_ops += 1
+            continue
+        }
+        if !lv_is_supported_vec_op(f, inst, vf, wbits, plan.is_a64) { return false }
+        if inst.ty.bits() != max_elem_bits { plan.is_mixed_width = true }
+        if !lv_push_demand_operands(f, sh, mut plan, inst, false, mut wl) { return false }
+        plan.need_vec[pi] = true
+        if inst.op != .Copy { plan.compute_ops += 1 }
+    }
+    if is_wide32 {
+        return lv_classify_wide32(f, sh, mut plan, mut wl_wide)
+    }
+    lv_classify_wide64(f, sh, mut plan, mut wl_wide)
+}
+
+// True when a same-base, same-stride store `si` and access `xi` do not overlap
+// across `step_u` vectorized iterations (caller checks `lv_same_base_lin` and
+// equal `stride`).
+priv fn lv_same_base_pair_ok(plan: LvPlan, si: u64, xi: u64, step_u: u64) -> bool {
+    let s_sk = plan.mem_ops[si].stride
+    let x_sk = plan.mem_ops[xi].stride
+    if lv_stride_is_s4(x_sk) { return false }
+    let s_addr = plan.mem_ops[si].addr
+    let x_addr = plan.mem_ops[xi].addr
+    if s_addr.lin.const_off == x_addr.lin.const_off { return true }
+    let s_bytes = plan.mem_ops[si].ty.bytes()
+    let x_bytes = plan.mem_ops[xi].ty.bytes()
+    let diff = lv_abs_diff_i64(s_addr.lin.const_off, x_addr.lin.const_off)
+    if lv_stride_is_s2(s_sk) && lv_stride_is_s2(x_sk) && s_bytes == x_bytes {
+        let eb_u = s_bytes.to_u64()
+        let pair_u = 2 * eb_u
+        // Even and odd stride-2 lanes are disjoint across all iterations.
+        if diff % pair_u == eb_u { return true }
+        let .Some(s2_need) = lv_span_bytes(step_u, pair_u, pair_u) else { return false }
+        return diff >= s2_need
+    }
+    let abs_stride = lv_abs_diff_i64(s_addr.lin.stride, 0)
+    let max_eb = if s_bytes >= x_bytes { s_bytes.to_u64() } else { x_bytes.to_u64() }
+    let tail = if abs_stride > max_eb { abs_stride } else { max_eb }
+    let .Some(need) = lv_span_bytes(step_u, abs_stride, tail) else { return false }
+    diff >= need
+}
+
+// Shrink UF when a same-base, same-stride pair is closer than `vf * uf`
+// iterations so `lv_check_alias_deps` keeps a smaller valid UF instead of
+// rejecting the loop.
+priv fn lv_cap_uf_same_base(plan: LvPlan, vf: u32, uf0: u32) -> u32 {
+    let uf = uf0
+    if uf <= 1 { return uf }
+    let nmem = plan.mem_ops.len()
+    for si in 0..nmem {
+        if !plan.mem_ops[si].is_store { continue }
+        let s_addr = plan.mem_ops[si].addr
+        for xi in 0..nmem {
+            if xi == si { continue }
+            if plan.mem_ops[xi].is_store && xi < si { continue }
+            let x_addr = plan.mem_ops[xi].addr
+            if !lv_same_base_lin(s_addr, x_addr) || s_addr.lin.stride != x_addr.lin.stride { continue }
+            while uf > 1 && !lv_same_base_pair_ok(plan, si, xi, (vf * uf).to_u64()) {
+                uf = uf / 2
+            }
+            if uf == 1 { return 1 }
+        }
+    }
+    uf
+}
+
+// Choose UF (capped at 1 on high-pressure or mixed-width loops to avoid YMM spills)
+// and detect constant trip counts and exact-multiple trip counts.
+priv fn lv_choose_unroll_and_trip(f: backend.ir.Func, sh: LvLoopShape, mut plan: LvPlan) -> bool {
+    let vf = plan.vf
+    let uf: u32 = 1
+    let nmem = plan.mem_ops.len()
+    let unit_stride = plan.max_stride_shift == 0
+    let max_live: u64 = if unit_stride { 32 } else { 20 }
+    let max_mem: u64 = if unit_stride { 6 } else { 4 }
+    if plan.wide_mode == .Plain && !plan.is_mixed_width && plan.max_stride_shift < 2 &&
+       sh.live_cnt <= max_live && nmem <= max_mem && plan.compute_ops <= 6 && plan.reds.is_empty() {
+        // Scalar address math inflates live_cnt on multi-stream unit-stride loops
+        // (such as overlap-add with a reverse load) but vanishes after vectorizing.
+        // AArch64 has 32 NEON registers and pairs adjacent Q accesses into ldp/stp,
+        // so allow UF=4 on compact 32/64-bit-lane loops; keep x86-64 at UF=2 for
+        // 4..=6 memory ops to avoid YMM spills.
+        let a64_wide_uf4 = plan.is_a64 && unit_stride && nmem <= 5 && plan.compute_ops <= 4 && vf * 4 <= 16
+        if (nmem <= 3 && vf * 4 <= 64) || a64_wide_uf4 {
+            uf = 4
+        } else if vf * 2 <= 64 {
+            uf = 2
+        }
+    }
+    uf = lv_cap_uf_same_base(plan, vf, uf)
+    let const_init_raw: Option<u64> = .None
+    let const_limit_raw: Option<u64> = .None
+    let const_trip: Option<u64> = .None
+    if sh.ptr_step == 0 && sh.out_pred_count == 1 && !sh.sole_out_edge.is_none() {
+        let init_cand = f.resolve(f.edge_arg(sh.sole_out_edge, sh.iv_idx))
+        if f.as_iconst(init_cand) is .Some(iraw) {
+            const_init_raw = .Some(iraw)
+            if sh.limit_bias.is_none() {
+                if f.as_iconst(sh.limit) is .Some(lraw) {
+                    const_limit_raw = .Some(lraw)
+                    const_trip = lv_const_trip(sh.iv_ty, sh.pred, iraw, lraw)
+                }
+            }
+        }
+    }
+    let trip_bound = if const_trip is .Some(_) { const_trip } else { lv_upper_bound_trip(f, sh) }
+    if trip_bound is .Some(tb) {
+        let gap: u64 = if plan.has_stride_gap { 1 } else { 0 }
+        if tb < vf.to_u64() + gap { return false }
+        while uf > 1 && tb < (vf * uf).to_u64() + gap {
+            uf = uf / 2
+        }
+    }
+    let step = vf * uf
+    let step_u = step.to_u64()
+
+    // Is the trip count provably an exact multiple of `step`?
+    // Gapped stride-2 loads always reserve >= 1 scalar tail iteration.
+    let trip_multiple = false
+    if !plan.has_stride_gap {
+        if const_trip is .Some(ct) {
+            if ct >= step_u && ct % step_u == 0 { trip_multiple = true }
+        } else if sh.limit_bias.is_none() && const_init_raw is .Some(iraw) && sh.out_pred_count == 1 &&
+                  (sh.pred == .Ult || sh.pred == .Slt || sh.pred == .Ne) {
+            let need = std.u64.trailing_zeros(step_u).to_u32()
+            let lim_tz = lv_known_low_zero_bits(f, sh.limit, 0)
+            if lim_tz >= need && ((iraw & (step_u - 1)) == 0) { trip_multiple = true }
+        }
+    }
+    plan.uf = uf
+    plan.step_u = step_u
+    plan.const_init_raw = const_init_raw
+    plan.const_limit_raw = const_limit_raw
+    plan.const_trip = const_trip
+    plan.trip_multiple = trip_multiple
+    true
+}
+
+// True iff `fwd` is `base + c + eb*iv` and `rev` is `base + c + eb*(limit - 1 - iv)`
+// for `0 <= iv < limit`, so both cover the exact same `[base + c, base + c + eb*limit)` range.
+priv fn lv_is_mirror_range(sh: LvLoopShape, fwd: LvAddr, rev: LvAddr, eb: i64) -> bool {
+    if fwd.base != rev.base || fwd.lin.iv_slot != 0 || rev.lin.iv_slot != 0 { return false }
+    if fwd.lin.stride != eb || rev.lin.stride != 0 - eb { return false }
+    if fwd.lin.inv_val.is_some() || fwd.lin.inv_val2.is_some() || rev.lin.inv_val2.is_some() { return false }
+    if rev.lin.inv_val != sh.limit || rev.lin.inv_scale != eb { return false }
+    if rev.lin.const_off != fwd.lin.const_off - eb { return false }
+    let want_ext: LvExt = if sh.iv_ty == .I64 { .Plain } else if sh.pred == .Slt { .Signed } else { .Unsigned }
+    rev.lin.inv_ext == want_ext
+}
+
+priv fn lv_same_rt_range(sh: LvLoopShape, plan: LvPlan, ai_idx: u64, bi_idx: u64, zero_init: bool) -> bool {
+    let aa = plan.mem_ops[ai_idx].addr
+    let ba = plan.mem_ops[bi_idx].addr
+    let ab = plan.mem_ops[ai_idx].ty.bytes()
+    let bb = plan.mem_ops[bi_idx].ty.bytes()
+    if ab != bb { return false }
+    if aa == ba { return true }
+    if !zero_init || sh.limit_bias.is_some() || (sh.pred != .Slt && sh.pred != .Ult) { return false }
+    let eb = ab.to_i64()
+    lv_is_mirror_range(sh, aa, ba, eb) || lv_is_mirror_range(sh, ba, aa, eb)
+}
+
+priv fn lv_rt_canon_idx(plan: LvPlan, idx: u64) -> u64 {
+    if lv_stride_shift(plan.mem_ops[idx].stride) != 0 && plan.mem_ops[idx].pair_is_odd && plan.mem_ops[idx].pair_mate != backend.ir.NONE {
+        return plan.mem_ops[idx].pair_mate.to_u64()
+    }
+    idx
+}
+
+priv fn lv_span_bytes(step_u: u64, abs_stride: u64, tail_bytes: u64) -> Option<u64> {
+    if step_u == 0 { return .Some(tail_bytes) }
+    let max_u: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let steps = step_u - 1
+    if abs_stride != 0 && steps > max_u / abs_stride { return .None }
+    let base = steps * abs_stride
+    if tail_bytes > max_u - base { return .None }
+    .Some(base + tail_bytes)
+}
+
+// Sound alias and dependence analysis; collects deduplicated runtime checks (max 8).
+priv fn lv_check_alias_deps(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, sh: LvLoopShape, mut plan: LvPlan) -> bool {
+    let nmem = plan.mem_ops.len()
+    let step_u = plan.step_u
+    let zero_init = if plan.const_init_raw is .Some(iraw) {
+        (iraw & sh.iv_ty.mask64()) == 0
+    } else { false }
+    for si in 0..nmem {
+        if !plan.mem_ops[si].is_store { continue }
+        let s_addr = plan.mem_ops[si].addr
+        for xi in 0..nmem {
+            if xi == si { continue }
+            if plan.mem_ops[xi].is_store && xi < si { continue }
+            let x_addr = plan.mem_ops[xi].addr
+            if lv_same_base_lin(s_addr, x_addr) && s_addr.lin.stride == x_addr.lin.stride {
+                if lv_same_base_pair_ok(plan, si, xi, step_u) { continue }
+                return false
+            }
+            let ls = ai.loc_inst(f, plan.mem_ops[si].inst_id, s_addr.base, 0, 0)
+            ls.exact = false
+            let lx = ai.loc_inst(f, plan.mem_ops[xi].inst_id, x_addr.base, 0, 0)
+            lx.exact = false
+            if ai.query(m, ls, lx) == .NoAlias {
+                continue
+            }
+            // Canonicalize paired stride-2 odd member to its even member (whose
+            // `[p0, p0 + 2*eb*trip)` range covers both) and deduplicate identical/mirror ranges.
+            let rsi = lv_rt_canon_idx(plan, si)
+            let rxi = lv_rt_canon_idx(plan, xi)
+            let dup = for ci in 0..plan.rt_checks.len() {
+                let csi = plan.rt_checks[ci].s_idx
+                let cxi = plan.rt_checks[ci].x_idx
+                let same_fwd = lv_same_rt_range(sh, plan, csi, rsi, zero_init) &&
+                    lv_same_rt_range(sh, plan, cxi, rxi, zero_init)
+                let same_rev = lv_same_rt_range(sh, plan, csi, rxi, zero_init) &&
+                    lv_same_rt_range(sh, plan, cxi, rsi, zero_init)
+                if same_fwd || same_rev {
+                    break true
+                }
+            } else { false }
+            if !dup {
+                plan.rt_checks.push(LvRtCheck { s_idx: rsi, x_idx: rxi })
+                if plan.rt_checks.len() > 8 { return false }
+            }
+        }
+    }
+    true
+}
+
+// Reject ZExt/SExt(i32 iv) when bounds can cross a wrap boundary, and detect
+// the exact straight-line case (constant trip == step, no runtime guards).
+priv fn lv_check_iv_ext_and_straight(sh: LvLoopShape, mut plan: LvPlan) -> bool {
+    let iv_ty = sh.iv_ty
+    let pred = sh.pred
+    if iv_ty == .I32 && plan.uses_zext_iv {
+        if plan.const_init_raw is .Some(iraw) && plan.const_limit_raw is .Some(lraw) {
+            let iu = iraw & iv_ty.mask64()
+            let lu = lraw & iv_ty.mask64()
+            if pred == .Slt || pred == .Ne {
+                if !(iu < lu) { return false }
+            } else if pred == .Sle {
+                if lu == 0xFFFF_FFFF || !(iu <= lu) { return false }
+            }
+        } else if pred == .Slt || pred == .Sle {
+            let init_nonneg = if plan.const_init_raw is .Some(iraw) {
+                iv_ty.sext64(iraw & iv_ty.mask64()) >= 0
+            } else {
+                false
+            }
+            if !init_nonneg { return false }
+        }
+    }
+    if iv_ty == .I32 && plan.uses_sext_iv {
+        if plan.const_init_raw is .Some(iraw) && plan.const_limit_raw is .Some(lraw) {
+            let iu = iraw & iv_ty.mask64()
+            let lu = lraw & iv_ty.mask64()
+            if pred == .Ult || pred == .Ne {
+                if !(iv_ty.sext64(iu) < iv_ty.sext64(lu)) { return false }
+            } else if pred == .Ule {
+                if lu == 0x7FFF_FFFF || !(iv_ty.sext64(iu) <= iv_ty.sext64(lu)) { return false }
+            }
+        }
+    }
+
+    // Exact straight-line case: constant trip == step and no runtime guards.
+    // The i32 zext/sext checks above already rejected wrapping Ult/Slt/Ne bounds.
+    let has_sec_i32_guard = for si in 0..plan.sec_addr_ext.len() {
+        if plan.sec_addr_ext[si] != 0 { break true }
+    } else { false }
+    plan.straight = .None
+    if !plan.has_stride_gap && !has_sec_i32_guard && plan.rt_checks.is_empty() &&
+       (pred == .Ult || pred == .Slt || pred == .Ne) &&
+       plan.const_trip is .Some(ct) && ct == plan.step_u &&
+       plan.const_init_raw is .Some(_) && plan.const_limit_raw is .Some(lraw) {
+        plan.straight = .Some(LvStraight { trip: ct, limit_raw: lraw })
+    }
+    true
+}
+
+// Group distinct base pointers (separating unit-stride by element width, and invariant).
+priv fn lv_group_base_ptrs(mut plan: LvPlan) {
+    let nmem = plan.mem_ops.len()
+    for mi in 0..nmem {
+        let addr = plan.mem_ops[mi].addr
+        let sk = plan.mem_ops[mi].stride
+        let mo_log2 = lv_stride_byte_log2(sk, plan.mem_ops[mi].ty.bytes())
+        let key = lv_base_key_of(addr)
+        let nkeys = plan.base_keys.len()
+        let found = for gi in 0..nkeys {
+            if plan.base_keys[gi] == key && plan.base_stride[gi] == sk && plan.base_elem_log2[gi] == mo_log2 {
+                break gi
+            }
+        } else { nkeys }
+        if found == nkeys {
+            plan.base_keys.push(key)
+            plan.base_stride.push(sk)
+            plan.base_elem_log2.push(mo_log2)
+        }
+        plan.mem_ops[mi].base_group = found
+    }
+}
+
+// True when a primary pointer IV has a single preheader entry and a statically
+// known constant byte distance between its initial pointer and `sh.limit`
+// consistent with `sh.pred` and `sh.ptr_step`. Does not set `plan.const_trip`,
+// which `emit.blood` assumes belongs to integer primary IVs.
+priv fn lv_has_const_ptr_distance(f: backend.ir.Func, sh: LvLoopShape) -> bool {
+    if sh.ptr_step == 0 || sh.limit_bias.is_some() || sh.out_pred_count != 1 || sh.sole_out_edge.is_none() {
+        return false
+    }
+    let init_p = f.resolve(f.edge_arg(sh.sole_out_edge, sh.iv_idx))
+    let lim_p = f.resolve(sh.limit)
+    if init_p.is_none() || lim_p.is_none() { return false }
+    let ia = slp_walk_addr(f, init_p, 0, .StrictConst)
+    let la = slp_walk_addr(f, lim_p, 0, .StrictConst)
+    if ia.kind == .Unknown || !slp_same_base(ia, la) { return false }
+    if sh.ptr_step > 0 {
+        let .Some(diff) = opt_checked_sub_i64(la.off, ia.off) else { return false }
+        if diff <= 0 { return false }
+        let step_u = sh.ptr_step.to_u64()
+        if sh.pred == .Ne { return (diff.to_u64() % step_u) == 0 }
+        return sh.pred == .Ult
+    }
+    let .Some(diff) = opt_checked_sub_i64(ia.off, la.off) else { return false }
+    let step_u = (0 - sh.ptr_step).to_u64()
+    if sh.pred == .Ne { return diff > 0 && (diff.to_u64() % step_u) == 0 }
+    sh.pred == .Uge && diff >= 0
+}
+
+// Reject unknown-trip, forward unit-stride, pointer-IV pure-copy loops that
+// require runtime alias checks (such as `do { *d++ = *s++; } while (d < end)`),
+// including loops whose memory accesses use a secondary `.Ptr` IV.
+// Primary pointer-IV loops emit extra ptrtoint, subtraction, and
+// wrap/alignment/ceil-div checks in `vec_guard` on top of `alias_blk` and the
+// unrolled vector body, and `AliasInfo` seeds non-entry `.Ptr` block params as
+// opaque pointers. In `loop_idiom`, `countdown.blood` folds counted `--n`
+// pointer copies to Memcpy or guarded Memmove, while pointer-bounded may-alias
+// copies are not folded there (the main `loop_idiom` path requires `NoAlias`
+// and a constant same-base pointer distance). Strided, reverse, invariant,
+// mixed-width, widening/narrowing, store-only, compute, reduction, IV-value
+// (primary or secondary), no-alias, and known constant-trip loops (including
+// constant-distance primary pointer-IV bounds) remain eligible. Pure integer-IV
+// copies (with no `.Ptr` IV) also remain eligible because they avoid the extra
+// ptrtoint/wrap/alignment/ceil-div guard and existing tests plus
+// `vorbis_finish_frame` expect them to vectorize. This is not gated on runtime
+// trip length, so long unknown-trip may-alias pointer-IV copies are skipped too.
+priv fn lv_is_aliased_ptr_pure_copy(f: backend.ir.Func, sh: LvLoopShape, plan: LvPlan) -> bool {
+    if plan.compute_ops != 0 || !plan.reds.is_empty() || plan.rt_checks.is_empty() {
+        return false
+    }
+    if plan.const_trip is .Some(_) || lv_has_const_ptr_distance(f, sh) { return false }
+    if plan.max_stride_shift != 0 || plan.is_mixed_width || plan.wide_mode != .Plain {
+        return false
+    }
+    if plan.iv_used { return false }
+    for si in 0..plan.sec_used.len() {
+        if plan.sec_used[si] { return false }
+    }
+    let has_load = false
+    let has_store = false
+    let has_ptr_iv = sh.ptr_step != 0
+    for mi in 0..plan.mem_ops.len() {
+        if plan.mem_ops[mi].stride != .Forward {
+            return false
+        }
+        if plan.mem_ops[mi].is_store {
+            has_store = true
+        } else {
+            has_load = true
+        }
+        if !has_ptr_iv && plan.mem_ops[mi].addr.lin.iv_slot != 0 {
+            let si = plan.mem_ops[mi].addr.lin.iv_slot.to_u64() - 1
+            if plan.sec_ivs[si].ty == .Ptr { has_ptr_iv = true }
+        }
+    }
+    has_ptr_iv && has_load && has_store
+}
+
+priv fn lv_build_plan(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    ai: AliasInfo,
+    sh: LvLoopShape,
+    wbits: u32,
+) -> Option<LvPlan> {
+    let is_a64 = m.arch() == .Some(.Arm64)
+    let plan = LvPlan {
+        wbits,
+        is_a64,
+        reds: [],
+        sec_ivs: [],
+        mem_ops: [],
+        max_elem_bits: 0,
+        vf: 0,
+        uf: 1,
+        step_u: 0,
+        uses_sext_iv: false,
+        uses_zext_iv: false,
+        max_stride_shift: 0,
+        has_stride_gap: false,
+        is_mixed_width: false,
+        wide_mode: .Plain,
+        iv_used: false,
+        need_vec: [],
+        need_wide: [],
+        aff_truncs: [],
+        sec_used: [],
+        sec_addr_ext: [],
+        compute_ops: 0,
+        const_init_raw: .None,
+        const_limit_raw: .None,
+        const_trip: .None,
+        trip_multiple: false,
+        straight: .None,
+        rt_checks: [],
+        base_keys: [],
+        base_stride: [],
+        base_elem_log2: [],
+    }
+    if !lv_classify_params_and_exits(f, flow, sh, mut plan) { return .None }
+    let .Some(bounds) = lv_collect_mem_ops(f, sh, mut plan) else { return .None }
+    let (min_b, max_b) = bounds
+    let ok = lv_configure_vf(mut plan, min_b, max_b, .Plain) && lv_classify_demand(f, sh, mut plan)
+    if !ok && min_b == 16 && max_b == 32 {
+        ok = lv_configure_vf(mut plan, min_b, max_b, .Wide32ToI16) && lv_classify_demand(f, sh, mut plan)
+    }
+    if !ok && min_b == 8 && max_b == 8 && !is_a64 && wbits == 256 {
+        ok = lv_configure_vf(mut plan, min_b, max_b, .Wide64ToI8) && lv_classify_demand(f, sh, mut plan)
+    }
+    if !ok { return .None }
+    if !lv_choose_unroll_and_trip(f, sh, mut plan) { return .None }
+    if !lv_check_alias_deps(m, f, ai, sh, mut plan) { return .None }
+    if lv_is_aliased_ptr_pure_copy(f, sh, plan) { return .None }
+    if !lv_check_iv_ext_and_straight(sh, mut plan) { return .None }
+    lv_group_base_ptrs(mut plan)
+    .Some(move plan)
+}

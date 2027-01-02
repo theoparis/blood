@@ -1,0 +1,688 @@
+namespace linker.host
+
+// Zero-copy read-only `mmap` input helper and scoped ELF link driver.
+// Regular ELF inputs larger than `LAZY_AR_THRESHOLD` and within `rem_budget`
+// are mapped via `Fs.mmap_ro_fd` (avoiding `pread64` copies into heap buffers).
+// Archives, small files (including all linker scripts, since `looks_like_script`
+// rejects inputs above `MAX_SCRIPT_BYTES`), `mmap_ro_fd` errors, and concurrent
+// size changes fall back cleanly to `read_input_fd_with_stat`. All retained
+// `std.ReadMap` handles are consumed via `close_read_maps` on both success and
+// error paths.
+
+priv enum ElfReadInput {
+    Full { data: Vec<u8>, st: std.sys.Stat },
+    Mapped { view_idx: u32, st: std.sys.Stat },
+    LazyAr { prefix: Vec<u8>, index: linker.ar.LazyIndex, st: std.sys.Stat, base_off: u64, slice_len: u64 },
+}
+
+/// Close one read-only mapping; returns `false` when unmapping failed.
+pub fn close_one_map(move m: std.ReadMap) -> bool {
+    (try m.close()) is .Ok(_)
+}
+
+/// Close all read-only mappings in `maps`, returning the number of failed unmaps.
+pub fn close_read_maps(move maps: Vec<std.ReadMap>) -> u64 {
+    let failed: u64 = 0
+    for m in move maps {
+        if !close_one_map(move m) {
+            failed += 1
+        }
+    }
+    failed
+}
+
+priv fn read_elf_input_fd(
+    fd: std.os.Fd,
+    path: str,
+    rem_budget: u64,
+    eager_ar: bool,
+    mut maps: Vec<std.ReadMap>,
+    mut unmap_warnings: u64,
+) -> ElfReadInput needs { std.sys.Fs } fails { Error } {
+    let st = stat_regular_input(fd, path)?
+    if st.len > LAZY_AR_THRESHOLD && st.len > linker.driver.MAX_SCRIPT_BYTES
+        && st.len <= rem_budget && maps.len() < 0x7FFF_FFFF {
+        if (try std.sys.Fs.mmap_ro_fd(fd)) is .Ok(rmap) {
+            let same_len = rmap.len() == st.len
+            if same_len {
+                let v = rmap.view_of()
+                if !linker.ar.is_thin(v) && !linker.ar.is_archive(v) {
+                    let view_idx = maps.len().to_u32()
+                    maps.push(move rmap)
+                    return .Mapped { view_idx, st }
+                }
+            }
+            if !close_one_map(move rmap) { unmap_warnings += 1 }
+            if !same_len {
+                st = stat_regular_input(fd, path)?
+            }
+        } else {
+            st = stat_regular_input(fd, path)?
+        }
+    }
+    match read_input_fd_with_stat(fd, path, st, rem_budget, InputReadMode { is_macho: false, eager_ar })? {
+        .LazyAr { prefix, index, st: lst, base_off, slice_len } => .LazyAr { prefix, index, st: lst, base_off, slice_len },
+        .Full { data, st: fst } => .Full { data, st: fst },
+    }
+}
+
+/// Read-only target and policy flags for loading ELF inputs (`<= 64` B).
+@derive(Copy, Eq)
+priv struct ElfLoadMode {
+    priv target: linker.core.Target,
+    priv allow_so: bool,
+    priv observe: ObserveMode,
+    priv allow_id_dedup: bool,
+}
+
+/// Per-input flags, script nesting depth, and effective mode for an ELF input.
+priv struct ElfInputSpec {
+    priv scope: LookupScope,
+    priv depth: u64,
+    priv mode: ElfLoadMode,
+    priv as_needed: bool,
+    priv whole_archive: bool,
+}
+
+/// Mutable library-search caches and remaining probe budget.
+priv struct SearchCache {
+    priv neg: NegSet,
+    priv cache: LookupCache,
+    priv probe_rem: u64,
+}
+
+/// Mutable ELF input-loading counters, dedup table, observations, and collected inputs.
+priv struct ElfInputSink {
+    priv visits: u64,
+    priv total_bytes: u64,
+    priv unmap_warnings: u64,
+    priv seen_libs: SeenLibs,
+    priv observed: Vec<ObservedInput>,
+    priv inputs: Vec<linker.driver.Input>,
+}
+
+/// Counters, observations, mappings, and loaded ELF inputs produced by `load_all_elf_inputs`.
+priv struct ElfLoadOut {
+    priv total_bytes: u64,
+    priv unmap_warnings: u64,
+    priv lazy_ars: Vec<LazyArMeta>,
+    priv neg: NegSet,
+    priv observed: Vec<ObservedInput>,
+    priv maps: Vec<std.ReadMap>,
+    priv inputs: Vec<linker.driver.Input>,
+}
+
+/// Resolve and load all `pending` ELF inputs, returning loaded state and the first error if any.
+priv fn load_all_elf_inputs(
+    pending: [PendingInput],
+    dedup_lib_dirs: [str],
+    sysroot: str,
+    cwd_opt: Option<str>,
+    mode: ElfLoadMode,
+    seed: [u8; 16],
+) -> (ElfLoadOut, Option<Error>) needs { std.sys.Fs } {
+    let search = SearchCache { neg: NegSet.new(seed), cache: LookupCache.new(seed), probe_rem: MAX_SEARCH_PROBES }
+    let lazy_ars: Vec<LazyArMeta> = []
+    let maps: Vec<std.ReadMap> = []
+    let sink = ElfInputSink {
+        visits: 0, total_bytes: 0, unmap_warnings: 0,
+        seen_libs: seen_libs_new(seed), observed: [], inputs: Vec.with_capacity(pending.len()),
+    }
+    let err: Option<Error> = .None
+    for p in pending {
+        let eff_allow_so = mode.allow_so && !p.prefer_static
+        let path_res: Result<str, Error> = if p.is_lib {
+            let neg_rec: NegRecord = if mode.observe != .Skip { .Record } else { .Skip }
+            try find_library(p.spec, dedup_lib_dirs, eff_allow_so, neg_rec, mut search.neg, mut search.cache, mut search.probe_rem)
+        } else {
+            .Ok(p.spec.clone())
+        }
+        match path_res {
+            .Ok(path) => {
+                let spec = ElfInputSpec {
+                    scope: .TopLevel,
+                    depth: 0,
+                    mode: ElfLoadMode {
+                        target: mode.target,
+                        allow_so: eff_allow_so,
+                        observe: mode.observe,
+                        allow_id_dedup: mode.allow_id_dedup,
+                    },
+                    as_needed: p.as_needed,
+                    whole_archive: p.whole_archive,
+                }
+                let lres = try load_file_input(path, spec, dedup_lib_dirs, sysroot, cwd_opt, mut search, mut lazy_ars, mut maps, mut sink)
+                if lres is .Err(e) {
+                    err = .Some(e)
+                    break
+                }
+            }
+            .Err(e) => {
+                err = .Some(e)
+                break
+            }
+        }
+    }
+    let SearchCache { neg: o_neg, cache: _, probe_rem: _ } = move search
+    let ElfInputSink {
+        visits: _, total_bytes: o_total, unmap_warnings: o_warns,
+        seen_libs: _, observed: o_obs, inputs: o_inputs,
+    } = move sink
+    let out = ElfLoadOut {
+        total_bytes: o_total, unmap_warnings: o_warns, lazy_ars: move lazy_ars,
+        neg: move o_neg, observed: move o_obs, maps: move maps, inputs: move o_inputs,
+    }
+    (out, err)
+}
+
+/// Load one ELF (or Wasm) input file, recursively expanding GNU ld scripts.
+priv fn load_file_input(
+    path: str,
+    spec: ElfInputSpec,
+    lib_dirs: [str],
+    sysroot: str,
+    cwd_opt: Option<str>,
+    mut search: SearchCache,
+    mut lazy_ars: Vec<LazyArMeta>,
+    mut maps: Vec<std.ReadMap>,
+    mut sink: ElfInputSink,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let as_needed = spec.as_needed
+    let whole_archive = spec.whole_archive
+    let depth = spec.depth
+    let allow_so = spec.mode.allow_so
+    let target = spec.mode.target
+    let allow_id_dedup = spec.mode.allow_id_dedup
+    let record_stamps = spec.mode.observe != .Skip
+    if depth > linker.driver.MAX_SCRIPT_DEPTH {
+        fail Error { kind: .Link, message: "ScriptDepthExceeded: $path: linker script nesting exceeded limit" }
+    }
+    if sink.visits >= MAX_LOADED_INPUTS || sink.inputs.len() >= MAX_LOADED_INPUTS {
+        fail Error { kind: .Link, message: "LimitExceeded: $path: total input count exceeds limit" }
+    }
+    sink.visits += 1
+    // Under global-lazy archive semantics, reading the same .a or .so again is
+    // redundant; upgrade AsNeeded -> Always (and lazy .a -> whole .a) in place.
+    // Repeated `--whole-archive` on the same archive is NOT deduplicated (so it
+    // triggers DuplicateSymbol like `ld.lld`). Plain .o files are never in seen_libs.
+    let skip_seen_insert = false
+    if seen_libs_find_path(sink.seen_libs, path) is .Some(si) {
+        let sl_st = sink.seen_libs.items[si].st
+        if handle_elf_seen_hit(si, path, sl_st, false, spec, sysroot, lazy_ars.view_of(), mut sink)? {
+            return
+        }
+        skip_seen_insert = true
+    }
+    let op = std.path.OsPath.from_str(path)
+    let pre_st = std.sys.Fs.stat_follow_os(op) catch {
+        _ => fail Error { kind: .Link, message: "cannot open '$path'" }
+    }
+    if pre_st.kind != .File {
+        fail Error { kind: .Link, message: "input '$path' is not a regular file" }
+    }
+    if allow_id_dedup && !skip_seen_insert {
+        if pre_st.file_id() is .Some(fid) {
+            if seen_libs_find_id(sink.seen_libs, fid) is .Some(si) {
+                if handle_elf_seen_hit(si, path, pre_st, true, spec, sysroot, lazy_ars.view_of(), mut sink)? {
+                    return
+                }
+                seen_libs_add_path_alias(mut sink.seen_libs, path, si)
+                skip_seen_insert = true
+            }
+        }
+    }
+    let fd = std.sys.Fs.open_os(op, .ReadNonBlock) catch {
+        _ => fail Error { kind: .Link, message: "cannot read input '$path'" }
+    }
+    let rem = MAX_TOTAL_INPUT_BYTES - sink.total_bytes
+    let rres = try read_elf_input_fd(fd, path, rem, whole_archive, mut maps, mut sink.unmap_warnings)
+    let cl = try std.sys.Fs.close(move fd)
+    let ri = match rres {
+        .Ok(v) => {
+            if cl is .Err(_) { fail Error { kind: .Link, message: "failed closing '$path'" } }
+            v
+        }
+        .Err(e) => fail e,
+    }
+    let (data, fst): (Vec<u8>, std.sys.Stat) = match ri {
+        .LazyAr { prefix, index, st, base_off, slice_len } => {
+            sink.total_bytes += prefix.len()
+            let handle = lazy_ars.len().to_u32()
+            lazy_ars.push(lazy_ar_meta_new(path, st, base_off, slice_len))
+            let idx = sink.inputs.len()
+            sink.inputs.push(.LazyArchive { label: path.clone(), handle, prefix: move prefix, index: move index })
+            if !skip_seen_insert {
+                seen_libs_insert(mut sink.seen_libs, SeenLib { path: path.clone(), out_idx: idx, st, file_id: st.file_id(), kind: .Archive, is_weak: false, saw_weak: false, is_reexport: false, is_whole: false, as_needed, install_name: "" })
+            }
+            if record_stamps {
+                if depth == 0 {
+                    sink.observed.push(obs_top(path, st, .Archive { whole_archive: false }, as_needed))
+                } else {
+                    push_elf_script_aux(path, st, spec, sysroot, mut sink)
+                }
+            }
+            return
+        }
+        .Mapped { view_idx, st } => {
+            let mv = maps[view_idx.to_u64()].view_of()
+            sink.total_bytes += mv.len()
+            let reusable = linker.driver.is_reusable_lib(mv)
+            let skind: SeenKind = if reusable { .SharedLib } else { .Object }
+            let need: linker.core.NeedMode = if as_needed { .AsNeeded } else { .Always }
+            let idx = sink.inputs.len()
+            if record_stamps {
+                if depth == 0 {
+                    // Defer .Mapped .Object SHA-256 so callers can hash mapped views in parallel.
+                    let okind: ObservedKind = if reusable {
+                        .SharedLib { weak: false, reexport: false }
+                    } else {
+                        .Object { sha256: .None, input_idx: idx.to_u32() }
+                    }
+                    sink.observed.push(obs_top(path, st, move okind, as_needed))
+                } else {
+                    push_elf_script_aux(path, st, spec, sysroot, mut sink)
+                }
+            }
+            sink.inputs.push(.View { label: path.clone(), view_idx, need })
+            if reusable && !skip_seen_insert {
+                seen_libs_insert(mut sink.seen_libs, SeenLib { path: path.clone(), out_idx: idx, st, file_id: st.file_id(), kind: skind, is_weak: false, saw_weak: false, is_reexport: false, is_whole: false, as_needed, install_name: "" })
+            }
+            return
+        }
+        .Full { data: d, st } => (d, st),
+    }
+    sink.total_bytes += data.len()
+    if target != .Wasm32 && linker.driver.looks_like_script(data.view_of()) {
+        if record_stamps {
+            if depth == 0 {
+                sink.observed.push(obs_top(path, fst, .Script { allow_so, whole_archive }, as_needed))
+            } else {
+                push_elf_script_aux(path, fst, spec, sysroot, mut sink)
+            }
+        }
+        let items = linker.driver.parse_script(data.view_of(), path, target) catch {
+            e => fail Error { kind: .Link, message: e.message() }
+        }
+        for it in items.view_of() {
+            let eff_an = as_needed || it.as_needed
+            let neg_rec: NegRecord = if record_stamps { .Record } else { .Skip }
+            let (resolved, child_scope): (str, LookupScope) = if it.is_lib_flag {
+                if !sysroot.is_empty() { validate_script_lib(it.token)? }
+                let p = find_library(
+                    it.token, lib_dirs, allow_so, neg_rec,
+                    mut search.neg, mut search.cache, mut search.probe_rem,
+                )?
+                (p, .Unconfined)
+            } else {
+                find_script_file(
+                    it.token, lib_dirs, sysroot, neg_rec,
+                    mut search.neg, mut search.cache, mut search.probe_rem,
+                )?
+            }
+            let child_spec = ElfInputSpec {
+                scope: child_scope, depth: depth + 1, mode: spec.mode,
+                as_needed: eff_an, whole_archive,
+            }
+            load_file_input(resolved, child_spec, lib_dirs, sysroot, cwd_opt, mut search, mut lazy_ars, mut maps, mut sink)?
+        }
+        return
+    }
+    if linker.ar.is_thin(data.view_of()) {
+        push_elf_thin_archive(path, move data, fst, spec, sysroot, cwd_opt, skip_seen_insert, mut lazy_ars, mut sink)?
+        return
+    }
+    let is_ar = linker.ar.is_archive(data.view_of())
+    let reusable = linker.driver.is_reusable_lib(data.view_of())
+    let skind: SeenKind = if is_ar { .Archive } else if reusable { .SharedLib } else { .Object }
+    let need: linker.core.NeedMode = if as_needed { .AsNeeded } else { .Always }
+    let idx = sink.inputs.len()
+    if record_stamps {
+        if depth == 0 {
+            let okind: ObservedKind = if is_ar {
+                .Archive { whole_archive }
+            } else if reusable {
+                .SharedLib { weak: false, reexport: false }
+            } else {
+                .Object { sha256: .Some(std.crypto.sha256(data.view_of())), input_idx: idx.to_u32() }
+            }
+            sink.observed.push(obs_top(path, fst, move okind, as_needed))
+        } else {
+            push_elf_script_aux(path, fst, spec, sysroot, mut sink)
+        }
+    }
+    if is_ar && whole_archive {
+        sink.inputs.push(.WholeArchive { label: path.clone(), data: move data })
+    } else {
+        sink.inputs.push(.Bytes { label: path.clone(), data: move data, need })
+    }
+    if reusable && !skip_seen_insert {
+        seen_libs_insert(mut sink.seen_libs, SeenLib { path: path.clone(), out_idx: idx, st: fst, file_id: fst.file_id(), kind: skind, is_weak: false, saw_weak: false, is_reexport: false, is_whole: is_ar && whole_archive, as_needed, install_name: "" })
+    }
+}
+
+/// Inputs and search configuration for a non-incremental ELF (or Wasm) host link.
+pub struct ElfLinkRequest {
+    pub pending: Vec<PendingInput>,
+    pub lib_dirs: Vec<str>,
+    pub sysroot: str,
+    pub cwd: Option<str>,
+    pub seed: [u8; 16],
+    pub allow_so: bool,
+    pub allow_id_dedup: bool,
+    pub threads_all: bool,
+    /// When `.Record`, ELF fills mapped `.Object` `sha256` digests before unmapping and
+    /// ignores `max_observed` (leaving `observed_overflowed: false`).
+    pub observe: ObserveMode,
+}
+
+priv fn resolve_par_threads(threads_all: bool, threads: u32) -> u32 needs { std.tasks.Tasks } {
+    if !threads_all { return threads }
+    let tw = std.tasks.Tasks.width()
+    if tw <= 1 { 1 } else if tw > 64 { 64 } else { tw.to_u32() }
+}
+
+priv fn collect_mapped_hash_jobs(
+    maps: Vec<std.ReadMap>, inputs: [linker.driver.Input], observed: [ObservedInput],
+) -> Vec<(u64, u64, u32)> {
+    let jobs: Vec<(u64, u64, u32)> = []
+    if maps.is_empty() || observed.is_empty() { return jobs }
+    for oi in 0..observed.len() {
+        if !observed[oi].is_top { continue }
+        let .Object { sha256, input_idx } = observed[oi].kind else { continue }
+        let ii = input_idx.to_u64()
+        if (sha256 is .None) && input_idx != linker.core.NIL && ii < inputs.len() {
+            if inputs[ii] is .View { view_idx, .. } {
+                jobs.push((std.u64.MAX - maps[view_idx.to_u64()].len(), oi, view_idx))
+            }
+        }
+    }
+    jobs
+}
+
+priv fn set_observed_object_sha(mut observed: Vec<ObservedInput>, oi: u64, dig: [u8; 32]) {
+    let idx_opt: Option<u32> = match observed[oi].kind {
+        .Object { input_idx, .. } => .Some(input_idx),
+        _ => .None,
+    }
+    if idx_opt is .Some(input_idx) {
+        observed[oi].kind = .Object { sha256: .Some(dig), input_idx }
+    }
+}
+
+priv fn hash_mapped_observed_serial(
+    maps: Vec<std.ReadMap>, inputs: [linker.driver.Input], mut observed: Vec<ObservedInput>,
+) {
+    let jobs = collect_mapped_hash_jobs(maps, inputs, observed.view_of())
+    for j in jobs.view_of() {
+        set_observed_object_sha(mut observed, j.1, std.crypto.sha256(maps[j.2.to_u64()].view_of()))
+    }
+}
+
+priv fn hash_mapped_observed_par(
+    maps: Vec<std.ReadMap>, inputs: [linker.driver.Input], mut observed: Vec<ObservedInput>, threads: u32,
+) needs { std.tasks.Tasks } {
+    let jobs = collect_mapped_hash_jobs(maps, inputs, observed.view_of())
+    if jobs.is_empty() { return }
+    let n = jobs.len()
+    let w = if threads <= 1 || n <= 1 {
+        1u64
+    } else {
+        let tw = std.tasks.Tasks.width()
+        std.num.min(n, std.num.min(threads.to_u64(), if tw == 0 { 1 } else { tw }))
+    }
+    if w <= 1 {
+        for j in jobs.view_of() {
+            set_observed_object_sha(mut observed, j.1, std.crypto.sha256(maps[j.2.to_u64()].view_of()))
+        }
+        return
+    }
+    jobs.sort()
+    let views: Vec<[u8]> = Vec.with_capacity(maps.len())
+    for i in 0..maps.len() {
+        views.push(maps[i].view_of())
+    }
+    let jv = jobs.view_of()
+    let vv = views.view_of()
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers<Vec<(u64, [u8; 32])>>(w, |_: u64| -> Vec<(u64, [u8; 32])> {
+        let acc: Vec<(u64, [u8; 32])> = []
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= n { break }
+            let j = jv[k]
+            acc.push((j.1, std.crypto.sha256(vv[j.2.to_u64()])))
+        }
+        acc
+    })
+    for part in parts.view_of() {
+        for item in part.view_of() {
+            set_observed_object_sha(mut observed, item.0, item.1)
+        }
+    }
+}
+
+priv fn drive_elf_link_serial(
+    maps: Vec<std.ReadMap>,
+    move inputs: Vec<linker.driver.Input>,
+    move options: linker.core.Options,
+    observe: ObserveMode,
+    lazy_ars: [LazyArMeta],
+    mut total_bytes: u64,
+    mut observed: Vec<ObservedInput>,
+    mut fetch_ns: u64,
+    check_thin: (str, str) -> Option<Error>,
+) -> linker.driver.Output needs { std.sys.Fs } fails { Error } {
+    let views: Vec<[u8]> = Vec.with_capacity(maps.len())
+    for i in 0..maps.len() {
+        views.push(maps[i].view_of())
+    }
+    let step = linker.driver.link_begin_with_views(move inputs, views.view_of(), move options) catch {
+        e => fail Error { kind: .Link, message: e.message() }
+    }
+    while true {
+        match move step {
+            .Done { output } => return output,
+            .NeedMembers { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let fetched = fetch_members_checked(
+                    lazy_ars, requests.view_of(), observe, mut total_bytes, mut observed, check_thin,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume(move session, move fetched) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+            .NeedLibs => fail Error {
+                kind: .Link,
+                message: "internal error: unexpected LC_LINKER_OPTION request on ELF target",
+            },
+        }
+    }
+    fail Error { kind: .Link, message: "internal error: missing link output" }
+}
+
+priv fn drive_elf_link_par(
+    maps: Vec<std.ReadMap>,
+    move inputs: Vec<linker.driver.Input>,
+    move options: linker.core.Options,
+    observe: ObserveMode,
+    lazy_ars: [LazyArMeta],
+    mut total_bytes: u64,
+    mut observed: Vec<ObservedInput>,
+    mut fetch_ns: u64,
+    check_thin: (str, str) -> Option<Error>,
+) -> linker.driver.Output needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let views: Vec<[u8]> = Vec.with_capacity(maps.len())
+    for i in 0..maps.len() {
+        views.push(maps[i].view_of())
+    }
+    let step = linker.driver.link_begin_with_views_par(
+        move inputs, views.view_of(), move options,
+    ) catch { e => fail Error { kind: .Link, message: e.message() } }
+    while true {
+        match move step {
+            .Done { output } => return output,
+            .NeedMembers { session, requests } => {
+                let tf0 = std.perf.now_ns()
+                let fetched = fetch_members_checked(
+                    lazy_ars, requests.view_of(), observe, mut total_bytes, mut observed, check_thin,
+                )?
+                fetch_ns += std.perf.now_ns() - tf0
+                step = linker.driver.link_resume_par(move session, move fetched) catch {
+                    e => fail Error { kind: .Link, message: e.message() }
+                }
+            }
+            .NeedLibs => fail Error {
+                kind: .Link,
+                message: "internal error: unexpected LC_LINKER_OPTION request on ELF target",
+            },
+        }
+    }
+    fail Error { kind: .Link, message: "internal error: missing link output" }
+}
+
+priv fn load_elf_request(
+    req: ElfLinkRequest,
+    target: linker.core.Target,
+) -> ElfLoadOut needs { std.sys.Fs } fails { Error } {
+    let load_mode = ElfLoadMode {
+        target,
+        allow_so: req.allow_so,
+        observe: req.observe,
+        allow_id_dedup: req.allow_id_dedup,
+    }
+    let dedup_lib_dirs = dedup_strs(req.lib_dirs.view_of(), req.seed)
+    let (load_out, lerr) = load_all_elf_inputs(
+        req.pending.view_of(), dedup_lib_dirs.view_of(), req.sysroot, req.cwd, load_mode, req.seed,
+    )
+    if lerr is .Some(e) {
+        let ElfLoadOut {
+            total_bytes: _, unmap_warnings: _, lazy_ars: _,
+            neg: _, observed: _, maps, inputs: _,
+        } = move load_out
+        let _ = close_read_maps(move maps)
+        fail e
+    }
+    load_out
+}
+
+priv fn finish_elf_result(
+    move output: linker.driver.Output,
+    unmap_warnings: u64,
+    observe: ObserveMode,
+    move observed: Vec<ObservedInput>,
+    neg: NegSet,
+    read_bytes: u64,
+    load_done_ns: u64,
+    fetch_ns: u64,
+) -> LinkResult {
+    let neg_overflowed = neg.overflowed
+    let neg_paths: Vec<str> = if observe != .Skip && !neg_overflowed { neg.keys() } else { [] }
+    LinkResult {
+        output, unmap_warnings, observed, observed_overflowed: false,
+        neg_paths, neg_overflowed, read_bytes, load_done_ns, fetch_ns,
+    }
+}
+
+/// Load inputs and run a single-threaded non-incremental ELF (or Wasm) link.
+pub fn link_elf(
+    req: ElfLinkRequest,
+    move options: linker.core.Options,
+) -> LinkResult needs { std.sys.Fs } fails { Error } {
+    link_elf_with(req, move options, { _, _ => .None })?
+}
+
+/// Load inputs and run a single-threaded non-incremental ELF (or Wasm) link, invoking
+/// `check_thin(candidate_path, open_path)` once before opening each demanded thin-archive member.
+pub fn link_elf_with(
+    req: ElfLinkRequest,
+    move options: linker.core.Options,
+    check_thin: (str, str) -> Option<Error>,
+) -> LinkResult needs { std.sys.Fs } fails { Error } {
+    let load_out = load_elf_request(req, options.target)?
+    let ElfLoadOut {
+        total_bytes, unmap_warnings, lazy_ars, neg, observed, maps, inputs,
+    } = move load_out
+    if req.observe != .Skip {
+        hash_mapped_observed_serial(maps, inputs.view_of(), mut observed)
+    }
+    let load_done_ns = std.perf.now_ns()
+    let fetch_ns: u64 = 0
+    let dres = try drive_elf_link_serial(
+        maps, move inputs, move options, req.observe,
+        lazy_ars.view_of(), mut total_bytes, mut observed, mut fetch_ns, check_thin,
+    )
+    let warns = unmap_warnings + close_read_maps(move maps)
+    let output = match dres { .Ok(o) => o, .Err(e) => fail e }
+    finish_elf_result(move output, warns, req.observe, move observed, neg, total_bytes, load_done_ns, fetch_ns)
+}
+
+/// Whether `link_elf_par` closes retained `std.ReadMap` handles before returning.
+@derive(Copy, Eq)
+pub enum UnmapMode {
+    /// Close all retained mappings before returning (returned `Vec` is empty).
+    Immediate,
+    /// Return retained mappings unclosed on success so callers can overlap unmap with publish.
+    Deferred,
+}
+
+/// Load inputs and run a parallel non-incremental ELF (or Wasm) link using `std.tasks.Tasks`.
+/// Under `.Deferred`, retained `std.ReadMap` handles are returned unclosed on success so the
+/// caller can overlap `close_read_maps` with output publication; under `.Immediate`, or when
+/// `!req.threads_all && options.threads <= 1` (which delegates to `link_elf_with`), they are
+/// closed before returning and the returned `Vec` is empty. Maps are always closed on error.
+pub fn link_elf_par(
+    req: ElfLinkRequest,
+    move options: linker.core.Options,
+    unmap: UnmapMode,
+) -> (LinkResult, Vec<std.ReadMap>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    link_elf_par_with(req, move options, unmap, { _, _ => .None })?
+}
+
+/// Load inputs and run a parallel non-incremental ELF (or Wasm) link using `std.tasks.Tasks`,
+/// invoking `check_thin(candidate_path, open_path)` once before opening each demanded
+/// thin-archive member. Follows the same `UnmapMode` contract as `link_elf_par`.
+pub fn link_elf_par_with(
+    req: ElfLinkRequest,
+    move options: linker.core.Options,
+    unmap: UnmapMode,
+    check_thin: (str, str) -> Option<Error>,
+) -> (LinkResult, Vec<std.ReadMap>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if !req.threads_all && options.threads <= 1 {
+        let res = link_elf_with(req, move options, check_thin)?
+        let no_maps: Vec<std.ReadMap> = []
+        return (res, no_maps)
+    }
+    let load_out = load_elf_request(req, options.target)?
+    let ElfLoadOut {
+        total_bytes, unmap_warnings, lazy_ars, neg, observed, maps, inputs,
+    } = move load_out
+    let link_options = move options
+    link_options.threads = resolve_par_threads(req.threads_all, link_options.threads)
+    if req.observe != .Skip {
+        hash_mapped_observed_par(maps, inputs.view_of(), mut observed, link_options.threads)
+    }
+    let load_done_ns = std.perf.now_ns()
+    let fetch_ns: u64 = 0
+    let dres = try drive_elf_link_par(
+        maps, move inputs, move link_options, req.observe,
+        lazy_ars.view_of(), mut total_bytes, mut observed, mut fetch_ns, check_thin,
+    )
+    let output = match dres {
+        .Ok(o) => o,
+        .Err(e) => {
+            let _ = close_read_maps(move maps)
+            fail e
+        }
+    }
+    let (warns, deferred): (u64, Vec<std.ReadMap>) = match unmap {
+        .Immediate => {
+            let w = unmap_warnings + close_read_maps(move maps)
+            let no_maps: Vec<std.ReadMap> = []
+            (w, no_maps)
+        }
+        .Deferred => (unmap_warnings, move maps),
+    }
+    let res = finish_elf_result(move output, warns, req.observe, move observed, neg, total_bytes, load_done_ns, fetch_ns)
+    (res, move deferred)
+}

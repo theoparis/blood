@@ -1,0 +1,252 @@
+/// Stale-backing detection and incarnation-reset helpers for `Session`.
+namespace blood.store_v2
+
+/// Outcome of [[Session.reset_stale_backing]]. `Kept` guarantees the session is detached, at
+/// `log_gen == 0`, or had its backing pin probed as ready without an incarnation rotation.
+/// `Skipped` means a precondition stopped before probing the pin, so callers must still check
+/// [[Session.backing_status]].
+@derive(Copy, Eq)
+pub enum Session.BackingReset {
+    Kept,
+    Skipped,
+    Reset,
+    Superseded,
+}
+
+@derive(Copy, Eq)
+priv enum BackingSealSeen {
+    Absent
+    Local(blood_core.ContentDigest)
+    Sealed { seal: blood_core.ContentDigest, status: BackingStatus }
+}
+
+/// Classify a decoded `$dir/backing.seal` against `want_seal` and `std_backing_dir`,
+/// sharing [[sealed_backing_status]] (with `mismatch`) when the seal matches so a missing
+/// `backing.pack` or `genesis.k2` counts as stale while pack corruption still fails closed.
+priv fn seen_sealed_backing(
+    rec: BackingSeal,
+    want_seal: blood_core.ContentDigest,
+    std_backing_dir: Option<str>,
+    mismatch: SealMismatch = .HeaderOnly,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let status = if want_seal.is_zero() || rec.seal != want_seal {
+        BackingStatus.Unavailable
+    } else {
+        sealed_backing_status(rec, std_backing_dir, mismatch)?
+    }
+    .Sealed { seal: rec.seal, status }
+}
+
+/// A private `$dir/backing` stays readable without an upstream sysroot (`want_seal` zero);
+/// a digest-only `$dir/backing.seal` is stale whenever `want_seal` is zero, differs from
+/// `seal`, or [[sealed_backing_status]] reports `.Unavailable`.
+priv fn backing_pin_is_stale(
+    pin: BackingSealSeen,
+    want_seal: blood_core.ContentDigest,
+) -> bool {
+    match pin {
+        .Absent => false
+        .Local(seen) => !want_seal.is_zero() && seen != want_seal
+        .Sealed { seal, status } => {
+            want_seal.is_zero() || seal != want_seal || status is .Unavailable
+        }
+    }
+}
+
+/// Read the workspace's backing pin (`$dir/backing` header/footer or `$dir/backing.seal`)
+/// without following symlinks, blocking on FIFOs, or hashing the frame region (fast path
+/// for matching seals). Returns `.Absent` when no pin exists.
+priv fn read_backing_seal(
+    dir: str,
+    want_seal: blood_core.ContentDigest,
+    std_backing_dir: Option<str>,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .Absent
+        .Sealed(rec) => seen_sealed_backing(rec, want_seal, std_backing_dir)?
+        .Local(fd, st) => {
+            defer std.sys.close_quiet(move fd)
+            let meta = read_backing_meta(fd, st.len)?
+            if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+            .Local(meta.seal)
+        }
+    }
+}
+
+/// Re-read the workspace's backing pin under the owner lock and authenticate it
+/// whenever a private pack's seal differs from a non-zero `want_seal`, so a
+/// bit-flipped or truncated `$dir/backing` or `$dir/backing.seal` fails closed
+/// instead of resetting a damaged store. A valid `$dir/backing.seal` is verified
+/// by its own envelope so an uninstalled prior toolchain can still be reset cleanly;
+/// a matching seal is re-probed via [[sealed_backing_status]] with `SealMismatch.VerifyPack`
+/// so a differing-seal `backing.pack` must authenticate in full before counting as stale.
+priv fn verify_backing_seal_for_reset(
+    dir: str,
+    want_seal: blood_core.ContentDigest,
+    std_backing_dir: Option<str>,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .Absent
+        .Sealed(rec) => seen_sealed_backing(rec, want_seal, std_backing_dir, .VerifyPack)?
+        .Local(fd, st) => {
+            let meta = {
+                errdefer std.sys.close_quiet(move fd)
+                let m = read_backing_meta(fd, st.len)?
+                if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+                m
+            }
+            if want_seal.is_zero() || meta.seal == want_seal {
+                std.sys.close_quiet(move fd)
+                return .Local(meta.seal)
+            }
+            verify_backing_pack_fd_meta(move fd, st, meta)?
+            .Local(meta.seal)
+        }
+    }
+}
+
+/// Whether `$dir` shows evidence that `HEAD` may have rotated past `format` (or
+/// vanished). Probes `next_format`'s objects file before `format`'s own parts
+/// so a concurrent `format + 1 -> format + 2` rotation cannot hide both
+/// (retiring `format + 1` happens only after `commit_checkpoint_parts` retires
+/// `format`). Avoids opening `$dir/HEAD` on the steady-state matching-seal fast
+/// path; I/O errors fail safe to checking `HEAD`.
+priv fn incarnation_may_have_rotated(
+    dir: str,
+    format: u64,
+    next_format: u64,
+) -> bool needs { std.sys.Fs } {
+    let next_obj = part_path(dir, next_format, "objects")
+    if std.sys.Fs.exists(next_obj) ?? true { return true }
+    let cur_obj = part_path(dir, format, "objects")
+    if !(std.sys.Fs.exists(cur_obj) ?? false) { return true }
+    let cur_wal = part_path(dir, format, "journal")
+    if !(std.sys.Fs.exists(cur_wal) ?? false) { return true }
+    !(std.sys.Fs.exists("$dir/HEAD") ?? false)
+}
+
+/// Stage an empty genesis checkpoint in `obj_path` via
+/// [[write_staged_replacement]] and commit its `HEAD` rotation while keeping
+/// `$dir/backing` intact until `replace_anchor` lands.
+priv fn write_genesis_checkpoint(
+    dir: str,
+    old: u64,
+    next_format: u64,
+    fresh: Store,
+    seed: Anchor,
+    mut cuts: Cuts,
+) -> Replacement needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let ledger = std.bytes.Bytes.new()
+    let watermark = default_base_watermark(fresh, seed)
+    let staged = write_staged_replacement(
+        dir, fresh, seed, watermark, ledger, [], next_format, mut cuts,
+    )?
+    let obj_path = part_path(dir, next_format, "objects")
+    let wal_path = part_path(dir, next_format, "journal")
+    {
+        errdefer { let _ = try std.sys.Fs.remove(staged.objects_tmp) }
+        std.sys.Fs.rename(staged.objects_tmp, obj_path)?
+    }
+    let next = move staged.meta
+    commit_checkpoint_parts(
+        dir, old, false, next.anchor, next.header.view_of(), obj_path, wal_path, mut cuts,
+    )?
+    move next
+}
+
+/// Atomically reset a published store (`log_gen >= 1`) back to an empty
+/// genesis checkpoint in a fresh incarnation when `$dir/backing` or
+/// `$dir/backing.seal` is a valid pin that is stale for `want_seal` (supporting
+/// upgrades, intentional downgrades, alternate `BLOOD_STD_STORE` sysroots, and
+/// switching off a sealed sysroot: a zero `want_seal` keeps a self-contained
+/// `$dir/backing` and resets a valid `$dir/backing.seal`, as does an absent or
+/// unavailable `std_backing_dir`). Keeps `$dir/owner`, removes only workspace pins, and
+/// leaves absent, matching, uncommitted, wrong-scope, or maxed-format stores
+/// untouched; fails closed without modifying `HEAD` on corrupt, non-regular, or
+/// co-existing pins. On the non-stale fast path, returns `.Superseded` only when
+/// `HEAD.format` rotated (same-format advances stay `.Kept`); on a mismatch,
+/// checks the full anchor under `$dir/owner`.
+pub fn Session.reset_stale_backing(
+    mut s: Session,
+    want_seal: blood_core.ContentDigest,
+    writer: u64,
+    branch: str,
+    mut cuts: Cuts,
+) -> Session.BackingReset
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    if s.dir == "" || s.anchor.log_gen == 0 {
+        return .Kept
+    }
+    if s.anchor.fence.scope != branch_scope(writer, branch) || s.store.writer != writer {
+        return .Skipped
+    }
+    if s.store.fence() != s.owner() || s.store.pages.staged().len() != 0 {
+        return .Skipped
+    }
+    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Skipped }
+    let fast_mismatch = try {
+        backing_pin_is_stale(read_backing_seal(s.dir, want_seal, s.std_backing_dir)?, want_seal)
+    } catch {
+        DiskFault.Corrupt => {
+            if disk_anchor(s.dir)?.format != s.anchor.format { return .Superseded }
+            fail DiskFault.Corrupt
+        }
+        _ => ?
+    }
+    if !fast_mismatch {
+        if incarnation_may_have_rotated(s.dir, s.anchor.format, next_format)
+            && disk_anchor(s.dir)?.format != s.anchor.format
+        {
+            return .Superseded
+        }
+        return .Kept
+    }
+    let lock = lock_owner(s.dir, .Exclusive, .None)?
+    defer std.sys.close_quiet(move lock)
+    let prior = disk_anchor(s.dir)?
+    if prior != s.anchor { return .Superseded }
+    let live_pin = verify_backing_seal_for_reset(s.dir, want_seal, s.std_backing_dir)?
+    if !backing_pin_is_stale(live_pin, want_seal) { return .Kept }
+    s.read_epoch += 1
+    let old = prior.format
+    let fresh = Store.new(writer, branch)
+    let seed = Anchor {
+        format: old,
+        serial: 1,
+        fence: fresh.fence(),
+        journal: 0,
+        extent: 0,
+        checksum: blood_core.ContentDigest.zero(),
+        log_gen: 0,
+        std_genesis: .None,
+        heads: .None,
+    }
+    let next = write_genesis_checkpoint(s.dir, old, next_format, fresh, seed, mut cuts)?
+    let _ = stamp_owner(s.dir, s.owner_label)
+    // HEAD and its fresh genesis incarnation are durable; update `s` before
+    // best-effort retirement so cleanup failures cannot report failure on a
+    // committed reset.
+    if s.head is .Default {
+        s.head_fence = .None
+    } else {
+        fresh.scope = head_scope_of(next.anchor.fence.scope, s.head)
+        s.head_fence = .Some(fresh.fence())
+    }
+    s.store = move fresh
+    s.anchor = next.anchor
+    s.durable = anchor_state_from_base(move next.base, s.store.tip)
+    s.history_len = 1
+    s.prefix = 0
+    s.seal = .None
+    s.share = .None
+    s.sparse = false
+    s.backing_index = .None
+    s.std_backing_index = .None
+    s.backing_index_disabled = false
+    s.verified_backing_at = .None
+    discard_backing(s.dir) ?? ()
+    retire(s.dir, old, mut cuts) ?? ()
+    sweep_checkpoint_temps(s.dir)
+    sync_directory(s.dir, mut cuts) ?? ()
+    .Reset
+}

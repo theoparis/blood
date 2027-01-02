@@ -438,6 +438,12 @@ static inline float tri_edge_cov(float d, float2 e, float sgn, float aa, bool sh
     return (d > 0.0f || (d == 0.0f && tl)) ? 1.0f : 0.0f;
 }
 
+static inline float seg_dist_sq(float2 p, float2 e) {
+    float h = clamp(dot(p, e) / max(dot(e, e), 1e-10f), 0.0f, 1.0f);
+    float2 q = p - e * h;
+    return dot(q, q);
+}
+
 // One 64-byte Gouraud-shaded triangle over its padded bounding quad for analytical edge AA.
 vertex QuadVOut tri_vs(
     uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -472,13 +478,24 @@ fragment float4 tri_fs(
     if (abs(area2) < 1e-5f) discard_fragment();
     float sgn = area2 >= 0.0f ? 1.0f : -1.0f;
     uint fl = t.meta.y;
-    float c0 = tri_edge_cov(sgn * cross2(e0, pt - t.a) / max(length(e0), 1e-5f), e0, sgn, aa, (fl & 8u) != 0u);
-    float c1 = tri_edge_cov(sgn * cross2(e1, pt - t.b) / max(length(e1), 1e-5f), e1, sgn, aa, (fl & 16u) != 0u);
-    float c2 = tri_edge_cov(sgn * cross2(e2, pt - t.c) / max(length(e2), 1e-5f), e2, sgn, aa, (fl & 32u) != 0u);
-    float cov = min(c0, min(c1, c2)) * clip_cov;
+    float2 v0 = pt - t.a, v1 = pt - t.b, v2 = pt - t.c;
+    float d0 = sgn * cross2(e0, v0) / max(length(e0), 1e-5f);
+    float d1 = sgn * cross2(e1, v1) / max(length(e1), 1e-5f);
+    float d2 = sgn * cross2(e2, v2) / max(length(e2), 1e-5f);
+    float c0 = tri_edge_cov(d0, e0, sgn, aa, (fl & 8u) != 0u);
+    float c1 = tri_edge_cov(d1, e1, sgn, aa, (fl & 16u) != 0u);
+    float c2 = tri_edge_cov(d2, e2, sgn, aa, (fl & 32u) != 0u);
+    float edge_cov = min(c0, min(c1, c2));
+    // Infinite-line half-planes leak whiskers past acute vertices (including sharp shared edges);
+    // clamp exterior fragments to the Euclidean distance to the three finite segments.
+    if (edge_cov > 0.0005f && min(d0, min(d1, d2)) < 0.0f) {
+        float d2_min = min(seg_dist_sq(v0, e0), min(seg_dist_sq(v1, e1), seg_dist_sq(v2, e2)));
+        edge_cov = min(edge_cov, clamp(0.5f - sqrt(d2_min) / (2.0f * aa), 0.0f, 1.0f));
+    }
+    float cov = edge_cov * clip_cov;
     if (cov <= 0.0005f) discard_fragment();
-    float wa = cross2(e1, pt - t.b) / area2;
-    float wc = cross2(e0, pt - t.a) / area2;
+    float wa = cross2(e1, v1) / area2;
+    float wc = cross2(e0, v0) / area2;
     float3 w = max(float3(wa, 1.0f - wa - wc, wc), float3(0.0f));
     w /= max(w.x + w.y + w.z, 1e-6f);
     float4 col = (float4(t.ink_a) * w.x + float4(t.ink_b) * w.y + float4(t.ink_c) * w.z) * cov;

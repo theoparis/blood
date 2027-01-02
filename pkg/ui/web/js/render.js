@@ -15,6 +15,29 @@ const FACES = {
   [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
 }
 
+const urlHrefGetter = typeof URL !== 'undefined' ? (Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get ?? null) : null
+export const isUrlObject = v => {
+  if (!v || typeof v !== 'object' || !urlHrefGetter) return false
+  try { urlHrefGetter.call(v); return true } catch { return false }
+}
+
+// Validates renderer options before DOM mutation (in `start`) or WebGPU init (in `renderer`).
+export function normalizeRendererOptions(opts = {}) {
+  const backend = opts?.backend !== undefined ? opts.backend : 'auto'
+  if (backend !== 'auto' && backend !== 'canvas2d') {
+    throw RangeError("opts.backend must be 'auto' or 'canvas2d'")
+  }
+  const wgslUrl = opts?.wgslUrl
+  if (wgslUrl !== undefined && typeof wgslUrl !== 'string' && !isUrlObject(wgslUrl)) {
+    throw TypeError('opts.wgslUrl must be a URL or string')
+  }
+  const device = opts?.device
+  if (device !== undefined && (typeof device !== 'object' || device === null)) {
+    throw TypeError('opts.device must be a non-null object')
+  }
+  return { backend, wgslUrl, device }
+}
+
 export const load = async path => {
   const r = await fetch(path)
   if (!r.ok) throw Error(`${path}: HTTP ${r.status}`)
@@ -886,26 +909,116 @@ function buildStrokeBuckets(data, count, clipCount, part) {
   return { order, baseFirst, ovFirst }
 }
 
-export async function renderer(back, fail, overlay = null) {
-  if (typeof navigator !== 'undefined' && navigator.gpu) {
+// One `.then` reaction per `device.lost` promise so repeated mount/destroy on a
+// shared caller-owned GPUDevice does not accumulate pending promise reactions.
+const deviceLostSubs = new WeakMap()
+// Separate scope so the pending `lost.then` reaction never shares a closure
+// context with any caller's `listener` binding (which would retain it in V8).
+function createDeviceLostEntry(device, lost, subs) {
+  const entry = { lost, subs }
+  deviceLostSubs.set(device, entry)
+  const clear = () => {
+    if (deviceLostSubs.get(device) === entry) deviceLostSubs.delete(device)
+  }
+  try {
+    lost.then(
+      () => {
+        clear()
+        let firstErr
+        let hasErr = false
+        for (const fn of [...subs]) {
+          if (!subs.delete(fn)) continue
+          try { fn() } catch (err) {
+            if (!hasErr) { hasErr = true; firstErr = err }
+          }
+        }
+        if (hasErr) throw firstErr
+      },
+      err => {
+        clear()
+        subs.clear()
+        throw err
+      },
+    )
+  } catch (err) {
+    clear()
+    subs.clear()
+    throw err
+  }
+  return entry
+}
+
+function subscribeDeviceLost(device, listener) {
+  const lost = device?.lost
+  if (typeof lost?.then !== 'function') return () => {}
+  let entry = deviceLostSubs.get(device)
+  if (!entry || entry.lost !== lost) {
+    entry = createDeviceLostEntry(device, lost, new Set([listener]))
+  } else {
+    entry.subs.add(listener)
+  }
+  let subs = entry.subs
+  return () => {
+    if (!listener) return
+    subs.delete(listener)
+    listener = null
+    subs = null
+  }
+}
+
+export async function renderer(back, fail, overlay = null, opts = {}) {
+  const { backend, wgslUrl, device: borrowedDevice } = normalizeRendererOptions(opts)
+  const onReplaceCanvas = opts?.onReplaceCanvas
+  if (onReplaceCanvas !== undefined && typeof onReplaceCanvas !== 'function') {
+    throw TypeError('opts.onReplaceCanvas must be a function')
+  }
+  if (backend === 'auto' && typeof navigator !== 'undefined' && navigator.gpu) {
+    const ownsDevice = borrowedDevice === undefined
     let device = null
+    let passApi = null
+    let gpu = null
+    let overlayGpu = null
+    let gpuConfigured = false
+    let overlayConfigured = false
     let destroyed = false
+    let unsubscribeLost = null
+    const destroy = () => {
+      if (destroyed) return
+      destroyed = true
+      const unsub = unsubscribeLost
+      unsubscribeLost = null
+      unsub?.()
+      if (overlayConfigured) { try { overlayGpu?.unconfigure?.() } catch {} }
+      if (gpuConfigured) { try { gpu?.unconfigure?.() } catch {} }
+      try { passApi?.destroy?.() } catch {}
+      if (ownsDevice) { try { device?.destroy?.() } catch {} }
+      overlayGpu = null
+      gpu = null
+      passApi = null
+      device = null
+    }
     try {
-      const adapter = await navigator.gpu.requestAdapter()
-      if (!adapter) throw Error('No WebGPU adapter')
-      device = await adapter.requestDevice()
-      if (!device) throw Error('No WebGPU device')
+      if (ownsDevice) {
+        const adapter = await navigator.gpu.requestAdapter()
+        if (!adapter) throw Error('No WebGPU adapter')
+        device = await adapter.requestDevice()
+        if (!device) throw Error('No WebGPU device')
+      } else {
+        device = borrowedDevice
+      }
       const format = navigator.gpu.getPreferredCanvasFormat()
-      const wgsl = await (await load(new URL('ui.wgsl', import.meta.url))).text()
-      const passApi = await shapePass(device, wgsl, format)
-      const gpu = back.getContext('webgpu')
+      const shaderSrc = wgslUrl !== undefined ? wgslUrl : new URL('ui.wgsl', import.meta.url)
+      const wgsl = await (await load(shaderSrc)).text()
+      passApi = await shapePass(device, wgsl, format)
+      gpu = back.getContext('webgpu')
       if (!gpu) throw Error('No WebGPU context')
       gpu.configure({ device, format, alphaMode: 'premultiplied' })
-      let overlayGpu = null
+      gpuConfigured = true
       if (overlay) {
         overlayGpu = overlay.getContext('webgpu')
         if (!overlayGpu) throw Error('No WebGPU overlay context')
         overlayGpu.configure({ device, format, alphaMode: 'premultiplied' })
+        overlayConfigured = true
       }
       const acquireTarget = (ctx, canvas) => {
         const cw = canvas.width, ch = canvas.height
@@ -915,8 +1028,8 @@ export async function renderer(back, fail, overlay = null) {
         if (!(Number.isFinite(tw) && tw >= 1 && Number.isFinite(th) && th >= 1)) return null
         return { view: tex.createView(), width: Math.floor(tw), height: Math.floor(th) }
       }
-      device.lost?.then?.(() => {
-        if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))
+      unsubscribeLost = subscribeDeviceLost(device, () => {
+        if (!destroyed) fail?.(Error('Graphics device lost. Reload to reconnect.'))
       })
       let overlayDirty = false
       const draw = (frame, w, h, scale, targets = null) => {
@@ -1065,31 +1178,21 @@ export async function renderer(back, fail, overlay = null) {
         }
         return baseInterleave || ovInterleave || crossLayer
       }
-      const destroy = () => {
-        if (destroyed) return
-        destroyed = true
-        try { overlayGpu?.unconfigure?.() } catch {}
-        try { gpu.unconfigure?.() } catch {}
-        try { passApi.destroy?.() } catch {}
-        try { device?.destroy?.() } catch {}
-        device = null
-      }
       return ['WebGPU', draw, destroy]
     } catch (err) {
-      destroyed = true
-      try { device?.destroy?.() } catch {}
-      console.warn('Using Canvas 2D:', err.message)
+      destroy()
+      console.warn('Using Canvas 2D:', err?.message ?? String(err))
     }
   }
-  const canvas = back.cloneNode()
-  back.replaceWith(canvas)
-  const ctx = canvas.getContext('2d')
-  let ovCtx = null
-  if (overlay) {
-    const ovCanvas = overlay.cloneNode()
-    overlay.replaceWith(ovCanvas)
-    ovCtx = ovCanvas.getContext('2d')
+  const replaceCanvas = orig => {
+    const next = orig.cloneNode()
+    orig.replaceWith(next)
+    onReplaceCanvas?.(orig, next)
+    return next
   }
+  const canvas = replaceCanvas(back)
+  const ctx = canvas.getContext('2d')
+  const ovCtx = overlay ? replaceCanvas(overlay).getContext('2d') : null
   let overlayDirty = false
   let baseDirty = false
   const draw = (frame, w, h, scale, targets = null) => {
@@ -1468,17 +1571,14 @@ async function shapePass(device, code, presentFormat) {
     },
   })
   const allocate = (size, usage) => device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST })
-  const uniforms = allocate(STRIDE.uniforms, GPUBufferUsage.UNIFORM)
   const uniformBuf = new ArrayBuffer(STRIDE.uniforms)
   const uniformF32 = new Float32Array(uniformBuf)
   const uniformU32 = new Uint32Array(uniformBuf)
-  let quadCap = 128, clipCap = 16, frameIx = 0
-  let storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
-  let clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
-  const targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
   const targetPxBuf = new ArrayBuffer(STRIDE.targetPx)
   const targetPxF32 = new Float32Array(targetPxBuf)
+  let quadCap = 128, clipCap = 16, frameIx = 0
   let staging = new Uint8Array(0)
+  let uniforms = null, storage = null, clips = null, targetPx = null, group = null
   const bind = () => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
     entries: [
@@ -1488,7 +1588,18 @@ async function shapePass(device, code, presentFormat) {
       { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
-  let group = bind()
+  try {
+    uniforms = allocate(STRIDE.uniforms, GPUBufferUsage.UNIFORM)
+    storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
+    clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
+    targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
+    group = bind()
+  } catch (err) {
+    for (const buf of [targetPx, clips, storage, uniforms]) {
+      try { buf?.destroy?.() } catch {}
+    }
+    throw err
+  }
   let strokeCap = 0, strokeStorage = null, strokeStaging = new Uint8Array(0), strokeGroup = null
   const bindStrokes = () => device.createBindGroup({
     layout: strokePipeline.getBindGroupLayout(0),

@@ -1,0 +1,1273 @@
+namespace linker.incr
+
+// Pure, capability-free incremental linker engine (`caps: []`).
+//
+// Provides:
+// - Monotonic, never-reused `StableAtomId`s keyed by `(shard, name, dup_ord)`.
+// - Padded in-place slots (`.Text`, `.ReadOnly`, `.Data`, `.CustomRo`) plus
+//   pre-reserved tail overflow slabs (`Text`, `ReadOnly`, `Data`) inside the
+//   existing `PT_LOAD` segments (preserving strict W^X and ELF64 headers).
+// - Reverse relocation index (`RevReloc`) carrying `addend`, optional `sub_slot`
+//   (paired subtractors), and `RelaAddend64` (`.rela.dyn` `R_X86_64_RELATIVE`
+//   addend patching) so overflowing atoms relocate cleanly to a tail slab and
+//   patch every surviving caller, `.rela.dyn` entry, and `.symtab` record.
+// - Relocated multi-shard `ShardDelta` batches (`plan_batch`) with 128-bit
+//   relocated-window write elision (unchanged atoms in a recompiled shard emit
+//   zero writes and zero dirty pages).
+// - Transactional `apply` / `apply_and_retag` validating version, generation,
+//   image length, disjoint bounds, and preimage tags before mutating a byte.
+// - Versioned, SHA-256-protected binary sidecar (`incr/codec.blood`).
+
+pub const STATE_VERSION: u32 = 14
+
+/// Maximum incremental sidecar string table size (64 MiB), enforced before growth.
+pub const MAX_STRTAB: u64 = 67_108_864
+
+/// Maximum per-batch incremental atom payload/slot/wipe allocation (256 MiB).
+pub const MAX_PLAN_WRITE_BYTES: u64 = 268_435_456
+pub const PAGE_BYTES: u64 = 4096
+priv const MACHO_PAGE_BYTES: u64 = 16_384
+priv const MACHO_EXEC_BASE: u64 = 0x1_0000_0000
+pub const MACHO_STUB_BYTES: u64 = 12
+priv const MACHO_SYM_BYTES: u64 = 16
+priv const X64_TRAP_BYTE: u8 = 0xCC
+pub const MAX_SIDECAR_BYTES: u64 = 134_217_728 // 128 MiB
+/// Minimum base sidecar size (64 KiB) before the CLI writes a cumulative v14
+/// delta head instead of a self-contained Shape A sidecar.
+pub const DELTA_MIN_BASE_BYTES: u64 = 65_536
+/// Maximum number of cumulative delta generations before deterministic compaction.
+pub const MAX_DELTA_GENS: u32 = 32
+/// Hard ceiling (4 MiB) on a v14 delta head's overlay payload.
+priv const MAX_DELTA_PAYLOAD_BYTES: u64 = 4_194_304
+
+/// Deterministic overlay-payload byte ceiling for a base sidecar of `base_len`
+/// bytes (independent of thread count and hash seed).
+@inline(always)
+priv fn delta_payload_cap(base_len: u64) -> u64 {
+    std.num.min(MAX_DELTA_PAYLOAD_BYTES, std.num.max(DELTA_MIN_BASE_BYTES, base_len / 8))
+}
+
+/// Output format/architecture tracked by an incremental `State`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Target {
+    ElfX64,
+    MachArm64,
+    ElfArm64,
+}
+
+/// True iff `t` uses AArch64 instructions and 4-byte-aligned `ARM64_BRK0` `.Text` fill.
+@inline(always)
+pub fn Target.is_arm64(t: Target) -> bool {
+    t == .MachArm64 || t == .ElfArm64
+}
+
+/// True iff `t` is an ELF64 target (`ElfX64` or `ElfArm64`).
+@inline(always)
+pub fn Target.is_elf(t: Target) -> bool {
+    t == .ElfX64 || t == .ElfArm64
+}
+
+/// Shared cumulative per-table `strtab` name/path byte budget enforced by
+/// `State.encode` and `State.decode` (`min(MAX_STRTAB, 4 * n_str)`).
+@inline(always)
+pub fn max_name_budget(n_str: u64) -> u64 {
+    if n_str > MAX_STRTAB / 4 { MAX_STRTAB } else { n_str * 4 }
+}
+
+priv const DIGEST_K0: u64 = 0x7263_6e69_2d64_6c62 // "bld-incr" LE
+priv const DIGEST_K1: u64 = 0x3167_6d69_6572_702d // "-preimg1" LE
+priv const TAG2_SEED: u64 = 0x517c_c1b7_2722_0a95
+
+/// Deterministic 64-bit SipHash-1-3 integrity tag over a byte window.
+pub fn window_tag(bytes: [u8]) -> u64 {
+    std.crypto.siphash13(DIGEST_K0, DIGEST_K1, bytes)
+}
+
+/// Secondary independent 64-bit tag used alongside `window_tag` (128 bits total)
+/// for probabilistic write elision of unchanged relocated atoms (hash equality
+/// only, not a cryptographic MAC or full byte-for-byte comparison).
+pub fn window_tag2(bytes: [u8]) -> u64 {
+    std.hash.xxh64(bytes, TAG2_SEED)
+}
+
+/// Reserved non-alloc `.symtab` or `.strtab` tail-slack span used to append
+/// newly added visible globals under `StripMode.Keep` (`cap == 0` when absent).
+@derive(Copy, Eq, Show)
+pub struct SymtabSpan {
+    pub off: u64,
+    pub used: u64,
+    pub cap: u64,
+    pub sh_size_off: u64,
+}
+
+pub fn SymtabSpan.empty() -> SymtabSpan {
+    SymtabSpan { off: 0, used: 0, cap: 0, sh_size_off: 0 }
+}
+
+/// Monotonic, never-reused atom identifier preserved across slot-to-slab moves.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct StableAtomId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FallbackReason {
+    SlotOverflow,
+    UnknownAtom,
+    UnknownSymbol,
+    AlignmentIncreased,
+    ImageSizeMismatch,
+    PreimageMismatch,
+    StateVersionMismatch,
+    CorruptSidecar,
+    GenerationMismatch,
+    TlsLayoutChanged,
+    NewSharedImport,
+    DynamicSymbolChanged,
+    NewGotSlot,
+    DynRelocChanged,
+    SymbolRebound,
+    RelocOverflow,
+    UnsupportedReloc,
+    UnsupportedSection,
+    InputsChanged,
+    OptionsChanged,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlabKind {
+    Text,
+    ReadOnly,
+    Data,
+}
+
+pub fn slab_kind_for(k: linker.core.AtomKind) -> Option<SlabKind> {
+    match k {
+        .Text => .Some(.Text),
+        .ReadOnly => .Some(.ReadOnly),
+        .Data => .Some(.Data),
+        _ => .None,
+    }
+}
+
+/// Target-aware overflow slab kind for a patchable atom. On `MachArm64`,
+/// patchable `.CustomRo` atoms are strictly the four standard literal sections
+/// (`__TEXT,__cstring` and `__TEXT,__literal{4,8,16}`), which may spill into
+/// the `S_REGULAR` `__TEXT,__const` (`.ReadOnly`) tail slab when unbounded and
+/// unpinned; ELF `.CustomRo` stays in-slot only.
+@inline(always)
+priv fn slab_kind_for_target(target: Target, k: linker.core.AtomKind) -> Option<SlabKind> {
+    if target == .MachArm64 && k == .CustomRo {
+        return .Some(.ReadOnly)
+    }
+    slab_kind_for(k)
+}
+
+priv fn fill_byte_for(k: linker.core.AtomKind) -> u8 {
+    if k == .Text { X64_TRAP_BYTE } else { 0 }
+}
+
+/// Target-aware slot/slab `fill` byte (`0` on ARM64 targets, where `.Text`
+/// padding uses 4-byte-aligned `ldcore.ARM64_BRK0` words; `0xCC` for `ElfX64` `.Text`).
+pub fn fill_byte_for_target(target: Target, k: linker.core.AtomKind) -> u8 {
+    if target.is_arm64() { 0 } else { fill_byte_for(k) }
+}
+
+/// Pre-reserved bump-allocated overflow slab inside an existing `PT_LOAD`.
+@derive(Copy, Eq, Show)
+pub struct Slab {
+    pub file_off: u64,
+    pub vaddr: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub kind: SlabKind,
+    pub fill: u8,
+}
+
+/// Recorded placement and 128-bit relocated-image tag of one patchable atom.
+@derive(Eq, Show, bind.Pack)
+pub struct SlotRecord {
+    pub id: StableAtomId,
+    pub file_off: u64,
+    pub vaddr: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub align: u64,
+    pub tag: u64,
+    pub tag2: u64,
+    pub shard: u32,
+    pub dup_ord: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub fill: u8,
+    pub kind: linker.core.AtomKind,
+    pub alive: bool,
+    pub pinned: bool,
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SymTag {
+    DefGlobal,
+    DefWeak,
+    Common,
+    Abs,
+    AbsWeak,
+    Synth,
+    Shared,
+    UndefWeakStatic,
+    UndefWeakDyn,
+}
+
+/// Recorded global symbol (append-only; indexed by `RevReloc.target_sym` and `sym_order`).
+@derive(Eq, Show, bind.Pack)
+pub struct SymRecord {
+    pub vaddr: u64,
+    pub size: u64,
+    pub slot_off: u64,
+    pub symtab_off: u64,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub slot: u32,
+    pub owner_shard: u32,
+    pub got_slot: u32,
+    pub tpgot_slot: u32,
+    pub plt_stub: u32,
+    pub tag: SymTag,
+    pub vis: linker.core.Vis,
+    pub kind: linker.core.SymKind,
+    /// Effective TLS relocation-target flag (always false for Synth, Abs, AbsWeak).
+    pub is_tls: bool,
+    pub export_dyn: bool,
+    pub is_live: bool,
+    /// True if any archive index entry or extracted archive member provided this name.
+    pub from_archive: bool,
+    /// True if a live resolution-only relocation (e.g. `R_X86_64_GOTPC32`),
+    /// a `keep_symbols` root demand, a shadowed competing definition
+    /// (`had_multi_def`), or an omitted FDE targeting this dead symbol forbids
+    /// dropping, transferring, or reviving this symbol incrementally. An ELF
+    /// `DefWeak` winner shadowed incrementally by a later losing `DefWeak` may
+    /// stay unpinned because `DefWeak` symbols cannot be dropped or
+    /// ownership-transferred incrementally.
+    pub pinned: bool,
+    /// Shortest-path GC witness rank under `GcMode.Sections` (`ldcore.NIL` when
+    /// dead, unranked, or `GcMode.Off`; otherwise `< ldcore.NIL - 1`).
+    pub gc_rank: u32,
+}
+
+/// True iff this symbol is a reference-gated static symbol emitted into `.symtab`
+/// (so dropping its last live relocation, unless it is the entry `Synth`, must
+/// trigger `FullRelink` rather than leaving a stale `.symtab` entry).
+pub fn SymRecord.tracks_symtab_ref(s: SymRecord) -> bool {
+    (s.tag == .UndefWeakStatic || s.tag == .Synth) && s.symtab_off != 0
+}
+
+/// Winning COMDAT group signature and the `FileId` (`shard`) that claimed it.
+@derive(Copy, Eq, Show)
+pub struct ComdatRecord {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub owner_shard: u32,
+}
+
+/// Whole-link input accounting persisted across incremental generations so
+/// replacement-only planning enforces `Limits.max_total_*`, `MAX_NAMES`, and
+/// `MAX_POOL_BYTES` across unchanged shards and archives (56 B, `Copy`).
+/// `atoms`, `symbols`, `relocs` (pre-`NONE`-strip), and `group_members` are
+/// exact; `globals`, `names`, and `name_bytes` are sound monotonic upper bounds.
+@derive(Copy, Eq, Show)
+pub struct LinkTotals {
+    pub atoms: u64,
+    pub symbols: u64,
+    pub relocs: u64,
+    pub group_members: u64,
+    pub globals: u64,
+    pub names: u64,
+    pub name_bytes: u64,
+}
+
+pub fn LinkTotals.empty() -> LinkTotals {
+    LinkTotals { atoms: 0, symbols: 0, relocs: 0, group_members: 0, globals: 0, names: 0, name_bytes: 0 }
+}
+
+/// Updated per-shard input counts carried by `ShardDelta` (24 B, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ShardCounts {
+    pub relocs: u64,
+    pub shard: u32,
+    pub atoms: u32,
+    pub symbols: u32,
+    pub group_members: u32,
+}
+
+/// Per-shard summary of non-patchable sections (TLS and fixed sections, incl.
+/// their non-local symbol definitions), ordered archive-provider/weak-kind
+/// interactions plus non-default-visibility undef/losing-def contributions,
+/// x86-64 ISA requirement bits, and exact ingested input counts.
+@derive(Eq, Show)
+pub struct ShardMeta {
+    pub tls_sig: u64,
+    pub tls_sig2: u64,
+    pub fixed_sig: u64,
+    pub fixed_sig2: u64,
+    pub ar_sig: u64,
+    pub ar_sig2: u64,
+    pub in_relocs: u64,
+    pub shard: u32,
+    pub x86_isa_needed: u32,
+    pub in_atoms: u32,
+    pub in_symbols: u32,
+    pub in_group_members: u32,
+    pub has_fixed_local_reloc: bool,
+}
+
+/// Recorded non-patchable live atom placement (for resolving local TLS/BSS/data.rel.ro refs
+/// inside a shard whose non-patchable sections are unchanged).
+@derive(Copy, Eq, Show)
+pub struct FixedAtom {
+    pub vaddr: u64,
+    pub size: u64,
+    pub shard: u32,
+    pub dup_ord: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub kind: linker.core.AtomKind,
+}
+
+/// Live reachability edge from `shard` (or `ldcore.NIL` for an unconditional
+/// export/DSO/ownerless-FDE root) to `sym_idx`: dynamic-import edges for
+/// `Shared`/`UndefWeakDyn` (all GC modes) and cross-shard GC witness edges for
+/// `DefGlobal`/`DefWeak`/`Common`/`Synth` (under `GcMode.Sections`).
+/// `imports` is true only for dynamic-symbol (`Shared`/`UndefWeakDyn`) uses
+/// that actually emit a `.dynsym` import (false for resolution-only
+/// `R_X86_64_GOTPC32` / relaxed `R_X86_64_TLSLD` and for local/Synth GC edges).
+/// Field order puts `src_rank` last so sorting by `Ord` keeps the minimum
+/// `src_rank` first for each `(shard, sym_idx, strong, imports)`.
+@derive(Copy, Eq, Ord, Show)
+pub struct DynEdge {
+    pub shard: u32,
+    pub sym_idx: u32,
+    pub strong: bool,
+    pub imports: bool,
+    pub src_rank: u32,
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum RevKind {
+    Pc32,
+    Abs64,
+    Abs32,
+    Abs32S,
+    RelaAddend64,
+    Sub32,
+    Sub64,
+    Pc64,
+    Arm64Branch26,
+    Arm64Adrp,
+    Arm64PageOff12,
+    Arm64Adr,
+    Arm64CondBr19,
+    Arm64TstBr14,
+}
+
+@inline(always)
+pub fn RevKind.width(k: RevKind) -> u64 {
+    match k {
+        .Pc32 | .Abs32 | .Abs32S | .Sub32 | .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12
+        | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => 4,
+        .Abs64 | .RelaAddend64 | .Sub64 | .Pc64 => 8,
+    }
+}
+
+/// Mask out the relocation-owned immediate bits of an ARM64 instruction,
+/// returning `.None` if `insn` does not match the opcode expected for `kind`.
+/// Returns `.Some(0)` for non-ARM64 relocation kinds.
+@inline
+pub fn arm64_insn_template(kind: RevKind, insn: u32) -> Option<u32> {
+    match kind {
+        .Arm64Branch26 => if (insn & 0x7C00_0000) == 0x1400_0000 { .Some(insn & 0xFC00_0000) } else { .None },
+        .Arm64Adrp => if (insn & 0x9F00_0000) == 0x9000_0000 { .Some(insn & 0x9F00_001F) } else { .None },
+        .Arm64PageOff12 => if linker.core.arm64_pageoff12_shift(insn) is .Some(_) { .Some(insn & 0xFFC0_03FF) } else { .None },
+        .Arm64Adr => if (insn & 0x9F00_0000) == 0x1000_0000 { .Some(insn & 0x9F00_001F) } else { .None },
+        .Arm64CondBr19 => if linker.core.arm64_is_condbr19(insn) { .Some(insn & 0xFF00_001F) } else { .None },
+        .Arm64TstBr14 => if (insn & 0x7E00_0000) == 0x3600_0000 { .Some(insn & 0xFFF8_001F) } else { .None },
+        _ => .Some(0),
+    }
+}
+
+@inline(always)
+priv fn is_arm64_rev_kind(k: RevKind) -> bool {
+    match k {
+        .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12
+        | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn rev_kind_ok_for_target(target: Target, k: RevKind) -> bool {
+    match target {
+        .ElfX64 => match k {
+            .Pc32 | .Abs64 | .Abs32 | .Abs32S | .RelaAddend64 | .Sub32 | .Sub64 | .Pc64 => true,
+            .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12 | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => false,
+        },
+        .ElfArm64 => match k {
+            .Pc32 | .Pc64 | .Abs64 | .Abs32 | .RelaAddend64 | .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12
+            | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => true,
+            .Abs32S | .Sub32 | .Sub64 => false,
+        },
+        .MachArm64 => match k {
+            .Pc32 | .Abs64 | .Sub32 | .Sub64 | .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12 => true,
+            .Abs32 | .Abs32S | .RelaAddend64 | .Pc64 | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => false,
+        },
+    }
+}
+
+/// One reverse-relocation entry targeting a patchable slot or global symbol.
+/// When `target_sym != NIL`, `S = symbols[target_sym].vaddr`; otherwise
+/// `S = slots[target_slot].vaddr`. When `sub_slot != NIL`, `Sub = slots[sub_slot].vaddr`.
+/// `insn` stores the masked ARM64 instruction template (0 for non-ARM64 kinds).
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct RevReloc {
+    pub file_off: u64,
+    pub vaddr: u64,
+    pub addend: i64,
+    pub src_slot: u32,
+    pub target_slot: u32,
+    pub target_sym: u32,
+    pub sub_slot: u32,
+    pub insn: u32,
+    pub kind: RevKind,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StampKind {
+    Object,
+    Archive,
+    SharedLib,
+    Script,
+    AuxFile,
+    /// Negative library or script-file lookup candidate that did not exist.
+    Absent,
+    /// Resolved current working directory via `Fs.resolve(".")`.
+    Cwd,
+}
+
+/// Recorded filesystem fingerprint of one CLI input, script-expanded `AuxFile`, or meta stamp (`Absent`/`Cwd`).
+@derive(Eq, Show)
+pub struct InputStamp {
+    pub file_len: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: u64,
+    pub dev: u64,
+    pub content_sha256: [u8; 32],
+    pub path_off: u32,
+    pub path_len: u32,
+    pub file_id: u32,
+    pub kind: StampKind,
+    pub as_needed: bool,
+}
+
+/// Complete incremental link state (persisted via `State.encode` / `State.decode`).
+pub struct State {
+    pub version: u32,
+    pub target: Target,
+    pub generation: u64,
+    pub image_len: u64,
+    pub header_len: u64,
+    pub header_tag: u64,
+    pub code_limit: u64,
+    pub uuid_off: u64,
+    pub options_hash: [u8; 32],
+    pub base: u64,
+    /// Emitted ELF `PT_LOAD.p_align` for RO, RX, and mutable RW segments
+    /// (`0` when absent/unset, defaulting to `PAGE_BYTES`; strictly `0` on `MachArm64`).
+    pub ro_align: u64,
+    pub rx_align: u64,
+    pub rw_align: u64,
+    pub got_vaddr: u64,
+    /// Emitted `ElfX64` `.got.plt` virtual address (`0` when absent; strictly `0` on `ElfArm64` and `MachArm64`).
+    pub got_plt_vaddr: u64,
+    pub plt_vaddr: u64,
+    pub tls_vaddr: u64,
+    pub tls_blk: u64,
+    /// Emitted ELF `PT_TLS.p_align` (power of two `1..=MAX_ALIGN` when `has_tls`, else `0`; strictly `0` on `MachArm64`).
+    pub tls_align: u64,
+    pub next_atom_id: u64,
+    pub eh_off: u64,
+    pub eh_size: u64,
+    pub out_dev: u64,
+    pub out_ino: u64,
+    pub out_mtime_ns: i64,
+    pub out_ctime_ns: i64,
+    pub symtab_pool: SymtabSpan,
+    pub strtab_pool: SymtabSpan,
+    pub totals: LinkTotals,
+    pub entry_sym: u32,
+    pub x86_isa_needed: u32,
+    pub text_shndx: u16,
+    pub rodata_shndx: u16,
+    pub data_shndx: u16,
+    pub is_pie: bool,
+    pub is_dyn_pie: bool,
+    pub relax_got: bool,
+    pub has_tls: bool,
+    pub has_eh_hdr: bool,
+    pub has_out_id: bool,
+    /// True if any live atom emitting a `RevReloc` contained overlapping
+    /// relocation spans (blocks later in-place `RevReloc` patching).
+    pub has_overlap_rev: bool,
+    pub slabs: Vec<Slab>,
+    pub slots: Vec<SlotRecord>,
+    pub fixed_atoms: Vec<FixedAtom>,
+    pub symbols: Vec<SymRecord>,
+    /// Permutation of `0..symbols.len()` strictly sorted by symbol name bytes.
+    pub sym_order: Vec<u32>,
+    pub comdats: Vec<ComdatRecord>,
+    pub shard_meta: Vec<ShardMeta>,
+    pub dyn_edges: Vec<DynEdge>,
+    /// Sorted `xxh64(name, 0)` of DSO `dyn_names` (fail-closed interposition/import check).
+    pub dso_dyn_hashes: Vec<u64>,
+    /// Sorted `xxh64(name, 0)` of GC'd archive-owned definitions and unextracted
+    /// lazy archive symbols (fail-closed duplicate and extraction-change check).
+    pub dead_sym_hashes: Vec<u64>,
+    pub rev_relocs: Vec<RevReloc>,
+    pub stamps: Vec<InputStamp>,
+    pub strtab: Vec<u8>,
+}
+
+pub fn push_str_bytes(mut strtab: Vec<u8>, raw: [u8]) -> (u32, u32) fails { linker.core.Error } {
+    if raw.is_empty() {
+        return (0, 0)
+    }
+    if raw.len() > linker.core.MAX_NAME_BYTES || raw.len() > MAX_STRTAB || strtab.len() > MAX_STRTAB - raw.len() {
+        fail linker.core.Error.limit("ldincr", "sidecar string table exceeds limit")
+    }
+    let off = strtab.len().to_u32()
+    strtab.push_bytes(raw)
+    (off, raw.len().to_u32())
+}
+
+/// Upper file-offset bound for incremental writes (`code_limit` when non-zero,
+/// otherwise `image_len`).
+pub fn State.write_limit(s: State) -> u64 {
+    if s.code_limit != 0 { s.code_limit } else { s.image_len }
+}
+
+/// Recorded ELF `PT_LOAD.p_align` backing patchable atom kind `k` (`0` when
+/// absent/unset or on `MachArm64`).
+@inline(always)
+pub fn State.seg_align_for(s: State, k: linker.core.AtomKind) -> u64 {
+    match k {
+        .Text => s.rx_align,
+        .ReadOnly | .CustomRo => s.ro_align,
+        .Data => s.rw_align,
+        _ => 0,
+    }
+}
+
+pub fn State.str_at(s: State, off: u32, len: u32) -> [u8] {
+    let lo = off.to_u64()
+    let n = len.to_u64()
+    if !linker.core.range_ok(s.strtab.len(), lo, n) {
+        return b""
+    }
+    s.strtab[lo..lo + n]
+}
+
+pub fn State.slot_name(s: State, idx: u64) -> [u8] {
+    if idx >= s.slots.len() { return b"" }
+    s.str_at(s.slots[idx].name_off, s.slots[idx].name_len)
+}
+
+priv fn State.sym_name(s: State, idx: u64) -> [u8] {
+    if idx >= s.symbols.len() { return b"" }
+    s.str_at(s.symbols[idx].name_off, s.symbols[idx].name_len)
+}
+
+/// Binary-search `State.symbols` by exact name bytes via `sym_order`.
+/// Returns `ldcore.NIL` if absent.
+pub fn State.find_symbol(s: State, name: [u8]) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = s.sym_order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let si = s.sym_order[mid]
+        let cur = s.sym_name(si.to_u64())
+        match std.bytes.cmp(cur, name) {
+            .Equal => return si,
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    linker.core.NIL
+}
+
+priv fn sorted_u64_has(xs: [u64], h: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = xs[mid]
+        if cur == h { return true }
+        if cur < h { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// True if `name`'s hash hits a DSO's `dyn_names` (fail-closed).
+pub fn State.may_match_dso_dyn(s: State, name: [u8]) -> bool {
+    !s.dso_dyn_hashes.is_empty() && sorted_u64_has(s.dso_dyn_hashes.view_of(), std.hash.xxh64(name, 0))
+}
+
+/// True if `name`'s hash hits a GC'd archive-owned global definition (fail-closed).
+pub fn State.may_match_dead_sym(s: State, name: [u8]) -> bool {
+    !s.dead_sym_hashes.is_empty() && sorted_u64_has(s.dead_sym_hashes.view_of(), std.hash.xxh64(name, 0))
+}
+
+@derive(Copy)
+priv struct NameSpan {
+    off: u32,
+    len: u32,
+}
+
+@derive(Copy)
+priv struct MsdFrame {
+    lo: u32,
+    hi: u32,
+    depth: u64,
+}
+
+priv const MSD_INSERT_CUTOFF: u64 = 32
+priv const MSD_MAX_DEPTH: u64 = 256
+priv const MSD_LCP_CAP: u64 = 4096
+
+@inline(always)
+priv fn span_tail(sp: NameSpan, strtab: [u8], depth: u64) -> [u8] {
+    let l = sp.len.to_u64()
+    if depth >= l { return b"" }
+    let o = sp.off.to_u64()
+    strtab[o + depth..o + l]
+}
+
+@inline(always)
+priv fn span_bucket(sp: NameSpan, strtab: [u8], depth: u64) -> u64 {
+    if depth >= sp.len.to_u64() { 0 } else { strtab[sp.off.to_u64() + depth].to_u64() + 1 }
+}
+
+priv fn insert_sort_spans(mut order: Vec<u32>, spans: [NameSpan], strtab: [u8], lo: u64, hi: u64, depth: u64) {
+    for i in (lo + 1)..hi {
+        let key = order[i]
+        let kt = span_tail(spans[key.to_u64()], strtab, depth)
+        let j = i
+        while j > lo {
+            let prev = order[j - 1]
+            if std.bytes.cmp(span_tail(spans[prev.to_u64()], strtab, depth), kt) != .Greater {
+                break
+            }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+    }
+}
+
+priv fn merge_sort_spans(mut order: Vec<u32>, mut tmp: Vec<u32>, spans: [NameSpan], strtab: [u8], lo: u64, hi: u64, depth: u64) {
+    let n = hi - lo
+    let width: u64 = 1
+    while width < n {
+        let left = lo
+        while left < hi {
+            let mid = if hi - left > width { left + width } else { hi }
+            let right = if hi - mid > width { mid + width } else { hi }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let na = span_tail(spans[order[i].to_u64()], strtab, depth)
+                let nb = span_tail(spans[order[j].to_u64()], strtab, depth)
+                if std.bytes.cmp(na, nb) != .Greater {
+                    tmp[k] = order[i]
+                    i += 1
+                } else {
+                    tmp[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = order[i]; i += 1; k += 1 }
+            while j < right { tmp[k] = order[j]; j += 1; k += 1 }
+            left = right
+        }
+        for i in lo..hi { order[i] = tmp[i] }
+        width <<= 1
+    }
+}
+
+/// Deterministic, stable, non-recursive MSD radix sort of `0..spans.len()` by
+/// `strtab` byte slice. Skips shared prefixes in one pass, sorts buckets of
+/// size `<= 32` inline with insertion sort, pushes the largest remaining bucket
+/// first to bound stack depth, and falls back to stable mergesort at
+/// `depth >= 256` to preserve `O(N log N)` worst-case behavior on adversarial
+/// long-prefix inputs.
+priv fn sort_name_spans(spans: [NameSpan], strtab: [u8]) -> Vec<u32> {
+    let n = spans.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    if n <= 1 {
+        return order
+    }
+    if n <= MSD_INSERT_CUTOFF {
+        insert_sort_spans(mut order, spans, strtab, 0, n, 0)
+        return order
+    }
+    let tmp: Vec<u32> = Vec.filled(n, 0)
+    let hist: Vec<u32> = Vec.filled(257, 0)
+    let pos: Vec<u32> = Vec.filled(257, 0)
+    let stack: Vec<MsdFrame> = [MsdFrame { lo: 0, hi: n.to_u32(), depth: 0 }]
+    while (try stack.pop()) is .Ok(fr) {
+        let lo = fr.lo.to_u64()
+        let hi = fr.hi.to_u64()
+        let depth = fr.depth
+        let cnt = hi - lo
+        if cnt <= MSD_INSERT_CUTOFF {
+            if cnt > 1 { insert_sort_spans(mut order, spans, strtab, lo, hi, depth) }
+            continue
+        }
+        if depth >= MSD_MAX_DEPTH {
+            merge_sort_spans(mut order, mut tmp, spans, strtab, lo, hi, depth)
+            continue
+        }
+        for b in 0..257 { hist[b] = 0 }
+        let b0 = span_bucket(spans[order[lo].to_u64()], strtab, depth)
+        let all_same = true
+        for i in lo..hi {
+            let b = span_bucket(spans[order[i].to_u64()], strtab, depth)
+            hist[b] += 1
+            if b != b0 { all_same = false }
+        }
+        if all_same {
+            if b0 == 0 { continue }
+            // Skip any remaining shared prefix (up to MSD_LCP_CAP bytes) in one pass.
+            let d1 = depth + 1
+            let sp0 = spans[order[lo].to_u64()]
+            let rem0 = sp0.len.to_u64() - d1
+            let lcp = if rem0 < MSD_LCP_CAP { rem0 } else { MSD_LCP_CAP }
+            let o0 = sp0.off.to_u64() + d1
+            let i = lo + 1
+            while i < hi && lcp > 0 {
+                let spi = spans[order[i].to_u64()]
+                let remi = spi.len.to_u64() - d1
+                if remi < lcp { lcp = remi }
+                let oi = spi.off.to_u64() + d1
+                let k: u64 = 0
+                while k + 8 <= lcp && std.bytes.load_u64_le(strtab, o0 + k) == std.bytes.load_u64_le(strtab, oi + k) {
+                    k += 8
+                }
+                while k < lcp && strtab[o0 + k] == strtab[oi + k] {
+                    k += 1
+                }
+                lcp = k
+                i += 1
+            }
+            stack.push(MsdFrame { lo: fr.lo, hi: fr.hi, depth: d1 + lcp })
+            continue
+        }
+        let cur = lo.to_u32()
+        for b in 0..257 {
+            pos[b] = cur
+            cur += hist[b]
+        }
+        for i in lo..hi {
+            let idx = order[i]
+            let b = span_bucket(spans[idx.to_u64()], strtab, depth)
+            let dst = pos[b].to_u64()
+            tmp[dst] = idx
+            pos[b] += 1
+        }
+        for i in lo..hi { order[i] = tmp[i] }
+        let nd = depth + 1
+        let max_b: u64 = 0
+        let max_c: u32 = 0
+        for b in 1..257 {
+            let c = hist[b]
+            if c.to_u64() > MSD_INSERT_CUTOFF && c > max_c {
+                max_c = c
+                max_b = b
+            }
+        }
+        if max_b != 0 {
+            let end = pos[max_b]
+            stack.push(MsdFrame { lo: end - max_c, hi: end, depth: nd })
+        }
+        for b in 1..257 {
+            let c = hist[b]
+            if c <= 1 || b == max_b { continue }
+            let end = pos[b]
+            let start = end - c
+            if c.to_u64() <= MSD_INSERT_CUTOFF {
+                insert_sort_spans(mut order, spans, strtab, start.to_u64(), end.to_u64(), nd)
+            } else {
+                stack.push(MsdFrame { lo: start, hi: end, depth: nd })
+            }
+        }
+    }
+    order
+}
+
+/// Sort `order` of symbol indices stably by their `strtab` name bytes
+/// (deterministic iterative MSD radix sort with mergesort fallback).
+pub fn build_sym_order(symbols: [SymRecord], strtab: [u8]) -> Vec<u32> {
+    let n = symbols.len()
+    let spans: Vec<NameSpan> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nl = symbols[i].name_len
+        let no = if nl == 0 { 0u32 } else { symbols[i].name_off }
+        spans.push(NameSpan { off: no, len: nl })
+    }
+    sort_name_spans(spans.view_of(), strtab)
+}
+
+@inline(always)
+priv fn comdat_name_in(c: ComdatRecord, strtab: [u8], str_base: u64) -> [u8] {
+    let nl = c.name_len.to_u64()
+    if nl == 0 { return b"" }
+    let lo = c.name_off.to_u64() - str_base
+    strtab[lo..lo + nl]
+}
+
+/// Deterministically sort `0..comdats.len()` by name bytes inside `strtab`
+/// (whose byte 0 corresponds to logical offset `str_base`). Caller ensures
+/// every non-empty `ComdatRecord` lies inside `[str_base, str_base + strtab.len())`.
+/// Returns `.None` if any two COMDAT records share the same name bytes.
+priv fn build_comdat_order(comdats: [ComdatRecord], strtab: [u8], str_base: u64) -> Option<Vec<u32>> {
+    let n = comdats.len()
+    let spans: Vec<NameSpan> = Vec.with_capacity(n)
+    for c in comdats {
+        if c.name_len == 0 {
+            spans.push(NameSpan { off: 0, len: 0 })
+        } else {
+            spans.push(NameSpan { off: (c.name_off.to_u64() - str_base).to_u32(), len: c.name_len })
+        }
+    }
+    let sv = spans.view_of()
+    let order = sort_name_spans(sv, strtab)
+    for i in 1..n {
+        let pa = sv[order[i - 1].to_u64()]
+        let pb = sv[order[i].to_u64()]
+        if pa.len == pb.len {
+            if pa.len == 0 || std.bytes.eq(strtab[pa.off.to_u64()..pa.off.to_u64() + pa.len.to_u64()], strtab[pb.off.to_u64()..pb.off.to_u64() + pb.len.to_u64()]) {
+                return .None
+            }
+        }
+    }
+    .Some(order)
+}
+
+/// Build a minimal `State` from an emitted image and its recorded `AtomSlot`s.
+pub fn State.from_slots(image: [u8], slots: [linker.core.AtomSlot], names: [str]) -> State fails { linker.core.Error } {
+    if slots.len() != names.len() {
+        fail linker.core.Error.of(.Internal, "ldincr", "slot and name slice lengths differ")
+    }
+    let recs: Vec<SlotRecord> = Vec.with_capacity(slots.len())
+    let strtab: Vec<u8> = []
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if s.used > s.capacity || !linker.core.range_ok(image.len(), s.file_off, s.capacity) {
+            fail linker.core.Error.of(.Internal, "ldincr", "atom slot out of image bounds")
+        }
+        let fill = fill_byte_for(s.kind)
+        let win = image[s.file_off..s.file_off + s.capacity]
+        let nb = std.bytes.of_str(names[i])
+        let (no, nl) = push_str_bytes(mut strtab, nb.view_of())?
+        recs.push(SlotRecord {
+            id: StableAtomId { raw: i },
+            file_off: s.file_off,
+            vaddr: s.vaddr,
+            used: s.used,
+            capacity: s.capacity,
+            align: if s.align == 0 { 1 } else { s.align.to_u64() },
+            tag: window_tag(win),
+            tag2: window_tag2(win),
+            shard: s.file.raw,
+            dup_ord: 0,
+            name_off: no,
+            name_len: nl,
+            fill,
+            kind: s.kind,
+            alive: true,
+            pinned: false,
+        })
+    }
+    let hlen = if image.len() < 64 { image.len() } else { 64 }
+    let z32: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    State {
+        version: STATE_VERSION,
+        target: .ElfX64,
+        generation: 1,
+        image_len: image.len(),
+        header_len: hlen,
+        header_tag: window_tag(image[0..hlen]),
+        code_limit: 0,
+        uuid_off: 0,
+        options_hash: z32,
+        base: 0,
+        ro_align: 0,
+        rx_align: 0,
+        rw_align: 0,
+        got_vaddr: 0,
+        got_plt_vaddr: 0,
+        plt_vaddr: 0,
+        tls_vaddr: 0,
+        tls_blk: 0,
+        tls_align: 0,
+        next_atom_id: slots.len(),
+        eh_off: 0,
+        eh_size: 0,
+        out_dev: 0,
+        out_ino: 0,
+        out_mtime_ns: 0,
+        out_ctime_ns: 0,
+        symtab_pool: SymtabSpan.empty(),
+        strtab_pool: SymtabSpan.empty(),
+        totals: LinkTotals.empty(),
+        entry_sym: linker.core.NIL,
+        x86_isa_needed: 0,
+        text_shndx: 0,
+        rodata_shndx: 0,
+        data_shndx: 0,
+        is_pie: false,
+        is_dyn_pie: false,
+        relax_got: false,
+        has_tls: false,
+        has_eh_hdr: false,
+        has_out_id: false,
+        has_overlap_rev: false,
+        slabs: [],
+        slots: recs,
+        fixed_atoms: [],
+        symbols: [],
+        sym_order: [],
+        comdats: [],
+        shard_meta: [],
+        dyn_edges: [],
+        dso_dyn_hashes: [],
+        dead_sym_hashes: [],
+        rev_relocs: [],
+        stamps: [],
+        strtab,
+    }
+}
+
+/// Target of an outgoing relocation inside a `ShardDelta` atom.
+@derive(Copy, Eq, Show)
+pub enum RelTarget {
+    /// Load-bias-independent absolute constant (e.g. `SHN_ABS`, `UndefWeakStatic`,
+    /// or pre-evaluated `TPOFF32` displacement bits).
+    Const { value: u64 },
+    /// Load-bias-relative fixed image virtual address (GOT slot, PLT stub, or
+    /// non-patchable `FixedAtom`).
+    Fixed { vaddr: u64 },
+    Slot { slot: u32, off: u64 },
+    NewAtom { delta_idx: u32, off: u64 },
+    Sym { sym: u32 },
+    NewSym { new_idx: u32 },
+}
+
+/// One outgoing relocation on an `AtomDelta` (applied by `plan_batch` once final
+/// in-place or overflow-slab virtual addresses are assigned).
+@derive(Eq, Show)
+pub struct OutReloc {
+    pub off: u64,
+    pub addend: i64,
+    pub target: RelTarget,
+    pub sub: Option<RelTarget>,
+    pub kind: RevKind,
+}
+
+/// One updated (`slot_idx != NIL`) or newly added (`slot_idx == NIL`) atom.
+pub struct AtomDelta {
+    pub slot_idx: u32,
+    pub shard: u32,
+    pub dup_ord: u32,
+    pub name: Vec<u8>,
+    pub kind: linker.core.AtomKind,
+    pub align: u64,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<OutReloc>,
+}
+
+/// Update to an existing `State.symbols[sym_idx]`.
+@derive(Copy, Eq, Show)
+pub struct SymUpdate {
+    pub sym_idx: u32,
+    /// Index into `ShardDelta.atoms` owning this symbol (or `NIL` if `slot` is used / dead).
+    pub delta_atom: u32,
+    pub slot: u32,
+    /// New owning shard (or `NIL` to keep the existing `owner_shard`).
+    pub owner_shard: u32,
+    /// Updated GC witness rank (`ldcore.NIL` when dead, unranked, or `GcMode.Off`).
+    pub gc_rank: u32,
+    pub slot_off: u64,
+    pub size: u64,
+    pub is_live: bool,
+}
+
+/// Brand-new global symbol introduced by a `ShardDelta`.
+pub struct NewSym {
+    pub name: Vec<u8>,
+    pub delta_atom: u32,
+    pub slot_off: u64,
+    pub size: u64,
+    pub owner_shard: u32,
+    pub gc_rank: u32,
+    pub tag: SymTag,
+    pub vis: linker.core.Vis,
+    pub kind: linker.core.SymKind,
+    pub is_live: bool,
+}
+
+/// Brand-new COMDAT signature claimed by a replaced shard.
+pub struct NewComdat {
+    pub name: Vec<u8>,
+    pub owner_shard: u32,
+}
+
+/// Relocated multi-shard incremental update batch.
+pub struct ShardDelta {
+    pub atoms: Vec<AtomDelta>,
+    pub removed_slots: Vec<u32>,
+    pub sym_updates: Vec<SymUpdate>,
+    pub new_syms: Vec<NewSym>,
+    pub new_comdats: Vec<NewComdat>,
+    /// Shards whose `dyn_edges` are replaced by `new_dyn_edges`.
+    pub replaced_shards: Vec<u32>,
+    pub new_dyn_edges: Vec<DynEdge>,
+    /// Optional updated per-shard input counts for shards in `replaced_shards`.
+    pub shard_counts: Vec<ShardCounts>,
+    /// Monotonic upper-bound increments to `State.totals.{globals, names, name_bytes}`.
+    pub add_globals: u64,
+    pub add_names: u64,
+    pub add_name_bytes: u64,
+}
+
+pub fn ShardDelta.empty() -> ShardDelta {
+    ShardDelta {
+        atoms: [],
+        removed_slots: [],
+        sym_updates: [],
+        new_syms: [],
+        new_comdats: [],
+        replaced_shards: [],
+        new_dyn_edges: [],
+        shard_counts: [],
+        add_globals: 0,
+        add_names: 0,
+        add_name_bytes: 0,
+    }
+}
+
+pub struct ByteWrite {
+    pub file_off: u64,
+    pub expected_tag: u64,
+    pub data: Vec<u8>,
+}
+
+/// Sealed binding attached by `DeltaOutcome.into_outcome` tying an owning
+/// `PatchPlan` to its source `State`, materialized `next_state`, and 128-bit
+/// `plan_digest` (80 bytes; intentionally not `Copy`).
+@derive(Eq)
+priv struct OwnedPlanBinding {
+    src_digest: [u8; 32],
+    next_digest: [u8; 32],
+    plan_tag: u64,
+    plan_tag2: u64,
+}
+
+pub struct PatchPlan {
+    pub from_generation: u64,
+    pub to_generation: u64,
+    pub image_len: u64,
+    /// Strictly ascending, non-overlapping writes.
+    pub writes: Vec<ByteWrite>,
+    /// Sorted, deduplicated 4 KiB page indices touched by `writes`.
+    pub dirty_pages: Vec<u32>,
+    /// Existing caller slots patched by a `RevReloc` whose `tag`/`tag2` must be
+    /// refreshed from the post-write image before persisting `next_state`.
+    pub retag_slots: Vec<u32>,
+    pub atoms_written: u64,
+    pub atoms_moved: u64,
+    pub atoms_added: u64,
+    pub rev_patched: u64,
+    pub bytes_written: u64,
+    /// Sealed source, `next_state`, and plan digest binding attached by
+    /// `DeltaOutcome.into_outcome` (`.None` on unbound delta/empty plans).
+    priv binding: Option<OwnedPlanBinding>,
+}
+
+/// Construct an empty, unbound `PatchPlan` (no writes, no state binding).
+priv fn empty_patch_plan(from_generation: u64, to_generation: u64, image_len: u64) -> PatchPlan {
+    PatchPlan {
+        from_generation, to_generation, image_len,
+        writes: [], dirty_pages: [], retag_slots: [],
+        atoms_written: 0, atoms_moved: 0, atoms_added: 0, rev_patched: 0, bytes_written: 0,
+        binding: .None,
+    }
+}
+
+pub enum Outcome {
+    Patched { plan: PatchPlan, next_state: State },
+    FullRelink { reason: FallbackReason },
+}
+
+/// Reachability-edge mutation carried inside `StateCommit`.
+priv enum DynEdgeCommit {
+    Unchanged,
+    /// Replace every edge whose `shard` is in strictly ascending `shards`
+    /// (never `ldcore.NIL`) with strictly ascending, deduped `add`. Emitted
+    /// only when the source edge table is already strictly sorted by key.
+    ReplaceShards { shards: Vec<u32>, add: Vec<DynEdge>, new_len: u64 },
+    /// Full sorted, deduped replacement (only when source edges were unsorted).
+    Full { edges: Vec<DynEdge> },
+}
+
+/// Compact, in-place mutation produced by `plan_batch_delta` (for an owned
+/// `State`) or `plan_batch_delta_view` (for a `StateView`). Bound to the
+/// exact source representation (`src_is_mapped`, `rev_sparse`, `src_digest`)
+/// so sparse physical reverse-relocation indices from a mapped delta view can
+/// never be passed to `State.commit`'s dense swap-remove path.
+pub struct StateCommit {
+    priv src_is_mapped: bool,
+    priv rev_sparse: bool,
+    priv src_digest: [u8; 32],
+    priv from_generation: u64,
+    priv to_generation: u64,
+    priv target: Target,
+    priv image_len: u64,
+    priv header_len: u64,
+    priv header_tag: u64,
+    priv code_limit: u64,
+    priv uuid_off: u64,
+    priv options_hash: [u8; 32],
+    priv plan_tag: u64,
+    priv plan_tag2: u64,
+    priv old_n_slots: u64,
+    priv old_n_syms: u64,
+    priv old_n_revs: u64,
+    priv old_n_revs_phys: u64,
+    priv old_n_comdats: u64,
+    priv old_n_dedge: u64,
+    priv old_n_str: u64,
+    priv old_n_smeta: u64,
+    priv old_next_atom_id: u64,
+    priv next_atom_id: u64,
+    priv symtab_pool: SymtabSpan,
+    priv strtab_pool: SymtabSpan,
+    priv totals: LinkTotals,
+    priv has_overlap_rev: bool,
+    priv slabs: Vec<Slab>,
+    /// Modified existing slots, sorted strictly ascending by slot index.
+    priv slot_edits: Vec<(u32, SlotRecord)>,
+    priv new_slots: Vec<SlotRecord>,
+    /// Modified existing symbols, sorted strictly ascending by symbol index.
+    priv sym_edits: Vec<(u32, SymRecord)>,
+    priv new_syms: Vec<SymRecord>,
+    /// Permutation of `0..new_syms.len()` strictly sorted by name bytes.
+    priv added_sym_order: Vec<u32>,
+    /// Full merged `sym_order` (populated only for owned `State` commits with `new_syms`).
+    priv new_sym_order: Option<Vec<u32>>,
+    priv new_comdats: Vec<ComdatRecord>,
+    /// Modified `shard_meta` counts, sorted strictly ascending by `shard_meta` index.
+    priv smeta_edits: Vec<(u32, ShardCounts)>,
+    priv next_dyn_edges: DynEdgeCommit,
+    /// Strictly ascending physical indices in `0..old_n_revs_phys` removed from `rev_relocs`.
+    priv rev_drops: Vec<u32>,
+    /// Strictly ascending `(phys_rev_idx, new_target_slot)` updates for surviving `rev_relocs`.
+    priv rev_slot_updates: Vec<(u32, u32)>,
+    priv fresh_revs: Vec<RevReloc>,
+    priv strtab_append: Vec<u8>,
+}
+
+/// Output file identity and post-patch `header_tag` (refreshed on `MachArm64`
+/// when `LC_UUID` is updated) stamped when persisting a committed `StateView`.
+@derive(Copy, Eq, Show)
+pub struct CommitMeta {
+    pub header_tag: u64,
+    pub out_dev: u64,
+    pub out_ino: u64,
+    pub out_mtime_ns: i64,
+    pub out_ctime_ns: i64,
+    pub has_out_id: bool,
+}
+
+/// Updated stat and content SHA-256 for one existing `InputStamp` slot when
+/// persisting a committed `StateView`.
+@derive(Eq, Show)
+pub struct StampUpdate {
+    pub idx: u32,
+    pub file_len: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: u64,
+    pub dev: u64,
+    pub content_sha256: [u8; 32],
+}
+
+/// Cryptographic binding inside a v14 `FLAG_DELTA` head pinning its immutable
+/// sibling Shape A base sidecar.
+@derive(Eq, Show)
+pub struct BaseBind {
+    pub base_len: u64,
+    pub base_manifest_digest: [u8; 32],
+    pub base_body_digest: [u8; 32],
+    pub delta_gens: u32,
+}
+
+/// Zero-clone planning result returned by `plan_batch_delta` and `plan_batch_delta_view`.
+pub enum DeltaOutcome {
+    Patched { plan: PatchPlan, commit: StateCommit },
+    FullRelink { reason: FallbackReason },
+}
+
+/// Validated header and `InputStamp` summary from a v14 sidecar manifest.
+/// `State.decode_probe` and `State.decode_if*` verify both `manifest_digest`
+/// and the full body digest (Shape A only); `State.probe_manifest` verifies
+/// only `manifest_digest` and exact framing (Shape A and Shape B) without
+/// reading the body or delta payload.
+pub struct SidecarProbe {
+    pub version: u32,
+    pub target: Target,
+    pub generation: u64,
+    pub image_len: u64,
+    pub header_len: u64,
+    pub header_tag: u64,
+    pub code_limit: u64,
+    pub uuid_off: u64,
+    pub options_hash: [u8; 32],
+    pub out_dev: u64,
+    pub out_ino: u64,
+    pub out_mtime_ns: i64,
+    pub out_ctime_ns: i64,
+    pub is_pie: bool,
+    pub is_dyn_pie: bool,
+    pub has_out_id: bool,
+    pub has_tls: bool,
+    pub tls_blk: u64,
+    pub totals: LinkTotals,
+    pub manifest_digest: [u8; 32],
+    pub payload_digest: [u8; 32],
+    /// `.Some` iff this sidecar is a v14 `FLAG_DELTA` head referencing a `.base` file.
+    pub base_bind: Option<BaseBind>,
+    /// Validated stamps with `path_off` remapped into `stamp_strs`.
+    pub stamps: Vec<InputStamp>,
+    pub stamp_strs: Vec<u8>,
+}
+
+pub fn SidecarProbe.str_at(p: SidecarProbe, off: u32, len: u32) -> [u8] {
+    let lo = off.to_u64()
+    let n = len.to_u64()
+    if !linker.core.range_ok(p.stamp_strs.len(), lo, n) {
+        return b""
+    }
+    p.stamp_strs[lo..lo + n]
+}

@@ -1,0 +1,2044 @@
+namespace linker.incr
+
+// v14 Shape B (`FLAG_DELTA = 4`) cumulative delta-head overlay codec, strict
+// transition-invariant validator, commit folder, and deterministic compactor.
+//
+// There is never a chain of delta files: `<incr_path>` is always the single
+// atomic commit point (either Shape A or a cumulative Shape B head pinned to
+// an immutable sibling `<incr_path>.base` Shape A file via `BaseBind`).
+//
+// Overlay payload layout (little-endian, exact framing, `delta_len` bytes,
+// authenticated by `head.payload_digest = sidecar_digest(payload)`):
+//   [0..52)   13 u32 counts: n_slabs, n_slot_edits, n_new_slots, n_sym_edits,
+//             n_new_syms, n_new_comdats, n_smeta_edits, n_dedge_rep,
+//             n_dedge_add, n_rev_drops, n_rev_upd, n_extra_revs, n_str_append
+//   ...       slabs (34 B), slot_edits (43 B), new_slots (64 B SLOT_REC_WIDE),
+//             sym_edits (41 B), new_syms (50 B SYM_REC_WIDE),
+//             new_sym_order (4 B), new_comdats (12 B), smeta_edits (24 B),
+//             dedge_rep_shards (4 B), dedge_add (13 B), rev_drops (4 B),
+//             rev_slot_upd (8 B), extra_revs (41 B), strtab_append (1 B).
+
+priv const DELTA_HDR_BYTES: u64 = 52
+priv const SLOT_EDIT_REC: u64 = 43
+priv const SYM_EDIT_REC: u64 = 41
+priv const SMETA_EDIT_REC: u64 = 24
+priv const EXTRA_REV_REC: u64 = 41
+
+priv struct DeltaOverlay {
+    delta_gens: u32,
+    any_owner_chg: bool,
+    slabs: Vec<Slab>,
+    slot_edits: Vec<(u32, SlotRecord)>,
+    new_slots: Vec<SlotRecord>,
+    sym_edits: Vec<(u32, SymRecord)>,
+    new_syms: Vec<SymRecord>,
+    new_sym_order: Vec<u32>,
+    new_comdats: Vec<ComdatRecord>,
+    smeta_edits: Vec<(u32, ShardCounts)>,
+    dedge_rep_shards: Vec<u32>,
+    dedge_add: Vec<DynEdge>,
+    rev_drops: Vec<u32>,
+    rev_slot_upd: Vec<(u32, u32)>,
+    extra_revs: Vec<RevReloc>,
+    strtab_append: Vec<u8>,
+}
+
+priv fn find_smeta_edit(edits: [(u32, ShardCounts)], idx: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = edits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = edits[mid].0
+        if cur == idx { return .Some(mid) }
+        if cur < idx { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn find_u32_pair(xs: [(u32, u32)], key: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = xs[mid].0
+        if cur == key { return .Some(mid) }
+        if cur < key { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+@inline(always)
+priv fn in_new_slab_region(target: Target, sr: SlotRecord, base_slabs: [Slab], ov_slabs: [Slab]) -> bool {
+    if sr.capacity == 0 { return false }
+    let .Some(sk) = slab_kind_for_target(target, sr.kind) else { return false }
+    for k in 0..ov_slabs.len() {
+        let bsl = base_slabs[k]
+        let osl = ov_slabs[k]
+        if osl.kind != sk { continue }
+        let lo = bsl.file_off + bsl.used
+        let hi = osl.file_off + osl.used
+        if sr.file_off >= lo && sr.file_off <= hi && sr.capacity <= hi - sr.file_off {
+            let rel = sr.file_off - osl.file_off
+            return linker.core.checked_add(osl.vaddr, rel) == .Some(sr.vaddr) && sr.fill == osl.fill
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn ov_lookup_slot(
+    base_raw: [u8], meta: MappedMeta,
+    slot_edits: [(u32, SlotRecord)], new_slots: [SlotRecord], i: u64,
+) -> SlotRecord {
+    let nb = meta.base_hdr.n_slots
+    if i >= nb { return new_slots[i - nb].clone() }
+    if find_slot_edit(slot_edits, i.to_u32()) is .Some(ei) {
+        return slot_edits[ei].1.clone()
+    }
+    base_slot_rec(base_raw, meta, i)
+}
+
+@inline(always)
+priv fn ov_lookup_sym(
+    base_raw: [u8], meta: MappedMeta,
+    sym_edits: [(u32, SymRecord)], new_syms: [SymRecord], i: u64,
+) -> SymRecord {
+    let nb = meta.base_hdr.n_syms
+    if i >= nb { return new_syms[i - nb].clone() }
+    if find_sym_edit(sym_edits, i.to_u32()) is .Some(ei) {
+        return sym_edits[ei].1.clone()
+    }
+    base_sym_rec(base_raw, meta, i)
+}
+
+@inline(always)
+priv fn name_in_append(no: u32, nl: u32, base_n_str: u64, head_n_str: u64) -> bool {
+    let nou = no.to_u64()
+    let nlu = nl.to_u64()
+    if nlu == 0 { return nou == 0 }
+    nlu <= linker.core.MAX_NAME_BYTES && nou >= base_n_str && linker.core.range_ok(head_n_str, nou, nlu)
+}
+
+priv fn check_delta_headers(
+    base_raw: [u8], bh: DecodedHdr, base_stamps: [InputStamp],
+    head_raw: [u8], hh: DecodedHdr, head_stamps: [InputStamp],
+    bind: BaseBind,
+) -> () fails { FallbackReason } {
+    if bh.is_delta || !hh.is_delta
+        || base_raw.len() != bind.base_len
+        || !std.bytes.eq(bh.manifest_digest[0..32], bind.base_manifest_digest[0..32])
+        || !std.bytes.eq(bh.payload_digest[0..32], bind.base_body_digest[0..32])
+        || hh.generation <= bh.generation
+        || hh.generation - bh.generation != bind.delta_gens.to_u64() {
+        fail .CorruptSidecar
+    }
+    if hh.target != bh.target || hh.image_len != bh.image_len
+        || hh.header_len != bh.header_len || hh.code_limit != bh.code_limit
+        || hh.uuid_off != bh.uuid_off
+        || !std.bytes.eq(hh.options_hash[0..32], bh.options_hash[0..32])
+        || hh.base != bh.base || hh.ro_align != bh.ro_align
+        || hh.rx_align != bh.rx_align || hh.rw_align != bh.rw_align
+        || hh.got_vaddr != bh.got_vaddr || hh.got_plt_vaddr != bh.got_plt_vaddr || hh.plt_vaddr != bh.plt_vaddr
+        || hh.tls_vaddr != bh.tls_vaddr || hh.tls_blk != bh.tls_blk || hh.tls_align != bh.tls_align
+        || hh.eh_off != bh.eh_off || hh.eh_size != bh.eh_size
+        || hh.entry_sym != bh.entry_sym || hh.x86_isa_needed != bh.x86_isa_needed
+        || hh.text_shndx != bh.text_shndx || hh.rodata_shndx != bh.rodata_shndx
+        || hh.data_shndx != bh.data_shndx
+        || hh.is_pie != bh.is_pie || hh.is_dyn_pie != bh.is_dyn_pie
+        || hh.relax_got != bh.relax_got || hh.has_tls != bh.has_tls
+        || hh.has_eh_hdr != bh.has_eh_hdr
+        || hh.n_slabs != bh.n_slabs || hh.n_fixed != bh.n_fixed
+        || hh.n_smeta != bh.n_smeta || hh.n_dhash != bh.n_dhash
+        || hh.n_deadh != bh.n_deadh || hh.n_stamps != bh.n_stamps
+        || hh.n_stamp_str != bh.n_stamp_str {
+        fail .CorruptSidecar
+    }
+    if hh.symtab_pool.off != bh.symtab_pool.off || hh.symtab_pool.cap != bh.symtab_pool.cap
+        || hh.symtab_pool.sh_size_off != bh.symtab_pool.sh_size_off
+        || hh.symtab_pool.used < bh.symtab_pool.used
+        || hh.strtab_pool.off != bh.strtab_pool.off || hh.strtab_pool.cap != bh.strtab_pool.cap
+        || hh.strtab_pool.sh_size_off != bh.strtab_pool.sh_size_off
+        || hh.strtab_pool.used < bh.strtab_pool.used
+        || (bh.has_overlap_rev && !hh.has_overlap_rev)
+        || (hh.header_tag != bh.header_tag && !(hh.target == .MachArm64 && hh.uuid_off != 0))
+        || hh.totals.globals < bh.totals.globals
+        || hh.totals.names < bh.totals.names
+        || hh.totals.name_bytes < bh.totals.name_bytes {
+        fail .CorruptSidecar
+    }
+    if !std.bytes.eq(head_raw[hh.stamp_str_off..hh.manifest_end], base_raw[bh.stamp_str_off..bh.manifest_end]) {
+        fail .CorruptSidecar
+    }
+    for i in 0..bh.n_stamps {
+        let bs = base_stamps[i]
+        let hs = head_stamps[i]
+        if hs.path_off != bs.path_off || hs.path_len != bs.path_len
+            || hs.file_id != bs.file_id || hs.kind != bs.kind || hs.as_needed != bs.as_needed {
+            fail .CorruptSidecar
+        }
+        if bs.kind != .Object {
+            if hs.file_len != bs.file_len || hs.mtime_ns != bs.mtime_ns || hs.ctime_ns != bs.ctime_ns
+                || hs.inode != bs.inode || hs.dev != bs.dev
+                || !std.bytes.eq(hs.content_sha256[0..32], bs.content_sha256[0..32]) {
+                fail .CorruptSidecar
+            }
+        }
+    }
+}
+
+priv fn validate_sym_edit_transition(
+    base_raw: [u8], meta: MappedMeta, hh: DecodedHdr,
+    idx: u32, os: SymRecord, ns: SymRecord,
+    slot_edits: [(u32, SlotRecord)], new_slots: [SlotRecord], sl_fl: [u8],
+) -> bool {
+    if ns == os { return false } // canonical: unchanged edits must be pruned
+    let bh = meta.base_hdr
+    let lay = meta.lay
+    let is_macho = hh.target == .MachArm64
+    let has_symtab = hh.symtab_pool.cap > 0
+    if ns.owner_shard != os.owner_shard {
+        if ns.owner_shard == linker.core.NIL || os.owner_shard == linker.core.NIL
+            || os.tag != .DefGlobal || os.vis != .Default || os.from_archive || os.pinned {
+            return false
+        }
+        let onm = base_str_slice(base_raw, meta, os.name_off.to_u64(), os.name_len.to_u64())
+        if meta_is_bad(meta) { return false }
+        let xh = std.hash.xxh64(onm, 0)
+        if (bh.n_dhash > 0 && base_sorted_u64_has(base_raw, meta, lay.dhash_off, bh.n_dhash, xh))
+            || (bh.n_deadh > 0 && base_sorted_u64_has(base_raw, meta, lay.deadh_off, bh.n_deadh, xh))
+            || meta_is_bad(meta) {
+            return false
+        }
+    }
+    if ns.is_live {
+        if ns.gc_rank == linker.core.NIL - 1 { return false }
+        if !os.is_live {
+            if os.pinned || ns.slot == linker.core.NIL || (os.tag != .DefGlobal && os.tag != .DefWeak)
+                || (is_macho && has_symtab) || (has_symtab && os.symtab_off == 0) {
+                return false
+            }
+        } else if (os.slot == linker.core.NIL) != (ns.slot == linker.core.NIL) {
+            return false
+        }
+        if ns.slot != linker.core.NIL {
+            let slu = ns.slot.to_u64()
+            if slu >= hh.n_slots { return false }
+            let passive_move = os.is_live && ns.slot == os.slot && ns.slot_off == os.slot_off
+                && ns.size == os.size && ns.gc_rank == os.gc_rank && ns.owner_shard == os.owner_shard
+                && slu < sl_fl.len() && (sl_fl[slu] & 4) != 0
+            if !passive_move && os.tag != .DefGlobal && os.tag != .DefWeak && os.tag != .Common {
+                return false
+            }
+            let nsl = ov_lookup_slot(base_raw, meta, slot_edits, new_slots, slu)
+            if !nsl.alive || ns.slot_off > nsl.used
+                || linker.core.checked_add(nsl.vaddr, ns.slot_off) != .Some(ns.vaddr) {
+                return false
+            }
+        } else if ns.vaddr != os.vaddr {
+            return false
+        }
+    } else {
+        if ns.gc_rank != linker.core.NIL || ns.size != 0 || ns.slot != linker.core.NIL
+            || ns.slot_off != 0 || ns.vaddr != 0 {
+            return false
+        }
+        if os.is_live && (os.slot == linker.core.NIL || os.pinned || os.is_tls
+            || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL
+            || os.tpgot_slot != linker.core.NIL || os.symtab_off != 0) {
+            return false
+        }
+    }
+    if hh.entry_sym == idx && (!ns.is_live || ns.vaddr != os.vaddr) {
+        return false
+    }
+    if is_macho {
+        if (os.export_dyn || os.vis == .Default)
+            && (ns.is_live != os.is_live || ns.vaddr != os.vaddr || ns.slot != os.slot) {
+            return false
+        }
+        if os.kind == .Func && (ns.vaddr != os.vaddr || ns.is_live != os.is_live) {
+            return false
+        }
+        if os.is_live && ns.is_live
+            && (os.pinned || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL)
+            && (ns.vaddr != os.vaddr || ns.slot != os.slot) {
+            return false
+        }
+    } else {
+        if os.export_dyn && (!ns.is_live || ns.slot != os.slot || ns.vaddr != os.vaddr || ns.size != os.size) {
+            return false
+        }
+        if hh.target == .ElfArm64 && os.is_live && ns.is_live && os.pinned
+            && (ns.vaddr != os.vaddr || ns.slot != os.slot) {
+            return false
+        }
+        if os.symtab_off != 0 && os.is_live && ns.is_live && (ns.vaddr != os.vaddr || ns.size != os.size) && os.is_tls {
+            return false
+        }
+    }
+    if os.symtab_off != 0 && os.is_live && ns.is_live && os.slot != linker.core.NIL && ns.slot != linker.core.NIL {
+        let ok = base_slot_rec(base_raw, meta, os.slot.to_u64()).kind
+        let nk = ov_lookup_slot(base_raw, meta, slot_edits, new_slots, ns.slot.to_u64()).kind
+        let shared = ok == .Text || ok == .ReadOnly || ok == .Data
+        let omoved = os.slot.to_u64() < sl_fl.len() && (sl_fl[os.slot.to_u64()] & 4) != 0
+        if ok != nk || (!shared && (os.slot != ns.slot || omoved)) { return false }
+        if is_macho && ns.vaddr != os.vaddr {
+            if os.is_tls || os.vis != .Hidden || os.export_dyn || os.kind == .Func
+                || (ok != .ReadOnly && ok != .Data) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True iff `[lo, hi)` (`lo < hi`) overlaps any span in sorted, pairwise-disjoint `spans`.
+priv fn sorted_spans_overlap(spans: [SpanKey], lo: u64, hi: u64) -> bool {
+    let l: u64 = 0
+    let r = spans.len()
+    while l < r {
+        let mid = l + (r - l) / 2
+        if spans[mid].hi <= lo {
+            l = mid + 1
+        } else {
+            r = mid
+        }
+    }
+    l < spans.len() && spans[l].lo < hi
+}
+
+priv fn compacted_overlay_fits(
+    base_raw: [u8], meta: MappedMeta, hh: DecodedHdr, ov: DeltaOverlay,
+) -> bool {
+    let bh = meta.base_hdr
+    let wc = WireCounts {
+        target: hh.target, n_slabs: hh.n_slabs, n_slots: hh.n_slots, n_fixed: hh.n_fixed,
+        n_syms: hh.n_syms, n_sym_order: hh.n_syms, n_comdats: hh.n_comdats,
+        n_smeta: hh.n_smeta, n_dedge: hh.n_dedge, n_dhash: hh.n_dhash,
+        n_deadh: hh.n_deadh, n_revs: hh.n_revs, n_stamps: hh.n_stamps,
+        n_stamp_str: hh.n_stamp_str, n_str: hh.n_str,
+    }
+    if !wire_counts_ok(wc, hh.image_len, hh.generation, hh.next_atom_id, hh.header_len)
+        || wire_total_len(wc, WireWidths { wide_slot: false, wide_sym: false }, 0, 0, 0, 0) > MAX_SIDECAR_BYTES {
+        return false
+    }
+    let n_sym_ext = bh.n_sym_ext
+    let has_sm = hh.n_smeta > 0
+    let max_is = if has_sm { hh.n_slots } else { 0 }
+    let max_iy = if has_sm { hh.n_syms } else { 0 }
+    if wire_total_len(wc, WireWidths { wide_slot: true, wide_sym: true }, n_sym_ext, hh.n_revs, max_is, max_iy) <= MAX_SIDECAR_BYTES {
+        return true
+    }
+    let lu = if has_sm { shard_lookup_from_meta(base_raw, meta) } else { ShardLookup { shards: [], dense: [] } }
+    if meta_is_bad(meta) { return false }
+    let se = ov.slot_edits.view_of()
+    let ns_v = ov.new_slots.view_of()
+    let ye = ov.sym_edits.view_of()
+    let ny_v = ov.new_syms.view_of()
+    let wide_slot = hh.next_atom_id > U32_MAX_U64
+    let n_idx_slots: u64 = 0
+    if !wide_slot || has_sm {
+        for i in 0..hh.n_slots {
+            let sr = ov_lookup_slot(base_raw, meta, se, ns_v, i)
+            if !wide_slot && slot_needs_wide(sr, hh.base) { wide_slot = true }
+            if has_sm && shard_lookup_find(lu, sr.shard) != linker.core.NIL { n_idx_slots += 1 }
+        }
+    }
+    let wide_sym = false
+    let n_idx_syms: u64 = 0
+    for i in 0..hh.n_syms {
+        let sy = ov_lookup_sym(base_raw, meta, ye, ny_v, i)
+        if !wide_sym && sym_needs_wide(sy, hh.base) { wide_sym = true }
+        if has_sm && shard_lookup_find(lu, sy.owner_shard) != linker.core.NIL { n_idx_syms += 1 }
+    }
+    if meta_is_bad(meta) { return false }
+    let n_rev_ext: u64 = 0
+    let di: u64 = 0
+    let ui: u64 = 0
+    for ri in 0..bh.n_revs {
+        if di < ov.rev_drops.len() && ov.rev_drops[di].to_u64() == ri { di += 1; continue }
+        let rr = base_rev_rec(base_raw, meta, ri)
+        if meta_is_bad(meta) { return false }
+        if ui < ov.rev_slot_upd.len() && ov.rev_slot_upd[ui].0.to_u64() == ri {
+            rr.target_slot = ov.rev_slot_upd[ui].1
+            ui += 1
+        }
+        let ok = if rr.src_slot == linker.core.NIL {
+            false
+        } else {
+            let src = ov_lookup_slot(base_raw, meta, se, ns_v, rr.src_slot.to_u64())
+            let sym_sl = if rr.target_sym != linker.core.NIL {
+                ov_lookup_sym(base_raw, meta, ye, ny_v, rr.target_sym.to_u64()).slot
+            } else { linker.core.NIL }
+            rev_can_compact_with(rr, src, sym_sl, hh.n_slots, hh.n_syms)
+        }
+        if !ok { n_rev_ext += 1 }
+    }
+    for rr in ov.extra_revs.view_of() {
+        let src = ov_lookup_slot(base_raw, meta, se, ns_v, rr.src_slot.to_u64())
+        let sym_sl = if rr.target_sym != linker.core.NIL {
+            ov_lookup_sym(base_raw, meta, ye, ny_v, rr.target_sym.to_u64()).slot
+        } else { linker.core.NIL }
+        if !rev_can_compact_with(rr, src, sym_sl, hh.n_slots, hh.n_syms) {
+            n_rev_ext += 1
+        }
+    }
+    !meta_is_bad(meta)
+        && wire_total_len(wc, WireWidths { wide_slot, wide_sym }, n_sym_ext, n_rev_ext, n_idx_slots, n_idx_syms) <= MAX_SIDECAR_BYTES
+}
+
+priv fn decode_and_validate_overlay(
+    base_raw: [u8], meta: MappedMeta,
+    head_raw: [u8], hh: DecodedHdr, bind: BaseBind,
+) -> DeltaOverlay fails { FallbackReason } {
+    let bh = meta.base_hdr
+    let lay = meta.lay
+    let pay = head_raw[hh.body_off..hh.body_end]
+    if pay.len() < DELTA_HDR_BYTES { fail .CorruptSidecar }
+    let n_slabs = std.bytes.load_u32_le(pay, 0).to_u64()
+    let n_se = std.bytes.load_u32_le(pay, 4).to_u64()
+    let n_ns = std.bytes.load_u32_le(pay, 8).to_u64()
+    let n_ye = std.bytes.load_u32_le(pay, 12).to_u64()
+    let n_ny = std.bytes.load_u32_le(pay, 16).to_u64()
+    let n_nc = std.bytes.load_u32_le(pay, 20).to_u64()
+    let n_me = std.bytes.load_u32_le(pay, 24).to_u64()
+    let n_dr = std.bytes.load_u32_le(pay, 28).to_u64()
+    let n_da = std.bytes.load_u32_le(pay, 32).to_u64()
+    let n_rd = std.bytes.load_u32_le(pay, 36).to_u64()
+    let n_ru = std.bytes.load_u32_le(pay, 40).to_u64()
+    let n_er = std.bytes.load_u32_le(pay, 44).to_u64()
+    let n_sa = std.bytes.load_u32_le(pay, 48).to_u64()
+
+    let rem = pay.len() - DELTA_HDR_BYTES
+    let .Some(b0) = check_sec(n_slabs, MAX_SLABS, SLAB_REC, rem) else { fail .CorruptSidecar }; rem -= b0
+    let .Some(b1) = check_sec(n_se, bh.n_slots, SLOT_EDIT_REC, rem) else { fail .CorruptSidecar }; rem -= b1
+    let .Some(b2) = check_sec(n_ns, MAX_SLOTS - bh.n_slots, SLOT_REC_WIDE, rem) else { fail .CorruptSidecar }; rem -= b2
+    let .Some(b3) = check_sec(n_ye, bh.n_syms, SYM_EDIT_REC, rem) else { fail .CorruptSidecar }; rem -= b3
+    let .Some(b4) = check_sec(n_ny, MAX_SYMS - bh.n_syms, SYM_REC_WIDE, rem) else { fail .CorruptSidecar }; rem -= b4
+    let .Some(b4o) = check_sec(n_ny, MAX_SYMS, 4, rem) else { fail .CorruptSidecar }; rem -= b4o
+    let .Some(b5) = check_sec(n_nc, MAX_SYMS - bh.n_comdats, COMDAT_REC, rem) else { fail .CorruptSidecar }; rem -= b5
+    let .Some(b6) = check_sec(n_me, bh.n_smeta, SMETA_EDIT_REC, rem) else { fail .CorruptSidecar }; rem -= b6
+    let .Some(b7) = check_sec(n_dr, MAX_REVS, 4, rem) else { fail .CorruptSidecar }; rem -= b7
+    let .Some(b8) = check_sec(n_da, MAX_REVS, DEDGE_REC, rem) else { fail .CorruptSidecar }; rem -= b8
+    let .Some(b9) = check_sec(n_rd, bh.n_revs, 4, rem) else { fail .CorruptSidecar }; rem -= b9
+    let .Some(b10) = check_sec(n_ru, bh.n_revs - n_rd, 8, rem) else { fail .CorruptSidecar }; rem -= b10
+    let .Some(b11) = check_sec(n_er, MAX_REVS - (bh.n_revs - n_rd), EXTRA_REV_REC, rem) else { fail .CorruptSidecar }; rem -= b11
+    if n_sa > MAX_STRTAB - bh.n_str || rem != n_sa { fail .CorruptSidecar }
+
+    // Exact head count equations (checked; all sums bounded above).
+    if n_slabs != bh.n_slabs
+        || hh.n_slots != bh.n_slots + n_ns
+        || linker.core.checked_add(bh.next_atom_id, n_ns) != .Some(hh.next_atom_id)
+        || hh.n_syms != bh.n_syms + n_ny
+        || hh.n_comdats != bh.n_comdats + n_nc
+        || hh.n_str != bh.n_str + n_sa
+        || hh.n_revs != bh.n_revs - n_rd + n_er {
+        fail .CorruptSidecar
+    }
+
+    let head_cb = codec_bounds_of(hh)
+    let name_budget = max_name_budget(hh.n_str)
+    let app_slice = pay[pay.len() - n_sa..pay.len()]
+    let p: u64 = DELTA_HDR_BYTES
+
+    // 1. Slabs (monotonic `used`, all other fields fixed).
+    let slabs = decode_slabs_raw(pay, p, n_slabs, head_cb)?
+    p += n_slabs * SLAB_REC
+    let bsl_v = meta.base_slabs.view_of()
+    let osl_v = slabs.view_of()
+    for i in 0..n_slabs {
+        let bs = bsl_v[i]
+        let os = osl_v[i]
+        if os.file_off != bs.file_off || os.vaddr != bs.vaddr || os.capacity != bs.capacity
+            || os.kind != bs.kind || os.fill != bs.fill || os.used < bs.used {
+            fail .CorruptSidecar
+        }
+    }
+
+    // 2. slot_edits (strictly ascending, no reviving dead, no moving/killing pinned).
+    let slot_edits: Vec<(u32, SlotRecord)> = Vec.with_capacity(n_se)
+    let new_spans: Vec<SpanKey> = []
+    let sl_fl: Vec<u8> = [] // bit 0 = mks (moved/killed/shrunk), bit 1 = killed, bit 2 = moved
+    let any_slot_mks = false
+    let prev_si: u32 = 0
+    for i in 0..n_se {
+        let idx = std.bytes.load_u32_le(pay, p)
+        if idx.to_u64() >= bh.n_slots || (i > 0 && idx <= prev_si) { fail .CorruptSidecar }
+        prev_si = idx
+        let fb = pay[p + 41]
+        let al_l2 = pay[p + 42]
+        if (fb & 0xFC) != 0 || al_l2 > 63 { fail .CorruptSidecar }
+        let bs = base_slot_rec(base_raw, meta, idx.to_u64())
+        if !bs.alive { fail .CorruptSidecar }
+        let sr = SlotRecord {
+            id: bs.id,
+            file_off: std.bytes.load_u32_le(pay, p + 4).to_u64(),
+            vaddr: std.bytes.load_u64_le(pay, p + 8),
+            used: std.bytes.load_u32_le(pay, p + 16).to_u64(),
+            capacity: std.bytes.load_u32_le(pay, p + 20).to_u64(),
+            align: 1u64 << al_l2.to_u64(),
+            tag: std.bytes.load_u64_le(pay, p + 24),
+            tag2: std.bytes.load_u64_le(pay, p + 32),
+            shard: bs.shard, dup_ord: bs.dup_ord,
+            name_off: bs.name_off, name_len: bs.name_len,
+            fill: pay[p + 40], kind: bs.kind,
+            alive: (fb & 1) != 0, pinned: (fb & 2) != 0,
+        }
+        if sr == bs || !valid_slot_rec(head_cb, sr, osl_v) { fail .CorruptSidecar }
+        let moved = sr.file_off != bs.file_off || sr.capacity != bs.capacity || sr.vaddr != bs.vaddr
+        if bs.pinned {
+            if !sr.alive || !sr.pinned || moved || sr.fill != bs.fill || sr.align < bs.align {
+                fail .CorruptSidecar
+            }
+        } else {
+            if sr.pinned { fail .CorruptSidecar }
+            if !moved {
+                if sr.fill != bs.fill || sr.align < bs.align { fail .CorruptSidecar }
+            } else {
+                if !in_new_slab_region(hh.target, sr, bsl_v, osl_v) { fail .CorruptSidecar }
+                new_spans.push(SpanKey { lo: sr.file_off, hi: sr.file_off + sr.capacity })
+            }
+        }
+        let killed = !sr.alive
+        let shrunk = sr.used < bs.used
+        if moved || killed || shrunk {
+            if sl_fl.is_empty() { sl_fl = Vec.filled(bh.n_slots, 0) }
+            let fl: u8 = 1 | (if killed { 2u8 } else { 0u8 }) | (if moved { 4u8 } else { 0u8 })
+            sl_fl[idx.to_u64()] = fl
+            any_slot_mks = true
+        }
+        slot_edits.push((idx, move sr))
+        p += SLOT_EDIT_REC
+    }
+
+    // 3. new_slots (inside newly allocated slab prefix, pairwise disjoint with moved slots).
+    let new_slots: Vec<SlotRecord> = Vec.with_capacity(n_ns)
+    let slot_nsum = meta.slot_name_sum
+    if slot_nsum > name_budget { fail .CorruptSidecar }
+    for i in 0..n_ns {
+        let .Some(sr) = decode_one_slot_wide(pay, p, head_cb, osl_v) else { fail .CorruptSidecar }
+        let nlu = sr.name_len.to_u64()
+        if sr.id.raw != bh.next_atom_id + i || sr.pinned || !is_patchable_kind(sr.kind)
+            || !in_new_slab_region(hh.target, sr, bsl_v, osl_v)
+            || !name_in_append(sr.name_off, sr.name_len, bh.n_str, hh.n_str)
+            || nlu > name_budget - slot_nsum {
+            fail .CorruptSidecar
+        }
+        slot_nsum += nlu
+        new_spans.push(SpanKey { lo: sr.file_off, hi: sr.file_off + sr.capacity })
+        new_slots.push(move sr)
+        p += SLOT_REC_WIDE
+    }
+    if new_spans.len() > 1 {
+        new_spans.sort()
+        for i in 1..new_spans.len() {
+            if new_spans[i].lo < new_spans[i - 1].hi { fail .CorruptSidecar }
+        }
+    }
+    let se_v = slot_edits.view_of()
+    let ns_v = new_slots.view_of()
+    let slf_v = sl_fl.view_of()
+
+    // 4. sym_edits (strictly ascending, full planner transition invariants).
+    let sym_edits: Vec<(u32, SymRecord)> = Vec.with_capacity(n_ye)
+    let sy_fl: Vec<u8> = [] // bit 0 = dropped, bit 1 = slot_chg
+    let any_sym_dropped = false
+    let any_sym_slot_chg = false
+    let any_owner_chg = false
+    let prev_yi: u32 = 0
+    for i in 0..n_ye {
+        let idx = std.bytes.load_u32_le(pay, p)
+        if idx.to_u64() >= bh.n_syms || (i > 0 && idx <= prev_yi) { fail .CorruptSidecar }
+        prev_yi = idx
+        let .Some(is_live) = dec_bool(pay[p + 40]) else { fail .CorruptSidecar }
+        let os = base_sym_rec(base_raw, meta, idx.to_u64())
+        if meta_is_bad(meta) { fail .CorruptSidecar }
+        let ns = os.clone()
+        ns.vaddr = std.bytes.load_u64_le(pay, p + 4)
+        ns.size = std.bytes.load_u64_le(pay, p + 12)
+        ns.slot_off = std.bytes.load_u64_le(pay, p + 20)
+        ns.slot = std.bytes.load_u32_le(pay, p + 28)
+        ns.owner_shard = std.bytes.load_u32_le(pay, p + 32)
+        ns.gc_rank = std.bytes.load_u32_le(pay, p + 36)
+        ns.is_live = is_live
+        if !validate_sym_edit_transition(base_raw, meta, hh, idx, os, ns, se_v, ns_v, slf_v) || meta_is_bad(meta) {
+            fail .CorruptSidecar
+        }
+        if ns.owner_shard != os.owner_shard { any_owner_chg = true }
+        let dropped = os.is_live && !ns.is_live
+        let sl_chg = ns.slot != os.slot
+        if dropped || sl_chg {
+            if sy_fl.is_empty() { sy_fl = Vec.filled(bh.n_syms, 0) }
+            sy_fl[idx.to_u64()] = (if dropped { 1u8 } else { 0u8 }) | (if sl_chg { 2u8 } else { 0u8 })
+            if dropped { any_sym_dropped = true }
+            if sl_chg { any_sym_slot_chg = true }
+        }
+        sym_edits.push((idx, move ns))
+        p += SYM_EDIT_REC
+    }
+
+    // 5. new_syms + new_sym_order (plus exact symtab/strtab pool growth check).
+    let is_macho = hh.target == .MachArm64
+    let has_symtab = hh.symtab_pool.cap > 0
+    let exp_sym_used = bh.symtab_pool.used
+    let exp_str_used = bh.strtab_pool.used
+    let new_syms: Vec<SymRecord> = Vec.with_capacity(n_ny)
+    let sym_nsum = meta.sym_name_sum
+    if sym_nsum > name_budget { fail .CorruptSidecar }
+    for _ in 0..n_ny {
+        let .Some(f) = unpack_sym_wide(pay, p) else { fail .CorruptSidecar }
+        let RawSymFields { va, sz, soff, st_off, no, nl, slot, owner, gc_rank, meta: m } = f
+        let .Some(tag) = dec_sym_tag((m & 0x0F).to_u8()) else { fail .CorruptSidecar }
+        let .Some(vis) = dec_vis(((m >> 4) & 0x03).to_u8()) else { fail .CorruptSidecar }
+        let .Some(kind) = dec_sym_kind(((m >> 6) & 0x07).to_u8()) else { fail .CorruptSidecar }
+        let is_tls = (m & SYM_META_TLS) != 0
+        let export_dyn = (m & SYM_META_EXPORT) != 0
+        let is_live = (m & SYM_META_LIVE) != 0
+        let from_archive = (m & SYM_META_ARCHIVE) != 0
+        let pinned = (m & SYM_META_PINNED) != 0
+        let nlu = nl.to_u64()
+        if (tag != .DefGlobal && tag != .DefWeak) || kind == .Tls
+            || is_tls || export_dyn || from_archive || pinned
+            || gc_rank == linker.core.NIL - 1 || nlu == 0
+            || !name_in_append(no, nl, bh.n_str, hh.n_str)
+            || nlu > name_budget - sym_nsum {
+            fail .CorruptSidecar
+        }
+        let rel = no.to_u64() - bh.n_str
+        let nm = app_slice[rel..rel + nlu]
+        let xh = std.hash.xxh64(nm, 0)
+        if std.bytes.find_byte_opt(nm, 0) is .Some(_)
+            || linker.core.is_reserved_def_name(nm, hh.is_pie)
+            || (bh.n_dhash > 0 && base_sorted_u64_has(base_raw, meta, lay.dhash_off, bh.n_dhash, xh))
+            || (bh.n_deadh > 0 && base_sorted_u64_has(base_raw, meta, lay.deadh_off, bh.n_deadh, xh))
+            || meta_is_bad(meta) {
+            fail .CorruptSidecar
+        }
+        if is_macho && (vis != .Hidden || kind == .Func || (is_live && has_symtab)
+            || st_off != 0 || is_macho_reserved_name(nm)) {
+            fail .CorruptSidecar
+        }
+        if is_live {
+            if slot == linker.core.NIL || slot.to_u64() >= hh.n_slots { fail .CorruptSidecar }
+            let nsl = ov_lookup_slot(base_raw, meta, se_v, ns_v, slot.to_u64())
+            if !nsl.alive || soff > nsl.used || linker.core.checked_add(nsl.vaddr, soff) != .Some(va) {
+                fail .CorruptSidecar
+            }
+            if has_symtab {
+                let shndx: u16 = match nsl.kind {
+                    .Text => hh.text_shndx,
+                    .ReadOnly => hh.rodata_shndx,
+                    .Data => hh.data_shndx,
+                    _ => 0,
+                }
+                if shndx == 0 || (vis != .Default && vis != .Protected)
+                    || hh.symtab_pool.used - exp_sym_used < ELF_SYM_BYTES
+                    || hh.strtab_pool.used - exp_str_used < nlu + 1
+                    || st_off != hh.symtab_pool.off + exp_sym_used
+                    || !valid_symtab_off(hh.target, hh.symtab_pool, st_off) {
+                    fail .CorruptSidecar
+                }
+                exp_sym_used += ELF_SYM_BYTES
+                exp_str_used += nlu + 1
+            } else if st_off != 0 {
+                fail .CorruptSidecar
+            }
+        } else if slot != linker.core.NIL || soff != 0 || va != 0 || gc_rank != linker.core.NIL || st_off != 0 {
+            fail .CorruptSidecar
+        }
+        sym_nsum += nlu
+        new_syms.push(SymRecord {
+            vaddr: va, size: sz, slot_off: soff, symtab_off: st_off,
+            name_off: no, name_len: nl, slot, owner_shard: owner,
+            got_slot: linker.core.NIL, tpgot_slot: linker.core.NIL, plt_stub: linker.core.NIL,
+            tag, vis, kind, is_tls: false, export_dyn: false, is_live,
+            from_archive: false, pinned: false, gc_rank,
+        })
+        p += SYM_REC_WIDE
+    }
+    if exp_sym_used != hh.symtab_pool.used || exp_str_used != hh.strtab_pool.used {
+        fail .CorruptSidecar
+    }
+    let new_sym_order: Vec<u32> = Vec.with_capacity(n_ny)
+    for i in 0..n_ny {
+        let oi = std.bytes.load_u32_le(pay, p)
+        if oi.to_u64() >= n_ny { fail .CorruptSidecar }
+        let sy = new_syms[oi.to_u64()]
+        let nm = new_sym_name(sy, bh.n_str, app_slice)
+        if i > 0 {
+            let psy = new_syms[new_sym_order[i - 1].to_u64()]
+            if std.bytes.cmp(new_sym_name(psy, bh.n_str, app_slice), nm) != .Less {
+                fail .CorruptSidecar
+            }
+        }
+        if base_find_sym(base_raw, meta, nm) != linker.core.NIL || meta_is_bad(meta) {
+            fail .CorruptSidecar
+        }
+        new_sym_order.push(oi)
+        p += 4
+    }
+    let ye_v = sym_edits.view_of()
+    let ny_v = new_syms.view_of()
+
+    // 6. new_comdats (unique among themselves and absent from base.comdat_order).
+    let new_comdats: Vec<ComdatRecord> = Vec.with_capacity(n_nc)
+    let cd_nsum = meta.comdat_name_sum
+    if cd_nsum > name_budget { fail .CorruptSidecar }
+    for _ in 0..n_nc {
+        let cr = load_comdat_rec(pay, p)
+        let nlu = cr.name_len.to_u64()
+        if !name_in_append(cr.name_off, cr.name_len, bh.n_str, hh.n_str)
+            || nlu > name_budget - cd_nsum {
+            fail .CorruptSidecar
+        }
+        if base_has_comdat(base_raw, meta, comdat_name_in(cr, app_slice, bh.n_str)) || meta_is_bad(meta) {
+            fail .CorruptSidecar
+        }
+        cd_nsum += nlu
+        new_comdats.push(cr)
+        p += COMDAT_REC
+    }
+    if n_nc > 1 && (build_comdat_order(new_comdats.view_of(), app_slice, bh.n_str) is .None) {
+        fail .CorruptSidecar
+    }
+
+    // 7. smeta_edits (strictly ascending, exact delta against head.totals).
+    let smeta_edits: Vec<(u32, ShardCounts)> = Vec.with_capacity(n_me)
+    let ta = bh.totals.atoms
+    let ts = bh.totals.symbols
+    let tr = bh.totals.relocs
+    let tg = bh.totals.group_members
+    let nil_u = linker.core.NIL.to_u64()
+    let prev_mi: u32 = 0
+    for i in 0..n_me {
+        let idx = std.bytes.load_u32_le(pay, p)
+        if idx.to_u64() >= bh.n_smeta || (i > 0 && idx <= prev_mi) { fail .CorruptSidecar }
+        prev_mi = idx
+        let atoms = std.bytes.load_u32_le(pay, p + 4)
+        let symbols = std.bytes.load_u32_le(pay, p + 8)
+        let group_members = std.bytes.load_u32_le(pay, p + 12)
+        let relocs = std.bytes.load_u64_le(pay, p + 16)
+        if atoms == linker.core.NIL || symbols == linker.core.NIL || group_members == linker.core.NIL || relocs >= nil_u {
+            fail .CorruptSidecar
+        }
+        let bm = base_smeta_rec(base_raw, meta, idx.to_u64())
+        if meta_is_bad(meta) { fail .CorruptSidecar }
+        if atoms == bm.in_atoms && symbols == bm.in_symbols && group_members == bm.in_group_members && relocs == bm.in_relocs {
+            fail .CorruptSidecar
+        }
+        if bm.in_atoms.to_u64() > ta || bm.in_symbols.to_u64() > ts || bm.in_relocs > tr || bm.in_group_members.to_u64() > tg {
+            fail .CorruptSidecar
+        }
+        ta -= bm.in_atoms.to_u64()
+        ts -= bm.in_symbols.to_u64()
+        tr -= bm.in_relocs
+        tg -= bm.in_group_members.to_u64()
+        smeta_edits.push((idx, ShardCounts { shard: bm.shard, atoms, symbols, relocs, group_members }))
+        p += SMETA_EDIT_REC
+    }
+    // Add all new counts after subtracting all old counts (matches plan_batch_delta_view).
+    for me in smeta_edits.view_of() {
+        let sc = me.1
+        if sc.atoms.to_u64() >= nil_u - ta || sc.symbols.to_u64() >= nil_u - ts
+            || sc.relocs >= nil_u - tr || sc.group_members.to_u64() >= nil_u - tg {
+            fail .CorruptSidecar
+        }
+        ta += sc.atoms.to_u64()
+        ts += sc.symbols.to_u64()
+        tr += sc.relocs
+        tg += sc.group_members.to_u64()
+    }
+    if ta != hh.totals.atoms || ts != hh.totals.symbols || tr != hh.totals.relocs || tg != hh.totals.group_members {
+        fail .CorruptSidecar
+    }
+
+    // 8. dedge_rep_shards + dedge_add (requires canonical sorted base when replacing).
+    let dedge_rep_shards: Vec<u32> = Vec.with_capacity(n_dr)
+    for i in 0..n_dr {
+        let sh = std.bytes.load_u32_le(pay, p)
+        if sh == linker.core.NIL || (i > 0 && sh <= dedge_rep_shards[i - 1]) {
+            fail .CorruptSidecar
+        }
+        dedge_rep_shards.push(sh)
+        p += 4
+    }
+    if n_dr > 0 && !meta.dedge_sorted { fail .CorruptSidecar }
+    let dr_v = dedge_rep_shards.view_of()
+    let dedge_add: Vec<DynEdge> = Vec.with_capacity(n_da)
+    for i in 0..n_da {
+        if pay[p + DEDGE_OFF_FLAGS] > 3 { fail .CorruptSidecar }
+        let de = load_dedge_rec(pay, p)
+        if de.shard == linker.core.NIL || !sorted_u32_has(dr_v, de.shard)
+            || de.sym_idx.to_u64() >= hh.n_syms || de.src_rank >= linker.core.NIL - 1 {
+            fail .CorruptSidecar
+        }
+        let sy = ov_lookup_sym(base_raw, meta, ye_v, ny_v, de.sym_idx.to_u64())
+        let fl = EdgeFlags { strong: de.strong, imports: de.imports }
+        if !sy.is_live || !valid_edge(sy.tag, fl) {
+            fail .CorruptSidecar
+        }
+        if i > 0 && !edge_key_less(dedge_add[i - 1], de) {
+            fail .CorruptSidecar
+        }
+        dedge_add.push(de)
+        p += DEDGE_REC
+    }
+    let masked_base: u64 = 0
+    if n_dr > 0 && !any_sym_dropped {
+        let prev_hi: u64 = 0
+        for sh in dr_v {
+            let .Some((lo, hi)) = base_dedge_shard_range(base_raw, meta, sh) else {
+                fail .CorruptSidecar
+            }
+            if hi > lo {
+                if lo < prev_hi || hi - lo > bh.n_dedge - masked_base {
+                    fail .CorruptSidecar
+                }
+                prev_hi = hi
+                masked_base += hi - lo
+            }
+        }
+    } else if any_sym_dropped {
+        for i in 0..bh.n_dedge {
+            let .Some(de) = base_dedge_rec_opt(base_raw, meta, i) else {
+                fail .CorruptSidecar
+            }
+            if n_dr > 0 && de.shard != linker.core.NIL && sorted_u32_has(dr_v, de.shard) {
+                masked_base += 1
+            } else if (sy_fl[de.sym_idx.to_u64()] & 1) != 0 {
+                fail .CorruptSidecar
+            }
+        }
+    }
+    if bh.n_dedge - masked_base > MAX_REVS - n_da || hh.n_dedge != bh.n_dedge - masked_base + n_da {
+        fail .CorruptSidecar
+    }
+
+    // 9. rev_drops + 10. rev_slot_upd (strictly ascending, disjoint, sym-target only).
+    let rev_drops: Vec<u32> = Vec.with_capacity(n_rd)
+    for i in 0..n_rd {
+        let ri = std.bytes.load_u32_le(pay, p)
+        if ri.to_u64() >= bh.n_revs || (i > 0 && ri <= rev_drops[i - 1]) {
+            fail .CorruptSidecar
+        }
+        rev_drops.push(ri)
+        p += 4
+    }
+    let rev_slot_upd: Vec<(u32, u32)> = Vec.with_capacity(n_ru)
+    let dc: u64 = 0
+    for i in 0..n_ru {
+        let ri = std.bytes.load_u32_le(pay, p)
+        let nts = std.bytes.load_u32_le(pay, p + 4)
+        if ri.to_u64() >= bh.n_revs || (i > 0 && ri <= rev_slot_upd[i - 1].0) {
+            fail .CorruptSidecar
+        }
+        while dc < n_rd && rev_drops[dc] < ri { dc += 1 }
+        if dc < n_rd && rev_drops[dc] == ri { fail .CorruptSidecar }
+        let br = base_rev_rec(base_raw, meta, ri.to_u64())
+        if meta_is_bad(meta) || br.target_sym == linker.core.NIL || nts == br.target_slot {
+            fail .CorruptSidecar
+        }
+        let tsy = ov_lookup_sym(base_raw, meta, ye_v, ny_v, br.target_sym.to_u64())
+        if !tsy.is_live || nts != tsy.slot { fail .CorruptSidecar }
+        rev_slot_upd.push((ri, nts))
+        p += 8
+    }
+
+    // Cross-check unedited base symbols and surviving base revs when slots/syms changed.
+    if any_slot_mks {
+        let ec: u64 = 0
+        for si in 0..bh.n_syms {
+            if ec < n_ye && sym_edits[ec].0.to_u64() == si { ec += 1; continue }
+            let (live, sl, soff) = base_sym_live_slot_off(base_raw, meta, si)
+            if meta_is_bad(meta) { fail .CorruptSidecar }
+            if !live || sl == linker.core.NIL { continue }
+            let fl = slf_v[sl.to_u64()]
+            if fl == 0 { continue }
+            if (fl & 6) != 0 { fail .CorruptSidecar } // moved or killed
+            let .Some(ei) = find_slot_edit(se_v, sl) else { fail .CorruptSidecar }
+            if soff > slot_edits[ei].1.used { fail .CorruptSidecar }
+        }
+    }
+    // 11. extra_revs (live patchable-slot sources only, within `used`).
+    let extra_revs: Vec<RevReloc> = Vec.with_capacity(n_er)
+    let check_er_ov = !hh.has_overlap_rev && n_er > 0
+    let er_spans: Vec<SpanKey> = if check_er_ov { Vec.with_capacity(n_er) } else { [] }
+    let er_sl_fl: Vec<u8> = []
+    let er_shards: Vec<u32> = []
+    let any_er_unmoved_base = false
+    for _ in 0..n_er {
+        let .Some(kind) = dec_rev_kind(pay[p + 40]) else { fail .CorruptSidecar }
+        if kind == .RelaAddend64 { fail .CorruptSidecar }
+        let rr = RevReloc {
+            file_off: std.bytes.load_u32_le(pay, p).to_u64(),
+            vaddr: std.bytes.load_u64_le(pay, p + 4),
+            addend: linker.core.bits_to_i64(std.bytes.load_u64_le(pay, p + 12)),
+            src_slot: std.bytes.load_u32_le(pay, p + 20),
+            target_slot: std.bytes.load_u32_le(pay, p + 24),
+            target_sym: std.bytes.load_u32_le(pay, p + 28),
+            sub_slot: std.bytes.load_u32_le(pay, p + 32),
+            insn: std.bytes.load_u32_le(pay, p + 36),
+            kind,
+        }
+        let rw = kind.width()
+        if rr.src_slot == linker.core.NIL
+            || !valid_rev_bounds(rr, rw, hh.target, hh.header_len, hh.wlim, hh.n_slots, hh.n_syms) {
+            fail .CorruptSidecar
+        }
+        let sr = ov_lookup_slot(base_raw, meta, se_v, ns_v, rr.src_slot.to_u64())
+        if !sr.alive || !is_patchable_kind(sr.kind) || rr.file_off < sr.file_off
+            || !linker.core.range_ok(sr.used, rr.file_off - sr.file_off, rw)
+            || linker.core.checked_add(sr.vaddr, rr.file_off - sr.file_off) != .Some(rr.vaddr) {
+            fail .CorruptSidecar
+        }
+        if rr.target_sym != linker.core.NIL {
+            let tsy = ov_lookup_sym(base_raw, meta, ye_v, ny_v, rr.target_sym.to_u64())
+            if !tsy.is_live || rr.target_slot != tsy.slot { fail .CorruptSidecar }
+        } else if rr.target_slot != linker.core.NIL {
+            if !ov_lookup_slot(base_raw, meta, se_v, ns_v, rr.target_slot.to_u64()).alive {
+                fail .CorruptSidecar
+            }
+        }
+        if rr.sub_slot != linker.core.NIL {
+            if (kind != .Sub32 && kind != .Sub64)
+                || !ov_lookup_slot(base_raw, meta, se_v, ns_v, rr.sub_slot.to_u64()).alive {
+                fail .CorruptSidecar
+            }
+        }
+        if check_er_ov {
+            er_spans.push(SpanKey { lo: rr.file_off, hi: rr.file_off + rw })
+            let ssu = rr.src_slot.to_u64()
+            // Slots are pairwise disjoint and NIL-src base revs are disjoint from
+            // all slots and slabs, so an extra_rev can overlap a surviving base
+            // rev only inside the same unmoved, non-shrunk, live base slot.
+            if ssu < bh.n_slots && !(any_slot_mks && slf_v[ssu] != 0) {
+                if er_sl_fl.is_empty() { er_sl_fl = Vec.filled(bh.n_slots, 0) }
+                if er_sl_fl[ssu] == 0 {
+                    er_sl_fl[ssu] = 1
+                    er_shards.push(sr.shard)
+                }
+                any_er_unmoved_base = true
+            }
+        }
+        extra_revs.push(rr)
+        p += EXTRA_REV_REC
+    }
+    if er_spans.len() > 1 {
+        er_spans.sort()
+        for i in 1..er_spans.len() {
+            if er_spans[i].lo < er_spans[i - 1].hi { fail .CorruptSidecar }
+        }
+    }
+    let er_sp_v = er_spans.view_of()
+    let er_slf_v = er_sl_fl.view_of()
+
+    // Single pass over surviving base revs for slot/sym invalidation and
+    // (when `!hh.has_overlap_rev`) overlap with `extra_revs`.
+    if !any_slot_mks && !any_sym_dropped && !any_sym_slot_chg && any_er_unmoved_base {
+        if er_shards.len() > 1 { er_shards.sort() }
+        if base_rev_ranges_for_shards(base_raw, meta, er_shards.view_of()) is .Some(ranges) {
+            let rdc: u64 = 0
+            for rg in ranges.view_of() {
+                let lo = rg.0
+                let hi = rg.1
+                while rdc < n_rd && rev_drops[rdc].to_u64() < lo { rdc += 1 }
+                for ri in lo..hi {
+                    if rdc < n_rd && rev_drops[rdc].to_u64() == ri { rdc += 1; continue }
+                    let ss = base_rev_src_slot(base_raw, meta, ri)
+                    if ss == linker.core.NIL || meta_is_bad(meta) {
+                        meta_mark_bad(meta)
+                        fail .CorruptSidecar
+                    }
+                    if er_slf_v[ss.to_u64()] != 0 {
+                        let (blo, bhi) = base_rev_span(base_raw, meta, ri)
+                        if sorted_spans_overlap(er_sp_v, blo, bhi) {
+                            fail .CorruptSidecar
+                        }
+                    }
+                    if meta_is_bad(meta) { fail .CorruptSidecar }
+                }
+            }
+        } else {
+            if meta_is_bad(meta) { fail .CorruptSidecar }
+            let rdc: u64 = 0
+            for ri in 0..bh.n_revs {
+                if rdc < n_rd && rev_drops[rdc].to_u64() == ri { rdc += 1; continue }
+                let ss = base_rev_src_slot(base_raw, meta, ri)
+                if ss != linker.core.NIL && er_slf_v[ss.to_u64()] != 0 {
+                    let (blo, bhi) = base_rev_span(base_raw, meta, ri)
+                    if sorted_spans_overlap(er_sp_v, blo, bhi) {
+                        fail .CorruptSidecar
+                    }
+                }
+                if meta_is_bad(meta) { fail .CorruptSidecar }
+            }
+        }
+    } else if any_slot_mks || any_sym_dropped || any_sym_slot_chg {
+        let rdc: u64 = 0
+        let ruc: u64 = 0
+        for ri in 0..bh.n_revs {
+            if rdc < n_rd && rev_drops[rdc].to_u64() == ri { rdc += 1; continue }
+            let (ss, rts, rtsym, rsub, is_csym) = base_rev_refs(base_raw, meta, ri)
+            if meta_is_bad(meta) { fail .CorruptSidecar }
+            let has_upd = ruc < n_ru && rev_slot_upd[ruc].0.to_u64() == ri
+            let upd_ts = if has_upd { let v = rev_slot_upd[ruc].1; ruc += 1; v } else { linker.core.NIL }
+            if ss != linker.core.NIL {
+                let ssu = ss.to_u64()
+                if any_slot_mks && slf_v[ssu] != 0 {
+                    fail .CorruptSidecar
+                }
+                if any_er_unmoved_base && er_slf_v[ssu] != 0 {
+                    let (blo, bhi) = base_rev_span(base_raw, meta, ri)
+                    if sorted_spans_overlap(er_sp_v, blo, bhi) {
+                        fail .CorruptSidecar
+                    }
+                }
+            }
+            if rtsym != linker.core.NIL {
+                if !sy_fl.is_empty() {
+                    let yf = sy_fl[rtsym.to_u64()]
+                    if (yf & 1) != 0 { fail .CorruptSidecar }
+                    if (yf & 2) != 0 {
+                        let eff_ts = if has_upd {
+                            upd_ts
+                        } else if is_csym {
+                            base_sym_slot(base_raw, meta, rtsym.to_u64())
+                        } else {
+                            rts
+                        }
+                        let tsy = ov_lookup_sym(base_raw, meta, ye_v, ny_v, rtsym.to_u64())
+                        if eff_ts != tsy.slot { fail .CorruptSidecar }
+                    }
+                }
+                // Extended symbol-target base revs may carry an explicit target_slot
+                // distinct from S.slot; reject it if that effective slot was killed.
+                if any_slot_mks && !is_csym {
+                    let eff_ts = if has_upd { upd_ts } else { rts }
+                    if eff_ts != linker.core.NIL && eff_ts.to_u64() < bh.n_slots && (slf_v[eff_ts.to_u64()] & 2) != 0 {
+                        fail .CorruptSidecar
+                    }
+                }
+            } else if any_slot_mks && rts != linker.core.NIL && (slf_v[rts.to_u64()] & 2) != 0 {
+                fail .CorruptSidecar
+            }
+            if any_slot_mks && rsub != linker.core.NIL && (slf_v[rsub.to_u64()] & 2) != 0 {
+                fail .CorruptSidecar
+            }
+        }
+    }
+
+    // 12. strtab_append.
+    if p + n_sa != pay.len() { fail .CorruptSidecar }
+    let strtab_append: Vec<u8> = Vec.with_capacity(n_sa)
+    if n_sa > 0 { strtab_append.push_bytes(app_slice) }
+
+    let ov = DeltaOverlay {
+        delta_gens: bind.delta_gens, any_owner_chg,
+        slabs, slot_edits, new_slots, sym_edits, new_syms, new_sym_order,
+        new_comdats, smeta_edits, dedge_rep_shards, dedge_add,
+        rev_drops, rev_slot_upd, extra_revs, strtab_append,
+    }
+    if meta_is_bad(meta) || !compacted_overlay_fits(base_raw, meta, hh, ov) || meta_is_bad(meta) {
+        fail .CorruptSidecar
+    }
+    ov
+}
+
+/// Open and strictly validate a v14 Shape B (`FLAG_DELTA`) head paired with its
+/// immutable Shape A `base_raw` (serial). The returned `StateView` borrows only
+/// `base_raw`; the compact overlay is owned.
+pub fn StateView.open_delta(base_raw: [u8], head_raw: [u8]) -> StateView from { base_raw } fails { FallbackReason } {
+    let (hh, head_stamps) = decode_manifest_verified(head_raw, true)?
+    let .Some(bind) = hh.base_bind.clone() else { fail .CorruptSidecar }
+    if base_raw.len() != bind.base_len { fail .CorruptSidecar }
+    let hd = sidecar_digest(head_raw[hh.body_off..hh.body_end])
+    if !std.bytes.eq(hd[0..32], hh.payload_digest[0..32]) { fail .CorruptSidecar }
+    let (bh, base_stamps) = decode_manifest_verified(base_raw, false)?
+    check_delta_headers(base_raw, bh, base_stamps.view_of(), head_raw, hh, head_stamps.view_of(), bind)?
+    verify_base_chunks(base_raw, bh)?
+    verify_stamp_strs_match(base_raw, bh, base_stamps.view_of())?
+    let lay = base_layout_of(bh)
+    let bv = validate_base_body(base_raw, bh, lay)?
+    let meta = MappedMeta {
+        lay, base_hdr: move bh, base_slabs: bv.slabs,
+        slot_name_sum: bv.slot_name_sum, sym_name_sum: bv.sym_name_sum,
+        comdat_name_sum: bv.comdat_name_sum, dedge_sorted: bv.dedge_sorted,
+        revs_by_shard: bv.revs_by_shard,
+        n_dedge_live: hh.n_dedge, stamps: head_stamps, ov: .None, lazy: .None,
+    }
+    let ov = decode_and_validate_overlay(base_raw, meta, head_raw, hh, bind)?
+    meta.ov = .Some(move ov)
+    make_mapped_view(base_raw, hh, move meta)
+}
+
+/// Parallel twin of `StateView.open_delta` using up to `threads` workers
+/// (clamped to 64). Delegates to `StateView.open_delta` when `threads <= 1`.
+pub fn StateView.open_delta_par(base_raw: [u8], head_raw: [u8], threads: u32) -> StateView from { base_raw } needs { std.tasks.Tasks } fails { FallbackReason } {
+    if threads <= 1 {
+        return StateView.open_delta(base_raw, head_raw)?
+    }
+    let (hh, head_stamps) = decode_manifest_verified(head_raw, true)?
+    let .Some(bind) = hh.base_bind.clone() else { fail .CorruptSidecar }
+    if base_raw.len() != bind.base_len { fail .CorruptSidecar }
+    let hd = sidecar_digest_par(head_raw[hh.body_off..hh.body_end], threads)
+    if !std.bytes.eq(hd[0..32], hh.payload_digest[0..32]) { fail .CorruptSidecar }
+    let (bh, base_stamps) = decode_manifest_verified(base_raw, false)?
+    check_delta_headers(base_raw, bh, base_stamps.view_of(), head_raw, hh, head_stamps.view_of(), bind)?
+    verify_base_chunks_par(base_raw, bh, threads)?
+    verify_stamp_strs_match(base_raw, bh, base_stamps.view_of())?
+    let lay = base_layout_of(bh)
+    let bv = validate_base_body_par(base_raw, bh, lay, threads)?
+    let meta = MappedMeta {
+        lay, base_hdr: move bh, base_slabs: bv.slabs,
+        slot_name_sum: bv.slot_name_sum, sym_name_sum: bv.sym_name_sum,
+        comdat_name_sum: bv.comdat_name_sum, dedge_sorted: bv.dedge_sorted,
+        revs_by_shard: bv.revs_by_shard,
+        n_dedge_live: hh.n_dedge, stamps: head_stamps, ov: .None, lazy: .None,
+    }
+    let ov = decode_and_validate_overlay(base_raw, meta, head_raw, hh, bind)?
+    meta.ov = .Some(move ov)
+    make_mapped_view(base_raw, hh, move meta)
+}
+
+/// Open a v14 Shape B (`FLAG_DELTA`) head paired with `base_raw` using eager
+/// verification of the compact delta head and manifest-authenticated on-demand
+/// per-chunk SHA-256 verification of `base_raw` (delegates to eager base
+/// verification when `bh.n_chunks == 0`). Same lazy-error and `verify_full*`
+/// contract as `StateView.open_lazy`.
+pub fn StateView.open_delta_lazy(base_raw: [u8], head_raw: [u8]) -> StateView from { base_raw } fails { FallbackReason } {
+    let (hh, head_stamps) = decode_manifest_verified(head_raw, true)?
+    let .Some(bind) = hh.base_bind.clone() else { fail .CorruptSidecar }
+    if base_raw.len() != bind.base_len { fail .CorruptSidecar }
+    let hd = sidecar_digest(head_raw[hh.body_off..hh.body_end])
+    if !std.bytes.eq(hd[0..32], hh.payload_digest[0..32]) { fail .CorruptSidecar }
+    let (bh, base_stamps) = decode_manifest_verified(base_raw, false)?
+    check_delta_headers(base_raw, bh, base_stamps.view_of(), head_raw, hh, head_stamps.view_of(), bind)?
+    let meta = if bh.n_chunks == 0 {
+        verify_base_chunks(base_raw, bh)?
+        verify_stamp_strs_match(base_raw, bh, base_stamps.view_of())?
+        let lay = base_layout_of(bh)
+        let bv = validate_base_body(base_raw, bh, lay)?
+        MappedMeta {
+            lay, base_hdr: move bh, base_slabs: bv.slabs,
+            slot_name_sum: bv.slot_name_sum, sym_name_sum: bv.sym_name_sum,
+            comdat_name_sum: bv.comdat_name_sum, dedge_sorted: bv.dedge_sorted,
+            revs_by_shard: bv.revs_by_shard,
+            n_dedge_live: hh.n_dedge, stamps: head_stamps, ov: .None, lazy: .None,
+        }
+    } else {
+        make_lazy_base_meta(base_raw, move bh, move head_stamps, hh.n_dedge)?
+    }
+    let ov = decode_and_validate_overlay(base_raw, meta, head_raw, hh, bind)?
+    if meta_is_bad(meta) { fail .CorruptSidecar }
+    meta.ov = .Some(move ov)
+    make_mapped_view(base_raw, hh, move meta)
+}
+
+// --- Deterministic delta sizing, commit folding, encoding, and compaction ---
+
+priv fn overlay_payload_len(ov: DeltaOverlay) -> u64 {
+    DELTA_HDR_BYTES
+        + ov.slabs.len() * SLAB_REC
+        + ov.slot_edits.len() * SLOT_EDIT_REC
+        + ov.new_slots.len() * SLOT_REC_WIDE
+        + ov.sym_edits.len() * SYM_EDIT_REC
+        + ov.new_syms.len() * (SYM_REC_WIDE + 4)
+        + ov.new_comdats.len() * COMDAT_REC
+        + ov.smeta_edits.len() * SMETA_EDIT_REC
+        + ov.dedge_rep_shards.len() * 4
+        + ov.dedge_add.len() * DEDGE_REC
+        + ov.rev_drops.len() * 4
+        + ov.rev_slot_upd.len() * 8
+        + ov.extra_revs.len() * EXTRA_REV_REC
+        + ov.strtab_append.len()
+}
+
+/// Deterministic pre-write policy check (independent of `threads` and
+/// `hash_seed`): returns `true` iff `v` is a mapped v14 view whose base is at
+/// least `DELTA_MIN_BASE_BYTES`, `delta_gens + 1 <= MAX_DELTA_GENS`, `c`'s
+/// dynamic-edge update fits a delta, and the pre-prune overlay-payload upper
+/// bound (including `n_retags` post-write slot retags) fits `delta_payload_cap`.
+pub fn StateView.can_encode_delta(v: StateView, c: StateCommit, n_retags: u64) -> bool {
+    let .Mapped { raw, meta } = v.backing else { return false }
+    if meta_is_bad(meta) || !c.src_is_mapped || !std.bytes.eq(c.src_digest[0..32], v.src_digest[0..32]) { return false }
+    let blen = raw.len()
+    if blen < DELTA_MIN_BASE_BYTES { return false }
+    let (add_dr, add_da) = match c.next_dyn_edges {
+        .Unchanged => (0u64, 0u64),
+        .ReplaceShards { shards, add, new_len: _ } => {
+            if !meta.dedge_sorted { return false }
+            (shards.len(), add.len())
+        }
+        .Full => return false,
+    }
+    let (prev_g, p_se, p_ns, p_ye, p_ny, p_nc, p_me, p_dr, p_da, p_rd, p_ru, p_er, p_sa) = match meta.ov {
+        .None => (0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64),
+        .Some(o) => (
+            o.delta_gens, o.slot_edits.len(), o.new_slots.len(), o.sym_edits.len(),
+            o.new_syms.len(), o.new_comdats.len(), o.smeta_edits.len(),
+            o.dedge_rep_shards.len(), o.dedge_add.len(), o.rev_drops.len(),
+            o.rev_slot_upd.len(), o.extra_revs.len(), o.strtab_append.len(),
+        ),
+    }
+    if prev_g >= MAX_DELTA_GENS { return false }
+    let cap = delta_payload_cap(blen)
+    // Checked upper bound: every count is <= MAX_REVS (8M), guard n_retags explicitly.
+    if n_retags > MAX_SLOTS { return false }
+    let ub = DELTA_HDR_BYTES
+        + c.slabs.len() * SLAB_REC
+        + (p_se + c.slot_edits.len() + n_retags) * SLOT_EDIT_REC
+        + (p_ns + c.new_slots.len()) * SLOT_REC_WIDE
+        + (p_ye + c.sym_edits.len()) * SYM_EDIT_REC
+        + (p_ny + c.new_syms.len()) * (SYM_REC_WIDE + 4)
+        + (p_nc + c.new_comdats.len()) * COMDAT_REC
+        + (p_me + c.smeta_edits.len()) * SMETA_EDIT_REC
+        + (p_dr + add_dr) * 4
+        + (p_da + add_da) * DEDGE_REC
+        + (p_rd + c.rev_drops.len()) * 4
+        + (p_ru + c.rev_slot_updates.len()) * 8
+        + (p_er + c.fresh_revs.len()) * EXTRA_REV_REC
+        + (p_sa + c.strtab_append.len())
+    if ub > cap { return false }
+    let m_len = HDR_BYTES + BASE_BIND_BYTES + meta.base_hdr.n_stamps * STAMP_REC + meta.base_hdr.n_stamp_str + DIGEST_BYTES
+    m_len <= MAX_SIDECAR_BYTES && ub <= MAX_SIDECAR_BYTES - m_len
+}
+
+priv fn validate_commit_args(
+    v: StateView, plan: PatchPlan, c: StateCommit,
+    retags: [(u32, u64, u64)], stamps_in: [InputStamp], updates: [StampUpdate],
+    cm: CommitMeta,
+) -> Vec<InputStamp> fails { linker.core.Error } {
+    c.validate_for_view(v, plan) catch {
+        r => fail linker.core.Error.of(.Internal, "ldincr", "StateCommit does not match StateView/PatchPlan ($r)")
+    }
+    if retags.len() != plan.retag_slots.len() {
+        fail linker.core.Error.of(.Internal, "ldincr", "retags length does not match plan.retag_slots")
+    }
+    for i in 0..retags.len() {
+        if retags[i].0 != plan.retag_slots[i] {
+            fail linker.core.Error.of(.Internal, "ldincr", "retags slot index mismatch")
+        }
+    }
+    if cm.header_tag != v.header_tag && !(v.target == .MachArm64 && v.uuid_off != 0) {
+        fail linker.core.Error.of(.Internal, "ldincr", "header_tag changed on non-UUID target")
+    }
+    if !cm.has_out_id && (cm.out_dev != 0 || cm.out_ino != 0 || cm.out_mtime_ns != 0 || cm.out_ctime_ns != 0) {
+        fail linker.core.Error.of(.Internal, "ldincr", "non-zero output identity without has_out_id")
+    }
+    let out: Vec<InputStamp> = Vec.with_capacity(stamps_in.len())
+    for st in stamps_in { out.push(st.clone()) }
+    for u in updates {
+        let ui = u.idx.to_u64()
+        if ui >= out.len() || out[ui].kind != .Object {
+            fail linker.core.Error.of(.Internal, "ldincr", "invalid StampUpdate index or non-Object stamp")
+        }
+        out[ui].file_len = u.file_len
+        out[ui].mtime_ns = u.mtime_ns
+        out[ui].ctime_ns = u.ctime_ns
+        out[ui].inode = u.inode
+        out[ui].dev = u.dev
+        out[ui].content_sha256 = u.content_sha256
+    }
+    out
+}
+
+priv fn merge_sorted_u32(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] { out.push(a[i]); i += 1 }
+        else if b[j] < a[i] { out.push(b[j]); j += 1 }
+        else { out.push(a[i]); i += 1; j += 1 }
+    }
+    while i < a.len() { out.push(a[i]); i += 1 }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}
+
+priv fn fold_commit_overlay(
+    base_raw: [u8], meta: MappedMeta, c: StateCommit, retags: [(u32, u64, u64)],
+) -> (DeltaOverlay, u64) fails { linker.core.Error } {
+    let bh = meta.base_hdr
+    let nb_slots = bh.n_slots
+    let nb_syms = bh.n_syms
+    let nb_revs = bh.n_revs
+    let nb_str = bh.n_str
+    let empty_se: [(u32, SlotRecord)] = []
+    let empty_ye: [(u32, SymRecord)] = []
+    let empty_me: [(u32, ShardCounts)] = []
+    let empty_u32: [u32] = []
+    let empty_up: [(u32, u32)] = []
+    let empty_de: [DynEdge] = []
+    let empty_er: [RevReloc] = []
+
+    let prev_gens: u32 = match meta.ov { .Some(o) => o.delta_gens, .None => 0 }
+    let p_se = match meta.ov { .Some(o) => o.slot_edits.view_of(), .None => empty_se }
+    let p_ye = match meta.ov { .Some(o) => o.sym_edits.view_of(), .None => empty_ye }
+    let p_me = match meta.ov { .Some(o) => o.smeta_edits.view_of(), .None => empty_me }
+    let p_dr = match meta.ov { .Some(o) => o.dedge_rep_shards.view_of(), .None => empty_u32 }
+    let p_da = match meta.ov { .Some(o) => o.dedge_add.view_of(), .None => empty_de }
+    let p_rd = match meta.ov { .Some(o) => o.rev_drops.view_of(), .None => empty_u32 }
+    let p_ru = match meta.ov { .Some(o) => o.rev_slot_upd.view_of(), .None => empty_up }
+    let p_er = match meta.ov { .Some(o) => o.extra_revs.view_of(), .None => empty_er }
+
+    // 1. Slots: merge prior slot_edits + commit.slot_edits + retags; update prior new_slots; append new_slots.
+    let new_slots: Vec<SlotRecord> = match meta.ov {
+        .Some(o) => o.new_slots.clone(),
+        .None => [],
+    }
+    let merged_se: Vec<(u32, SlotRecord)> = Vec.with_capacity(p_se.len() + c.slot_edits.len() + retags.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < c.slot_edits.len() && c.slot_edits[j].0.to_u64() < nb_slots {
+        let cj = c.slot_edits[j].0
+        while i < p_se.len() && p_se[i].0 < cj {
+            merged_se.push((p_se[i].0, p_se[i].1.clone()))
+            i += 1
+        }
+        if i < p_se.len() && p_se[i].0 == cj { i += 1 }
+        merged_se.push((cj, c.slot_edits[j].1.clone()))
+        j += 1
+    }
+    while i < p_se.len() {
+        merged_se.push((p_se[i].0, p_se[i].1.clone()))
+        i += 1
+    }
+    while j < c.slot_edits.len() {
+        let idx = c.slot_edits[j].0.to_u64() - nb_slots
+        new_slots[idx] = c.slot_edits[j].1.clone()
+        j += 1
+    }
+    for sr in c.new_slots.view_of() { new_slots.push(sr.clone()) }
+    // Apply post-write retags (on both base slots and prior new_slots) BEFORE pruning.
+    if !retags.is_empty() {
+        let rt_add: Vec<(u32, SlotRecord)> = []
+        for rt in retags {
+            let ri = rt.0.to_u64()
+            if ri >= nb_slots {
+                new_slots[ri - nb_slots].tag = rt.1
+                new_slots[ri - nb_slots].tag2 = rt.2
+            } else if find_slot_edit(merged_se.view_of(), rt.0) is .Some(ei) {
+                merged_se[ei].1.tag = rt.1
+                merged_se[ei].1.tag2 = rt.2
+            } else {
+                let sr = base_slot_rec(base_raw, meta, ri)
+                sr.tag = rt.1
+                sr.tag2 = rt.2
+                rt_add.push((rt.0, move sr))
+            }
+        }
+        if !rt_add.is_empty() {
+            for e in move rt_add { merged_se.push(move e) }
+            merged_se = sort_slot_edits(move merged_se)
+        }
+    }
+    let slot_edits: Vec<(u32, SlotRecord)> = Vec.with_capacity(merged_se.len())
+    for e in move merged_se {
+        let bs = base_slot_rec(base_raw, meta, e.0.to_u64())
+        if e.1 != bs { slot_edits.push(move e) }
+    }
+
+    // 2. Symbols: merge prior sym_edits + commit.sym_edits (pruning unchanged), update/append new_syms.
+    let new_syms: Vec<SymRecord> = match meta.ov {
+        .Some(o) => o.new_syms.clone(),
+        .None => [],
+    }
+    let prev_ny = new_syms.len()
+    let sym_edits: Vec<(u32, SymRecord)> = Vec.with_capacity(p_ye.len() + c.sym_edits.len())
+    let any_owner_chg = false
+    let yi: u64 = 0
+    let yj: u64 = 0
+    while yj < c.sym_edits.len() && c.sym_edits[yj].0.to_u64() < nb_syms {
+        let cj = c.sym_edits[yj].0
+        while yi < p_ye.len() && p_ye[yi].0 < cj {
+            let os = base_sym_rec(base_raw, meta, p_ye[yi].0.to_u64())
+            if p_ye[yi].1 != os {
+                if p_ye[yi].1.owner_shard != os.owner_shard { any_owner_chg = true }
+                sym_edits.push((p_ye[yi].0, p_ye[yi].1.clone()))
+            }
+            yi += 1
+        }
+        if yi < p_ye.len() && p_ye[yi].0 == cj { yi += 1 }
+        let os = base_sym_rec(base_raw, meta, cj.to_u64())
+        if c.sym_edits[yj].1 != os {
+            if c.sym_edits[yj].1.owner_shard != os.owner_shard { any_owner_chg = true }
+            sym_edits.push((cj, c.sym_edits[yj].1.clone()))
+        }
+        yj += 1
+    }
+    while yi < p_ye.len() {
+        let os = base_sym_rec(base_raw, meta, p_ye[yi].0.to_u64())
+        if p_ye[yi].1 != os {
+            if p_ye[yi].1.owner_shard != os.owner_shard { any_owner_chg = true }
+            sym_edits.push((p_ye[yi].0, p_ye[yi].1.clone()))
+        }
+        yi += 1
+    }
+    while yj < c.sym_edits.len() {
+        new_syms[c.sym_edits[yj].0.to_u64() - nb_syms] = c.sym_edits[yj].1.clone()
+        yj += 1
+    }
+    for sy in c.new_syms.view_of() { new_syms.push(sy.clone()) }
+
+    // 3. strtab_append + merged new_sym_order.
+    let strtab_append: Vec<u8> = match meta.ov {
+        .Some(o) => {
+            let v: Vec<u8> = Vec.with_capacity(o.strtab_append.len() + c.strtab_append.len())
+            v.push_bytes(o.strtab_append.view_of())
+            v
+        }
+        .None => Vec.with_capacity(c.strtab_append.len()),
+    }
+    if !c.strtab_append.is_empty() { strtab_append.push_bytes(c.strtab_append.view_of()) }
+    let p_no = match meta.ov { .Some(o) => o.new_sym_order.view_of(), .None => empty_u32 }
+    let new_sym_order: Vec<u32> = if c.new_syms.is_empty() {
+        let v: Vec<u32> = Vec.with_capacity(p_no.len())
+        for x in p_no { v.push(x) }
+        v
+    } else {
+        let app_v = strtab_append.view_of()
+        let a_no = c.added_sym_order.view_of()
+        let v: Vec<u32> = Vec.with_capacity(p_no.len() + a_no.len())
+        let ai: u64 = 0
+        let bi: u64 = 0
+        while ai < p_no.len() && bi < a_no.len() {
+            let ia = p_no[ai]
+            let ib = (prev_ny + a_no[bi].to_u64()).to_u32()
+            let na = new_sym_name(new_syms[ia.to_u64()], nb_str, app_v)
+            let nb = new_sym_name(new_syms[ib.to_u64()], nb_str, app_v)
+            if std.bytes.cmp(na, nb) == .Less { v.push(ia); ai += 1 }
+            else { v.push(ib); bi += 1 }
+        }
+        while ai < p_no.len() { v.push(p_no[ai]); ai += 1 }
+        while bi < a_no.len() { v.push((prev_ny + a_no[bi].to_u64()).to_u32()); bi += 1 }
+        v
+    }
+
+    // 4. new_comdats.
+    let new_comdats: Vec<ComdatRecord> = match meta.ov {
+        .Some(o) => o.new_comdats.clone(),
+        .None => [],
+    }
+    for nc in c.new_comdats.view_of() { new_comdats.push(nc) }
+
+    // 5. smeta_edits (both sorted strictly ascending; prune unchanged vs base).
+    let smeta_edits: Vec<(u32, ShardCounts)> = Vec.with_capacity(p_me.len() + c.smeta_edits.len())
+    let mi: u64 = 0
+    let mj: u64 = 0
+    while mi < p_me.len() || mj < c.smeta_edits.len() {
+        let (idx, sc) = if mj >= c.smeta_edits.len() || (mi < p_me.len() && p_me[mi].0 < c.smeta_edits[mj].0) {
+            let e = p_me[mi]; mi += 1; e
+        } else {
+            if mi < p_me.len() && p_me[mi].0 == c.smeta_edits[mj].0 { mi += 1 }
+            let e = c.smeta_edits[mj]; mj += 1; e
+        }
+        let bm = base_smeta_rec(base_raw, meta, idx.to_u64())
+        if sc.atoms != bm.in_atoms || sc.symbols != bm.in_symbols
+            || sc.group_members != bm.in_group_members || sc.relocs != bm.in_relocs {
+            smeta_edits.push((idx, sc))
+        }
+    }
+
+    // 6. dyn_edges (Unchanged or ReplaceShards; Full is handled by materialize_commit).
+    let (dedge_rep_shards, dedge_add, n_dedge_live) = match c.next_dyn_edges {
+        .Unchanged => {
+            let r: Vec<u32> = Vec.with_capacity(p_dr.len())
+            for x in p_dr { r.push(x) }
+            let a: Vec<DynEdge> = Vec.with_capacity(p_da.len())
+            for x in p_da { a.push(x) }
+            (r, a, meta.n_dedge_live)
+        }
+        .ReplaceShards { shards, add, new_len } => {
+            let sv = shards.view_of()
+            let r = merge_sorted_u32(p_dr, sv)
+            let a: Vec<DynEdge> = Vec.with_capacity(p_da.len() + add.len())
+            let di: u64 = 0
+            let dj: u64 = 0
+            while di < p_da.len() {
+                let de = p_da[di]
+                if sorted_u32_has(sv, de.shard) { di += 1; continue }
+                while dj < add.len() && edge_key_less(add[dj], de) {
+                    a.push(add[dj]); dj += 1
+                }
+                a.push(de)
+                di += 1
+            }
+            while dj < add.len() { a.push(add[dj]); dj += 1 }
+            (r, a, new_len)
+        }
+        .Full { edges } => {
+            let r: Vec<u32> = []
+            let a: Vec<DynEdge> = []
+            (r, a, edges.len())
+        }
+    }
+
+    // 7. Reverse relocations: split physical indices into base (< nb_revs) and prior extras (>= nb_revs).
+    let base_new_drops: Vec<u32> = []
+    let extra_dead: Vec<bool> = if p_er.is_empty() { [] } else { Vec.filled(p_er.len(), false) }
+    for d in c.rev_drops.view_of() {
+        let du = d.to_u64()
+        if du < nb_revs {
+            base_new_drops.push(d)
+        } else if du - nb_revs < extra_dead.len() {
+            extra_dead[du - nb_revs] = true
+        } else {
+            fail linker.core.Error.of(.Internal, "ldincr", "rev_drops index out of bounds")
+        }
+    }
+    let rev_drops = merge_sorted_u32(p_rd, base_new_drops.view_of())
+    if rev_drops.len() != p_rd.len() + base_new_drops.len() {
+        fail linker.core.Error.of(.Internal, "ldincr", "duplicate base rev_drop in StateCommit")
+    }
+
+    let extra_work: Vec<RevReloc> = Vec.with_capacity(p_er.len())
+    for er in p_er { extra_work.push(er) }
+    let base_new_upd: Vec<(u32, u32)> = []
+    for u in c.rev_slot_updates.view_of() {
+        let uu = u.0.to_u64()
+        if uu < nb_revs {
+            base_new_upd.push(u)
+        } else if uu - nb_revs < extra_work.len() && !extra_dead[uu - nb_revs] {
+            extra_work[uu - nb_revs].target_slot = u.1
+        } else {
+            fail linker.core.Error.of(.Internal, "ldincr", "rev_slot_updates index invalid or dropped")
+        }
+    }
+    let rev_slot_upd: Vec<(u32, u32)> = Vec.with_capacity(p_ru.len() + base_new_upd.len())
+    let ui: u64 = 0
+    let uj: u64 = 0
+    let dc: u64 = 0
+    while ui < p_ru.len() || uj < base_new_upd.len() {
+        let (ri, nts) = if uj >= base_new_upd.len() || (ui < p_ru.len() && p_ru[ui].0 < base_new_upd[uj].0) {
+            let e = p_ru[ui]; ui += 1; e
+        } else {
+            if ui < p_ru.len() && p_ru[ui].0 == base_new_upd[uj].0 { ui += 1 }
+            let e = base_new_upd[uj]; uj += 1; e
+        }
+        while dc < rev_drops.len() && rev_drops[dc] < ri { dc += 1 }
+        if dc < rev_drops.len() && rev_drops[dc] == ri { continue } // discard superseded update on dropped rev
+        let br = base_rev_rec(base_raw, meta, ri.to_u64())
+        if nts != br.target_slot {
+            rev_slot_upd.push((ri, nts))
+        }
+    }
+    let extra_revs: Vec<RevReloc> = Vec.with_capacity(extra_work.len() + c.fresh_revs.len())
+    for ei in 0..extra_work.len() {
+        if !extra_dead[ei] { extra_revs.push(extra_work[ei]) }
+    }
+    for fr in c.fresh_revs.view_of() { extra_revs.push(fr) }
+
+    let ov = DeltaOverlay {
+        delta_gens: prev_gens + 1, any_owner_chg,
+        slabs: c.slabs.clone(), slot_edits, new_slots, sym_edits, new_syms, new_sym_order,
+        new_comdats, smeta_edits, dedge_rep_shards, dedge_add,
+        rev_drops, rev_slot_upd, extra_revs, strtab_append,
+    }
+    if meta_is_bad(meta) {
+        fail linker.core.Error.of(.Internal, "ldincr", "base sidecar verification failed (CorruptSidecar)")
+    }
+    (ov, n_dedge_live)
+}
+
+/// Encode a deterministic v14 Shape B (`FLAG_DELTA`) cumulative delta head
+/// applying `c`, `retags`, `stamp_updates`, and `cm` onto mapped `v`.
+/// Borrows `c` so callers can still fall back to `encode_compact_par` if
+/// sibling `.base` promotion is declined.
+pub fn StateView.encode_delta(
+    v: StateView,
+    plan: PatchPlan,
+    c: StateCommit,
+    retags: [(u32, u64, u64)],
+    stamp_updates: [StampUpdate],
+    cm: CommitMeta,
+) -> Vec<u8> fails { linker.core.Error } {
+    let .Mapped { raw, meta } = v.backing else {
+        fail linker.core.Error.of(.Internal, "ldincr", "encode_delta requires a mapped StateView")
+    }
+    match c.next_dyn_edges {
+        .Full => fail linker.core.Error.limit("ldincr", "delta head cannot carry full unsorted dyn_edges rewrite"),
+        .ReplaceShards => {
+            if !meta.dedge_sorted {
+                fail linker.core.Error.limit("ldincr", "delta head requires sorted base dyn_edges")
+            }
+        }
+        .Unchanged => {}
+    }
+    let stamps = validate_commit_args(v, plan, c, retags, meta.stamps.view_of(), stamp_updates, cm)?
+    let (ov, n_dedge_live) = fold_commit_overlay(raw, meta, c, retags)?
+    if ov.delta_gens > MAX_DELTA_GENS {
+        fail linker.core.Error.limit("ldincr", "delta head exceeds MAX_DELTA_GENS")
+    }
+    let pay_len = overlay_payload_len(ov)
+    if pay_len > MAX_DELTA_PAYLOAD_BYTES {
+        fail linker.core.Error.limit("ldincr", "delta head payload exceeds 4 MiB limit")
+    }
+    let bh = meta.base_hdr
+    let stamps_off = HDR_BYTES + BASE_BIND_BYTES
+    let stamp_str_off = stamps_off + stamps.len() * STAMP_REC
+    let manifest_end = stamp_str_off + bh.n_stamp_str
+    let body_off = manifest_end + DIGEST_BYTES
+    if body_off > MAX_SIDECAR_BYTES || pay_len > MAX_SIDECAR_BYTES - body_off {
+        fail linker.core.Error.limit("ldincr", "delta head exceeds 128 MiB size limit")
+    }
+    let total = body_off + pay_len
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let p: u64 = body_off
+    {
+        let dst = out.slice_mut(0, total)
+        // base_bind [464..544)
+        std.bytes.store_u64_le_slice(mut dst, HDR_BYTES, raw.len())
+        let _ = std.slice.copy_bytes(mut dst[HDR_BYTES + 8..HDR_BYTES + 40], bh.manifest_digest[0..32])
+        let _ = std.slice.copy_bytes(mut dst[HDR_BYTES + 40..HDR_BYTES + 72], bh.payload_digest[0..32])
+        std.bytes.store_u32_le_slice(mut dst, HDR_BYTES + 72, ov.delta_gens)
+        std.bytes.store_u32_le_slice(mut dst, HDR_BYTES + 76, 0)
+        if !stamps.is_empty() {
+            encode_stamps_into(mut dst[stamps_off..stamp_str_off], stamps.view_of())
+        }
+        if bh.n_stamp_str > 0 {
+            let _ = std.slice.copy_bytes(mut dst[stamp_str_off..manifest_end], raw[bh.stamp_str_off..bh.manifest_end])
+        }
+        // Overlay payload sub-header (13 u32s).
+        std.bytes.store_u32_le_slice(mut dst, p, ov.slabs.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 4, ov.slot_edits.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 8, ov.new_slots.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 12, ov.sym_edits.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 16, ov.new_syms.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 20, ov.new_comdats.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 24, ov.smeta_edits.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 28, ov.dedge_rep_shards.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 32, ov.dedge_add.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 36, ov.rev_drops.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 40, ov.rev_slot_upd.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 44, ov.extra_revs.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 48, ov.strtab_append.len().to_u32())
+        p += DELTA_HDR_BYTES
+        let nb = ov.slabs.len() * SLAB_REC
+        if nb > 0 { encode_slabs_into(mut dst[p..p + nb], ov.slabs.view_of()); p += nb }
+        for se in ov.slot_edits.view_of() {
+            let r = se.1
+            std.bytes.store_u32_le_slice(mut dst, p, se.0)
+            std.bytes.store_u32_le_slice(mut dst, p + 4, r.file_off.to_u32())
+            std.bytes.store_u64_le_slice(mut dst, p + 8, r.vaddr)
+            std.bytes.store_u32_le_slice(mut dst, p + 16, r.used.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, p + 20, r.capacity.to_u32())
+            std.bytes.store_u64_le_slice(mut dst, p + 24, r.tag)
+            std.bytes.store_u64_le_slice(mut dst, p + 32, r.tag2)
+            dst[p + 40] = r.fill
+            dst[p + 41] = (if r.alive { 1u8 } else { 0u8 }) | (if r.pinned { 2u8 } else { 0u8 })
+            dst[p + 42] = pow2_log2(r.align)
+            p += SLOT_EDIT_REC
+        }
+        let nb = ov.new_slots.len() * SLOT_REC_WIDE
+        if nb > 0 { encode_slots_into(mut dst[p..p + nb], ov.new_slots.view_of(), bh.base, true); p += nb }
+        for ye in ov.sym_edits.view_of() {
+            let sy = ye.1
+            std.bytes.store_u32_le_slice(mut dst, p, ye.0)
+            std.bytes.store_u64_le_slice(mut dst, p + 4, sy.vaddr)
+            std.bytes.store_u64_le_slice(mut dst, p + 12, sy.size)
+            std.bytes.store_u64_le_slice(mut dst, p + 20, sy.slot_off)
+            std.bytes.store_u32_le_slice(mut dst, p + 28, sy.slot)
+            std.bytes.store_u32_le_slice(mut dst, p + 32, sy.owner_shard)
+            std.bytes.store_u32_le_slice(mut dst, p + 36, sy.gc_rank)
+            dst[p + 40] = if sy.is_live { 1 } else { 0 }
+            p += SYM_EDIT_REC
+        }
+        let nb = ov.new_syms.len() * SYM_REC_WIDE
+        if nb > 0 { encode_syms_into(mut dst[p..p + nb], ov.new_syms.view_of(), bh.base, true); p += nb }
+        let nb = ov.new_sym_order.len() * 4
+        if nb > 0 { encode_u32s_into(mut dst[p..p + nb], ov.new_sym_order.view_of()); p += nb }
+        let nb = ov.new_comdats.len() * COMDAT_REC
+        if nb > 0 { encode_comdats_into(mut dst[p..p + nb], ov.new_comdats.view_of()); p += nb }
+        for me in ov.smeta_edits.view_of() {
+            let sc = me.1
+            std.bytes.store_u32_le_slice(mut dst, p, me.0)
+            std.bytes.store_u32_le_slice(mut dst, p + 4, sc.atoms)
+            std.bytes.store_u32_le_slice(mut dst, p + 8, sc.symbols)
+            std.bytes.store_u32_le_slice(mut dst, p + 12, sc.group_members)
+            std.bytes.store_u64_le_slice(mut dst, p + 16, sc.relocs)
+            p += SMETA_EDIT_REC
+        }
+        let nb = ov.dedge_rep_shards.len() * 4
+        if nb > 0 { encode_u32s_into(mut dst[p..p + nb], ov.dedge_rep_shards.view_of()); p += nb }
+        let nb = ov.dedge_add.len() * DEDGE_REC
+        if nb > 0 { encode_dyn_edges_into(mut dst[p..p + nb], ov.dedge_add.view_of()); p += nb }
+        let nb = ov.rev_drops.len() * 4
+        if nb > 0 { encode_u32s_into(mut dst[p..p + nb], ov.rev_drops.view_of()); p += nb }
+        for ru in ov.rev_slot_upd.view_of() {
+            std.bytes.store_u32_le_slice(mut dst, p, ru.0)
+            std.bytes.store_u32_le_slice(mut dst, p + 4, ru.1)
+            p += 8
+        }
+        for rr in ov.extra_revs.view_of() {
+            std.bytes.store_u32_le_slice(mut dst, p, rr.file_off.to_u32())
+            std.bytes.store_u64_le_slice(mut dst, p + 4, rr.vaddr)
+            std.bytes.store_u64_le_slice(mut dst, p + 12, linker.core.i64_to_bits(rr.addend))
+            std.bytes.store_u32_le_slice(mut dst, p + 20, rr.src_slot)
+            std.bytes.store_u32_le_slice(mut dst, p + 24, rr.target_slot)
+            std.bytes.store_u32_le_slice(mut dst, p + 28, rr.target_sym)
+            std.bytes.store_u32_le_slice(mut dst, p + 32, rr.sub_slot)
+            std.bytes.store_u32_le_slice(mut dst, p + 36, rr.insn)
+            dst[p + 40] = enc_rev_kind(rr.kind)
+            p += EXTRA_REV_REC
+        }
+        let nb = ov.strtab_append.len()
+        if nb > 0 {
+            let _ = std.slice.copy_bytes(mut dst[p..p + nb], ov.strtab_append.view_of())
+            p += nb
+        }
+    }
+    if p != total {
+        fail linker.core.Error.of(.Internal, "ldincr", "delta encoded length mismatch ($p vs $total)")
+    }
+    let delta_dig = sidecar_digest(out[body_off..total])
+    let n_revs_live = bh.n_revs - ov.rev_drops.len() + ov.extra_revs.len()
+    {
+        let hdst = out.slice_mut(0, HDR_BYTES)
+        let bits = enc_header_bits(HeaderBits {
+            is_pie: bh.is_pie, is_dyn_pie: bh.is_dyn_pie, relax_got: bh.relax_got,
+            has_tls: bh.has_tls, has_eh_hdr: bh.has_eh_hdr,
+            has_out_id: cm.has_out_id, has_overlap_rev: c.has_overlap_rev,
+        })
+        let hm = HeaderMutable {
+            flags: FLAG_DELTA,
+            generation: c.to_generation,
+            next_atom_id: c.next_atom_id,
+            bits,
+            n_slots: bh.n_slots + ov.new_slots.len(),
+            n_syms: bh.n_syms + ov.new_syms.len(),
+            n_comdats: bh.n_comdats + ov.new_comdats.len(),
+            n_dedge: n_dedge_live,
+            n_revs: n_revs_live,
+            n_str: bh.n_str + ov.strtab_append.len(),
+            cm,
+            symtab_pool: c.symtab_pool,
+            strtab_pool: c.strtab_pool,
+            totals: c.totals,
+            n_sym_ext: 0,
+            n_rev_ext: 0,
+            n_stamp_str: bh.n_stamp_str,
+            aux_u32: pay_len,
+            payload_digest: delta_dig,
+        }
+        encode_delta_header_into(mut hdst, raw, hm)
+    }
+    let m_dig = std.crypto.sha256(out[0..manifest_end])
+    {
+        let mdst = out.slice_mut(manifest_end, body_off)
+        let _ = std.slice.copy_bytes(mut mdst, m_dig[0..32])
+    }
+    out
+}
+
+/// Post-overlay header and commit metadata applied when materializing a `State`.
+priv struct OverlayHead {
+    priv generation: u64,
+    priv next_atom_id: u64,
+    priv symtab_pool: SymtabSpan,
+    priv strtab_pool: SymtabSpan,
+    priv totals: LinkTotals,
+    priv cm: CommitMeta,
+    priv has_overlap_rev: bool,
+}
+
+priv fn materialize_mapped_overlay(
+    raw: [u8], bh: DecodedHdr, lay: BaseLayout,
+    move ov: DeltaOverlay,
+    move full_dedge: Option<Vec<DynEdge>>,
+    move stamps: Vec<InputStamp>,
+    head: OverlayHead,
+) -> State {
+    let slots: Vec<SlotRecord> = Vec.with_capacity(bh.n_slots + ov.new_slots.len())
+    let sec: u64 = 0
+    for i in 0..bh.n_slots {
+        if sec < ov.slot_edits.len() && ov.slot_edits[sec].0.to_u64() == i {
+            slots.push(ov.slot_edits[sec].1.clone())
+            sec += 1
+        } else {
+            slots.push(raw_slot_rec(raw, lay.slots_off, lay.wide_slot, bh.base, i))
+        }
+    }
+    for sr in ov.new_slots.view_of() { slots.push(sr.clone()) }
+
+    let fixed_atoms: Vec<FixedAtom> = Vec.with_capacity(bh.n_fixed)
+    for i in 0..bh.n_fixed { fixed_atoms.push(raw_fixed_rec(raw, lay.fixed_off, i)) }
+
+    let symbols: Vec<SymRecord> = Vec.with_capacity(bh.n_syms + ov.new_syms.len())
+    let yec: u64 = 0
+    for i in 0..bh.n_syms {
+        if yec < ov.sym_edits.len() && ov.sym_edits[yec].0.to_u64() == i {
+            symbols.push(ov.sym_edits[yec].1.clone())
+            yec += 1
+        } else {
+            symbols.push(raw_sym_rec(raw, lay, bh.n_sym_ext, bh.base, i))
+        }
+    }
+    for sy in ov.new_syms.view_of() { symbols.push(sy.clone()) }
+
+    let strtab: Vec<u8> = Vec.with_capacity(bh.n_str + ov.strtab_append.len())
+    if bh.n_str > 0 { strtab.push_bytes(raw[lay.str_off..lay.str_off + bh.n_str]) }
+    if !ov.strtab_append.is_empty() { strtab.push_bytes(ov.strtab_append.view_of()) }
+    let str_v = strtab.view_of()
+
+    let sym_order: Vec<u32> = Vec.with_capacity(bh.n_syms + ov.new_syms.len())
+    let oi: u64 = 0
+    let ni: u64 = 0
+    while oi < bh.n_syms && ni < ov.new_sym_order.len() {
+        let bo = std.bytes.load_u32_le(raw, lay.sym_ord_off + oi * 4)
+        let no = (bh.n_syms + ov.new_sym_order[ni].to_u64()).to_u32()
+        let sb = symbols[bo.to_u64()]
+        let sn = symbols[no.to_u64()]
+        let nb_ = str_v[sb.name_off.to_u64()..sb.name_off.to_u64() + sb.name_len.to_u64()]
+        let nn_ = str_v[sn.name_off.to_u64()..sn.name_off.to_u64() + sn.name_len.to_u64()]
+        if std.bytes.cmp(nb_, nn_) == .Less { sym_order.push(bo); oi += 1 }
+        else { sym_order.push(no); ni += 1 }
+    }
+    while oi < bh.n_syms { sym_order.push(std.bytes.load_u32_le(raw, lay.sym_ord_off + oi * 4)); oi += 1 }
+    while ni < ov.new_sym_order.len() { sym_order.push((bh.n_syms + ov.new_sym_order[ni].to_u64()).to_u32()); ni += 1 }
+
+    let comdats: Vec<ComdatRecord> = Vec.with_capacity(bh.n_comdats + ov.new_comdats.len())
+    for i in 0..bh.n_comdats { comdats.push(raw_comdat_rec(raw, lay.comdats_off, i)) }
+    for nc in ov.new_comdats.view_of() { comdats.push(nc) }
+
+    let shard_meta: Vec<ShardMeta> = Vec.with_capacity(bh.n_smeta)
+    let mec: u64 = 0
+    for i in 0..bh.n_smeta {
+        let sm = raw_smeta_rec(raw, lay.smeta_off, i)
+        if mec < ov.smeta_edits.len() && ov.smeta_edits[mec].0.to_u64() == i {
+            let sc = ov.smeta_edits[mec].1
+            sm.in_atoms = sc.atoms
+            sm.in_symbols = sc.symbols
+            sm.in_relocs = sc.relocs
+            sm.in_group_members = sc.group_members
+            mec += 1
+        }
+        shard_meta.push(move sm)
+    }
+
+    let dyn_edges: Vec<DynEdge> = match move full_dedge {
+        .Some(fe) => fe,
+        .None => {
+            if ov.dedge_rep_shards.is_empty() {
+                let de: Vec<DynEdge> = Vec.with_capacity(bh.n_dedge)
+                for i in 0..bh.n_dedge { de.push(raw_dedge_rec(raw, lay.dedge_off, i)) }
+                de
+            } else {
+                let rep = ov.dedge_rep_shards.view_of()
+                let de: Vec<DynEdge> = Vec.with_capacity(bh.n_dedge + ov.dedge_add.len())
+                let bi: u64 = 0
+                let ai: u64 = 0
+                while bi < bh.n_dedge {
+                    let bd = raw_dedge_rec(raw, lay.dedge_off, bi)
+                    bi += 1
+                    if bd.shard != linker.core.NIL && sorted_u32_has(rep, bd.shard) { continue }
+                    while ai < ov.dedge_add.len() && edge_key_less(ov.dedge_add[ai], bd) {
+                        de.push(ov.dedge_add[ai]); ai += 1
+                    }
+                    de.push(bd)
+                }
+                while ai < ov.dedge_add.len() { de.push(ov.dedge_add[ai]); ai += 1 }
+                de
+            }
+        }
+    }
+
+    let dso_dyn_hashes: Vec<u64> = Vec.with_capacity(bh.n_dhash)
+    for i in 0..bh.n_dhash { dso_dyn_hashes.push(std.bytes.load_u64_le(raw, lay.dhash_off + i * 8)) }
+    let dead_sym_hashes: Vec<u64> = Vec.with_capacity(bh.n_deadh)
+    for i in 0..bh.n_deadh { dead_sym_hashes.push(std.bytes.load_u64_le(raw, lay.deadh_off + i * 8)) }
+
+    // Deterministic compaction order: when the base is sorted by source shard,
+    // stably merge `extra_revs` by `src_slot.shard` (keeping surviving base
+    // revs before `extra_revs` of the same shard) so `BASE_REVS_BY_SHARD`
+    // stays set across compactions; otherwise append `extra_revs`.
+    let rev_relocs: Vec<RevReloc> = Vec.with_capacity(bh.n_revs - ov.rev_drops.len() + ov.extra_revs.len())
+    let rdc: u64 = 0
+    let ruc: u64 = 0
+    if (bh.base_flags & BASE_REVS_BY_SHARD) != 0 && !ov.extra_revs.is_empty() {
+        let slots_v = slots.view_of()
+        let ne = ov.extra_revs.len()
+        let er_ord: Vec<u64> = Vec.with_capacity(ne)
+        for ei in 0..ne {
+            let sh = rev_src_shard_of(ov.extra_revs[ei], slots_v)
+            er_ord.push((sh.to_u64() << 32) | ei)
+        }
+        if ne > 64 {
+            let scratch: Vec<u64> = Vec.filled(ne, 0)
+            let hist: Vec<u32> = Vec.filled(1024, 0)
+            let pos: Vec<u32> = Vec.filled(256, 0)
+            {
+                let asl = er_ord.slice_mut(0, ne)
+                let ssl = scratch.slice_mut(0, ne)
+                radix_sort_u64_hi32(mut asl, mut ssl, mut hist, mut pos)
+            }
+        } else if ne > 1 {
+            er_ord.sort()
+        }
+        let ek: u64 = 0
+        for ri in 0..bh.n_revs {
+            if rdc < ov.rev_drops.len() && ov.rev_drops[rdc].to_u64() == ri { rdc += 1; continue }
+            let rr = raw_rev_rec(raw, lay, bh.base, ri)
+            if ruc < ov.rev_slot_upd.len() && ov.rev_slot_upd[ruc].0.to_u64() == ri {
+                rr.target_slot = ov.rev_slot_upd[ruc].1
+                ruc += 1
+            }
+            let bsh = rev_src_shard_of(rr, slots_v)
+            while ek < ne && (er_ord[ek] >> 32).to_u32() < bsh {
+                rev_relocs.push(ov.extra_revs[er_ord[ek] & U32_MAX_U64])
+                ek += 1
+            }
+            rev_relocs.push(rr)
+        }
+        while ek < ne {
+            rev_relocs.push(ov.extra_revs[er_ord[ek] & U32_MAX_U64])
+            ek += 1
+        }
+    } else {
+        for ri in 0..bh.n_revs {
+            if rdc < ov.rev_drops.len() && ov.rev_drops[rdc].to_u64() == ri { rdc += 1; continue }
+            let rr = raw_rev_rec(raw, lay, bh.base, ri)
+            if ruc < ov.rev_slot_upd.len() && ov.rev_slot_upd[ruc].0.to_u64() == ri {
+                rr.target_slot = ov.rev_slot_upd[ruc].1
+                ruc += 1
+            }
+            rev_relocs.push(rr)
+        }
+        for er in ov.extra_revs.view_of() { rev_relocs.push(er) }
+    }
+
+    let cm = head.cm
+    State {
+        version: STATE_VERSION, target: bh.target, generation: head.generation,
+        image_len: bh.image_len, header_len: bh.header_len, header_tag: cm.header_tag,
+        code_limit: bh.code_limit, uuid_off: bh.uuid_off, options_hash: bh.options_hash,
+        base: bh.base, ro_align: bh.ro_align, rx_align: bh.rx_align, rw_align: bh.rw_align,
+        got_vaddr: bh.got_vaddr, got_plt_vaddr: bh.got_plt_vaddr, plt_vaddr: bh.plt_vaddr,
+        tls_vaddr: bh.tls_vaddr, tls_blk: bh.tls_blk, tls_align: bh.tls_align, next_atom_id: head.next_atom_id,
+        eh_off: bh.eh_off, eh_size: bh.eh_size,
+        out_dev: cm.out_dev, out_ino: cm.out_ino, out_mtime_ns: cm.out_mtime_ns, out_ctime_ns: cm.out_ctime_ns,
+        symtab_pool: head.symtab_pool, strtab_pool: head.strtab_pool, totals: head.totals,
+        entry_sym: bh.entry_sym, x86_isa_needed: bh.x86_isa_needed,
+        text_shndx: bh.text_shndx, rodata_shndx: bh.rodata_shndx, data_shndx: bh.data_shndx,
+        is_pie: bh.is_pie, is_dyn_pie: bh.is_dyn_pie, relax_got: bh.relax_got,
+        has_tls: bh.has_tls, has_eh_hdr: bh.has_eh_hdr, has_out_id: cm.has_out_id,
+        has_overlap_rev: head.has_overlap_rev,
+        slabs: ov.slabs, slots, fixed_atoms, symbols, sym_order, comdats, shard_meta,
+        dyn_edges, dso_dyn_hashes, dead_sym_hashes, rev_relocs, stamps, strtab,
+    }
+}
+
+/// Materialize a mapped `StateView` plus `c`, `retags`, `stamp_updates`, and
+/// `cm` into a fresh owned `State` (deterministic, independent of `threads`).
+pub fn StateView.materialize_commit(
+    v: StateView,
+    plan: PatchPlan,
+    c: StateCommit,
+    retags: [(u32, u64, u64)],
+    stamp_updates: [StampUpdate],
+    cm: CommitMeta,
+) -> State fails { linker.core.Error } {
+    let .Mapped { raw, meta } = v.backing else {
+        fail linker.core.Error.of(.Internal, "ldincr", "materialize_commit requires a mapped StateView")
+    }
+    meta_verify_full(raw, meta) catch {
+        r => fail linker.core.Error.of(.Internal, "ldincr", "base sidecar verification failed ($r)")
+    }
+    let stamps = validate_commit_args(v, plan, c, retags, meta.stamps.view_of(), stamp_updates, cm)?
+    let full_dedge: Option<Vec<DynEdge>> = match c.next_dyn_edges {
+        .Full { edges } => .Some(edges.clone()),
+        _ => .None,
+    }
+    let (ov, _) = fold_commit_overlay(raw, meta, c, retags)?
+    let head = OverlayHead {
+        generation: c.to_generation, next_atom_id: c.next_atom_id,
+        symtab_pool: c.symtab_pool, strtab_pool: c.strtab_pool,
+        totals: c.totals, cm, has_overlap_rev: c.has_overlap_rev,
+    }
+    materialize_mapped_overlay(raw, meta.base_hdr, meta.lay, move ov, move full_dedge, move stamps, head)
+}
+
+/// Compact a mapped `StateView` plus `c` directly into a self-contained v14
+/// Shape A sidecar using `State.encode_par(threads)` (byte-identical across
+/// `1T == 2T == 4T == 8T`). Fully verifies a lazily opened base in parallel
+/// before materializing.
+pub fn StateView.encode_compact_par(
+    v: StateView,
+    plan: PatchPlan,
+    c: StateCommit,
+    retags: [(u32, u64, u64)],
+    stamp_updates: [StampUpdate],
+    cm: CommitMeta,
+    threads: u32,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { linker.core.Error } {
+    v.verify_full_par(threads) catch {
+        r => fail linker.core.Error.of(.Internal, "ldincr", "base sidecar verification failed ($r)")
+    }
+    let st = v.materialize_commit(plan, c, retags, stamp_updates, cm)?
+    st.encode_par(threads)?
+}
+
+/// Materialize a `StateView` as an owned `State` (deterministic). Calls
+/// `verify_full` on lazily opened mapped views so untouched corrupt chunks
+/// fail closed with `CorruptSidecar`.
+pub fn StateView.to_state(v: StateView) -> State fails { FallbackReason } {
+    let cm = CommitMeta {
+        header_tag: v.header_tag, out_dev: v.out_dev, out_ino: v.out_ino,
+        out_mtime_ns: v.out_mtime_ns, out_ctime_ns: v.out_ctime_ns, has_out_id: v.has_out_id,
+    }
+    match v.backing {
+        .Mapped { raw, meta } => {
+            meta_verify_full(raw, meta)?
+            let ov = match meta.ov {
+                .Some(o) => o.clone(),
+                .None => DeltaOverlay {
+                    delta_gens: 0, any_owner_chg: false, slabs: meta.base_slabs.clone(),
+                    slot_edits: [], new_slots: [], sym_edits: [], new_syms: [], new_sym_order: [],
+                    new_comdats: [], smeta_edits: [], dedge_rep_shards: [], dedge_add: [],
+                    rev_drops: [], rev_slot_upd: [], extra_revs: [], strtab_append: [],
+                },
+            }
+            let head = OverlayHead {
+                generation: v.generation, next_atom_id: v.next_atom_id,
+                symtab_pool: v.symtab_pool, strtab_pool: v.strtab_pool,
+                totals: v.totals, cm, has_overlap_rev: v.has_overlap_rev,
+            }
+            materialize_mapped_overlay(raw, meta.base_hdr, meta.lay, move ov, .None, meta.stamps.clone(), head)
+        }
+        .Owned { slabs, slots, fixed_atoms, symbols, sym_order, comdats, shard_meta, dyn_edges, dso_dyn_hashes, dead_sym_hashes, rev_relocs, stamps, strtab } => {
+            let c_slabs: Vec<Slab> = Vec.with_capacity(slabs.len()); for x in slabs { c_slabs.push(x) }
+            let c_slots: Vec<SlotRecord> = Vec.with_capacity(slots.len()); for x in slots { c_slots.push(x.clone()) }
+            let c_fix: Vec<FixedAtom> = Vec.with_capacity(fixed_atoms.len()); for x in fixed_atoms { c_fix.push(x) }
+            let c_syms: Vec<SymRecord> = Vec.with_capacity(symbols.len()); for x in symbols { c_syms.push(x.clone()) }
+            let c_ord: Vec<u32> = Vec.with_capacity(sym_order.len()); for x in sym_order { c_ord.push(x) }
+            let c_cd: Vec<ComdatRecord> = Vec.with_capacity(comdats.len()); for x in comdats { c_cd.push(x) }
+            let c_sm: Vec<ShardMeta> = Vec.with_capacity(shard_meta.len()); for x in shard_meta { c_sm.push(x.clone()) }
+            let c_de: Vec<DynEdge> = Vec.with_capacity(dyn_edges.len()); for x in dyn_edges { c_de.push(x) }
+            let c_dh: Vec<u64> = Vec.with_capacity(dso_dyn_hashes.len()); for x in dso_dyn_hashes { c_dh.push(x) }
+            let c_dd: Vec<u64> = Vec.with_capacity(dead_sym_hashes.len()); for x in dead_sym_hashes { c_dd.push(x) }
+            let c_rv: Vec<RevReloc> = Vec.with_capacity(rev_relocs.len()); for x in rev_relocs { c_rv.push(x) }
+            let c_st: Vec<InputStamp> = Vec.with_capacity(stamps.len()); for x in stamps { c_st.push(x.clone()) }
+            let c_str: Vec<u8> = Vec.with_capacity(strtab.len()); if !strtab.is_empty() { c_str.push_bytes(strtab) }
+            State {
+                version: v.version, target: v.target, generation: v.generation,
+                image_len: v.image_len, header_len: v.header_len, header_tag: v.header_tag,
+                code_limit: v.code_limit, uuid_off: v.uuid_off, options_hash: v.options_hash,
+                base: v.base, ro_align: v.ro_align, rx_align: v.rx_align, rw_align: v.rw_align,
+                got_vaddr: v.got_vaddr, got_plt_vaddr: v.got_plt_vaddr, plt_vaddr: v.plt_vaddr,
+                tls_vaddr: v.tls_vaddr, tls_blk: v.tls_blk, tls_align: v.tls_align, next_atom_id: v.next_atom_id,
+                eh_off: v.eh_off, eh_size: v.eh_size,
+                out_dev: v.out_dev, out_ino: v.out_ino, out_mtime_ns: v.out_mtime_ns, out_ctime_ns: v.out_ctime_ns,
+                symtab_pool: v.symtab_pool, strtab_pool: v.strtab_pool, totals: v.totals,
+                entry_sym: v.entry_sym, x86_isa_needed: v.x86_isa_needed,
+                text_shndx: v.text_shndx, rodata_shndx: v.rodata_shndx, data_shndx: v.data_shndx,
+                is_pie: v.is_pie, is_dyn_pie: v.is_dyn_pie, relax_got: v.relax_got,
+                has_tls: v.has_tls, has_eh_hdr: v.has_eh_hdr, has_out_id: v.has_out_id,
+                has_overlap_rev: v.has_overlap_rev,
+                slabs: c_slabs, slots: c_slots, fixed_atoms: c_fix, symbols: c_syms,
+                sym_order: c_ord, comdats: c_cd, shard_meta: c_sm, dyn_edges: c_de,
+                dso_dyn_hashes: c_dh, dead_sym_hashes: c_dd, rev_relocs: c_rv,
+                stamps: c_st, strtab: c_str,
+            }
+        }
+    }
+}

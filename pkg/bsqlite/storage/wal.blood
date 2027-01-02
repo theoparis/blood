@@ -829,6 +829,59 @@ priv fn read_map_full(w: Workspace, d: Directory) -> bool {
     w.policy is .ReadOnly && d.count >= w.limits.flat_keys.to_u64()
 }
 
+@derive(Copy)
+priv struct PinBounds { priv backfill: u32, priv mark: u32, priv attempted: u32 }
+
+/// Validate a live pin's header geometry and return its commit-frame bounds
+/// plus the exact byte end of the published prefix.
+priv fn pin_bounds_and_limit(h: WalHeader, live: LivePin, length: u64, stride: u64) -> (PinBounds, u64) fails { Error } {
+    let pubd = live.published
+    if pubd.size != h.page_size || pubd.big != h.big_endian { fail Error.Busy }
+    if pubd.end == 0xffff_ffff || live.backfill > pubd.end { fail Error.Busy }
+    let mark: u32 = 0
+    let attempted: u32 = 0
+    match live.slot {
+        .Zero => ()
+        .Positive(_, value) => {
+            if value > pubd.end { fail Error.Busy }
+            mark = value
+            attempted = live.attempted
+        }
+    }
+    let need = WAL_HEADER_LEN + pubd.end.to_u64() * stride
+    if length < need { fail Error.Busy }
+    (PinBounds { backfill: live.backfill, mark, attempted }, need)
+}
+
+/// Checksum and project complete frames in `[start, limit)` continuing `r`,
+/// stopping at the first invalid frame and rejecting non-commit pin bounds.
+priv fn scan_wal_frames(
+    mut p: Pager, wal: FileRef, mut r: Rolling, mut b: Projection,
+    start: u64, limit: u64, bounds: PinBounds,
+) needs { std.sys.Fs } fails { Error } {
+    let stride = wal_stride(r.header)?
+    let per_batch = wal_batch(r.header)?
+    let at = start
+    let torn = false
+    while !torn && stride <= limit - at {
+        let count = std.num.min((limit - at) / stride, per_batch)
+        let span = count * stride
+        read_slot(wal, at, span, mut p.io.batch)?
+        for k in 0..count {
+            let off = k * stride
+            let .Some(f) = check_frame(mut r, p.io.batch.view_range(off, off + stride))? else {
+                torn = true
+                break
+            }
+            if f.pages == 0 && (r.checked == bounds.backfill || r.checked == bounds.mark || r.checked == bounds.attempted) {
+                fail Error.Busy
+            }
+            project_frame(mut p, mut b, f, r.checked)?
+        }
+        at += span
+    }
+}
+
 /// Prove the committed prefix of the pinned log and install its newest frame per
 /// page into the workspace source directory in the same pass. A live pin whose
 /// index vouches for its frames reads no log frames at all. This runs during
@@ -856,26 +909,11 @@ priv fn scan_wal(mut p: Pager, length: u64, pin: Option<LivePin>) -> WalState ne
     }
     if h.page_size != g.size { fail Error.Corrupt }
     let stride = wal_stride(h)?
-    let per_batch = wal_batch(h)?
     let limit = length
-    let backfill: u32 = 0
-    let mark: u32 = 0
-    let attempted: u32 = 0
+    let bounds = PinBounds { backfill: 0, mark: 0, attempted: 0 }
     if pin is .Some(live) {
-        let pubd = live.published
-        if pubd.size != h.page_size || pubd.big != h.big_endian { fail Error.Busy }
-        if pubd.end == 0xffff_ffff || live.backfill > pubd.end { fail Error.Busy }
-        match live.slot {
-            .Zero => ()
-            .Positive(_, value) => {
-                if value > pubd.end { fail Error.Busy }
-                mark = value
-                attempted = live.attempted
-            }
-        }
-        backfill = live.backfill
-        let need = WAL_HEADER_LEN + pubd.end.to_u64() * stride
-        if length < need { fail Error.Busy }
+        let (pb, need) = pin_bounds_and_limit(h, live, length, stride)?
+        bounds = pb
         limit = need
         // Writers need the complete committed page map to append and
         // checkpoint, so only read-only snapshots use the shared index map.
@@ -885,25 +923,7 @@ priv fn scan_wal(mut p: Pager, length: u64, pin: Option<LivePin>) -> WalState ne
     }
     let r = wal_start(h)
     let b = projection()
-    let at = WAL_HEADER_LEN
-    let torn = false
-    while !torn && stride <= limit - at {
-        let count = std.num.min((limit - at) / stride, per_batch)
-        let span = count * stride
-        read_slot(wal, at, span, mut p.io.batch)?
-        for k in 0..count {
-            let off = k * stride
-            let .Some(f) = check_frame(mut r, p.io.batch.view_range(off, off + stride))? else {
-                torn = true
-                break
-            }
-            if f.pages == 0 && (r.checked == backfill || r.checked == mark || r.checked == attempted) {
-                fail Error.Busy
-            }
-            project_frame(mut p, mut b, f, r.checked)?
-        }
-        at += span
-    }
+    scan_wal_frames(mut p, wal, mut r, mut b, WAL_HEADER_LEN, limit, bounds)?
     if pin is .Some(live) { validate_pin(live, r)? }
     let state = empty_log()
     if pin is .Some { state.handoff = .Adopted }
@@ -911,6 +931,215 @@ priv fn scan_wal(mut p: Pager, length: u64, pin: Option<LivePin>) -> WalState ne
     state.committed = r.committed
     if r.committed.frames != 0 { state.map = finish_projection(mut p, h, r.committed, mut b)? }
     state
+}
+
+/// Extend an indexed same-generation WAL directory across `(old_end, live.published.end]`.
+/// Returns `.None` (or fails) when `refresh_wal_snapshot` must fall back to
+/// `reload_snapshot`, keeping `p.snap.base` the sole owner of any live directory.
+priv fn extend_wal_indexed(
+    mut p: Pager, wal: FileRef, old_log: WalState, gen: Generation,
+    d: Directory, live: LivePin, bounds: PinBounds, limit: u64,
+) -> Option<WalState> needs { std.sys.Fs } fails { Error } {
+    let h = gen.header
+    let g = p.pool.geometry
+    let old_end = old_log.committed.frames
+    let old_pages = old_log.committed.pages
+    let pubd = live.published
+    let gap = lock_page(g)
+    // An earlier shrink in this generation may have pruned frames above `old_pages`
+    // from `d`. Match a scan from frame 1 by requiring every page added in
+    // `(old_pages, pubd.pages]` to be written in this suffix.
+    if pubd.pages > old_pages {
+        let grown = (pubd.pages - old_pages).to_u64()
+        let need_new = if gap > old_pages.to_u64() && gap <= pubd.pages.to_u64() { grown - 1 } else { grown }
+        if need_new > (pubd.end - old_end).to_u64() { return .None }
+    }
+    for at in [bounds.backfill, bounds.mark, bounds.attempted] {
+        if at != 0 && at < old_end && frame_head(mut p, h, at)?.pages == 0 { return .None }
+    }
+    let stride = wal_stride(h)?
+    // Detach `d` while `project_frame` may drop it; reattach on error so
+    // `reload_snapshot` drops an undropped directory cleanly without double-free.
+    let detached = old_log
+    detached.map = .Replay(0)
+    p.snap.base = .Wal(detached)
+    let r = Rolling { header: h, checked: old_end, sum: old_log.committed.sum, committed: old_log.committed }
+    let b = Projection { dir: d, pending: [], mode: .Indexed, observed: old_pages, top: old_pages }
+    errdefer {
+        if b.mode is .Indexed {
+            let back = old_log
+            back.map = .Indexed(b.dir)
+            p.snap.base = .Wal(back)
+        }
+    }
+    scan_wal_frames(mut p, wal, mut r, mut b, WAL_HEADER_LEN + old_end.to_u64() * stride, limit, bounds)?
+    validate_pin(live, r)?
+    if !(b.mode is .Indexed) { return .None }
+    if b.top > r.committed.pages && b.dir.count > p.work.limits.flat_keys.to_u64() {
+        drop_dir(mut p.work, mut b.dir)?
+        return .None
+    }
+    let .Indexed(next_dir) = finish_projection(mut p, h, r.committed, mut b)? else { return .None }
+    if pubd.pages > old_pages {
+        for addr in (old_pages.to_u64() + 1)..(pubd.pages.to_u64() + 1) {
+            if addr == gap { continue }
+            let covered = match lookup_entry(mut p.work, next_dir, PageId { raw: addr.to_u32() })? {
+                .Some(.Frame(f)) => f.raw > old_end && f.raw <= pubd.end,
+                _ => false,
+            }
+            if !covered {
+                drop_dir(mut p.work, mut b.dir)?
+                return .None
+            }
+        }
+    }
+    p.io.shm.clear()
+    let next = empty_log()
+    next.handoff = .Adopted
+    next.generation = .Some(gen)
+    next.committed = r.committed
+    next.map = .Indexed(next_dir)
+    .Some(next)
+}
+
+/// Install `log` as `p.snap.base`, resolve and validate the effective page-1
+/// header and logical extent, and commit it to `p.snap.head`. Page-1 frames at
+/// or below `reuse_through` reuse the already-decoded `p.snap.head`; pass `0`
+/// to always decode page 1 from the log (or `fallback` when absent).
+priv fn install_wal_head(
+    mut p: Pager, log: WalState, fallback: Head, reuse_through: u32,
+) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let n = log.committed.pages
+    p.snap.base = .Wal(log)
+    let next_head = match committed_frame(mut p, PageId { raw: 1 })? {
+        .Some(f) => if f.raw > reuse_through {
+            let .Some(wal) = p.files.wal else { fail Error.Io }
+            let wh = read_head(mut p, wal, frame_offset(g, f)? + WAL_FRAME_HEADER_LEN)?
+            if wh.header.page_size != g.size || usable_size(wh.header) != g.usable { fail Error.Corrupt }
+            wh
+        } else {
+            p.snap.head
+        }
+        .None => fallback
+    }
+    next_head.extent = .Stored(n)
+    let h = next_head.header
+    if !(journal_mode(h) is .Wal) || (h.page_count != 0 && h.page_count != n.to_u64()) { fail Error.Truncated }
+    check_extent(mut p)?
+    p.snap.head = next_head
+}
+
+/// Advance a live WAL snapshot across a same-generation append without dropping
+/// the buffer pool or rescanning already-proven frames. Returns `false` when the
+/// caller must run `reload_snapshot`.
+priv fn advance_wal_snapshot(
+    mut p: Pager, access: Access, old_pin: LivePin, old_token: Option<Published>,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(p.phase is .Snapshot) || p.files.journal is .Some { return false }
+    let .Some(tok) = old_token else { return false }
+    if old_pin.published != tok || tok.end == 0 || old_pin.slot is .Zero { return false }
+    let .Live(live) = p.lease.guard else { return false }
+    if live.slot is .Zero { return false }
+    let pubd = live.published
+    if pubd.end <= tok.end || pubd.end == 0xffff_ffff ||
+        pubd.pages == 0 || pubd.pages == 0xffff_ffff || pubd.pages < tok.pages ||
+        live.backfill < old_pin.backfill || live.attempted < old_pin.attempted {
+        return false
+    }
+    let .Some(main) = p.files.main else { return false }
+    let .Some(wal) = p.files.wal else { return false }
+    let .Wal(old_log) = p.snap.base else { return false }
+    let .Some(gen) = old_log.generation else { return false }
+    let g = p.pool.geometry
+    let old_end = old_log.committed.frames
+    if old_end != tok.end || old_log.committed.pages != tok.pages ||
+        old_log.committed.sum.a != tok.sum1 || old_log.committed.sum.b != tok.sum2 ||
+        gen.header.page_size != g.size || pubd.size != g.size ||
+        pubd.big != gen.header.big_endian ||
+        pubd.salt1 != gen.header.salt1 || pubd.salt2 != gen.header.salt2 ||
+        !(journal_mode(p.snap.head.header) is .Wal) {
+        return false
+    }
+    let use_shared = match old_log.shared {
+        .Some(_) => {
+            if !(access is .Reader) { return false }
+            if old_log.map is .Indexed(d) && d.count != 0 { return false }
+            true
+        }
+        .None => {
+            // Only caller-vouched trusted writers skip re-checksumming the prior
+            // prefix; full-admission writers (and indexed fallback readers) reload.
+            if !p.trusted_wal || !(old_log.map is .Indexed(_)) { return false }
+            false
+        }
+    }
+    let old_main_bytes = p.snap.main_bytes
+    let main_bytes = slot_len(p.files.main)?
+    let wal_bytes = slot_len(p.files.wal)?
+    if main_bytes == 0 || main_bytes < old_main_bytes || wal_bytes < WAL_HEADER_LEN { return false }
+    read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
+    let main_head = decode_head(p.io.read.view_of(), main_bytes)?
+    if !(journal_mode(main_head.header) is .Wal) ||
+        main_head.header.page_size != g.size || usable_size(main_head.header) != g.usable {
+        return false
+    }
+    read_slot(wal, 0, WAL_HEADER_LEN, mut p.io.batch)?
+    let h = parse_wal_header(p.io.batch.view_of())?
+    if h != gen.header { return false }
+    let (bounds, limit) = pin_bounds_and_limit(h, live, wal_bytes, wal_stride(h)?)?
+    let shared_moved = false
+    let next = if use_shared {
+        let .Some(old_shared) = old_log.shared else { return false }
+        let .Some(state) = shared_view(mut p, h, live)? else { return false }
+        let .Some(new_shared) = state.shared else { return false }
+        // Compare against the installed snapshot's first frame rather than `old_pin`:
+        // `repin_live_in` overwrites `p.lease.guard` even on unchanged-token statements.
+        if new_shared.first < old_shared.first { return false }
+        shared_moved = new_shared.first != old_shared.first
+        let kept = state
+        kept.generation = .Some(gen)
+        kept
+    } else {
+        let .Indexed(d) = old_log.map else { return false }
+        let .Some(ext) = extend_wal_indexed(mut p, wal, old_log, gen, d, live, bounds, limit)? else { return false }
+        ext
+    }
+    p.snap.main_bytes = main_bytes
+    install_wal_head(mut p, next, main_head, old_end)?
+    let main_changed = shared_moved ||
+        live.backfill != old_pin.backfill ||
+        live.attempted != old_pin.attempted ||
+        live.attempted != live.backfill ||
+        main_bytes != old_main_bytes
+    p.io.read.clear()
+    p.io.batch.clear()
+    p.io.fork.clear()
+    p.io.proof_run = .None
+    p.idle_append = .None
+    memo_reset_all(mut p)
+    p.snap.id = tick(mut p.clock)?
+    if main_changed { p.snap.main_epoch = tick(mut p.clock)? }
+    p.schema_epoch = tick(mut p.clock)?
+    if writer_access(access) { p.proof = .Needed }
+    true
+}
+
+/// Refresh a live WAL snapshot incrementally when the new pin extends the same
+/// generation, falling back to `reload_snapshot` otherwise. Non-fatal validation
+/// errors also fall back so `open_base` stays the single source of truth for
+/// pinned-index error mapping; I/O and limit errors propagate without retrying.
+priv fn refresh_wal_snapshot(
+    mut p: Pager, access: Access, old_pin: LivePin, old_token: Option<Published>,
+) needs { std.sys.Fs } fails { Error } {
+    let advanced = match (try advance_wal_snapshot(mut p, access, old_pin, old_token)) {
+        .Ok(done) => done,
+        .Err(e) => {
+            if e is .Io | .Full | .Unsupported | .ResourceLimit { fail e }
+            false
+        }
+    }
+    if !advanced { reload_snapshot(mut p, access)? }
 }
 
 /// Every address of the committed logical extent that complete main pages cannot

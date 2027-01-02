@@ -1,0 +1,1643 @@
+namespace backend.arm64
+
+// Pre-lowering planning: sign-extending load folding, tail-call selection,
+// zero-bits-from (ZBF) dataflow analysis, and redundant-extension aliasing.
+
+priv fn a64_lo_bumps_mem_epoch(m: backend.ir.Module, inst: backend.ir.Inst) -> bool {
+    if !inst.is_load_fold_barrier() { return false }
+    match inst.op {
+        // Lowering erases LifetimeStart to zero instructions without clobbering live slots;
+        // LifetimeEnd stays a barrier for stack-slot coloring, and Assume stays a barrier
+        // because a64_lo_plan_sext_loads has no separate trapping-load sink check.
+        .LifetimeStart => false,
+        // Inline `__bb_arm_crc32*` and `__bb_arm_*` crypto helpers lower to pure, non-memory ops.
+        .Call => (a64_lo_match_crc32(m, inst) is .None) && (a64_lo_match_crypto(m, inst) is .None),
+        _ => true,
+    }
+}
+
+priv fn a64_lo_claim_fold_load(lid: u32, user_idx: u64, mut sk: [bool], mut sf: [u32]) {
+    if lid != backend.ir.NONE && !sk[lid.to_u64()] {
+        sk[lid.to_u64()] = true
+        sf[user_idx] = lid
+    }
+}
+
+priv fn a64_lo_plan_sext_loads(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    use_cnt: [u32],
+    mut sc: A64LowerScratch,
+    mut skip_inst: Vec<bool>,
+    mut sext_fold_load: Vec<u32>,
+) {
+    let nv = f.val_ty.len()
+    let ni = f.insts.len()
+    if nv == 0 { return }
+    let load_blk = std.mem.replace(mut sc.plan_u32_a, [])
+    let load_epoch = std.mem.replace(mut sc.plan_u32_b, [])
+    let load_iid = std.mem.replace(mut sc.plan_u32_c, [])
+    backend.ir.fill_prefix_u32(mut load_blk, nv, backend.ir.NONE)
+    // `load_epoch` and `load_iid` are only read after `load_blk[x] == bu`.
+    backend.ir.grow_u32(mut load_epoch, nv, 0)
+    backend.ir.grow_u32(mut load_iid, nv, backend.ir.NONE)
+    {
+        let blocks = f.blocks.view_of()
+        let insts = f.insts.view_of()
+        let vty = f.val_ty.view_of()
+        let lb: [u32] = load_blk.slice_mut(0, nv)
+        let le: [u32] = load_epoch.slice_mut(0, nv)
+        let li: [u32] = load_iid.slice_mut(0, nv)
+        let sk: [bool] = skip_inst.slice_mut(0, ni)
+        let sf: [u32] = sext_fold_load.slice_mut(0, ni)
+        for bi in 0..blocks.len() {
+            let bu = bi.to_u32()
+            let epoch: u32 = 1
+            let binsts = blocks[bi].insts.view_of()
+            for ii in 0..binsts.len() {
+                let iid = binsts[ii]
+                let idx = iid.idx()
+                let inst = insts[idx]
+                if inst.op == .Load && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && inst.res != backend.ir.NONE {
+                    if inst.ty == .I8 || inst.ty == .I16 || inst.ty == .I32 ||
+                       inst.ty == .I64 || inst.ty == .F64 {
+                        let ri = inst.res.to_u64()
+                        lb[ri] = bu
+                        le[ri] = epoch
+                        li[ri] = iid.id
+                    }
+                } else if inst.op == .SExt && inst.res != backend.ir.NONE && !inst.ty.is_vec() {
+                    let ai = inst.a.to_u64()
+                    let src_ty = vty[ai]
+                    if (src_ty == .I8 || src_ty == .I16 || src_ty == .I32) &&
+                       src_ty.bits() < inst.ty.bits() &&
+                       use_cnt[ai] == 1 &&
+                       lb[ai] == bu &&
+                       le[ai] == epoch {
+                        a64_lo_claim_fold_load(li[ai], idx, mut sk, mut sf)
+                    }
+                } else if inst.op == .VInsertLane && inst.res != backend.ir.NONE && inst.extra == 0 &&
+                          (inst.ty == .I64x2 || inst.ty == .F64x2) &&
+                          inst.a != backend.ir.NONE && inst.b != backend.ir.NONE {
+                    // Fold `VInsertLane(zero, 0, load64)` into `ldr dN, [addr]` (zeroes bits 64..127).
+                    let si = inst.b.to_u64()
+                    if vty[si] == inst.ty.lane_ty() &&
+                       use_cnt[si] == 1 &&
+                       lb[si] == bu &&
+                       le[si] == epoch &&
+                       a64_lo_is_vec_zero(f, backend.ir.Val { id: inst.a }, inst.ty) {
+                        a64_lo_claim_fold_load(li[si], idx, mut sk, mut sf)
+                    }
+                }
+                if a64_lo_bumps_mem_epoch(m, inst) {
+                    epoch += 1
+                }
+            }
+        }
+    }
+    sc.plan_u32_a = move load_blk
+    sc.plan_u32_b = move load_epoch
+    sc.plan_u32_c = move load_iid
+}
+
+/// Mark single-use, same-block `Select`/`VBlend` (and its single-use, same-block
+/// `ICmp`) feeding `VPshufb` as skipped when `a64_lo_lower_vpshufb` will fold the
+/// `tbl1` clamp pattern straight into `VTbl1(tbl, idx)`.
+priv fn a64_lo_plan_vpshufb_tbl1(
+    f: backend.ir.Func,
+    use_cnt: [u32],
+    inst_blk: [u32],
+    mut skip_inst: Vec<bool>,
+) {
+    for bi in 0..f.blocks.len() {
+        let bu = bi.to_u32()
+        for ii in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[ii]
+            if skip_inst[iid.idx()] { continue }
+            let inst = f.insts[iid.idx()]
+            if inst.op != .VPshufb || inst.ty != .I8x16 { continue }
+            if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE || inst.a == inst.b { continue }
+            let bv = backend.ir.Val { id: inst.b }
+            if use_cnt[bv.idx()] != 1 { continue }
+            let .Some(mp) = a64_lo_match_vpshufb_tbl1_sel(f, bv) else { continue }
+            let (idx_v, sel_iid, cmp_iid) = mp
+            if inst_blk[sel_iid.idx()] != bu || skip_inst[sel_iid.idx()] { continue }
+            let id = f.val_def[idx_v.idx()]
+            if id.kind == .Inst && skip_inst[id.owner.to_u64()] { continue }
+            skip_inst[sel_iid.idx()] = true
+            let cv = backend.ir.Val { id: f.insts[sel_iid.idx()].a }
+            if use_cnt[cv.idx()] == 1 && inst_blk[cmp_iid.idx()] == bu && !skip_inst[cmp_iid.idx()] {
+                skip_inst[cmp_iid.idx()] = true
+            }
+        }
+    }
+}
+
+priv fn a64_lo_is_nonneg_iconst(f: backend.ir.Func, vid: u32, ty: backend.ir.Ty) -> bool {
+    if vid == backend.ir.NONE { return false }
+    if f.as_iconst(backend.ir.Val { id: vid }) is .Some(raw) {
+        let one: u64 = 1
+        return (raw & ty.mask64()) < (one << (ty.bits() - 1).to_u64())
+    }
+    false
+}
+
+priv fn a64_lo_is_lowbits_bin(op: backend.ir.Op) -> bool {
+    match op {
+        .And | .Or | .Xor | .IAdd | .ISub => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SextIcmpScore {
+    Ignore,
+    Keep,
+    Want,
+}
+
+priv fn a64_lo_score_sext_icmp_op(f: backend.ir.Func, other: u32, oty: backend.ir.Ty, ic: backend.ir.ICond) -> SextIcmpScore {
+    if oty == .I32 { return .Keep }
+    if ic.is_signed() { return .Want }
+    if a64_lo_is_nonneg_iconst(f, other, oty) { .Keep } else { .Ignore }
+}
+
+/// Promote non-volatile `I8`/`I16`/`I32` loads (not already folded into a single-use
+/// same-epoch `SExt`) to `LoadSExt` at the load site when every use is invariant to
+/// sign-extended upper bits (`SExt`, signed `ICmp`, `Eq`/`Ne` vs 0, any `I32` `ICmp`,
+/// or `Store` value) and at least one use actually benefits (`SExt`, or signed `ICmp`
+/// on `I8`/`I16`). Returns `val_sext_w` (`0` = normal, `32` = W-reg sext, `64` = X-reg sext).
+priv fn a64_lo_plan_multi_sext_loads(
+    f: backend.ir.Func,
+    use_cnt: [u32],
+    skip_inst: [bool],
+    mut sc: A64LowerScratch,
+    mut need_w: Vec<u8>,
+) {
+    let nv = f.val_ty.len()
+    backend.ir.fill_prefix_u8(mut need_w, nv, 0)
+    if nv == 0 { return }
+    let cand = std.mem.replace(mut sc.plan_bool, [])
+    backend.ir.fill_prefix_bool(mut cand, nv, false)
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let vty = f.val_ty.view_of()
+    let any_cand = false
+    {
+        let cs: [bool] = cand.slice_mut(0, nv)
+        for bi in 0..blocks.len() {
+            let binsts = blocks[bi].insts.view_of()
+            for ii in 0..binsts.len() {
+                let idx = binsts[ii].idx()
+                if skip_inst[idx] { continue }
+                let inst = insts[idx]
+                if inst.op == .Load && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && inst.res != backend.ir.NONE {
+                    if inst.ty == .I8 || inst.ty == .I16 || inst.ty == .I32 {
+                        let ri = inst.res.to_u64()
+                        if use_cnt[ri] >= 1 {
+                            cs[ri] = true
+                            any_cand = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any_cand {
+        sc.plan_bool = move cand
+        return
+    }
+    let ok_uses = std.mem.replace(mut sc.plan_u32_a, [])
+    let want_uses = std.mem.replace(mut sc.plan_u32_b, [])
+    backend.ir.fill_prefix_u32(mut ok_uses, nv, 0)
+    backend.ir.fill_prefix_u32(mut want_uses, nv, 0)
+    {
+        let cs = cand.view_of()
+        let ou: [u32] = ok_uses.slice_mut(0, nv)
+        let wu: [u32] = want_uses.slice_mut(0, nv)
+        let nw: [u8] = need_w.slice_mut(0, nv)
+        let any_want = false
+        for bi in 0..blocks.len() {
+            let binsts = blocks[bi].insts.view_of()
+            for ii in 0..binsts.len() {
+                let inst = insts[binsts[ii].idx()]
+                if inst.op == .SExt && !inst.ty.is_vec() && inst.a != backend.ir.NONE {
+                    let ai = inst.a.to_u64()
+                    if cs[ai] && vty[ai].bits() < inst.ty.bits() && inst.ty.bits() <= 64 {
+                        ou[ai] = ou[ai] + 1
+                        wu[ai] = wu[ai] + 1
+                        any_want = true
+                        let w: u8 = if inst.ty == .I64 { 64 } else { 32 }
+                        if w > nw[ai] { nw[ai] = w }
+                    }
+                } else if inst.op == .ICmp && !inst.ty.is_vec() && inst.a != backend.ir.NONE && inst.b != backend.ir.NONE {
+                    let oty = vty[inst.a.to_u64()]
+                    if oty == .I8 || oty == .I16 || oty == .I32 {
+                        let .Some(ic) = backend.ir.ICond.decode(inst.flags) else { continue }
+                        for side in 0..2 {
+                            let vi = if side == 0 { inst.a.to_u64() } else { inst.b.to_u64() }
+                            let other = if side == 0 { inst.b } else { inst.a }
+                            if !cs[vi] { continue }
+                            let score = a64_lo_score_sext_icmp_op(f, other, oty, ic)
+                            if score != .Ignore {
+                                ou[vi] = ou[vi] + 1
+                                if score == .Want {
+                                    wu[vi] = wu[vi] + 1
+                                    any_want = true
+                                    if nw[vi] < 32 { nw[vi] = 32 }
+                                }
+                            }
+                        }
+                    }
+                } else if a64_lo_is_lowbits_bin(inst.op) && (inst.ty == .I8 || inst.ty == .I16) {
+                    if inst.a != backend.ir.NONE {
+                        let ai = inst.a.to_u64()
+                        if cs[ai] { ou[ai] = ou[ai] + 1 }
+                    }
+                    if inst.b != backend.ir.NONE {
+                        let bi_v = inst.b.to_u64()
+                        if cs[bi_v] { ou[bi_v] = ou[bi_v] + 1 }
+                    }
+                } else if inst.op == .Trunc && !inst.ty.is_vec() && inst.a != backend.ir.NONE {
+                    let ai = inst.a.to_u64()
+                    if cs[ai] && inst.ty.bits() < vty[ai].bits() {
+                        ou[ai] = ou[ai] + 1
+                    }
+                } else if inst.op == .Store && inst.b != backend.ir.NONE && inst.b != inst.a {
+                    let vi = inst.b.to_u64()
+                    if cs[vi] && inst.ty == vty[vi] {
+                        ou[vi] = ou[vi] + 1
+                    }
+                }
+            }
+        }
+        if any_want {
+            for vi in 0..nv {
+                if nw[vi] != 0 && (!cs[vi] || wu[vi] == 0 || ou[vi] != use_cnt[vi]) {
+                    nw[vi] = 0
+                }
+            }
+        }
+    }
+    sc.plan_bool = move cand
+    sc.plan_u32_a = move ok_uses
+    sc.plan_u32_b = move want_uses
+}
+
+priv fn a64_lo_plan_tail_calls(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    fn_abi: AbiSig,
+    os: backend.codegen.OsAbi,
+    mut skip_inst: Vec<bool>,
+    mut tail_call: Vec<bool>,
+) {
+    if fn_abi.has_sret || fn_abi.variadic || f.has_returns_twice { return }
+    let preserved = cc_preserved_pregs(fn_abi.cc)
+    let slots_ok = backend.codegen.TailCallSlotInfo.new()
+    for bi in 0..f.blocks.len() {
+        let .Some(pair) = backend.codegen.tail_call_find_pair(f, bi) else { continue }
+        let (ciid, riid) = pair
+        if !backend.codegen.tail_call_ir_eligible(m, f, ciid, riid) { continue }
+        let slot_chk = backend.codegen.tail_call_slots_safe_cached(m, f, ciid, mut slots_ok)
+        if slot_chk == .FuncUnsafe { return }
+        if slot_chk == .CallUsesSlot { continue }
+        let cinst = f.insts[ciid.idx()]
+        if a64_lo_match_crc32(m, cinst) is .Some(_) { continue }
+        if a64_lo_match_crypto(m, cinst) is .Some(_) { continue }
+        if a64_lo_match_isb(m, cinst) { continue }
+        let fi = cinst.a.to_u64()
+        let callee_si = m.funcs[fi].sig.idx()
+        let args_start = cinst.b.to_u64()
+        let nargs = cinst.c.to_u64()
+        let arg_tys: Vec<backend.ir.Ty> = []
+        for ai in 0..nargs {
+            arg_tys.push(f.ty_of(backend.ir.Val { id: f.pool[args_start + ai] }))
+        }
+        let cabi_r = try classify_call(m.sigs[callee_si], arg_tys.view_of(), os)
+        let .Ok(cabi) = cabi_r else { continue }
+        if cabi.variadic || cabi.has_sret || cabi.stack_arg_bytes != 0 { continue }
+        if !backend.codegen.cc_preserves_superset(cabi.cc, fn_abi.cc) { continue }
+        if !backend.codegen.tail_call_regs_ok(preserved, fn_abi.rets.view_of(), cabi.rets.view_of(), cabi.args.view_of()) { continue }
+        backend.codegen.tail_call_mark(f, bi, ciid, mut skip_inst, mut tail_call)
+    }
+}
+
+// `zbf` lattice: `255` = top (unvisited, only during optimistic fixpoint),
+// `1..=63` = all bits at index `>= k` in the 64-bit register are guaranteed 0,
+// `0` = bottom (unknown).
+priv const A64_ZBF_TOP: u8 = 255
+
+@derive(Copy, Eq)
+priv enum A64ZbfMode {
+    Full,
+    Reeval,
+    Widen,
+}
+
+priv fn a64_lo_zbf_res2_is_i1(op: backend.ir.Op) -> bool {
+    match op {
+        .AtomicCas | .UAddOvf | .USubOvf | .UMulOvf | .SAddOvf | .SSubOvf | .SMulOvf => true,
+        _ => false,
+    }
+}
+
+priv fn a64_lo_zbf_widen_phi(pty: backend.ir.Ty, z: u8) -> u8 {
+    if z == 0 || z == A64_ZBF_TOP { return 0 }
+    if (pty == .I8 || pty == .I16) && z <= pty.bits().to_u8() { return pty.bits().to_u8() }
+    if z <= 32 { 32 } else { 0 }
+}
+
+priv fn a64_lo_zbf_for_u64(v: u64) -> u8 {
+    if v == 0 { return 1 }
+    let w = 64 - std.u64.leading_zeros(v)
+    if w >= 64 { 0 } else { w.to_u8() }
+}
+
+priv fn a64_lo_zbf_join(a: u8, b: u8) -> u8 {
+    if a == A64_ZBF_TOP { return b }
+    if b == A64_ZBF_TOP { return a }
+    if a == 0 || b == 0 { return 0 }
+    if a > b { a } else { b }
+}
+
+priv fn a64_lo_zbf_meet(a: u8, b: u8) -> u8 {
+    if a == A64_ZBF_TOP || b == A64_ZBF_TOP { return A64_ZBF_TOP }
+    if a == 0 { return b }
+    if b == 0 { return a }
+    if a < b { a } else { b }
+}
+
+priv fn a64_lo_zbf_clamp(z: u8, cap: u8) -> u8 {
+    if cap == 0 { z } else { a64_lo_zbf_meet(z, cap) }
+}
+
+priv fn a64_lo_is_scalar_gpr(ty: backend.ir.Ty) -> bool {
+    !ty.is_vec() && !ty.is_float() && ty != .Void
+}
+
+@inline(always)
+priv fn a64_lo_add_imm_is_neg(f: backend.ir.Func, v: backend.ir.Val, ty: backend.ir.Ty) -> bool {
+    if a64_lo_add_imm_val(f, v, ty) is .Some(val) { val < 0 } else { false }
+}
+
+/// True when a narrow-to-W32 `ZExt` is aliased/copied without a W-register
+/// write because `z32` already clears `src_bits..31` while `zbf` is unknown
+/// (leaving bits `63:32` unspecified). Shared by ZBF, aliasing, and lowering.
+@inline(always)
+priv fn a64_lo_zext_aliases_z32(dst_ty: backend.ir.Ty, src_bits: u32, za: u8, w: u8) -> bool {
+    (dst_ty == .I8 || dst_ty == .I16 || dst_ty == .I32) && za == 0 && w != 0 && w.to_u32() <= src_bits
+}
+
+@inline(always)
+priv fn a64_lo_zbf_select(ty: backend.ir.Ty, zt: u8, zf: u8, cap: u8) -> u8 {
+    // Full-width arm folds can overwrite bits `ty.bits()..31` on narrow types,
+    // so only join narrow arm bounds when those folds are disallowed for `ty`.
+    if a64_lo_is_narrow(ty) && a64_lo_select_allows_full_width_fold(ty) {
+        return cap
+    }
+    a64_lo_zbf_clamp(a64_lo_zbf_join(zt, zf), cap)
+}
+
+priv fn a64_lo_zbf_with_z32(z: u8, w: u8, is_w: bool) -> u8 {
+    if is_w && z != A64_ZBF_TOP && w != 0 { a64_lo_zbf_meet(z, w) } else { z }
+}
+
+priv fn a64_lo_z32_clip(z: u8) -> u8 {
+    if z < 32 { z } else { 0 }
+}
+
+/// Guaranteed zero-extended width of a non-sign-extended load or stack-arg load.
+/// `I1` emits `ldrb` without masking `& 1`, so only bits `>= 8` are guaranteed zero.
+priv fn a64_lo_load_zext_bits(ty: backend.ir.Ty) -> u8 {
+    match ty {
+        .I1 | .I8 => 8,
+        .I16 => 16,
+        .I32 => 32,
+        _ => 0,
+    }
+}
+
+priv fn a64_lo_zbf_from_urange(f: backend.ir.Func, iid: backend.ir.InstId) -> u8 {
+    if f.fact_of(iid) is .Some(.URange(lo, hi)) {
+        if lo < hi { return a64_lo_zbf_for_u64(hi - 1) }
+    }
+    0
+}
+
+priv fn a64_lo_zbf_load(f: backend.ir.Func, iid: backend.ir.InstId, ty: backend.ir.Ty, sext_w: u8, check_facts: bool) -> u8 {
+    if sext_w != 0 { return if sext_w == 32 { 32 } else { 0 } }
+    let base_z = a64_lo_load_zext_bits(ty)
+    if check_facts && (ty == .I8 || ty == .I16 || ty == .I32 || ty == .I64) {
+        return a64_lo_zbf_meet(base_z, a64_lo_zbf_from_urange(f, iid))
+    }
+    base_z
+}
+
+priv fn a64_lo_zbf_zext(sb: u32, za: u8, alias_z32: bool) -> u8 {
+    if za == A64_ZBF_TOP {
+        A64_ZBF_TOP
+    } else if za != 0 && za.to_u32() <= sb {
+        za
+    } else if alias_z32 {
+        // Narrow-to-W32 ZExt of a `z32` value is aliased/copied without a
+        // W-register write, so bits 63:32 remain unspecified.
+        0
+    } else if sb <= 32 {
+        sb.to_u8()
+    } else {
+        0
+    }
+}
+
+priv fn a64_lo_zbf_log_operand(f: backend.ir.Func, v: backend.ir.Val, ty: backend.ir.Ty, narrow: bool, val_z: u8) -> u8 {
+    if f.as_iconst(v) is .Some(k) {
+        // `a64_lo_lower_log_scalar` and `Iconst` both mask constants with `ty.mask64()`.
+        return a64_lo_zbf_for_u64(k & ty.mask64())
+    }
+    // On narrow types, `a64_lo_match_not` can fold `a64_lo_match_not_ir` into
+    // `bic`/`orn`/`eon`, inverting all 32 bits of the W-register.
+    if narrow && (a64_lo_match_not_ir(f, v, ty) is .Some(_)) {
+        return 32
+    }
+    val_z
+}
+
+priv fn a64_lo_zbf_log_bin(f: backend.ir.Func, inst: backend.ir.Inst, za_in: u8, zb_in: u8, cap: u8) -> u8 {
+    let ty = inst.ty
+    let narrow = a64_lo_is_narrow(ty)
+    let za = a64_lo_zbf_log_operand(f, backend.ir.Val { id: inst.a }, ty, narrow, za_in)
+    let zb = a64_lo_zbf_log_operand(f, backend.ir.Val { id: inst.b }, ty, narrow, zb_in)
+    let z = if inst.op == .And { a64_lo_zbf_meet(za, zb) } else { a64_lo_zbf_join(za, zb) }
+    a64_lo_zbf_clamp(z, cap)
+}
+
+priv fn a64_lo_zbf_join_phi(
+    ps: [backend.ir.PredEdge],
+    edges: [backend.ir.Edge],
+    pool: [u32],
+    pi: u64,
+    vals: [u8],
+) -> u8 {
+    let np = ps.len()
+    let acc: u8 = if np == 0 { 0 } else { A64_ZBF_TOP }
+    for ei in 0..np {
+        let e = edges[ps[ei].edge.idx()]
+        if pi < e.args_len.to_u64() {
+            let aid = pool[e.args_start.to_u64() + pi]
+            let az: u8 = if aid == backend.ir.NONE { 0 } else { vals[aid.to_u64()] }
+            acc = a64_lo_zbf_join(acc, az)
+        } else {
+            acc = 0
+        }
+        if acc == 0 { break }
+    }
+    acc
+}
+
+priv fn a64_lo_eval_zbf_lshr(f: backend.ir.Func, inst: backend.ir.Inst, za: u8) -> u8 {
+    if za == A64_ZBF_TOP { return A64_ZBF_TOP }
+    let w = inst.ty.bits().to_u64()
+    // Narrow `I8`/`I16` `LShr` zero-extends `a` (or uses `ubfx`);
+    // `I32` W-reg `lsr` (and `mov w` for shift 0) clears bits 32..63.
+    let eff: u64 = if za != 0 && za.to_u64() < w { za.to_u64() } else { w }
+    let rem: u64 = if f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(raw) {
+        let k = raw & (w - 1)
+        if eff > k { eff - k } else { 1 }
+    } else {
+        eff
+    }
+    if rem >= 64 { 0 } else { rem.to_u8() }
+}
+
+priv fn a64_lo_eval_zbf_iadd(f: backend.ir.Func, inst: backend.ir.Inst, zbf: [u8], z32: [u8], cap: u8) -> u8 {
+    let ty = inst.ty
+    if ty == .I8 || ty == .I16 {
+        let av = backend.ir.Val { id: inst.a }
+        let bv = backend.ir.Val { id: inst.b }
+        if a64_lo_add_imm_is_neg(f, av, ty) || a64_lo_add_imm_is_neg(f, bv, ty) {
+            return 32
+        }
+        let za = a64_lo_zbf_with_z32(zbf[av.idx()], z32[av.idx()], true)
+        let zb = a64_lo_zbf_with_z32(zbf[bv.idx()], z32[bv.idx()], true)
+        if f.as_iconst(bv) is .Some(kb) {
+            if (kb & ty.mask64()) == 0 { return a64_lo_zbf_clamp(za, 32) }
+        }
+        if f.as_iconst(av) is .Some(ka) {
+            if (ka & ty.mask64()) == 0 { return a64_lo_zbf_clamp(zb, 32) }
+        }
+        let tb = ty.bits().to_u8()
+        if za == 0 || zb == 0 || (za != A64_ZBF_TOP && za > tb) || (zb != A64_ZBF_TOP && zb > tb) {
+            32
+        } else if za == A64_ZBF_TOP || zb == A64_ZBF_TOP {
+            A64_ZBF_TOP
+        } else if (inst.flags & backend.ir.FLAG_NUW) != 0 {
+            tb
+        } else {
+            let zm = if za > zb { za } else { zb }
+            if zm < tb { zm + 1 } else { 32 }
+        }
+    } else {
+        cap
+    }
+}
+
+priv fn a64_lo_eval_zbf_isub(f: backend.ir.Func, inst: backend.ir.Inst, zbf: [u8], z32: [u8], cap: u8) -> u8 {
+    let ty = inst.ty
+    if (inst.flags & backend.ir.FLAG_NUW) == 0 { return cap }
+    let av = backend.ir.Val { id: inst.a }
+    if ty == .I32 || ty == .I64 {
+        let za = a64_lo_zbf_with_z32(zbf[av.idx()], z32[av.idx()], ty == .I32)
+        return a64_lo_zbf_clamp(za, cap)
+    }
+    if ty == .I8 || ty == .I16 {
+        let bv = backend.ir.Val { id: inst.b }
+        if a64_lo_add_imm_is_neg(f, bv, ty) { return 32 }
+        let za = a64_lo_zbf_with_z32(zbf[av.idx()], z32[av.idx()], true)
+        let zb = a64_lo_zbf_with_z32(zbf[bv.idx()], z32[bv.idx()], true)
+        let tb = ty.bits().to_u8()
+        if za == 0 || zb == 0 || (za != A64_ZBF_TOP && za > tb) || (zb != A64_ZBF_TOP && zb > tb) {
+            32
+        } else if za == A64_ZBF_TOP || zb == A64_ZBF_TOP {
+            A64_ZBF_TOP
+        } else {
+            za
+        }
+    } else {
+        cap
+    }
+}
+
+/// Shared zero-bits transfer for the op subset tracked by both `a64_lo_eval_zbf`
+/// (`aux_z32` is `val_z32`, non-empty) and `a64_lo_plan_z32` (`aux_z32` is empty,
+/// returning an unclipped bound for `a64_lo_z32_clip`).
+@inline(always)
+priv fn a64_lo_eval_zbf_common(
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    vals: [u8],
+    aux_z32: [u8],
+    val_sext_w: [u8],
+) -> Option<u8> {
+    let ty = inst.ty
+    let full = !aux_z32.is_empty()
+    let is_w = full && (a64_lo_is_narrow(ty) || ty == .I32)
+    let cap: u8 = if is_w { 32 } else { 0 }
+    match inst.op {
+        .Copy | .Trunc | .PtrToInt | .IntToPtr | .CompilerBarrier => {
+            if inst.a == backend.ir.NONE { .Some(0) } else { .Some(vals[inst.a.to_u64()]) }
+        }
+        .Iconst => .Some(a64_lo_zbf_for_u64(inst.imm64() & ty.mask64())),
+        .ZExt => {
+            if inst.a == backend.ir.NONE { return .Some(0) }
+            if !full && ty != .I8 && ty != .I16 && ty != .I32 && ty != .I64 { return .Some(0) }
+            let a = inst.a.to_u64()
+            let sb = f.val_ty[a].bits()
+            let za = vals[a]
+            let alias_z32 = is_w && a64_lo_zext_aliases_z32(ty, sb, za, aux_z32[a])
+            .Some(a64_lo_zbf_zext(sb, za, alias_z32))
+        }
+        .Load => {
+            let sw: u8 = if inst.res != backend.ir.NONE { val_sext_w[inst.res.to_u64()] } else { 0 }
+            .Some(a64_lo_zbf_load(f, iid, ty, sw, !f.facts.is_empty()))
+        }
+        .AtomicLoad | .AtomicRmw | .AtomicCas => .Some(a64_lo_load_zext_bits(ty)),
+        .ICmp | .FCmp => .Some(1),
+        .And | .Or | .Xor => {
+            if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return .Some(0) }
+            let a = inst.a.to_u64()
+            let b = inst.b.to_u64()
+            let za = if is_w { a64_lo_zbf_with_z32(vals[a], aux_z32[a], true) } else { vals[a] }
+            let zb = if is_w { a64_lo_zbf_with_z32(vals[b], aux_z32[b], true) } else { vals[b] }
+            .Some(a64_lo_zbf_log_bin(f, inst, za, zb, cap))
+        }
+        .Select => {
+            if inst.b == backend.ir.NONE || inst.c == backend.ir.NONE { return .Some(0) }
+            let b = inst.b.to_u64()
+            let c = inst.c.to_u64()
+            let zt = if is_w { a64_lo_zbf_with_z32(vals[b], aux_z32[b], true) } else { vals[b] }
+            let zf = if is_w { a64_lo_zbf_with_z32(vals[c], aux_z32[c], true) } else { vals[c] }
+            .Some(a64_lo_zbf_select(ty, zt, zf, cap))
+        }
+        _ => .None,
+    }
+}
+
+priv fn a64_lo_eval_zbf(f: backend.ir.Func, iid: backend.ir.InstId, inst: backend.ir.Inst, zbf: [u8], z32: [u8], val_sext_w: [u8]) -> u8 {
+    let ty = inst.ty
+    if !a64_lo_is_scalar_gpr(ty) { return 0 }
+    if a64_lo_eval_zbf_common(f, iid, inst, zbf, z32, val_sext_w) is .Some(z) { return z }
+    let is_w = a64_lo_is_narrow(ty) || ty == .I32
+    let cap: u8 = if is_w { 32 } else { 0 }
+    match inst.op {
+        .Bitcast => {
+            let a = inst.a.to_u64()
+            let sty = f.val_ty[a]
+            if ty_reg_class(ty) == ty_reg_class(sty) && ty_units(ty) == ty_units(sty) {
+                zbf[a]
+            } else if ty == .I32 {
+                32
+            } else {
+                0
+            }
+        }
+        .SExt => {
+            if inst.a == backend.ir.NONE { return cap }
+            let a = inst.a.to_u64()
+            let za = zbf[a]
+            if za == A64_ZBF_TOP || (za != 0 && za.to_u32() < f.val_ty[a].bits()) { return za }
+            if is_w && val_sext_w[a] != 64 { 32 } else { 0 }
+        }
+        .UAddOvf | .USubOvf | .UMulOvf | .SAddOvf | .SSubOvf | .SMulOvf => cap,
+        .LShr => {
+            let a = inst.a.to_u64()
+            if ty == .I1 { zbf[a] } else { a64_lo_eval_zbf_lshr(f, inst, a64_lo_zbf_with_z32(zbf[a], z32[a], is_w)) }
+        }
+        .AShr => {
+            let a = inst.a.to_u64()
+            if ty == .I1 { return zbf[a] }
+            let za = a64_lo_zbf_with_z32(zbf[a], z32[a], is_w)
+            if za == A64_ZBF_TOP { A64_ZBF_TOP } else if za != 0 && za.to_u32() < ty.bits() { a64_lo_eval_zbf_lshr(f, inst, za) } else { cap }
+        }
+        .Shl => {
+            let a = inst.a.to_u64()
+            if ty == .I1 { return zbf[a] }
+            if f.as_iconst(backend.ir.Val { id: inst.b }) is .Some(raw) {
+                let za = a64_lo_zbf_with_z32(zbf[a], z32[a], is_w)
+                if za == A64_ZBF_TOP { return A64_ZBF_TOP }
+                let k = raw & (ty.bits().to_u64() - 1)
+                let lim: u64 = if is_w { 32 } else { 64 }
+                if za != 0 && za.to_u64() + k < lim { return (za.to_u64() + k).to_u8() }
+            }
+            cap
+        }
+        .RotL | .RotR => {
+            if ty == .I1 { zbf[inst.a.to_u64()] } else if is_w { ty.bits().to_u8() } else { 0 }
+        }
+        .IAdd => a64_lo_eval_zbf_iadd(f, inst, zbf, z32, cap),
+        .ISub => a64_lo_eval_zbf_isub(f, inst, zbf, z32, cap),
+        .UMin | .UMax => {
+            // `a64_lo_emit_scalar_int_bin_vr` zero-extends both narrow inputs before `cmp`+`csel`.
+            let tcap: u8 = if is_w { ty.bits().to_u8() } else { 0 }
+            let za = zbf[inst.a.to_u64()]
+            let zb = zbf[inst.b.to_u64()]
+            let z = if inst.op == .UMin { a64_lo_zbf_meet(za, zb) } else { a64_lo_zbf_join(za, zb) }
+            a64_lo_zbf_clamp(z, tcap)
+        }
+        .Clz | .Ctz | .Popcnt => {
+            match ty {
+                .I1 => 1,
+                .I8 => 4,
+                .I16 => 5,
+                .I32 => 6,
+                .I64 => 7,
+                _ => 0,
+            }
+        }
+        .UDiv | .URem => {
+            let tcap: u8 = if is_w { ty.bits().to_u8() } else { 0 }
+            let za = a64_lo_zbf_with_z32(zbf[inst.a.to_u64()], z32[inst.a.to_u64()], is_w)
+            let z = if inst.op == .URem {
+                let bv = backend.ir.Val { id: inst.b }
+                let zb = if f.as_iconst(bv) is .Some(raw) {
+                    let kb = raw & ty.mask64()
+                    if kb > 0 { a64_lo_zbf_for_u64(kb - 1) } else { 0 }
+                } else {
+                    a64_lo_zbf_with_z32(zbf[bv.idx()], z32[bv.idx()], is_w)
+                }
+                a64_lo_zbf_meet(za, zb)
+            } else {
+                za
+            }
+            a64_lo_zbf_clamp(z, tcap)
+        }
+        .UAddSat | .USubSat | .FPToUISat => if is_w { ty.bits().to_u8() } else { 0 },
+        .IMul | .INeg | .Not |
+        .UMulHi | .SMulHi | .SAddSat | .SSubSat |
+        .SDiv | .SRem |
+        .SMin | .SMax | .IAbs | .FPToSISat => cap,
+        .Bswap => match ty {
+            .I1 | .I8 => zbf[inst.a.to_u64()],
+            .I16 => {
+                let za = a64_lo_zbf_with_z32(zbf[inst.a.to_u64()], z32[inst.a.to_u64()], true)
+                if za == A64_ZBF_TOP { A64_ZBF_TOP } else if za != 0 && za <= 16 { 16 } else { 32 }
+            }
+            .I32 => 32,
+            _ => 0,
+        },
+        .Bitrev => if ty == .I1 { zbf[inst.a.to_u64()] } else if is_w { ty.bits().to_u8() } else { 0 },
+        .VExtractLane | .VReduceAdd | .VReduceMin | .VReduceMax | .VReduceAnd | .VReduceOr | .VReduceXor => {
+            match ty {
+                .I8 => 8,
+                .I16 => 16,
+                .I32 => 32,
+                _ => 0,
+            }
+        }
+        .VBitmask => match ty_to_vec_arr(f.val_ty[inst.a.to_u64()]) {
+            .B16 | .B8 => 16,
+            .H8 => 8,
+            .S4 => 4,
+            .D2 => 2,
+        },
+        _ => 0,
+    }
+}
+
+priv fn a64_lo_narrow_zext_bits(ty: backend.ir.Ty) -> u8 {
+    match ty {
+        .I1 => 1,
+        .I8 => 8,
+        .I16 => 16,
+        _ => 0,
+    }
+}
+
+/// Seed and forward-propagate 32-bit W-register zero-extension (`bits k..31 == 0`,
+/// with bits `32..63` unspecified per AAPCS64 / Darwin ARM64) from `PATTR_ZEROEXT`
+/// register parameters, `FATTR_RET_ZEROEXT` direct call results, and narrow local
+/// producers so DAG phis mixing `zeroext` ABI values with constants/loads keep `z32`.
+priv fn a64_lo_plan_z32(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    fn_abi: AbiSig,
+    val_sext_w: [u8],
+    skip_inst: [bool],
+    mut val_z32: Vec<u8>,
+) {
+    let nv = f.val_ty.len()
+    backend.ir.fill_prefix_u8(mut val_z32, nv, 0)
+    if nv == 0 { return }
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let edges = f.edges.view_of()
+    let pool = f.pool.view_of()
+    let vty = f.val_ty.view_of()
+    let rpo = flow.rpo.view_of()
+    let has_facts = !f.facts.is_empty()
+    let z32: [u8] = val_z32.slice_mut(0, nv)
+    let si = f.sig.idx()
+    let np_sig = m.sigs[si].params.len()
+    for pi in 0..fn_abi.args.len() {
+        let pv = blocks[0].params[pi]
+        if pi < np_sig && (fn_abi.args[pi] is .Reg(_)) {
+            if (m.sigs[si].params[pi].attrs & backend.ir.PATTR_ZEROEXT) != 0 {
+                let b = a64_lo_narrow_zext_bits(vty[pv.idx()])
+                if b != 0 { z32[pv.idx()] = b }
+            }
+        } else if fn_abi.args[pi] is .Stack {
+            let b = a64_lo_z32_clip(a64_lo_load_zext_bits(vty[pv.idx()]))
+            if b != 0 { z32[pv.idx()] = b }
+        }
+    }
+    for ri in 0..rpo.len() {
+        let bid = rpo[ri]
+        let bi = bid.idx()
+        let bparams = blocks[bi].params.view_of()
+        if bi != 0 && !bparams.is_empty() {
+            let ps = flow.preds(bid)
+            if !ps.is_empty() {
+                for pi in 0..bparams.len() {
+                    let pv = bparams[pi]
+                    if !a64_lo_is_scalar_gpr(vty[pv.idx()]) { continue }
+                    let acc = a64_lo_zbf_join_phi(ps, edges, pool, pi, z32)
+                    if acc != A64_ZBF_TOP && acc != 0 { z32[pv.idx()] = acc }
+                }
+            }
+        }
+        let binsts = blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let iid = binsts[ii]
+            let idx = iid.idx()
+            if skip_inst[idx] { continue }
+            let inst = insts[idx]
+            if inst.res == backend.ir.NONE || !a64_lo_is_scalar_gpr(inst.ty) { continue }
+            let r = inst.res.to_u64()
+            match inst.op {
+                .Call => {
+                    if !inst.has_multi_res() && inst.res2 == backend.ir.NONE {
+                        if (m.funcs[inst.a.to_u64()].attrs & backend.ir.FATTR_RET_ZEROEXT) != 0 {
+                            let b = a64_lo_narrow_zext_bits(inst.ty)
+                            if b != 0 { z32[r] = b }
+                        } else if has_facts && (inst.ty == .I32 || inst.ty == .I64) {
+                            z32[r] = a64_lo_z32_clip(a64_lo_zbf_from_urange(f, iid))
+                        }
+                    }
+                }
+                .CallIndirect => {
+                    if has_facts && !inst.has_multi_res() && inst.res2 == backend.ir.NONE &&
+                       (inst.ty == .I32 || inst.ty == .I64) {
+                        z32[r] = a64_lo_z32_clip(a64_lo_zbf_from_urange(f, iid))
+                    }
+                }
+                _ => {
+                    let cz = a64_lo_eval_zbf_common(f, iid, inst, z32, [], val_sext_w)
+                    if cz is .Some(z) { z32[r] = a64_lo_z32_clip(z) }
+                }
+            }
+        }
+    }
+}
+
+priv fn a64_lo_zbf_init_entry(f: backend.ir.Func, cfg: backend.ir.FlowGraph, skip_inst: [bool], fn_abi: AbiSig, mut zbf: [u8]) {
+    // Incoming stack args are loaded with ldrb/ldrh/ldr w (zero-extending).
+    for pi in 0..fn_abi.args.len() {
+        if fn_abi.args[pi] is .Stack {
+            let pv = f.blocks[0].params[pi]
+            let b = a64_lo_load_zext_bits(f.ty_of(pv))
+            if b != 0 { zbf[pv.idx()] = b }
+        }
+    }
+    if f.facts.is_empty() { return }
+    // Seed full 64-bit single-result call returns with proven `URange` facts.
+    // Narrow `PATTR_ZEROEXT`/`FATTR_RET_ZEROEXT` stay strictly in `val_z32`.
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let rpo = cfg.rpo.view_of()
+    for ri in 0..rpo.len() {
+        let binsts = blocks[rpo[ri].idx()].insts.view_of()
+        for ii in 0..binsts.len() {
+            let iid = binsts[ii]
+            let idx = iid.idx()
+            if skip_inst[idx] { continue }
+            let inst = insts[idx]
+            if (inst.op == .Call || inst.op == .CallIndirect) &&
+               !inst.has_multi_res() && inst.res != backend.ir.NONE && inst.ty == .I64 {
+                let b = a64_lo_zbf_from_urange(f, iid)
+                if b != 0 { zbf[inst.res.to_u64()] = b }
+            }
+        }
+    }
+}
+
+priv fn a64_lo_zbf_needs_fixpoint(f: backend.ir.Func, flow: backend.ir.FlowGraph) -> bool {
+    if !flow.has_backedge || (flow.term_mask & backend.ir.FLOW_HAS_NONENTRY_PARAMS) == 0 { return false }
+    let blocks = f.blocks.view_of()
+    let vty = f.val_ty.view_of()
+    let rpo = flow.rpo.view_of()
+    let rpv = flow.rpo_pos.view_of()
+    for ri in 0..rpo.len() {
+        let bid = rpo[ri]
+        if bid.idx() == 0 { continue }
+        let bparams = blocks[bid.idx()].params.view_of()
+        let has_gpr = for pv in bparams {
+            if a64_lo_is_scalar_gpr(vty[pv.idx()]) { break true }
+        } else { false }
+        if !has_gpr { continue }
+        let ru = ri.to_u32()
+        for pe in flow.preds(bid) {
+            if rpv[pe.pred.idx()] >= ru { return true }
+        }
+    }
+    false
+}
+
+priv fn a64_lo_zbf_pass(
+    f: backend.ir.Func,
+    cfg: backend.ir.FlowGraph,
+    skip_inst: [bool],
+    val_sext_w: [u8],
+    z32: [u8],
+    mut zbf: [u8],
+    mode: A64ZbfMode,
+) -> bool {
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let edges = f.edges.view_of()
+    let pool = f.pool.view_of()
+    let vty = f.val_ty.view_of()
+    let rpo = cfg.rpo.view_of()
+    let changed = false
+    for ri in 0..rpo.len() {
+        let bid = rpo[ri]
+        let bi = bid.idx()
+        let bparams = blocks[bi].params.view_of()
+        if bi != 0 && !bparams.is_empty() {
+            let ps = cfg.preds(bid)
+            for pi in 0..bparams.len() {
+                let pv = bparams[pi]
+                let pty = vty[pv.idx()]
+                if !a64_lo_is_scalar_gpr(pty) { continue }
+                let old = zbf[pv.idx()]
+                if mode == .Widen && old == 0 { continue }
+                let acc = a64_lo_zbf_join_phi(ps, edges, pool, pi, zbf)
+                let next = if mode == .Widen { a64_lo_zbf_join(old, acc) } else { acc }
+                if next != old {
+                    zbf[pv.idx()] = if mode == .Widen { a64_lo_zbf_widen_phi(pty, next) } else { next }
+                    changed = true
+                }
+            }
+        }
+        // In RPO every SSA operand dominates its use, so instructions cannot change
+        // on a re-evaluation pass until some earlier-or-current block param changes.
+        if mode != .Full && !changed { continue }
+        let binsts = blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let iid = binsts[ii]
+            let idx = iid.idx()
+            if skip_inst[idx] { continue }
+            let inst = insts[idx]
+            if inst.op == .Call || inst.op == .CallIndirect { continue }
+            if inst.res == backend.ir.NONE { continue }
+            let r = inst.res.to_u64()
+            let nz = a64_lo_eval_zbf(f, iid, inst, zbf, z32, val_sext_w)
+            if nz != zbf[r] {
+                zbf[r] = nz
+                changed = true
+            }
+            if inst.res2 != backend.ir.NONE && a64_lo_zbf_res2_is_i1(inst.op) {
+                let r2 = inst.res2.to_u64()
+                if zbf[r2] != 1 {
+                    zbf[r2] = 1
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn a64_lo_plan_zbf_and_aliases(
+    f: backend.ir.Func,
+    cfg: backend.ir.FlowGraph,
+    fn_abi: AbiSig,
+    val_sext_w: [u8],
+    z32: [u8],
+    mut val_zbf: Vec<u8>,
+    mut val_vreg: Vec<backend.codegen.VReg>,
+    mut skip_inst: Vec<bool>,
+) {
+    let nv = f.val_ty.len()
+    let ni = f.insts.len()
+    backend.ir.fill_prefix_u8(mut val_zbf, nv, 0)
+    if nv == 0 { return }
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    let vty = f.val_ty.view_of()
+    let rpo = cfg.rpo.view_of()
+    {
+        let skv = skip_inst.view_of()
+        let zbf: [u8] = val_zbf.slice_mut(0, nv)
+        a64_lo_zbf_init_entry(f, cfg, skv, fn_abi, mut zbf)
+
+        // Without a backedge into a scalar-GPR block param, one RPO pass is exact.
+        if !a64_lo_zbf_needs_fixpoint(f, cfg) {
+            let _ = a64_lo_zbf_pass(f, cfg, skv, val_sext_w, z32, mut zbf, .Full)
+        } else {
+            // Optimistic greatest-fixpoint over reachable non-entry block params and defs.
+            for ri in 0..rpo.len() {
+                let bi = rpo[ri].idx()
+                if bi != 0 {
+                    let bparams = blocks[bi].params.view_of()
+                    for pi in 0..bparams.len() {
+                        let pv = bparams[pi]
+                        if a64_lo_is_scalar_gpr(vty[pv.idx()]) {
+                            zbf[pv.idx()] = A64_ZBF_TOP
+                        }
+                    }
+                }
+                let binsts = blocks[bi].insts.view_of()
+                for ii in 0..binsts.len() {
+                    let idx = binsts[ii].idx()
+                    if skv[idx] { continue }
+                    let inst = insts[idx]
+                    if inst.op == .Call || inst.op == .CallIndirect { continue }
+                    if inst.res != backend.ir.NONE && a64_lo_is_scalar_gpr(inst.ty) {
+                        zbf[inst.res.to_u64()] = A64_ZBF_TOP
+                    }
+                    if inst.res2 != backend.ir.NONE && a64_lo_zbf_res2_is_i1(inst.op) {
+                        zbf[inst.res2.to_u64()] = 1
+                    }
+                }
+            }
+            let converged = for iter in 0..8 {
+                let mode: A64ZbfMode = if iter == 0 { .Full } else if iter >= 3 { .Widen } else { .Reeval }
+                if !a64_lo_zbf_pass(f, cfg, skv, val_sext_w, z32, mut zbf, mode) { break true }
+            } else { false }
+            if converged {
+                converged = for vi in 0..nv {
+                    if zbf[vi] == A64_ZBF_TOP { break false }
+                } else { true }
+            }
+            if !converged {
+                // Fall back to a sound pessimistic forward pass (still sharpens DAG phis).
+                for vi in 0..nv { zbf[vi] = 0 }
+                a64_lo_zbf_init_entry(f, cfg, skv, fn_abi, mut zbf)
+                let _ = a64_lo_zbf_pass(f, cfg, skv, val_sext_w, z32, mut zbf, .Full)
+                let _ = a64_lo_zbf_pass(f, cfg, skv, val_sext_w, z32, mut zbf, .Reeval)
+                for vi in 0..nv {
+                    if zbf[vi] == A64_ZBF_TOP { zbf[vi] = 0 }
+                }
+            }
+        }
+    }
+
+    // Aliasing runs only after `zbf` has reached a sound final state.
+    let zbf = val_zbf.view_of()
+    let vv: [backend.codegen.VReg] = val_vreg.slice_mut(0, nv)
+    let sk: [bool] = skip_inst.slice_mut(0, ni)
+    for ri in 0..rpo.len() {
+        let binsts = blocks[rpo[ri].idx()].insts.view_of()
+        for ii in 0..binsts.len() {
+            let idx = binsts[ii].idx()
+            if sk[idx] { continue }
+            let inst = insts[idx]
+            if inst.op == .Call || inst.op == .CallIndirect { continue }
+            if inst.res == backend.ir.NONE { continue }
+            let r = inst.res.to_u64()
+            let ty = inst.ty
+            match inst.op {
+                .Copy | .Trunc | .PtrToInt | .IntToPtr => {
+                    let a = inst.a.to_u64()
+                    let svr = vv[a]
+                    if !svr.is_none() && ty_reg_class(ty) == ty_reg_class(vty[a]) && ty_units(ty) == ty_units(vty[a]) {
+                        vv[r] = svr
+                        sk[idx] = true
+                    }
+                }
+                .Bitcast => {
+                    let a = inst.a.to_u64()
+                    let sty = vty[a]
+                    if ty_reg_class(ty) == ty_reg_class(sty) && ty_units(ty) == ty_units(sty) {
+                        let svr = vv[a]
+                        if !svr.is_none() {
+                            vv[r] = svr
+                            sk[idx] = true
+                        }
+                    }
+                }
+                .ZExt => {
+                    let a = inst.a.to_u64()
+                    let sb = vty[a].bits()
+                    let za = zbf[a]
+                    let ok = (za != 0 && za.to_u32() <= sb) ||
+                        a64_lo_zext_aliases_z32(ty, sb, za, z32[a])
+                    if ok && !vv[a].is_none() {
+                        vv[r] = vv[a]
+                        sk[idx] = true
+                    }
+                }
+                .SExt => {
+                    if !ty.is_vec() && inst.a != backend.ir.NONE {
+                        let a = inst.a.to_u64()
+                        let sw = val_sext_w[a]
+                        let za = zbf[a]
+                        let nonneg = za != 0 && za.to_u32() < vty[a].bits()
+                        if (nonneg || (sw >= 32 && (ty != .I64 || sw == 64))) && !vv[a].is_none() {
+                            vv[r] = vv[a]
+                            sk[idx] = true
+                        }
+                    }
+                }
+                .And => {
+                    if a64_lo_is_scalar_gpr(ty) && inst.a != backend.ir.NONE && inst.b != backend.ir.NONE {
+                        let av = backend.ir.Val { id: inst.a }
+                        let bv = backend.ir.Val { id: inst.b }
+                        let src_id: u32 = backend.ir.NONE
+                        let mask: u64 = 0
+                        if f.as_iconst(bv) is .Some(kb) {
+                            src_id = inst.a
+                            mask = kb & ty.mask64()
+                        } else if f.as_iconst(av) is .Some(ka) {
+                            src_id = inst.b
+                            mask = ka & ty.mask64()
+                        }
+                        if src_id != backend.ir.NONE {
+                            let si = src_id.to_u64()
+                            let zs = zbf[si]
+                            if zs != 0 && zs < 64 && !vv[si].is_none() {
+                                let one: u64 = 1
+                                let low_mask = (one << zs.to_u64()) - 1
+                                // Keep `And(ZExt?(LShr(narrow, k)), mask)` when `a64_lo_match_ubfx`
+                                // can fold it into a single `ubfx` (avoiding `uxtb`/`uxth` + `lsr`).
+                                let keep_ubfx = false
+                                if mask != 0 && mask != 0xFFFF_FFFF_FFFF_FFFF && (mask & (mask + 1)) == 0 {
+                                    let cur = backend.ir.Val { id: src_id }
+                                    if a64_lo_def_inst(f, cur) is .Some(ziid) {
+                                        let zi = insts[ziid.idx()]
+                                        if zi.op == .ZExt && zi.ty == ty && zi.a != backend.ir.NONE {
+                                            cur = backend.ir.Val { id: zi.a }
+                                        }
+                                    }
+                                    if a64_lo_def_inst(f, cur) is .Some(siid) {
+                                        let shi = insts[siid.idx()]
+                                        if shi.op == .LShr && (shi.ty == .I8 || shi.ty == .I16) && shi.b != backend.ir.NONE {
+                                            if f.as_iconst(backend.ir.Val { id: shi.b }) is .Some(raw) {
+                                                let w = shi.ty.bits().to_u64()
+                                                if (raw & (w - 1)) >= 1 { keep_ubfx = true }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !keep_ubfx && (mask & low_mask) == low_mask {
+                                    vv[r] = vv[si]
+                                    sk[idx] = true
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct A64PageCand {
+    priv base_val: u32,
+    priv hi_off: i64,
+    priv count: u32,
+}
+
+priv fn a64_lo_val_def_blk(f: backend.ir.Func, inst_blk: [u32], v: backend.ir.Val) -> Option<backend.ir.BlockId> {
+    if v.is_none() { return .None }
+    let d = f.val_def[v.idx()]
+    match d.kind {
+        .Inst => {
+            let oi = d.owner.to_u64()
+            if f.insts[oi].op.is_terminator() { return .None }
+            let b = inst_blk[oi]
+            if b == backend.ir.NONE { .None } else { .Some(backend.ir.BlockId { id: b }) }
+        }
+        .Param => .Some(backend.ir.BlockId { id: d.owner }),
+        _ => .None,
+    }
+}
+
+priv fn a64_lo_has_hoist_base(
+    bases: [A64HoistBase],
+    li: backend.ir.LoopInfo,
+    header: backend.ir.BlockId,
+    base_val: u32,
+    off: i64,
+) -> bool {
+    for hb in bases {
+        if hb.base_val == base_val && hb.off == off &&
+           (hb.loop_idx == backend.ir.NONE || li.contains(hb.loop_idx.to_u64(), header)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn a64_lo_record_page_cand(mut cands: Vec<A64PageCand>, base_val: u32, hi_off: i64) {
+    for c in mut cands {
+        if c.base_val == base_val && c.hi_off == hi_off {
+            c.count += 1
+            return
+        }
+    }
+    if cands.len() < 16 {
+        cands.push(A64PageCand { base_val, hi_off, count: 1 })
+    }
+}
+
+priv fn a64_lo_page_base_hi(lc: A64LowerState, cur: backend.ir.Val, sz: u8, total_off: i64) -> Option<i64> {
+    if total_off < 0x1000 || total_off > 0xFFF_FFF || a64_lo_fits_ldst_off(sz, total_off) || a64_lo_vr(lc, cur).is_none() { return .None }
+    let hi = (total_off / 4096) * 4096
+    if a64_lo_fits_ldst_off(sz, total_off - hi) { .Some(hi) } else { .None }
+}
+
+/// Hoist up to 2 shared 4 KiB page bases for entry params with >= 4 non-loop uses (`loop_idx == ir.NONE`).
+priv fn a64_lo_plan_entry_page_bases(mut lc: A64LowerState, f: backend.ir.Func, flow: backend.ir.FlowGraph, li: backend.ir.LoopInfo) {
+    let nb = f.blocks.len()
+    if nb > 256 || f.blocks[0].cold || f.blocks[0].params.is_empty() { return }
+    let cands: Vec<A64PageCand> = []
+    for b in flow.rpo {
+        let bi = b.idx()
+        if bi >= nb || f.blocks[bi].cold || li.cycle_depth(b) != 0 { continue }
+        for iid in f.blocks[bi].insts {
+            let inst = f.insts[iid.idx()]
+            if inst.op != .Load && inst.op != .Store { continue }
+            let init_off = if inst.op == .Load { inst.b.to_i32() } else { inst.c.to_i32() }
+            if init_off < 0x1000 && f.val_def[inst.a.to_u64()].kind != .Inst { continue }
+            let (slot, cur, total_off) = a64_lo_peel_const_addr(f, lc, backend.ir.Val { id: inst.a }, init_off)
+            if slot != backend.ir.NONE || cur.is_none() { continue }
+            let d = f.val_def[cur.idx()]
+            if d.kind != .Param || d.owner != 0 { continue }
+            let .Some(hi) = a64_lo_page_base_hi(lc, cur, ty_ldst_sz(inst.ty), total_off) else { continue }
+            a64_lo_record_page_cand(mut cands, cur.id, hi)
+        }
+    }
+    for _ in 0..2 {
+        let best = cands.len()
+        for i in 0..cands.len() {
+            if cands[i].count >= 4 && (best == cands.len() || cands[i].count > cands[best].count) { best = i }
+        }
+        if best == cands.len() { break }
+        let c = cands[best]
+        cands[best].count = 0
+        let vr = lc.ra.new_vreg(.Int, 1)
+        lc.hoist_bases.push(A64HoistBase { preheader: 0, loop_idx: backend.ir.NONE, base_val: c.base_val, off: c.hi_off, vr })
+    }
+}
+
+priv const A64_HOIST_MAX_PER_LOOP: u32 = 6
+priv const A64_HOIST_MAX_PER_FUNC: u64 = 24
+priv const A64_HOIST_MAX_LOOP_CANDS: u64 = 32
+priv const A64_HOIST_MAX_ALL_CANDS: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv struct A64HoistCand {
+    priv loop_idx: u32,
+    priv preheader: u32,
+    priv base_val: u32,
+    priv off: i64,
+    priv count: u32,
+    priv saved: u32,
+    priv order: u32,
+    priv score: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct A64PairAcc {
+    priv key: u64,
+    priv epoch: u32,
+    priv pos: u32,
+    priv sum: i32,
+    priv kind: u8,
+}
+
+priv fn a64_lo_ptr_add_imm_cost(off: i64) -> u32 {
+    if match_add_imm(off) is .Some(_) { return 1 }
+    if off >= -0xFF_FFFF && off <= 0xFF_FFFF { return 2 }
+    if a64_lo_is_1insn_imm(off.to_u64()) { 2 } else { 3 }
+}
+
+priv fn a64_lo_hoist_blk_ok(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    lpi: u64,
+    header: backend.ir.BlockId,
+    cand: backend.ir.BlockId,
+) -> bool {
+    let nb = f.blocks.len()
+    if cand.is_none() || cand.idx() >= nb { return false }
+    if !flow.is_reachable(cand) || f.blocks[cand.idx()].cold { return false }
+    if !dt.strictly_dominates(cand, header) || li.contains(lpi, cand) { return false }
+    if li.depth(cand) >= li.loops[lpi].depth { return false }
+    if li.cycle_depth(cand) >= li.cycle_depth(header) { return false }
+    let blen = f.blocks[cand.idx()].insts.len()
+    if blen == 0 { return false }
+    let tid = f.blocks[cand.idx()].insts[blen - 1]
+    if lc.bufs.skip_inst[tid.idx()] { return false }
+    match f.insts[tid.idx()].op {
+        .Jump | .BrIf | .Switch => true,
+        _ => false,
+    }
+}
+
+/// Return the loop's preheader if valid, or when `preheader` is absent (e.g. a
+/// rotated loop entered directly from a `BrIf`), walk `idom` for the nearest
+/// reachable, non-cold, strictly dominating lower-depth block outside the loop.
+priv fn a64_lo_pick_hoist_blk(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    lpi: u64,
+    header: backend.ir.BlockId,
+) -> backend.ir.BlockId {
+    let ph = li.loops[lpi].preheader
+    if !ph.is_none() {
+        return if a64_lo_hoist_blk_ok(f, lc, flow, dt, li, lpi, header, ph) {
+            ph
+        } else {
+            backend.ir.BlockId.none()
+        }
+    }
+    let nb = f.blocks.len()
+    if header.idx() >= dt.idom.len() { return backend.ir.BlockId.none() }
+    let cur = dt.idom[header.idx()]
+    let steps: u64 = 0
+    while !cur.is_none() && cur.idx() < nb && steps < nb {
+        if a64_lo_hoist_blk_ok(f, lc, flow, dt, li, lpi, header, cur) {
+            return cur
+        }
+        if cur.idx() >= dt.idom.len() { break }
+        let nxt = dt.idom[cur.idx()]
+        if nxt.id == cur.id { break }
+        cur = nxt
+        steps += 1
+    }
+    backend.ir.BlockId.none()
+}
+
+priv fn a64_lo_can_hoist_idx_base(
+    f: backend.ir.Func,
+    lc: A64LowerState,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    lpi: u64,
+    ph: backend.ir.BlockId,
+    base: backend.ir.Val,
+    idx: backend.ir.Val,
+) -> bool {
+    if a64_lo_vr(lc, base).is_none() || a64_lo_vr(lc, idx).is_none() { return false }
+    let .Some(db) = a64_lo_val_def_blk(f, lc.bufs.inst_blk.view_of(), base) else { return false }
+    let .Some(ib) = a64_lo_val_def_blk(f, lc.bufs.inst_blk.view_of(), idx) else { return false }
+    dt.dominates(db, ph) && !li.contains(lpi, db) && li.contains(lpi, ib)
+}
+
+priv fn a64_lo_record_hoist_cand(
+    mut cands: Vec<A64HoistCand>,
+    loop_idx: u32,
+    preheader: u32,
+    base_val: u32,
+    off: i64,
+    saved: u32,
+    add_count: u32,
+) {
+    if off == 0 || add_count == 0 { return }
+    for c in mut cands {
+        if c.base_val == base_val && c.off == off {
+            c.count += add_count
+            if saved > c.saved { c.saved = saved }
+            return
+        }
+    }
+    if cands.len() < A64_HOIST_MAX_LOOP_CANDS {
+        cands.push(A64HoistCand {
+            loop_idx,
+            preheader,
+            base_val,
+            off,
+            count: add_count,
+            saved,
+            order: 0,
+            score: 0,
+        })
+    }
+}
+
+priv fn a64_lo_hoist_cand_better(a: A64HoistCand, b: A64HoistCand) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.order != b.order { return a.order < b.order }
+    if a.base_val != b.base_val { return a.base_val < b.base_val }
+    a.off < b.off
+}
+
+priv fn a64_lo_select_hoist_base(
+    mut lc: A64LowerState,
+    mut loop_cnt: Vec<u32>,
+    li: backend.ir.LoopInfo,
+    c: A64HoistCand,
+) {
+    let clpi = c.loop_idx.to_u64()
+    if c.off == 0 || loop_cnt[clpi] >= A64_HOIST_MAX_PER_LOOP { return }
+    let header = li.loops[clpi].header
+    if a64_lo_has_hoist_base(lc.hoist_bases.view_of(), li, header, c.base_val, c.off) {
+        return
+    }
+    // Promote an already-selected inner-loop entry to this enclosing loop
+    // instead of materializing a duplicate hoisted vreg.
+    for hi in 0..lc.hoist_bases.len() {
+        let hb = lc.hoist_bases[hi]
+        if hb.loop_idx == backend.ir.NONE { continue }
+        let old_lpi = hb.loop_idx.to_u64()
+        if hb.base_val == c.base_val && hb.off == c.off &&
+           li.contains(clpi, li.loops[old_lpi].header) {
+            lc.hoist_bases[hi] = A64HoistBase {
+                preheader: c.preheader,
+                loop_idx: c.loop_idx,
+                base_val: hb.base_val,
+                off: hb.off,
+                vr: hb.vr,
+            }
+            if loop_cnt[old_lpi] > 0 { loop_cnt[old_lpi] = loop_cnt[old_lpi] - 1 }
+            loop_cnt[clpi] = loop_cnt[clpi] + 1
+            return
+        }
+    }
+    if lc.hoist_bases.len() >= A64_HOIST_MAX_PER_FUNC { return }
+    let vr = lc.ra.new_vreg(.Int, 1)
+    lc.hoist_bases.push(A64HoistBase {
+        preheader: c.preheader,
+        loop_idx: c.loop_idx,
+        base_val: c.base_val,
+        off: c.off,
+        vr,
+    })
+    loop_cnt[clpi] = loop_cnt[clpi] + 1
+}
+
+/// Plan loop-invariant `base + off` (for `base + idx + off` -> `[base_off, idx]`
+/// and large-offset `PtrAdd` reuse) plus shared page-aligned `base + (off & ~0xFFF)`
+/// (for `>= 2` large-offset accesses) in dominating preheaders or `idom` fallbacks.
+/// Ranked by `saved * count * (1 << min(depth, 4))`, capped at 6/loop and 24/func.
+priv fn a64_lo_plan_hoist_bases(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+) {
+    if lc.has_returns_twice || li.loops.is_empty() { return }
+    let nb = f.blocks.len()
+    let page_cands: Vec<A64PageCand> = []
+    let loop_cands: Vec<A64HoistCand> = []
+    let all_cands: Vec<A64HoistCand> = []
+    let pair_accs: Vec<A64PairAcc> = []
+    let next_order: u32 = 0
+    for lpi in 0..li.loops.len() {
+        let h = li.loops[lpi].header
+        if h.is_none() || h.idx() >= nb || !flow.is_reachable(h) || f.blocks[h.idx()].cold { continue }
+        let ph = a64_lo_pick_hoist_blk(f, lc, flow, dt, li, lpi, h)
+        if ph.is_none() { continue }
+        let lpu = lpi.to_u32()
+        page_cands.clear()
+        loop_cands.clear()
+        for b in li.loops[lpi].blocks {
+            let bi = b.idx()
+            if bi >= nb || f.blocks[bi].cold { continue }
+            pair_accs.clear()
+            let ld_epoch: u32 = 0
+            let st_epoch: u32 = 0
+            let last_st: u64 = 0xFFFF_FFFF_FFFF_FFFF
+            let binsts = f.blocks[bi].insts.view_of()
+            for ii in 0..binsts.len() {
+                let inst = f.insts[binsts[ii].idx()]
+                if inst.op == .PtrAdd && inst.b != backend.ir.NONE {
+                    let poff = inst.c.to_i32().to_i64()
+                    if (poff < -4095 || poff > 4095) && inst.res != backend.ir.NONE && lc.bufs.use_cnt[inst.res.to_u64()] > 0 {
+                        let idx = backend.ir.Val { id: inst.b }
+                        if f.as_iconst(idx) is .None {
+                            let base = backend.ir.Val { id: inst.a }
+                            if a64_lo_can_hoist_idx_base(f, lc, dt, li, lpi, ph, base, idx) {
+                                let saved = a64_lo_ptr_add_imm_cost(poff)
+                                a64_lo_record_hoist_cand(mut loop_cands, lpu, ph.id, base.id, poff, saved, 1)
+                            }
+                        }
+                    }
+                    continue
+                }
+                if inst.op != .Load && inst.op != .Store {
+                    if !pair_accs.is_empty() && (inst.op.may_write_mem() || inst.may_trap() || inst.op == .Pause || inst.op == .FRem) {
+                        ld_epoch += 1
+                        st_epoch += 1
+                    }
+                    continue
+                }
+                let is_store = inst.op == .Store
+                let is_vol = (inst.flags & backend.ir.MEM_VOLATILE) != 0
+                let prev_st = last_st
+                if is_store { last_st = 0xFFFF_FFFF_FFFF_FFFF }
+                if is_vol || is_store { ld_epoch += 1 }
+                if is_vol || !is_store { st_epoch += 1 }
+                let sz = ty_ldst_sz(inst.ty)
+                let init_off = if is_store { inst.c.to_i32() } else { inst.b.to_i32() }
+                let (slot, cur, total_off) = a64_lo_peel_const_addr(f, lc, backend.ir.Val { id: inst.a }, init_off)
+                if slot != backend.ir.NONE { continue }
+                if a64_lo_def_inst(f, cur) is .Some(diid) {
+                    let di = f.insts[diid.idx()]
+                    // `a64_lo_peel_const_addr` leaves `cur` at `StackAddr` after 8 peel steps
+                    // or when `total_off + di.b` exceeds +-0x4000_0000.
+                    if di.op == .StackAddr { continue }
+                    if di.op == .PtrAdd && di.b != backend.ir.NONE {
+                        let idx = backend.ir.Val { id: di.b }
+                        if f.as_iconst(idx) is .None {
+                            let base = backend.ir.Val { id: di.a }
+                            let key = (base.id.to_u64() << 32) | idx.id.to_u64()
+                            if is_store && !is_vol {
+                                if prev_st != key { st_epoch += 1 }
+                                last_st = key
+                            }
+                            let sum = total_off + di.c.to_i32().to_i64()
+                            let is_fp = inst.ty.is_float() || inst.ty.is_vec()
+                            let sc = a64_pair_scale(sz)
+                            let pair_ok = !is_vol && pair_accs.len() < 32 && sz >= 2 && sz <= 4 && (is_fp || sz != 4) && sum >= -256 && sum <= 64 * sc && (sum % sc) == 0
+                            if (sum != 0 || pair_ok) && a64_lo_can_hoist_idx_base(f, lc, dt, li, lpi, ph, base, idx) {
+                                if pair_ok {
+                                    let kind = if is_fp { sz | 8 } else { sz }
+                                    pair_accs.push(A64PairAcc { key, epoch: if is_store { st_epoch } else { ld_epoch }, pos: ii.to_u32(), sum: sum.to_i32(), kind: if is_store { kind | 16 } else { kind } })
+                                } else {
+                                    let saved: u32 = if a64_lo_fits_ldst_off(sz, sum) { 1 } else if a64_split_ldst_off_lsl12(sz, sum) is .Some(_) { 2 } else { 1 + a64_lo_ptr_add_imm_cost(sum) }
+                                    a64_lo_record_hoist_cand(mut loop_cands, lpu, ph.id, base.id, sum, saved, 1)
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+                let .Some(hi) = a64_lo_page_base_hi(lc, cur, sz, total_off) else { continue }
+                let .Some(db) = a64_lo_val_def_blk(f, lc.bufs.inst_blk.view_of(), cur) else { continue }
+                if dt.dominates(db, ph) && !li.contains(lpi, db) {
+                    a64_lo_record_page_cand(mut page_cands, cur.id, hi)
+                }
+            }
+            for i in 0..pair_accs.len() {
+                let a = pair_accs[i]
+                if a.sum == 0 { continue }
+                let sc = a64_pair_scale(a.kind & 7).to_i32()
+                let paired = for j in 0..pair_accs.len() {
+                    let o = pair_accs[j]
+                    let d = if a.pos >= o.pos { a.pos - o.pos } else { o.pos - a.pos }
+                    if o.key == a.key && o.kind == a.kind && o.epoch == a.epoch && d <= 8 && (o.sum == a.sum + sc || a.sum == o.sum + sc) { break true }
+                } else { false }
+                if !paired { a64_lo_record_hoist_cand(mut loop_cands, lpu, ph.id, (a.key >> 32).to_u32(), a.sum.to_i64(), 1, 1) }
+            }
+        }
+        for pc in page_cands {
+            if pc.count >= 2 {
+                a64_lo_record_hoist_cand(mut loop_cands, lpu, ph.id, pc.base_val, pc.hi_off, 1, pc.count)
+            }
+        }
+        let d: u32 = if li.loops[lpi].depth > 4 { 4 } else { li.loops[lpi].depth }
+        let one: u64 = 1
+        let weight = one << d.to_u64()
+        for c in loop_cands {
+            if all_cands.len() >= A64_HOIST_MAX_ALL_CANDS { break }
+            let sc = c.saved.to_u64() * c.count.to_u64() * weight
+            all_cands.push(A64HoistCand {
+                loop_idx: c.loop_idx,
+                preheader: c.preheader,
+                base_val: c.base_val,
+                off: c.off,
+                count: c.count,
+                saved: c.saved,
+                order: next_order,
+                score: sc,
+            })
+            next_order += 1
+        }
+    }
+    if all_cands.is_empty() { return }
+    if all_cands.len() > 1 {
+        for i in 1..all_cands.len() {
+            let key = all_cands[i]
+            let j = i
+            while j > 0 && a64_lo_hoist_cand_better(key, all_cands[j - 1]) {
+                let prev = all_cands[j - 1]
+                all_cands[j] = prev
+                j -= 1
+            }
+            all_cands[j] = key
+        }
+    }
+    let loop_cnt: Vec<u32> = []
+    backend.ir.fill_u32(mut loop_cnt, li.loops.len(), 0)
+    for c in all_cands {
+        a64_lo_select_hoist_base(mut lc, mut loop_cnt, li, c)
+    }
+}
+
+@overflow(wrap)
+priv fn a64_lo_hoist_mask_for_blk(
+    bases: [A64HoistBase],
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+    bid: backend.ir.BlockId,
+) -> u32 {
+    let mask: u32 = 0
+    let one: u32 = 1
+    for hi in 0..bases.len() {
+        let hb = bases[hi]
+        if hb.loop_idx == backend.ir.NONE || (li.contains(hb.loop_idx.to_u64(), bid) &&
+           dt.strictly_dominates(backend.ir.BlockId { id: hb.preheader }, bid)) {
+            mask = mask | (one << hi.to_u32())
+        }
+    }
+    mask
+}
+
+/// Pre-allocate and hoist up to 4 in-loop dense switch jump-table base
+/// addresses (hottest first under real PGO, else block order) into their
+/// outermost dominating loop preheader (or `f.entry`).
+priv fn a64_lo_plan_hoisted_jts(
+    mut lc: A64LowerState,
+    f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    dt: backend.ir.DomTree,
+    li: backend.ir.LoopInfo,
+) {
+    // Keep functions conservatively within ADR21 (+-1 MiB); emit_func also
+    // enforces A64_BR19_FN_LIMIT when materializing labels.
+    if lc.has_returns_twice || f.insts.len() > 16_000 { return }
+    let opt_size = (lc.fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0
+    if opt_size || backend.codegen.func_emit_temp(lc.fn_attrs) == .Cold { return }
+    let it = backend.codegen.SwitchHoistIter.new(f, backend.ir.pgo_is_real(lc.fn_attrs))
+    loop {
+        let .Some(cand) = it.next(f, flow, dt, li) else { break }
+        let fn_attrs = lc.fn_attrs
+        let (msw, mask) = a64_lo_build_switch(f, cand.term, fn_attrs, mut lc.bufs.sw_norm_scratch)
+        if a64_em_switch_pick_jt(msw.cases.view_of(), mask, msw.opt_size) is .None { continue }
+        let sw_idx = lc.switches.len().to_u32()
+        lc.switches.push(move msw)
+        let vreg = lc.ra.new_vreg(.Int, 1)
+        lc.ra.vreg_remat[vreg.idx()] = .Some(.JumpTableAddr { sw_idx })
+        lc.hoisted_jts.push(A64HoistedJt {
+            sw_blk: cand.sw_blk.id,
+            hoist_blk: cand.hoist_blk.id,
+            sw_idx,
+            vreg,
+        })
+        it.accept()
+    }
+}

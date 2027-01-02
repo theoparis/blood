@@ -1,0 +1,1648 @@
+namespace backend.x64
+
+// x86-64 stack-frame layout, slot/argument addressing, dynamic alloca,
+// `.eh_frame` CFI tracking, prologue, varargs save, and epilogue emission.
+
+priv struct FrameLayout {
+    priv use_fp: bool,
+    priv realign: bool,
+    priv has_dyn_alloca: bool,
+    priv stack_align: u64,
+    priv saved_regs: Vec<u8>,
+    priv saved_xmms: Vec<u8>,
+    priv xmm_save_off: u64,
+    priv xmm_save_stride: u64,
+    priv num_pushes: u64,
+    priv out_arg_bytes: u64,
+    priv spill_base: u64,
+    priv spill_map: Vec<u32>,
+    priv slot_offs: Vec<u64>,
+    priv va_rsa_off: u64,
+    priv sub_rsp: u64,
+    priv red_zone: u64 = 0,
+    priv fp_to_sp: i64,
+}
+
+/// Return true if `x64/emit/mem.blood` may emit a local `vzeroupper` for an
+/// inline YMM `memcpy`/`memset` in a function where `!lf.uses_ymm`.
+priv fn x64_em_has_local_vzeroupper(lf: LoweredFunc) -> bool {
+    if lf.uses_ymm { return false }
+    for mi in lf.minsts {
+        if x64_em_inline_mem_dirties_ymm(mi) { return true }
+    }
+    false
+}
+
+/// Pack the hottest aligned spill chunks (by `count / width`) into the `disp8` window
+/// near `RSP` (or near `RBP` when `high_end`), preserving chunk alignment and nesting.
+priv fn x64_em_order_spills(lf: LoweredFunc, res: backend.codegen.RaResult, base_gap: u64, high_end: bool, mut map: Vec<u32>) -> u64 {
+    backend.codegen.order_spill_slots(lf.ra, res, base_gap, 128, 4, high_end, mut map)
+}
+
+@derive(Copy, Eq)
+priv enum X64FrameMode {
+    Normal,
+    DeferTrapFp,
+}
+
+/// Return true if `lf` is a strict leaf eligible for the SysV AMD64 128-byte red zone.
+priv fn x64_em_leaf_red_zone_ok(lf: LoweredFunc) -> bool {
+    if lf.no_red_zone || lf.has_calls || lf.has_dyn_alloca || lf.has_returns_twice ||
+       lf.has_va_start || lf.has_frame_addr || lf.max_out_arg_bytes != 0 ||
+       lf.slot_layout.max_align > 16 {
+        return false
+    }
+    for mi in lf.minsts {
+        match mi {
+            .TlsAddrGd | .Call | .CallIndirect | .CallIndirectM | .TailCall |
+            .DynAlloca | .VaStart | .FrameAddr |
+            .StoreOutArg | .OutArgAddr | .CopyByValOut => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn x64_em_build_frame(lf: LoweredFunc, res: backend.codegen.RaResult) -> FrameLayout fails { backend.codegen.Error } {
+    x64_em_build_frame_mode(lf, res, .Normal)?
+}
+
+priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, mode: X64FrameMode) -> FrameLayout fails { backend.codegen.Error } {
+    let use_fp = lf.use_fp && mode == .Normal
+    let dirty = if lf.cc.is_custom() {
+        let d = res.used_regs.union(lf.inner_clobbers)
+        if x64_em_has_local_vzeroupper(lf) {
+            d = d.union(cc_extra_preserved_fpr(lf.cc))
+        }
+        d
+    } else {
+        res.used_regs
+    }
+    let saved: Vec<u8> = []
+    let save_mask = sysv_preserved_gpr_mask(!use_fp) & dirty.lo
+    if save_mask != 0 {
+        let one: u64 = 1
+        for i in 0..16 {
+            let r = i.to_u8()
+            if (save_mask & (one << r.to_u64())) != 0 {
+                saved.push(r)
+            }
+        }
+    }
+    let extra_gpr = cc_extra_preserved_gpr(lf.cc)
+    if !extra_gpr.is_empty() {
+        for i in 0..16 {
+            let r = i.to_u8()
+            let p = gpr_preg(r)
+            if extra_gpr.has(p) && dirty.has(p) {
+                saved.push(r)
+            }
+        }
+    }
+    let saved_xmms: Vec<u8> = []
+    let extra_fpr = cc_extra_preserved_fpr(lf.cc)
+    if !extra_fpr.is_empty() {
+        for i in 0..16 {
+            let r = i.to_u8()
+            let p = xmm_preg(r)
+            if extra_fpr.has(p) && dirty.has(p) {
+                saved_xmms.push(r)
+            }
+        }
+    }
+    let num_pushes: u64 = (if use_fp { 1 } else { 0 }) + saved.len()
+    let req_align = if lf.max_slot_align > lf.out_arg_align { lf.max_slot_align } else { lf.out_arg_align }
+    if !backend.ir.is_valid_align(req_align.to_u64()) {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: stack alignment must be a power of two <= 1048576" }
+    }
+    let realign = req_align > 16
+    if realign && !use_fp {
+        fail .Internal { item: "x64.emit", what: "x64 emit: realigned frame requires frame pointer" }
+    }
+    if lf.has_dyn_alloca && realign {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: dyn_alloca with stack alignment > 16 is not supported" }
+    }
+    let stack_align: u64 = if realign { req_align.to_u64() } else { 16 }
+
+    let out_bytes = backend.codegen.align_up_u64(lf.max_out_arg_bytes.to_u64(), 16)
+    let xmm_save_stride: u64 = 32
+    let va_bytes: u64 = if lf.has_va_start { 176 } else { 0 }
+    let xmm_bytes_top = saved_xmms.len() * xmm_save_stride
+    let push_rem = (8 + 8 * num_pushes) % 16
+    let push_pad: u64 = if push_rem == 0 { 0 } else { 16 - push_rem }
+    let rbp_gap = saved.len() * 8 + push_pad + xmm_bytes_top + va_bytes
+    // Place spills at the top of the frame (near RBP) for 1-byte disp8(%rbp) when
+    // RBP is a usable static frame base with room left in its 128-byte disp8 window.
+    let spills_high = lf.has_dyn_alloca || (use_fp && !realign && rbp_gap < 128)
+    let spill_gap = if spills_high { rbp_gap } else { out_bytes }
+    let spill_map: Vec<u32> = []
+    let spill_units = x64_em_order_spills(lf, res, spill_gap, spills_high, mut spill_map)
+    let spill_bytes = backend.codegen.align_up_u64(spill_units * 8, 16)
+    let cur = out_bytes
+    let spill_base = cur
+    if !spills_high {
+        cur += spill_bytes
+    }
+
+    let slot_offs: Vec<u64> = Vec.with_capacity<u64>(lf.slots.len())
+    if !lf.slots.is_empty() && lf.slot_layout.offsets.len() == lf.slots.len() {
+        let lay_align = lf.slot_layout.max_align
+        if !backend.ir.is_valid_align(lay_align) {
+            fail .Unsupported { item: "x64.emit", what: "x64 emit: stack alignment must be a power of two <= 1048576" }
+        }
+        let base = if lay_align > 1 {
+            backend.codegen.align_up_u64(cur, lay_align)
+        } else {
+            cur
+        }
+        for i in 0..lf.slots.len() {
+            let s = lf.slots[i]
+            if s.dead {
+                slot_offs.push(0)
+            } else {
+                if backend.ir.align_bytes_checked(s.align_log2) is .None {
+                    fail .Unsupported { item: "x64.emit", what: "x64 emit: stack alignment must be a power of two <= 1048576" }
+                }
+                slot_offs.push(base + lf.slot_layout.offsets[i])
+            }
+        }
+        cur = base + lf.slot_layout.total_bytes
+    } else {
+        for s in lf.slots {
+            if s.dead {
+                slot_offs.push(0)
+            } else {
+                let .Some(a) = backend.ir.align_bytes_checked(s.align_log2) else {
+                    fail .Unsupported { item: "x64.emit", what: "x64 emit: stack alignment must be a power of two <= 1048576" }
+                }
+                cur = backend.codegen.align_up_u64(cur, a)
+                slot_offs.push(cur)
+                cur += s.size.to_u64()
+            }
+        }
+    }
+    if spills_high {
+        cur = backend.codegen.align_up_u64(cur, 16)
+        spill_base = cur
+        cur += spill_bytes
+    }
+
+    let va_rsa_off: u64 = 0
+    if lf.has_va_start {
+        cur = backend.codegen.align_up_u64(cur, 16)
+        va_rsa_off = cur
+        cur += 176
+    }
+
+    // Preserved XMM/YMM save area (vmovups/movups are unaligned; keep 16B alignment
+    // when placed in the regular frame). On realigned frames, place it directly
+    // below pushed GPRs before `and rsp, -stack_align` so every slot sits at a
+    // constant RBP/CFA offset for DWARF CFI (`xmm_save_off` is bytes below RBP).
+    let xmm_save_off: u64 = 0
+    if !saved_xmms.is_empty() {
+        let xmm_bytes = saved_xmms.len() * xmm_save_stride
+        if realign {
+            xmm_save_off = saved.len() * 8 + xmm_bytes
+        } else {
+            cur = backend.codegen.align_up_u64(cur, 16)
+            xmm_save_off = cur
+            cur += xmm_bytes
+        }
+    }
+
+    let sub_rsp: u64 = 0
+    if realign {
+        sub_rsp = backend.codegen.align_up_u64(cur, stack_align)
+    } else {
+        let raw = backend.codegen.align_up_u64(cur, 16)
+        if raw == 0 && !(lf.has_calls && mode == .Normal) && !lf.has_dyn_alloca {
+            sub_rsp = 0
+        } else {
+            let rem = (8 + 8 * num_pushes + raw) % 16
+            let pad: u64 = if rem == 0 { 0 } else { 16 - rem }
+            sub_rsp = raw + pad
+        }
+    }
+
+    if sub_rsp > 0x7FFF_FFFF {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: stack frame exceeds 2 GiB" }
+    }
+
+    // SysV AMD64 reserves [RSP - 128, RSP) for strict leaf functions.
+    // Keep `sub_rsp = 0` so prologue, epilogue, CFI, and incoming stack-arg
+    // offsets treat RSP as unadjusted; `x64_em_pick_frame_mem` shifts frame
+    // offsets down by `red_zone`.
+    let red_zone: u64 = 0
+    if mode == .Normal && !use_fp && !realign && out_bytes == 0 &&
+       saved_xmms.is_empty() && x64_em_leaf_red_zone_ok(lf) {
+        let need_16 = lf.max_slot_align > 8 || lf.slot_layout.max_align > 8 || spill_units > 0
+        let rz = if need_16 { sub_rsp } else { backend.codegen.align_up_u64(cur, 8) }
+        if rz > 0 && rz <= 128 {
+            red_zone = rz
+            sub_rsp = 0
+        }
+    }
+
+    let fp_to_sp = (saved.len() * 8 + sub_rsp).to_i64()
+    if !saved_xmms.is_empty() && lf.has_dyn_alloca && !fits_i32(xmm_save_off.to_i64() - fp_to_sp) {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: xmm save area offset overflows i32" }
+    }
+
+    FrameLayout {
+        use_fp,
+        realign,
+        has_dyn_alloca: lf.has_dyn_alloca,
+        stack_align,
+        saved_regs: move saved,
+        saved_xmms: move saved_xmms,
+        xmm_save_off,
+        xmm_save_stride,
+        num_pushes,
+        out_arg_bytes: out_bytes,
+        spill_base,
+        spill_map: move spill_map,
+        slot_offs: move slot_offs,
+        va_rsa_off,
+        sub_rsp,
+        red_zone,
+        fp_to_sp,
+    }
+}
+
+priv fn x64_em_frame_base(fl: FrameLayout) -> u8 {
+    if fl.has_dyn_alloca { RBP } else { RSP }
+}
+
+/// Pick `(base, disp)` for a static frame address at `RSP + rsp_off` with minimal
+/// x86-64 encoding length. `has_dyn_alloca` always uses `RBP`; `!use_fp || realign`
+/// always uses `RSP` (byte-identical). Under `use_fp && !realign && !has_dyn_alloca`,
+/// `RBP - RSP == fl.fp_to_sp`: `[rsp]` is 1B (SIB, no disp; also 0 disp when indexed
+/// and `mov` for `StackAddr`), `[rbp + disp8]` is 1B (no SIB), `[rsp + disp8]` is 2B
+/// (SIB + disp8), `[rbp + disp32]` is 4B (no SIB), and `[rsp + disp32]` is 5B.
+/// For indexed `[base + idx*scale + disp]`, SIB is always present so the same choice
+/// minimizes displacement bytes (0B at `rsp_off == 0`, else 1B `disp8`, else 4B).
+priv fn x64_em_pick_frame_mem(fl: FrameLayout, rsp_off: i64) -> (u8, i64) {
+    if fl.has_dyn_alloca {
+        return (RBP, rsp_off - fl.fp_to_sp)
+    }
+    if fl.red_zone > 0 {
+        return (RSP, rsp_off - fl.red_zone.to_i64())
+    }
+    if !fl.use_fp || fl.realign || rsp_off == 0 {
+        return (RSP, rsp_off)
+    }
+    let rbp_off = rsp_off - fl.fp_to_sp
+    if fits_i32(rbp_off) {
+        let rbp_i8 = rbp_off >= -128 && rbp_off <= 127
+        let rsp_i8 = rsp_off >= -128 && rsp_off <= 127
+        if rbp_i8 || !rsp_i8 {
+            return (RBP, rbp_off)
+        }
+    }
+    (RSP, rsp_off)
+}
+
+/// Pick `(base, disp)` for an outgoing call-argument offset `[RSP + off]`.
+/// Under `has_dyn_alloca`, outgoing args stay anchored to the moving `RSP`.
+priv fn x64_em_out_arg_mem(fl: FrameLayout, off: i32) -> (u8, i32) {
+    if fl.has_dyn_alloca {
+        return (RSP, off)
+    }
+    let (base, d) = x64_em_pick_frame_mem(fl, off.to_i64())
+    (base, d.to_i32())
+}
+
+priv fn x64_em_i32_or_fail(x: i64, what: str) -> i32 fails { backend.codegen.Error } {
+    if !fits_i32(x) {
+        fail .Unsupported { item: "x64.emit", what: what.clone() }
+    }
+    x.to_i32()
+}
+
+priv fn x64_em_va_rsa_mem(fl: FrameLayout) -> (u8, i32) fails { backend.codegen.Error } {
+    let (base, off) = x64_em_pick_frame_mem(fl, fl.va_rsa_off.to_i64())
+    (base, x64_em_i32_or_fail(off, "x64 emit: va_start RSA offset overflows i32")?)
+}
+
+/// Emit stack adjustment for `DynAlloca` using `R11` as scratch (`dst` may alias `sz`).
+/// Keeps `RSP` 16B-aligned, preserves `[RSP .. RSP + out_arg_bytes]` (must be 16B-aligned),
+/// traps with `ud2` if rounding `sz` up for alignment wraps `u64`, and probes every
+/// 4 KiB page plus any non-zero remainder so `RSP` cannot skip a guard page.
+/// Requires the incoming `RSP` page to be touched (established by `x64_em_prologue` and
+/// `tp_emit_prologue` when `has_dyn_alloca` is set, and preserved across calls here).
+priv fn x64_em_dyn_alloca(
+    mut a: Asm,
+    dst: u8,
+    sz: u8,
+    align_log2: u8,
+    out_arg_bytes: u64,
+) fails { backend.codegen.Error } {
+    if align_log2 > backend.ir.MAX_ALIGN_LOG2 {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: dyn_alloca align_log2 > 20 is not supported" }
+    }
+    if out_arg_bytes > 0x7FFF_FFFF {
+        fail .Unsupported { item: "x64.emit", what: "x64 emit: dyn_alloca out_arg_bytes overflows i32" }
+    }
+    let one: u64 = 1
+    let al: u64 = if align_log2 > 4 { one << align_log2.to_u64() } else { 16 }
+    let out_disp: i32 = if align_log2 > 4 {
+        x64_em_i32_or_fail((out_arg_bytes + (al - 1)).to_i64(), "x64 emit: dyn_alloca alignment bias overflows i32")?
+    } else {
+        out_arg_bytes.to_i32()
+    }
+    // `al` is a multiple of 16, so `((sz + 15) & -16) + (al - 16) == (sz + (al - 1)) & -16`;
+    // one unsigned add catches both 16B rounding and over-alignment padding overflow.
+    let no_ovf = a.new_label()
+    a.mov_rr(.Q64, R11, sz)
+    a.alu_ri(.Q64, .Add, R11, (al - 1).to_i32())
+    a.jcc_label(.Ae, no_ovf)
+    a.ud2()
+    a.bind(no_ovf)
+    a.alu_ri(.Q64, .And, R11, -16)
+    x64_em_stack_probe_dyn(mut a)
+    if align_log2 > 4 {
+        a.lea(.Q64, dst, Mem.base(RSP, out_disp))
+        a.alu_ri(.Q64, .And, dst, (0 - al.to_i64()).to_i32())
+    } else if out_disp == 0 {
+        a.mov_rr(.Q64, dst, RSP)
+    } else {
+        a.lea(.Q64, dst, Mem.base(RSP, out_disp))
+    }
+}
+
+priv fn x64_em_spill_mem(fl: FrameLayout, slot: u32) -> Mem fails { backend.codegen.Error } {
+    let unit = if fl.spill_map.is_empty() { slot.to_u64() } else { fl.spill_map[slot.to_u64()].to_u64() }
+    let raw = (fl.spill_base + unit * 8).to_i64()
+    let (base, off) = x64_em_pick_frame_mem(fl, raw)
+    Mem.base(base, x64_em_i32_or_fail(off, "x64 emit: spill offset overflows i32")?)
+}
+
+priv fn x64_em_slot_mem(fl: FrameLayout, slot: u32, extra: i32) -> (u8, i32) fails { backend.codegen.Error } {
+    let rsp_off = fl.slot_offs[slot.to_u64()].to_i64() + extra.to_i64()
+    let (base, off) = x64_em_pick_frame_mem(fl, rsp_off)
+    (base, x64_em_i32_or_fail(off, "x64 emit: stack slot displacement overflows i32")?)
+}
+
+priv fn x64_em_in_arg_mem(fl: FrameLayout, off: u32) -> Mem fails { backend.codegen.Error } {
+    let base = if fl.use_fp { RBP } else { RSP }
+    let d = if fl.use_fp { 16 + off.to_i64() } else { (fl.sub_rsp + 8 * fl.num_pushes + 8 + off.to_u64()).to_i64() }
+    Mem.base(base, x64_em_i32_or_fail(d, "x64 emit: incoming arg offset overflows i32")?)
+}
+
+priv fn x64_em_cfi_adv(mut cfi: Vec<backend.obj.CfiOp>, mut last_pos: u64, cur_pos: u64) {
+    if cur_pos > last_pos {
+        cfi.push(.AdvanceLoc((cur_pos - last_pos).to_u32()))
+        last_pos = cur_pos
+    }
+}
+
+@inline(always)
+priv fn x64_em_cfi_op(mut cfi: Vec<backend.obj.CfiOp>, cfi_pos: u64, pos: u64, op: backend.obj.CfiOp) -> u64 {
+    let cp = cfi_pos
+    x64_em_cfi_adv(mut cfi, mut cp, pos)
+    cfi.push(op)
+    cp
+}
+
+// DWARF register 17 + xr is the SysV AMD64 XMM column (low 128 bits in standard
+// unwinders; v3 saves the full 256-bit YMM register into the 32-byte slot).
+priv fn x64_em_xmm_save_mem(fl: FrameLayout, k: u64) -> Mem {
+    if fl.realign {
+        let off = (k * fl.xmm_save_stride).to_i64() - fl.xmm_save_off.to_i64()
+        return Mem.base(RBP, off.to_i32())
+    }
+    let raw = (fl.xmm_save_off + k * fl.xmm_save_stride).to_i64()
+    let (base, off) = x64_em_pick_frame_mem(fl, raw)
+    Mem.base(base, off.to_i32())
+}
+
+priv fn x64_em_xmm_cfi_factor(fl: FrameLayout, k: u64) -> i64 {
+    let dist = if fl.realign {
+        16 + fl.xmm_save_off - k * fl.xmm_save_stride
+    } else {
+        let cfa_to_sp = 8 + 8 * fl.num_pushes + fl.sub_rsp
+        cfa_to_sp - (fl.xmm_save_off + k * fl.xmm_save_stride)
+    }
+    (dist / 8).to_i64()
+}
+
+priv fn x64_em_save_xmms(mut a: Asm, fl: FrameLayout, emit_cfi: bool, mut cfi: Vec<backend.obj.CfiOp>, mut cfi_pos: u64) {
+    for k in 0..fl.saved_xmms.len() {
+        let m = x64_em_xmm_save_mem(fl, k)
+        let xr = fl.saved_xmms[k]
+        a.vmovup_mr(.F32, .W256, m, xr)
+        if emit_cfi {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.Offset(17 + xr, x64_em_xmm_cfi_factor(fl, k)))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum X64TrapFrame {
+    Align,
+    FramePtr,
+    UnwindFramePtr,
+}
+
+/// Emit an 8-byte stack alignment push (`push %rax`) or frame-pointer setup
+/// (`push %rbp; mov %rsp, %rbp`) with matching `.eh_frame` CFI from `CFA = RSP + 8`.
+priv fn x64_em_trap_frame(mut a: Asm, mode: X64TrapFrame, emit_cfi: bool, mut cfi: Vec<backend.obj.CfiOp>, mut cfi_pos: u64) {
+    let r: u8 = if mode != .Align { RBP } else { RAX }
+    a.push_r(r)
+    if emit_cfi {
+        x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+        cfi.push(.DefCfaOffset(16))
+        if mode != .Align { cfi.push(.Offset(dwarf_gpr(RBP), 2)) }
+    }
+    if mode != .Align {
+        a.mov_rr(.Q64, RBP, RSP)
+        if emit_cfi {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.DefCfaReg(dwarf_gpr(RBP)))
+        }
+    }
+}
+
+/// Touch `(%rsp)` without altering its contents (4 KiB guard-page probe).
+@inline(always)
+priv fn x64_em_stack_touch(mut a: Asm) {
+    a.alu_mi(.Q64, .Or, Mem.base(RSP, 0), 0)
+}
+
+/// Subtract and touch `pages` 4 KiB stack pages using `R11` as the loop counter.
+priv fn x64_em_stack_probe_pages(mut a: Asm, pages: u64) {
+    a.mov_ri(.Q64, R11, pages)
+    let lp = a.new_label()
+    a.bind(lp)
+    a.alu_ri(.Q64, .Sub, RSP, backend.codegen.STACK_PROBE_PAGE.to_i32())
+    x64_em_stack_touch(mut a)
+    a.dec_r(.Q64, R11)
+    a.jcc_label(.Ne, lp)
+}
+
+/// Subtract `R11` (an 8B-aligned byte count) from `RSP`, probing every 4 KiB page
+/// and any non-zero tail. Requires the incoming `RSP` page to already be touched
+/// (avoiding a non-atomic RMW on a live, possibly shared slot at `(%rsp)`) and
+/// leaves the resulting `RSP` page touched. Clobbers `R11` and `RFLAGS`.
+priv fn x64_em_stack_probe_dyn(mut a: Asm) {
+    let page = backend.codegen.STACK_PROBE_PAGE.to_i32()
+    let lp = a.new_label()
+    let tail = a.new_label()
+    let done = a.new_label()
+    a.alu_ri(.Q64, .Cmp, R11, page)
+    a.jcc_label(.B, tail)
+    a.bind(lp)
+    a.alu_ri(.Q64, .Sub, RSP, page)
+    x64_em_stack_touch(mut a)
+    a.alu_ri(.Q64, .Sub, R11, page)
+    a.alu_ri(.Q64, .Cmp, R11, page)
+    a.jcc_label(.Ae, lp)
+    a.bind(tail)
+    a.test_rr(.Q64, R11, R11)
+    a.jcc_label(.E, done)
+    a.alu_rr(.Q64, .Sub, RSP, R11)
+    x64_em_stack_touch(mut a)
+    a.bind(done)
+}
+
+/// Align `RSP` down to power-of-two `align` (`16 < align <= ir.MAX_ALIGN_BYTES`),
+/// probing every 4 KiB page when `align >= 4096`. Requires the incoming `RSP` to
+/// be 8B-aligned on an already-touched page (true after `push rbp`/CSR pushes or
+/// XMM saves). Clobbers `R11` when `align > 4096`, and always clobbers `RFLAGS`.
+priv fn x64_em_realign_rsp(mut a: Asm, align: u64) {
+    if align <= backend.codegen.STACK_PROBE_PAGE {
+        let mask = (0 - align.to_i64()).to_i32()
+        a.alu_ri(.Q64, .And, RSP, mask)
+        if align == backend.codegen.STACK_PROBE_PAGE {
+            x64_em_stack_touch(mut a)
+        }
+        return
+    }
+    // Step down by `rsp & (align - 1)` one 4 KiB page at a time so large
+    // realignment cannot skip a guard page.
+    a.mov_rr(.Q64, R11, RSP)
+    a.alu_ri(.Q64, .And, R11, (align - 1).to_i32())
+    x64_em_stack_probe_dyn(mut a)
+}
+
+@derive(Copy, Eq)
+priv enum X64PrologueSp {
+    Plain,
+    MinSize,
+}
+
+priv fn x64_em_prologue(
+    mut a: Asm,
+    fl: FrameLayout,
+    emit_cfi: bool,
+    sp: X64PrologueSp,
+    mut cfi: Vec<backend.obj.CfiOp>,
+    mut cfi_pos: u64,
+) {
+    if fl.use_fp {
+        x64_em_trap_frame(mut a, .FramePtr, emit_cfi, mut cfi, mut cfi_pos)
+        for k in 0..fl.saved_regs.len() {
+            let r = fl.saved_regs[k]
+            a.push_r(r)
+            if emit_cfi {
+                x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+                cfi.push(.Offset(dwarf_gpr(r), (3 + k).to_i64()))
+            }
+        }
+        if fl.realign {
+            if !fl.saved_xmms.is_empty() {
+                let xmm_bytes = fl.saved_xmms.len() * fl.xmm_save_stride
+                a.alu_ri(.Q64, .Sub, RSP, xmm_bytes.to_i32())
+                x64_em_save_xmms(mut a, fl, emit_cfi, mut cfi, mut cfi_pos)
+            }
+            x64_em_realign_rsp(mut a, fl.stack_align)
+        }
+    } else {
+        let cfa_off: u64 = 8
+        for k in 0..fl.saved_regs.len() {
+            let r = fl.saved_regs[k]
+            a.push_r(r)
+            if emit_cfi {
+                cfa_off += 8
+                x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+                cfi.push(.DefCfaOffset(cfa_off.to_i64()))
+                cfi.push(.Offset(dwarf_gpr(r), (cfa_off / 8).to_i64()))
+            }
+        }
+    }
+
+    if fl.sub_rsp > 0 {
+        let base_cfa = 8 + 8 * fl.saved_regs.len()
+        let cfa_done = false
+        let touch_rem = false
+        if fl.sub_rsp == 8 {
+            // 1-byte stack alignment adjustment (does not modify RAX; push touches RSP).
+            a.push_r(RAX)
+        } else if sp == .MinSize && (!emit_cfi || fl.use_fp) && (fl.sub_rsp == 16 || fl.sub_rsp == 24) {
+            // 2- or 3-byte adjustment vs 4-byte `sub rsp, imm8`; preserves RAX and touches RSP.
+            // Keep `sub rsp` when `emit_cfi && !fl.use_fp` to avoid per-push `.eh_frame` rows.
+            for _ in 0..(fl.sub_rsp / 8) {
+                a.push_r(RAX)
+            }
+        } else if fl.sub_rsp < backend.codegen.STACK_PROBE_PAGE {
+            a.alu_ri(.Q64, .Sub, RSP, fl.sub_rsp.to_i32())
+            touch_rem = fl.has_dyn_alloca
+        } else {
+            // 4 KiB stack probe so large frames touch every guard page.
+            let page = backend.codegen.STACK_PROBE_PAGE
+            let pages = fl.sub_rsp / page
+            let rem = fl.sub_rsp % page
+            if pages <= 3 {
+                for p in 0..pages {
+                    a.alu_ri(.Q64, .Sub, RSP, page.to_i32())
+                    if emit_cfi && !fl.use_fp {
+                        x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+                        cfi.push(.DefCfaOffset((base_cfa + (p + 1) * page).to_i64()))
+                    }
+                    x64_em_stack_touch(mut a)
+                }
+                cfa_done = rem == 0
+            } else {
+                x64_em_stack_probe_pages(mut a, pages)
+            }
+            if rem > 0 {
+                a.alu_ri(.Q64, .Sub, RSP, rem.to_i32())
+                touch_rem = fl.has_dyn_alloca
+            }
+        }
+        if emit_cfi && !fl.use_fp && !cfa_done {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.DefCfaOffset((base_cfa + fl.sub_rsp).to_i64()))
+        }
+        // Touch a non-zero fixed-frame remainder before any `DynAlloca` can step
+        // past the current page (e.g. 16 B residual + 4096 B dynamic allocation).
+        if touch_rem {
+            x64_em_stack_touch(mut a)
+        }
+    }
+
+    if !fl.realign && !fl.saved_xmms.is_empty() {
+        x64_em_save_xmms(mut a, fl, emit_cfi, mut cfi, mut cfi_pos)
+    }
+}
+
+/// Save unnamed SysV AMD64 incoming register arguments into the 176-byte register save area
+/// at `[base + rsa_disp]`. Caller must ensure `AL` and all unnamed arg regs are untouched.
+priv fn x64_em_save_va_regs(
+    mut a: Asm,
+    base: u8,
+    rsa_disp: i32,
+    named_gp: u8,
+    named_fp: u8,
+) {
+    let gp0 = named_gp.to_u64()
+    for i in gp0..6 {
+        let d = (rsa_disp.to_i64() + (i * 8).to_i64()).to_i32()
+        a.mov_mr(.Q64, Mem.base(base, d), x64_abi_gpr_arg(i))
+    }
+    let fp0 = named_fp.to_u64()
+    if fp0 < 8 {
+        let skip = a.new_label()
+        a.test_rr(.B8, RAX, RAX)
+        a.jcc_label(.E, skip)
+        for i in fp0..8 {
+            let d = (rsa_disp.to_i64() + 48 + (i * 16).to_i64()).to_i32()
+            let m = Mem.base(base, d)
+            let xr = i.to_u8()
+            a.vmovup_mr(.F32, .W128, m, xr)
+        }
+        a.bind(skip)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum X64EpilogueYmm {
+    Keep,
+    ZeroUpper,
+}
+
+@derive(Copy, Eq)
+priv enum X64EpilogueCfi {
+    Omit,
+    Emit,
+    EmitAndRemember,
+}
+
+@derive(Copy, Eq)
+priv enum X64EpilogueSp {
+    Add,
+    PopRcx,
+    MinSize,
+    MinSizePopRcx,
+    MinSizePopR11,
+}
+
+@derive(Copy, Eq)
+priv struct X64EpilogueMode {
+    priv ymm: X64EpilogueYmm = .Keep,
+    priv cfi: X64EpilogueCfi = .Omit,
+    priv sp: X64EpilogueSp = .Add,
+}
+
+@inline(always)
+priv fn x64_em_epilogue_sp(es: X64EmitState, cc: backend.ir.CallConv, tail_sym: Option<backend.obj.SymId>) -> X64EpilogueSp {
+    // Only CallConv.C guarantees RCX is neither a return register (RAX/RDX only;
+    // Fast/Internal/Cold allow a 3rd GPR return in RCX) nor callee-saved.
+    // Tail calls may pass an argument in RCX, so never pop into RCX there.
+    // R11 is volatile and never an argument, return, or static-chain register in
+    // any x64 CallConv, so direct tail calls from CallConv.C may pop 8 B into R11.
+    let can_pop_rcx = (tail_sym is .None) && cc == .C
+    if es.min_size {
+        if can_pop_rcx {
+            .MinSizePopRcx
+        } else if (tail_sym is .Some(_)) && cc == .C {
+            .MinSizePopR11
+        } else {
+            .MinSize
+        }
+    } else if es.opt_size && can_pop_rcx {
+        .PopRcx
+    } else {
+        .Add
+    }
+}
+
+/// Return true when the function prologue/epilogue modifies RSP, RBP, or saved registers.
+@inline(always)
+priv fn x64_em_frame_changes(fl: FrameLayout) -> bool {
+    fl.realign || fl.has_dyn_alloca || fl.sub_rsp > 0 || !fl.saved_regs.is_empty() || !fl.saved_xmms.is_empty() || fl.use_fp
+}
+
+priv fn x64_em_epilogue_body(
+    mut a: Asm,
+    fl: FrameLayout,
+    mode: X64EpilogueMode,
+    mut cfi: Vec<backend.obj.CfiOp>,
+    mut cfi_pos: u64,
+) -> bool {
+    if mode.ymm == .ZeroUpper {
+        a.vzeroupper()
+    }
+    let changes_frame = x64_em_frame_changes(fl)
+    let did_cfi = mode.cfi != .Omit && changes_frame
+    let remembered = did_cfi && mode.cfi == .EmitAndRemember
+    if remembered { cfi_pos = x64_em_cfi_op(mut cfi, cfi_pos, a.pos(), .RememberState) }
+    // Restore preserved XMM/YMM registers strictly after any `vzeroupper` and before freeing RSP.
+    if !fl.saved_xmms.is_empty() {
+        let k = fl.saved_xmms.len()
+        while k > 0 {
+            k -= 1
+            let m = x64_em_xmm_save_mem(fl, k)
+            let xr = fl.saved_xmms[k]
+            a.vmovup_rm(.F32, .W256, xr, m)
+            if did_cfi { cfi_pos = x64_em_cfi_op(mut cfi, cfi_pos, a.pos(), .Restore(17 + xr)) }
+        }
+    }
+    let min_size = mode.sp == .MinSize || mode.sp == .MinSizePopRcx || mode.sp == .MinSizePopR11
+    let can_pop_rcx = mode.sp == .PopRcx || mode.sp == .MinSizePopRcx
+    if min_size && fl.use_fp && fl.saved_regs.is_empty() && (fl.realign || fl.has_dyn_alloca || fl.sub_rsp > 0) {
+        // `leave` atomically performs `mov rsp, rbp; pop rbp` in 1 byte.
+        a.leave()
+        if did_cfi {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.DefCfa(dwarf_gpr(RSP), 8))
+            cfi.push(.Restore(dwarf_gpr(RBP)))
+        }
+        return remembered
+    }
+    let cfa_off: u64 = 8 + 8 * fl.saved_regs.len() + fl.sub_rsp
+    if fl.realign || fl.has_dyn_alloca {
+        if fl.saved_regs.is_empty() {
+            a.mov_rr(.Q64, RSP, RBP)
+        } else {
+            let neg = (0 - (fl.saved_regs.len() * 8).to_i64()).to_i32()
+            a.lea(.Q64, RSP, Mem.base(RBP, neg))
+        }
+    } else if fl.sub_rsp > 0 {
+        if can_pop_rcx && fl.sub_rsp == 8 {
+            a.pop_r(RCX)
+        } else if mode.sp == .MinSizePopR11 && fl.sub_rsp == 8 {
+            a.pop_r(R11)
+        } else if min_size && can_pop_rcx && (fl.sub_rsp == 16 || fl.sub_rsp == 24) && (!did_cfi || fl.use_fp) {
+            for _ in 0..(fl.sub_rsp / 8) {
+                a.pop_r(RCX)
+            }
+        } else {
+            a.alu_ri(.Q64, .Add, RSP, fl.sub_rsp.to_i32())
+        }
+        if did_cfi && !fl.use_fp {
+            cfa_off -= fl.sub_rsp
+            cfi_pos = x64_em_cfi_op(mut cfi, cfi_pos, a.pos(), .DefCfaOffset(cfa_off.to_i64()))
+        }
+    }
+    let n = fl.saved_regs.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let r = fl.saved_regs[i]
+        a.pop_r(r)
+        if did_cfi {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            if !fl.use_fp {
+                cfa_off -= 8
+                cfi.push(.DefCfaOffset(cfa_off.to_i64()))
+            }
+            cfi.push(.Restore(dwarf_gpr(r)))
+        }
+    }
+    if fl.use_fp {
+        a.pop_r(RBP)
+        if did_cfi {
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.DefCfa(dwarf_gpr(RSP), 8))
+            cfi.push(.Restore(dwarf_gpr(RBP)))
+        }
+    }
+    remembered
+}
+
+/// Emit `x64_em_epilogue_body`, the closing `ret` or `jmp_sym` tail call, and
+/// the matching `.RestoreState` when `mode.cfi` pushed `.RememberState`.
+@inline(always)
+priv fn x64_em_epilogue_exit(
+    mut a: Asm, fl: FrameLayout, mode: X64EpilogueMode,
+    tail_sym: Option<backend.obj.SymId>, mut cfi: Vec<backend.obj.CfiOp>, cfi_pos: u64,
+) -> u64 {
+    let cp = cfi_pos
+    let remembered = x64_em_epilogue_body(mut a, fl, mode, mut cfi, mut cp)
+    match tail_sym {
+        .Some(sym) => { a.jmp_sym(sym) }
+        .None => { a.ret() }
+    }
+    if remembered { x64_em_cfi_op(mut cfi, cp, a.pos(), .RestoreState) } else { cp }
+}
+
+priv const X64_SW_MAX_CLONE_INSTS: u64 = 8
+
+/// One block-0 instruction or RA edit deferred until immediately after the
+/// shrink-wrapped prologue, preserving original block-0 order.
+@derive(Copy)
+priv enum X64SwDefer {
+    Inst(u64),
+    Edit(backend.codegen.Edit),
+}
+
+/// Plan for conservative, CFI-exact block-0 shrink-wrapping.
+priv struct X64SwPlan {
+    priv early_blk: u64,
+    priv early_si: u64,
+    priv slow_blk: u64,
+    priv slow_si: u64,
+    priv defer: Vec<X64SwDefer>,
+    priv skip_blk: Option<u64>,
+}
+
+/// Mutable state while scanning block 0 for deferrable instructions and edits.
+priv struct X64SwScan {
+    priv defer: Vec<X64SwDefer>,
+    /// Caller-saved registers defined by deferred frame-relative block-0 defs;
+    /// no later non-deferred block-0 op, early edge edit, or early-block op may touch them.
+    priv vol_dsts: u64,
+    /// Caller-saved registers read by deferred block-0 edits; no later non-deferred
+    /// block-0 op or edit may overwrite or clobber them before the deferred prologue.
+    priv src_regs: u64,
+}
+
+@inline(always)
+priv fn x64_em_is_callee_saved_gpr(r: u8) -> bool {
+    let one: u64 = 1
+    r < 16 && (SYSV_PRESERVED_GPR_LO & (one << r.to_u64())) != 0
+}
+
+priv fn x64_em_sw_preg_ok(p: backend.codegen.PReg) -> bool {
+    if preg_is_xmm(p) { return true }
+    let r = preg_hw(p)
+    r != RSP && !x64_em_is_callee_saved_gpr(r)
+}
+
+priv fn x64_em_sw_clobber_ok(lf: LoweredFunc, clob_idx: u16) -> bool {
+    if clob_idx == 0 { return true }
+    let cs = lf.ra.clobbers[clob_idx.to_u64()]
+    let one: u64 = 1
+    let forbidden = SYSV_PRESERVED_GPR_LO | (one << RSP.to_u64())
+    (cs.lo & forbidden) == 0
+}
+
+priv fn x64_em_sw_loc_ok(loc: backend.codegen.Loc) -> bool {
+    match loc {
+        .Reg(p) => x64_em_sw_preg_ok(p),
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn x64_em_sw_preg_bit(p: backend.codegen.PReg) -> u64 {
+    let one: u64 = 1
+    if p.id < 64 { one << p.id.to_u64() } else { 0 }
+}
+
+@inline(always)
+priv fn x64_em_sw_is_scratch_preg(p: backend.codegen.PReg) -> bool {
+    if preg_is_xmm(p) { preg_hw(p) == XMM15 } else { preg_hw(p) == R11 }
+}
+
+@inline(always)
+priv fn x64_em_sw_framed_dst_ok(loc: backend.codegen.Loc, use_fp: bool) -> bool {
+    match loc {
+        .Reg(p) => {
+            let r = preg_hw(p)
+            !preg_is_xmm(p) && x64_em_is_callee_saved_gpr(r) && (!use_fp || r != RBP)
+        }
+        .Stack(_) => true,
+        _ => false,
+    }
+}
+
+priv fn x64_em_sw_edit_ok(lf: LoweredFunc, e: backend.codegen.Edit) -> bool {
+    if e.units == 4 { return false }
+    if !x64_em_sw_loc_ok(e.to) { return false }
+    match e.from {
+        .Reg(sp) => x64_em_sw_preg_ok(sp),
+        .Remat(vid) => {
+            if lf.ra.vreg_remat[vid.to_u64()] is .Some(ri) {
+                match ri {
+                    .StackAddr | .ArgStack => false,
+                    .VZero { width } => width == .W128,
+                    .VConstPool { sym: _, width } => width == .W128,
+                    _ => true,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn x64_em_sw_edits_ok(lf: LoweredFunc, edits: [backend.codegen.Edit]) -> bool {
+    if edits.is_empty() { return true }
+    if x64_em_edits_dirty_ymm(lf, edits) { return false }
+    for e in edits {
+        if !x64_em_sw_edit_ok(lf, e) { return false }
+    }
+    true
+}
+
+priv fn x64_em_sw_edits_touch(edits: [backend.codegen.Edit], mask: u64) -> bool {
+    if mask == 0 { return false }
+    for e in edits {
+        if e.from is .Reg(sp) {
+            if (x64_em_sw_preg_bit(sp) & mask) != 0 { return true }
+        }
+        if e.to is .Reg(dp) {
+            if (x64_em_sw_preg_bit(dp) & mask) != 0 { return true }
+        }
+    }
+    false
+}
+
+/// Scan a block-0 edit list in order, keeping frameless edits in place and
+/// deferring writes to callee-saved GPRs or spill slots until after the prologue.
+priv fn x64_em_sw_scan_b0_edits(
+    lf: LoweredFunc,
+    edits: [backend.codegen.Edit],
+    use_fp: bool,
+    mut scan: X64SwScan,
+) -> bool {
+    if edits.is_empty() { return true }
+    if x64_em_edits_dirty_ymm(lf, edits) { return false }
+    for e in edits {
+        if x64_em_sw_edit_ok(lf, e) {
+            let touched: u64 = 0
+            let written: u64 = 0
+            if e.from is .Reg(sp) { touched = touched | x64_em_sw_preg_bit(sp) }
+            if e.to is .Reg(dp) {
+                let b = x64_em_sw_preg_bit(dp)
+                touched = touched | b
+                written = written | b
+            }
+            if (touched & scan.vol_dsts) != 0 || (written & scan.src_regs) != 0 {
+                return false
+            }
+            continue
+        }
+        if e.units == 4 || !x64_em_sw_framed_dst_ok(e.to, use_fp) { return false }
+        match e.from {
+            .Reg(sp) => {
+                if !x64_em_sw_preg_ok(sp) || x64_em_sw_is_scratch_preg(sp) { return false }
+                scan.src_regs = scan.src_regs | x64_em_sw_preg_bit(sp)
+            }
+            .Remat(vid) => {
+                let .Some(ri) = lf.ra.vreg_remat[vid.to_u64()] else { return false }
+                let ok = match ri {
+                    .VZero { width } => width == .W128,
+                    .VConstPool { sym: _, width } => width == .W128,
+                    .ArgStack { off: _, ty } => ty != .Void && ty != .I128 && !ty_is_ymm(ty),
+                    .FConstBits => false,
+                    _ => true,
+                }
+                if !ok { return false }
+            }
+            _ => return false,
+        }
+        scan.defer.push(.Edit(e))
+    }
+    true
+}
+
+priv fn x64_em_sw_addr_ok(addr: AddrKind) -> bool {
+    match addr {
+        .Slot | .SlotIndex => false,
+        .Base | .Index | .FsBase | .FsIndex | .FsTpoff | .RipSym => true,
+    }
+}
+
+priv fn x64_em_sw_minst_ok(mi: MInst) -> bool {
+    if x64_em_minst_dirties_ymm(mi) { return false }
+    match mi {
+        .Nop | .ArgReg | .Copy | .Iconst | .IconstI32Neg | .FconstZero | .FconstSym | .SymAddr | .JumpTableAddr | .TlsAddr | .TlsOff |
+        .Add3RR | .Add3RI | .LeaIdx | .LeaScale | .AluRR | .AluRI | .BitModRI | .Andn | .Bls | .Bzhi |
+        .CmpAddCarry | .CmpImmAddCarry |
+        .IMulRR | .IMulRRI | .UnaryR | .IAbs | .MulHiWide | .Mulx2 | .MulxHi |
+        .UMulHi32Imm | .MulHiNarrow |
+        .AddSubOvf | .AddSubOvfImm | .AddSubAdc0 | .AddAdcRR | .AddAdc0Ovf | .AdcChain |
+        .UMulOvfWide | .SMulOvfWide | .MulOvfNarrow | .AddSubSat |
+        .ShiftRI | .ShdRI | .RorxRI | .ShrAndRI | .ShiftX | .ShiftRcl |
+        .BitCount | .Bitrev32 | .Bitrev64 | .IntMinMax | .Ext |
+        .ICmpSet | .ICmpImmSet | .TestImmSet | .BtSet | .BtImmSet | .FCmpSetSym | .FCmpSet |
+        .SelectI | .SelectICmp | .SelectBt | .SelectICmpImm | .SelectIFCmp | .SelectF | .SelectFFCmp |
+        .FpBin | .FpMinMax | .FpSqrt | .FpFma | .FpRound | .FpNegAbs |
+        .FpCopysign | .FpCvt | .IntToFp | .FpToIntSat | .BitcastIF | .BitcastFI |
+        .FenceSeqCst | .Pause | .FCmpBrSym | .FCmpBr => true,
+        .VconstZero { ymm } => !ymm,
+        .VconstOnes { ymm } => !ymm,
+        .VconstSym { ymm, sym: _ } => !ymm,
+        .Ret { has_ymm_ret } => !has_ymm_ret,
+        .AluRM { sz: _, op: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .AluMemMR { sz: _, op: _, addr } => x64_em_sw_addr_ok(addr),
+        .AluMemMI { sz: _, op: _, imm: _, addr, narrow_ok: _ } => x64_em_sw_addr_ok(addr),
+        .IMulRM { sz: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .RorxRIM { sz: _, imm: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .ShiftXRM { sz: _, op: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .ICmpRMSet { sz: _, cc: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .ICmpMISet { sz: _, cc: _, imm: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .TestMISet { sz: _, cc: _, imm: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .SelectICmpRM { cmp_sz: _, cc: _, is_64: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .SelectICmpMI { cmp_sz: _, cc: _, imm: _, is_64: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .FpBinRM { is_f64: _, op: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .FpFmaRM { is_f64: _, op: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .Load { ty: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .LoadB8 { addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .LoadSExt { src_ty: _, is_64: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .Store { ty: _, addr } => x64_em_sw_addr_ok(addr),
+        .StoreImm { sz: _, imm: _, addr } => x64_em_sw_addr_ok(addr),
+        .MovbeRM { sz: _, addr, notrap: _ } => x64_em_sw_addr_ok(addr),
+        .MovbeMR { sz: _, addr } => x64_em_sw_addr_ok(addr),
+        .VPextrStore { sz: _, lane: _, addr } => x64_em_sw_addr_ok(addr),
+        .InlineMemcpy { len: _, use_ymm: _, dst_off: _, src_off: _, dst_slot, src_slot } => dst_slot == backend.ir.NONE && src_slot == backend.ir.NONE,
+        .InlineMemset { len: _, use_ymm: _, zero: _, dst_off: _, dst_slot } => dst_slot == backend.ir.NONE,
+        _ => x64_em_sw_term_ok(mi),
+    }
+}
+
+priv fn x64_em_sw_term_ok(mi: MInst) -> bool {
+    match mi {
+        .BrIf | .BrBt | .BrBtImm | .CmpBr | .CmpImmBr | .TestImmBr |
+        .BrICmp2 | .BrICmp3 | .BrICmp4 => true,
+        .CmpRMBr { sz: _, cc: _, addr } => x64_em_sw_addr_ok(addr),
+        .CmpMIBr { sz: _, cc: _, imm: _, addr } => x64_em_sw_addr_ok(addr),
+        .TestMIBr { sz: _, cc: _, imm: _, addr } => x64_em_sw_addr_ok(addr),
+        .AluMemMIBr { sz: _, op: _, cc: _, imm: _, addr } | .AluMemMRBr { sz: _, op: _, cc: _, addr } => x64_em_sw_addr_ok(addr),
+        .FCmpBr { is_f64: _, cond } => x64_em_fcond_single(cond) is .Some(_),
+        .FCmpBrSym { is_f64: _, cond, sym: _ } => x64_em_fcond_single(cond) is .Some(_),
+        _ => false,
+    }
+}
+
+/// Return the destination register if `ii` is a pure, zero-input, non-trapping
+/// block-0 def that may be deferred until right after the prologue.
+/// Frame-relative defs (`StackAddr`, `ArgStack`, `ArgByValAddr`) may also target
+/// a non-scratch caller-saved register when no later frameless op touches it;
+/// other pure defs are deferred only when targeting a callee-saved GPR.
+priv fn x64_em_sw_defer_def_preg(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    ii: u64,
+    use_fp: bool,
+) -> Option<backend.codegen.PReg> {
+    if res.dead_insts[ii] { return .None }
+    let mi = lf.minsts[ii]
+    if x64_em_minst_dirties_ymm(mi) { return .None }
+    let frame_rel = match mi {
+        .StackAddr | .ArgByValAddr => true,
+        .ArgStack { ty, off: _ } => {
+            if ty == .Void || ty == .I128 { return .None }
+            true
+        }
+        .Iconst | .IconstI32Neg | .JumpTableAddr | .SymAddr | .TlsAddr | .TlsOff => false,
+        _ => return .None,
+    }
+    let rai = lf.ra.insts[ii]
+    if rai.op_len.to_u64() != 1 || rai.clobber != 0 { return .None }
+    let os = rai.op_start.to_u64()
+    if lf.ra.operands[os].kind == .Use { return .None }
+    let .Reg(p) = res.allocs[os] else { return .None }
+    if x64_em_sw_framed_dst_ok(.Reg(p), use_fp) {
+        return .Some(p)
+    }
+    if frame_rel && x64_em_sw_preg_ok(p) && !x64_em_sw_is_scratch_preg(p) {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn x64_em_sw_has_defer_inst(xs: [X64SwDefer], v: u64) -> bool {
+    for x in xs {
+        if x is .Inst(di) {
+            if di == v { return true }
+        }
+    }
+    false
+}
+
+priv fn x64_em_sw_inst_masks(lf: LoweredFunc, res: backend.codegen.RaResult, ii: u64) -> (u64, u64) {
+    let rai = lf.ra.insts[ii]
+    let clob: u64 = if rai.clobber == 0 { 0 } else { lf.ra.clobbers[rai.clobber.to_u64()].lo }
+    let touched = clob
+    let written = clob
+    let os = rai.op_start.to_u64()
+    let ol = rai.op_len.to_u64()
+    for k in 0..ol {
+        if res.allocs[os + k] is .Reg(p) {
+            let b = x64_em_sw_preg_bit(p)
+            touched = touched | b
+            if lf.ra.operands[os + k].kind != .Use {
+                written = written | b
+            }
+        }
+    }
+    (touched, written)
+}
+
+priv fn x64_em_sw_inst_body_ok(lf: LoweredFunc, res: backend.codegen.RaResult, ii: u64, cold_trap: bool) -> bool {
+    if res.dead_insts[ii] { return true }
+    let mi = lf.minsts[ii]
+    if !(if cold_trap { x64_em_ct_minst_ok(mi) } else { x64_em_sw_minst_ok(mi) }) { return false }
+    let rai = lf.ra.insts[ii]
+    if !x64_em_sw_clobber_ok(lf, rai.clobber) { return false }
+    let os = rai.op_start.to_u64()
+    let ol = rai.op_len.to_u64()
+    for k in 0..ol {
+        if !x64_em_sw_loc_ok(res.allocs[os + k]) { return false }
+    }
+    true
+}
+
+priv fn x64_em_sw_inst_ok(lf: LoweredFunc, res: backend.codegen.RaResult, ii: u64, cold_trap: bool) -> bool {
+    if !x64_em_sw_edits_ok(lf, res.before_edits[ii].view_of()) { return false }
+    if !x64_em_sw_edits_ok(lf, res.after_edits[ii].view_of()) { return false }
+    x64_em_sw_inst_body_ok(lf, res, ii, cold_trap)
+}
+
+priv fn x64_em_sw_frame_base_ok(lf: LoweredFunc, fl: FrameLayout) -> bool {
+    !fl.realign && !fl.has_dyn_alloca && !lf.has_va_start &&
+        !lf.has_returns_twice && !lf.has_frame_addr && !lf.has_ymm_param &&
+        fl.saved_xmms.is_empty() && fl.red_zone == 0 && lf.cc != .Cold
+}
+
+/// Return true if `fl` may be deferred off a frameless, call-free path.
+/// Under `FramePointerMode.NonLeaf`, a frame pointer is allowed because the
+/// frameless path executes zero calls and leaves `RBP` untouched, while every
+/// framed path sets up `push %rbp; mov %rsp, %rbp` before any call. Keep
+/// `.Omit` minsize-selected frame pointers in `.Normal` frames so cold-trap
+/// shrink-wrap does not duplicate FP prologues or disable `push imm8`.
+priv fn x64_em_sw_frame_ok(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    fl: FrameLayout,
+    spec: backend.codegen.TargetSpec,
+) -> bool {
+    if !fl.use_fp && fl.saved_regs.is_empty() && fl.sub_rsp == 0 { return false }
+    // The >= 8 KiB stack-probe loop in `x64_em_prologue` uses R11 as its counter.
+    if lf.r11_allocatable && fl.sub_rsp >= 8192 { return false }
+    if fl.use_fp && (spec.frame_pointer() != .NonLeaf || res.used_regs.has(gpr_preg(RBP))) {
+        return false
+    }
+    x64_em_sw_frame_base_ok(lf, fl)
+}
+
+priv fn x64_em_plan_shrink_wrap(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    fl: FrameLayout,
+    spec: backend.codegen.TargetSpec,
+) -> Option<X64SwPlan> {
+    let nb = lf.ra.blocks.len()
+    if nb < 3 || !x64_em_sw_frame_ok(lf, res, fl, spec) { return .None }
+    if lf.is_loop_header[0] || lf.ra.blocks[0].succs.len() != 2 { return .None }
+    let s0 = lf.ra.blocks[0].succs[0].to_u64()
+    let s1 = lf.ra.blocks[0].succs[1].to_u64()
+    if s0 == s1 || s0 == 0 || s1 == 0 { return .None }
+    if !lf.ra.blocks[s0].succs.is_empty() && !lf.ra.blocks[s1].succs.is_empty() { return .None }
+
+    let b0_start = lf.ra.blocks[0].inst_start.to_u64()
+    let b0_end = lf.ra.blocks[0].inst_end.to_u64()
+    if b0_end <= b0_start { return .None }
+    let term_ii = b0_end - 1
+    if res.dead_insts[term_ii] || !res.after_edits[term_ii].is_empty() { return .None }
+    if !x64_em_sw_term_ok(lf.minsts[term_ii]) { return .None }
+
+    let scan = X64SwScan { defer: [], vol_dsts: 0, src_regs: 0 }
+    for ii in b0_start..term_ii {
+        if !x64_em_sw_scan_b0_edits(lf, res.before_edits[ii].view_of(), fl.use_fp, mut scan) {
+            return .None
+        }
+        if x64_em_sw_defer_def_preg(lf, res, ii, fl.use_fp) is .Some(dp) {
+            if x64_em_sw_preg_ok(dp) {
+                scan.vol_dsts = scan.vol_dsts | x64_em_sw_preg_bit(dp)
+            }
+            scan.defer.push(.Inst(ii))
+        } else {
+            if !x64_em_sw_inst_body_ok(lf, res, ii, false) { return .None }
+            if !res.dead_insts[ii] && (scan.vol_dsts != 0 || scan.src_regs != 0) {
+                let (touched, written) = x64_em_sw_inst_masks(lf, res, ii)
+                if (touched & scan.vol_dsts) != 0 || (written & scan.src_regs) != 0 {
+                    return .None
+                }
+            }
+        }
+        if !x64_em_sw_scan_b0_edits(lf, res.after_edits[ii].view_of(), fl.use_fp, mut scan) {
+            return .None
+        }
+    }
+    if !x64_em_sw_scan_b0_edits(lf, res.before_edits[term_ii].view_of(), fl.use_fp, mut scan) {
+        return .None
+    }
+    if !x64_em_sw_inst_body_ok(lf, res, term_ii, false) { return .None }
+    if scan.vol_dsts != 0 || scan.src_regs != 0 {
+        let (touched, written) = x64_em_sw_inst_masks(lf, res, term_ii)
+        if (touched & scan.vol_dsts) != 0 || (written & scan.src_regs) != 0 {
+            return .None
+        }
+    }
+
+    let preds0: u64 = 0
+    let preds1: u64 = 0
+    let blocks = lf.ra.blocks.view_of()
+    for bi in 0..nb {
+        for s in blocks[bi].succs.view_of() {
+            let su = s.to_u64()
+            if su == 0 { return .None }
+            if su == s0 { preds0 += 1 }
+            if su == s1 { preds1 += 1 }
+        }
+    }
+
+    for si in 0..2 {
+        let r = if si == 0 { s0 } else { s1 }
+        let slow_si = 1 - si
+        let slow = if slow_si == 0 { s0 } else { s1 }
+        if !lf.ra.blocks[r].succs.is_empty() { continue }
+        let rs = lf.ra.blocks[r].inst_start.to_u64()
+        let re = lf.ra.blocks[r].inst_end.to_u64()
+        if re <= rs || res.dead_insts[re - 1] || !res.after_edits[re - 1].is_empty() { continue }
+        if !(lf.minsts[re - 1] is .Ret) { continue }
+        let ee = res.edge_edits_at(0, si)
+        if !x64_em_sw_edits_ok(lf, ee) { continue }
+        if x64_em_sw_edits_touch(ee, scan.vol_dsts) { continue }
+
+        let live_cnt: u64 = 0
+        let blk_ok = for ii in rs..re {
+            if !x64_em_sw_inst_ok(lf, res, ii, false) { break false }
+            if scan.vol_dsts != 0 {
+                if x64_em_sw_edits_touch(res.before_edits[ii].view_of(), scan.vol_dsts) ||
+                   x64_em_sw_edits_touch(res.after_edits[ii].view_of(), scan.vol_dsts) {
+                    break false
+                }
+                if !res.dead_insts[ii] {
+                    let (touched, _) = x64_em_sw_inst_masks(lf, res, ii)
+                    if (touched & scan.vol_dsts) != 0 { break false }
+                }
+            }
+            if !res.dead_insts[ii] { live_cnt += 1 }
+        } else {
+            true
+        }
+        if !blk_ok { continue }
+
+        let preds = if si == 0 { preds0 } else { preds1 }
+        // Single-pred early return is moved before the prologue; a small shared return is cloned.
+        if preds != 1 && live_cnt > X64_SW_MAX_CLONE_INSTS { continue }
+        let skip_blk: Option<u64> = if preds == 1 { .Some(r) } else { .None }
+        let defer = std.mem.replace(mut scan.defer, [])
+        return .Some(X64SwPlan {
+            early_blk: r,
+            early_si: si,
+            slow_blk: slow,
+            slow_si,
+            defer: move defer,
+            skip_blk,
+        })
+    }
+    .None
+}
+
+priv fn x64_em_ct_minst_ok(mi: MInst) -> bool {
+    match mi {
+        .Jump | .Trap | .TrapIf | .TrapIfICmp | .TrapIfICmpImm |
+        .CmpBr3 | .Switch | .SwitchJt | .DivRem | .DivRem2 => true,
+        .CmpRMBr3 { sz: _, cc_gt: _, addr } => x64_em_sw_addr_ok(addr),
+        .TailCall { sym: _, has_ymm_arg } => !has_ymm_arg,
+        _ => x64_em_sw_minst_ok(mi),
+    }
+}
+
+/// Emit post-prologue CFI (no machine bytes) from CIE default (`!fl.realign`, no saved XMMs).
+priv fn x64_em_framed_cfi(fl: FrameLayout, pos: u64, remember: bool, mut cfi: Vec<backend.obj.CfiOp>, mut cfi_pos: u64) {
+    x64_em_cfi_adv(mut cfi, mut cfi_pos, pos)
+    if remember { cfi.push(.RememberState) }
+    let base_slot: u64 = if fl.use_fp {
+        cfi.push(.DefCfa(dwarf_gpr(RBP), 16))
+        cfi.push(.Offset(dwarf_gpr(RBP), 2))
+        3
+    } else {
+        cfi.push(.DefCfaOffset((8 + 8 * fl.saved_regs.len() + fl.sub_rsp).to_i64()))
+        2
+    }
+    for k in 0..fl.saved_regs.len() {
+        cfi.push(.Offset(dwarf_gpr(fl.saved_regs[k]), (base_slot + k).to_i64()))
+    }
+}
+
+priv fn x64_em_ct_body_flags(lf: LoweredFunc, is_framed: [bool]) -> Vec<bool> {
+    let body: Vec<bool> = Vec.filled<bool>(is_framed.len(), false)
+    for u in 0..is_framed.len() {
+        if !is_framed[u] { continue }
+        for s in lf.ra.blocks[u].succs.view_of() { body[s.to_u64()] = true }
+    }
+    body
+}
+
+priv fn x64_em_ct_params_ok(res: backend.codegen.RaResult, b: u64) -> bool {
+    for loc in res.param_allocs[b] {
+        if !(loc is .Unassigned) && !x64_em_sw_loc_ok(loc) { return false }
+    }
+    true
+}
+
+priv fn x64_em_ct_blk_ok(lf: LoweredFunc, res: backend.codegen.RaResult, b: u64) -> bool {
+    if !x64_em_ct_params_ok(res, b) { return false }
+    for ii in lf.ra.blocks[b].inst_start.to_u64()..lf.ra.blocks[b].inst_end.to_u64() {
+        if !x64_em_sw_inst_ok(lf, res, ii, true) { return false }
+    }
+    for si in 0..res.edge_edits[b].len() {
+        if !x64_em_sw_edits_ok(lf, res.edge_edits[b][si].view_of()) { return false }
+    }
+    true
+}
+
+/// Close `is_framed` forward and promote frameless preds of mixed-entry framed
+/// blocks so every framed block has all-frameless (entry) or all-framed (body) preds.
+priv fn x64_em_ct_close_framed(lf: LoweredFunc, mut is_framed: Vec<bool>, mut is_body: Vec<bool>, init_cnt: u64, max_blks: u64) -> bool {
+    let blocks = lf.ra.blocks.view_of()
+    let nb = blocks.len()
+    if nb > 512 { return false }
+    let cnt = init_cnt
+    let changed = true
+    while changed {
+        changed = false
+        for u in 0..nb {
+            if !is_framed[u] { continue }
+            for s in blocks[u].succs.view_of() {
+                let su = s.to_u64()
+                is_body[su] = true
+                if !is_framed[su] {
+                    if su == 0 || cnt >= max_blks { return false }
+                    is_framed[su] = true
+                    cnt += 1
+                    changed = true
+                }
+            }
+        }
+        for u in 0..nb {
+            if is_framed[u] { continue }
+            for s in blocks[u].succs.view_of() {
+                if is_body[s.to_u64()] {
+                    if u == 0 || cnt >= max_blks { return false }
+                    is_framed[u] = true
+                    cnt += 1
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Plan CFI-exact shrink-wrapping for a frameless hot region whose frame-using
+/// blocks form closed exit regions (no edge back to frameless, no mixed entry).
+/// Entries emit a prologue; interior blocks emit CFI-only post-prologue state.
+priv fn x64_em_plan_cold_trap_sw(
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    fl: FrameLayout,
+    spec: backend.codegen.TargetSpec,
+) -> Option<Vec<bool>> {
+    let nb = lf.ra.blocks.len()
+    if nb < 2 || !x64_em_sw_frame_ok(lf, res, fl, spec) { return .None }
+    let small_frame = fl.saved_regs.is_empty() && fl.sub_rsp < 128
+    let max_entries: u64 = if small_frame { 24 } else { 4 }
+    let max_blks: u64 = if small_frame { 32 } else { 8 }
+    let is_framed: Vec<bool> = Vec.with_capacity<bool>(nb)
+    let framed_cnt: u64 = 0
+    let has_multi = false
+    for b in 0..nb {
+        let blk_ok = x64_em_ct_blk_ok(lf, res, b)
+        if !blk_ok {
+            if b == 0 || framed_cnt >= max_blks { return .None }
+            if !lf.ra.blocks[b].succs.is_empty() { has_multi = true }
+            framed_cnt += 1
+        }
+        is_framed.push(!blk_ok)
+    }
+    if framed_cnt == 0 { return .None }
+    let is_body: Vec<bool> = if has_multi { Vec.filled<bool>(nb, false) } else { [] }
+    if has_multi && !x64_em_ct_close_framed(lf, mut is_framed, mut is_body, framed_cnt, max_blks) {
+        return .None
+    }
+    let entry_cnt: u64 = 0
+    let ret_sinks: u64 = 0
+    let warm_ret_sinks: u64 = 0
+    let has_frameless_exit = false
+    let has_warm_frameless_exit = false
+    for b in 0..nb {
+        let istart = lf.ra.blocks[b].inst_start.to_u64()
+        let iend = lf.ra.blocks[b].inst_end.to_u64()
+        let ns = lf.ra.blocks[b].succs.len()
+        if !is_framed[b] {
+            if ns == 0 && iend > istart && !res.dead_insts[iend - 1] &&
+               (lf.minsts[iend - 1] is .Ret || lf.minsts[iend - 1] is .TailCall) {
+                has_frameless_exit = true
+                if !lf.ra.blocks[b].cold { has_warm_frameless_exit = true }
+            }
+            continue
+        }
+        if !has_multi || !is_body[b] {
+            // Block params arrive from frameless predecessors before any entry prologue.
+            if !x64_em_ct_params_ok(res, b) { return .None }
+            entry_cnt += 1
+            if entry_cnt > max_entries { return .None }
+        }
+        if iend <= istart || res.dead_insts[iend - 1] { return .None }
+        let last_mi = lf.minsts[iend - 1]
+        if ns == 0 {
+            match last_mi {
+                .Trap => {}
+                .Call | .CallIndirect | .CallIndirectM => {
+                    if !x64_call_is_noreturn(last_mi) { return .None }
+                }
+                .Ret | .TailCall => {
+                    ret_sinks += 1
+                    if !lf.ra.blocks[b].cold { warm_ret_sinks += 1 }
+                }
+                _ => return .None,
+            }
+        } else if last_mi is .CmpBr3 || last_mi is .CmpRMBr3 {
+            // br3_stubs are emitted at function end under CIE-default frameless CFI.
+            return .None
+        }
+    }
+    let max_warm_rets: u64 = if small_frame && has_warm_frameless_exit { max_entries } else { 2 }
+    if ret_sinks > 0 && (!has_frameless_exit || warm_ret_sinks > max_warm_rets || (fl.saved_regs.len() > 2 && entry_cnt > 1)) {
+        return .None
+    }
+    .Some(move is_framed)
+}
+
+priv fn x64_em_call_ops_frameless(lf: LoweredFunc, res: backend.codegen.RaResult, ii: u64) -> bool {
+    let rai = lf.ra.insts[ii]
+    let os = rai.op_start.to_u64()
+    for k in 0..rai.op_len.to_u64() {
+        let loc = res.allocs[os + k]
+        if !(loc is .Unassigned) && !x64_em_sw_loc_ok(loc) { return false }
+    }
+    true
+}
+
+priv fn x64_em_trap_minst_forbidden(mi: MInst, unwind: bool) -> bool {
+    match mi {
+        .ArgStack => !unwind,
+        .ArgByValAddr | .StackAddr | .FrameAddr |
+        .StoreOutArg | .OutArgAddr | .CopyByValOut | .VaStart | .DynAlloca => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv enum TrapScanMode {
+    DeferFrame(view backend.codegen.RaResult),
+    UnwindFp(view backend.codegen.RaResult),
+    PreRa,
+}
+
+@inline(always)
+priv fn x64_em_pre_ra_trap_call_ok(lf: LoweredFunc, rai: backend.codegen.RaInst, has_call: bool) -> bool {
+    // A follow-up call (e.g. `blame(x); trap()`) must have no operands so
+    // no value stays live across the first call and no post-unwind edits run.
+    if has_call { return rai.op_len == 0 }
+    let os = rai.op_start.to_u64()
+    for k in 0..rai.op_len.to_u64() {
+        let op = lf.ra.operands[os + k]
+        if op.kind != .Use { return false }
+        match op.constraint {
+            .Fixed(p) => { if !x64_em_sw_preg_ok(p) { return false } }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn x64_em_scan_trap_calls(lf: LoweredFunc, max_trap: u64, mode: TrapScanMode) -> bool {
+    let unwind = !(mode is .DeferFrame(_))
+    let n_trap: u64 = 0
+    for bi in 0..lf.ra.blocks.len() {
+        let has_call = false
+        let has_exit = false
+        let ends_trap = false
+        for ii in lf.ra.blocks[bi].inst_start.to_u64()..lf.ra.blocks[bi].inst_end.to_u64() {
+            let mi = lf.minsts[ii]
+            if x64_em_trap_minst_forbidden(mi, unwind) { return false }
+            match mode {
+                .DeferFrame(res) => {
+                    if res.dead_insts[ii] { continue }
+                }
+                .UnwindFp(res) => {
+                    if has_call && (!x64_em_sw_edits_ok(lf, res.before_edits[ii].view_of()) ||
+                                    !x64_em_sw_edits_ok(lf, res.after_edits[ii].view_of())) {
+                        return false
+                    }
+                    if res.dead_insts[ii] { continue }
+                }
+                .PreRa => {}
+            }
+            match mi {
+                .Nop | .Trap => {
+                    if has_call && (mode is .PreRa) {
+                        let rai = lf.ra.insts[ii]
+                        if rai.op_len != 0 || rai.clobber != 0 { return false }
+                    }
+                    if mi is .Trap { ends_trap = true }
+                }
+                .Call => {
+                    match mode {
+                        .PreRa => {
+                            if !x64_em_pre_ra_trap_call_ok(lf, lf.ra.insts[ii], has_call) { return false }
+                        }
+                        .UnwindFp(res) => {
+                            if !x64_em_call_ops_frameless(lf, res, ii) ||
+                               (!has_call && !x64_em_sw_edits_ok(lf, res.after_edits[ii].view_of())) {
+                                return false
+                            }
+                        }
+                        .DeferFrame(_) => {}
+                    }
+                    has_call = true
+                    ends_trap = x64_call_is_noreturn(mi)
+                }
+                .CallIndirect | .CallIndirectM | .TlsAddrGd => {
+                    if unwind { return false }
+                    has_call = true
+                    ends_trap = x64_call_is_noreturn(mi)
+                }
+                .Ret | .TailCall => { has_exit = true }
+                _ => {
+                    if has_call {
+                        match mode {
+                            .PreRa => return false,
+                            .UnwindFp(res) => {
+                                if !x64_em_sw_inst_ok(lf, res, ii, false) { return false }
+                            }
+                            .DeferFrame(_) => {}
+                        }
+                    }
+                    ends_trap = false
+                }
+            }
+        }
+        if has_call {
+            if bi == 0 || !lf.ra.blocks[bi].succs.is_empty() || has_exit || !ends_trap { return false }
+            n_trap += 1
+            if n_trap > max_trap { return false }
+        }
+    }
+    n_trap >= 1
+}
+
+/// Return true if an otherwise empty frame exists solely to align `RSP` (or set up
+/// a `NonLeaf` frame pointer) for calls inside 1..=16 dead-end non-returning blocks.
+priv fn x64_em_can_defer_trap_frame(lf: LoweredFunc, res: backend.codegen.RaResult, fl: FrameLayout, spec: backend.codegen.TargetSpec) -> bool {
+    if spec.frame_pointer() == .All || !lf.has_calls { return false }
+    let expect_sub: u64 = if fl.use_fp { 0 } else { 8 }
+    if fl.realign || fl.has_dyn_alloca || !fl.saved_regs.is_empty() || !fl.saved_xmms.is_empty() ||
+       fl.out_arg_bytes != 0 || lf.max_out_arg_bytes != 0 || fl.sub_rsp != expect_sub ||
+       res.spill_units != 0 || res.used_regs.has(gpr_preg(RBP)) ||
+       lf.has_returns_twice || lf.has_va_start || lf.has_dyn_alloca ||
+       lf.has_frame_addr || lf.va_named_stack != 0 {
+        return false
+    }
+    for s in lf.slots { if !s.dead { return false } }
+    for loc in res.allocs { if loc.is_stack() { return false } }
+    x64_em_scan_trap_calls(lf, 16, .DeferFrame(res))
+}
+
+/// Return true if a framed `NonLeaf` function only calls inside dead-end trap blocks and never
+/// takes a local stack address, so `RBP` setup can follow an inline unwind before the first call.
+/// When RA used `RBP` as a callee-saved GPR (via `x64_em_can_release_trap_rbp`), `DeferTrapFp`
+/// saves and restores caller `RBP` in `saved_regs` and lifts the trap-block cap so every trap
+/// call is guaranteed a valid frame-pointer chain.
+priv fn x64_em_can_defer_trap_fp(lf: LoweredFunc, res: backend.codegen.RaResult, fl: FrameLayout, spec: backend.codegen.TargetSpec) -> bool {
+    if !fl.use_fp || !lf.has_calls || spec.frame_pointer() != .NonLeaf { return false }
+    let rbp_used = res.used_regs.has(gpr_preg(RBP))
+    if !rbp_used && fl.saved_regs.is_empty() && fl.sub_rsp == 0 { return false }
+    if !x64_em_sw_frame_base_ok(lf, fl) || fl.out_arg_bytes != 0 || lf.max_out_arg_bytes != 0 { return false }
+    let max_trap: u64 = if rbp_used {
+        lf.ra.blocks.len()
+    } else if fl.saved_regs.len() <= 2 {
+        16
+    } else {
+        8
+    }
+    x64_em_scan_trap_calls(lf, max_trap, .UnwindFp(res))
+}
+
+/// Return true when a SysV `NonLeaf` function's only calls are dead-end direct trap
+/// calls guaranteed to satisfy `x64_em_can_defer_trap_fp` post-RA, so RA may allocate
+/// `RBP` as a 6th callee-saved GPR. Always returns false for `.Omit`, `.All`, and non-SysV.
+priv fn x64_em_can_release_trap_rbp(lf: LoweredFunc, spec: backend.codegen.TargetSpec) -> bool {
+    if spec.frame_pointer() != .NonLeaf || !lf.use_fp || !lf.has_calls { return false }
+    if spec.os != .LinuxGnu && spec.os != .Darwin { return false }
+    if lf.max_slot_align > 16 || lf.out_arg_align > 16 || lf.max_out_arg_bytes != 0 { return false }
+    if lf.has_dyn_alloca || lf.has_va_start || lf.has_returns_twice ||
+       lf.has_frame_addr || lf.has_ymm_param || lf.cc == .Cold {
+        return false
+    }
+    let extra_fpr = cc_extra_preserved_fpr(lf.cc)
+    if !extra_fpr.is_empty() {
+        if (lf.inner_clobbers.lo & extra_fpr.lo) != 0 || (lf.inner_clobbers.hi & extra_fpr.hi) != 0 {
+            return false
+        }
+        if x64_em_has_local_vzeroupper(lf) { return false }
+        for rc in lf.ra.vreg_class {
+            if rc != .Int { return false }
+        }
+    }
+    x64_em_scan_trap_calls(lf, 16, .PreRa)
+}
+
+/// Return true if register allocation must reserve `RBP` as the frame pointer.
+@inline(always)
+priv fn x64_em_ra_use_fp(lf: LoweredFunc, spec: backend.codegen.TargetSpec) -> bool {
+    lf.use_fp && !x64_em_can_release_trap_rbp(lf, spec)
+}

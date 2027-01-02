@@ -1,297 +1,210 @@
 # xz
 
-Pure-Blood, zero-`unsafe` XZ/LZMA2 codec with no capabilities (`caps: []`) and no FFI.
-One-shot calls take a complete buffer; incremental decoders/encoders accept arbitrary fragments
-with working state bounded by configured limits. Inspection returns index records without payloads.
+Pure-Blood, zero-`unsafe` XZ stream codec with no capabilities (`caps: []`) and no FFI.
 
-Query live signatures and docs:
-
-```sh
-blood map pkg/xz/xz --docs
-blood show --docs xz.StreamDecoder xz.Options xz.EncodeOptions
-```
-
-## XZ decoding
+## Decoder
 
 ```blood
-let out: Vec<u8> = xz.decompress(input, 8_388_608u64)?
-let opts: xz.Options = xz.Options { max_out: 16_777_216u64 }
-let kept: Vec<u8> = Vec.new<u8>()
-let n: u64 = xz.decompress_into(input, opts, mut kept)?
-let decoded: xz.Decoded = xz.decompress_consumed(input, 8_388_608u64)?
+let bytes: Vec<u8> = xz.decompress(input, max_out)?
+let decoded: xz.Decoded = xz.decompress_consumed(input, xz.Options { max_out: 16_777_216u64 })?
 ```
 
-`decompress`/`decompress_with`/`decompress_into` decode concatenated or multi-block XZ streams
-with four-byte-aligned zero padding and None/CRC32/CRC64/SHA-256 checks; `decompress_into`
-appends and restores `out` on error. `*_consumed` variants return `Decoded`/`DecodedInto`
-(`bytes`/`written`, `consumed`, `unsupported_check`) and warn instead of failing on the
-first unsupported check.
+- `decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error }` — one-shot decode; `max_out` is a hard cap on decoded bytes appended (`0` admits only empty output).
+- `decompress_with(input, options: Options) -> Vec<u8> fails { Error }` — explicit limits and policies.
+- `decompress_into(input, options: Options, mut out: Vec<u8>) -> u64 fails { Error }` — appends to `out` and returns bytes appended; `max_out` bounds only the new bytes, and `out` is restored to its prior length on error.
+- `decompress_consumed(input, options: Options = Options {}) -> Decoded fails { Error }` — one-shot decode returning `bytes`, `consumed` input bytes, and the first `unsupported_check` warning.
+- `decompress_consumed_into(input, mut out: Vec<u8>, options: Options = Options {}) -> DecodedInto fails { Error }` — appends to `out` and returns `written`, `consumed`, and `unsupported_check`; `out` is restored on error.
+- `Options.default()` — default options below.
 
-`Options` defaults (hard caps): `max_out` 64 MiB of new bytes per call (0 admits only empty
-output), `max_dict` 64 MiB, `max_blocks` 65,536, `max_memusage` `u64.MAX` (per-block memory:
-base + LZMA2 fixed/dictionary + Delta/BCJ overhead), `single_stream` false, `ignore_check`
-false. `ignore_check` skips only payload check verification; framing/header/block/index/footer
-checks still apply. Unknown check IDs fail `UnsupportedCheck` unless handled as above.
+`Options` defaults (hard caps and policies): `max_out = DEFAULT_MAX_OUT` (64 MiB, `0` admits only empty output), `max_dict = DEFAULT_MAX_DICT` (64 MiB), `max_blocks = DEFAULT_MAX_BLOCKS` (65,536), `max_memusage: Option<u64> = .None` (unlimited per-block decoder memory: base + LZMA2 fixed/dictionary + Delta/BCJ overhead), `single_stream = false` (stop after the first stream and ignore trailing bytes), and `check_policy: CheckPolicy = .Verify`.
 
-`decode_block(input, block: BlockInfo, options: Options)` decodes one block using
-`inspect`/`inspect_block` metadata from complete archive bytes; it validates that block's
-header, chain, declared/index sizes, padding, check, dictionary cap, and exact size, but not
-other blocks or the stream index/footer. Refusals use named `Error` variants.
+`CheckPolicy` selects integrity-check handling: `.Verify` (default) verifies supported checks and fails `UnsupportedCheck` on unsupported check IDs; `.AllowUnsupported` verifies supported checks and decodes unsupported check IDs unverified, reporting the first ID in `unsupported_check`; `.Ignore` skips payload check verification for supported and unsupported check IDs, like `xz --ignore-check`, while stream header, block-header, index, and footer checks still apply and no warning is reported.
 
-`inspect`/`inspect_block` parse and validate headers, indexes, footers, padding, checks, and
-block filter metadata without decoding payload bytes or verifying payload checks; use
-`decode_block` for payload. `inspect` has no memory limit; `inspect_with_limit(input, memlimit)`
-bounds liblzma-style backward index-memory accounting and checks record count before
-materializing records, not total RSS or caller-owned input, and returned vectors have their
-own allocation cost. `InspectError.MemoryLimit(required)` is exhaustive;
-`check_name`/`check_size_bytes` report check metadata.
+Decoding is in-memory and bounded: memory is proportional to decoded output plus LZMA2 probability state and filter history, and no allocation is made from declared sizes. History for LZMA matches lives in the output buffer, so `max_dict` is a policy cap on the filter's declared LZMA2 dictionary size; `xz -9` (64 MiB dictionary) fits the default.
 
-## Streaming XZ decoding
+### Supported XZ subset
+
+- Stream header/footer magic, flags, header CRC32, footer CRC32, Backward Size, index CRC32, and footer/header stream-flag agreement.
+- Single or concatenated XZ streams with optional four-byte-aligned zero stream padding between/after streams; trailing garbage and misaligned padding fail `TrailingData` unless `single_stream` stops at the first stream.
+- Multi-block streams and multi-record indexes: block header CRC32, optional compressed/uncompressed sizes (nonzero declared Compressed Size is validated immediately after its VLI), reserved block flags/padding rejected as `UnsupportedFilter`, index record validation `unpadded_size = header + compressed + check`, and block bounds.
+- Filter chains of 1..4 filters: a final LZMA2 filter (`0x21`, property 0..40) preceded by optional Delta (`0x03`, distance 1..256) and BCJ (x86, PowerPC, IA64, ARM, ARMThumb, SPARC, ARM64, RISC-V with aligned start offsets) filters. Invalid properties, unknown filters, misaligned starts, or bad chain order fail `UnsupportedFilter`. Stored and compressed LZMA2 chunks (reset modes 0..3) use bounded history; after LZMA2 decoding, Delta/BCJ filters are reversed in chain order before payload check verification.
+- Integrity checks: `None` (0), `CRC32` (1), `CRC64` (4, CRC-64/XZ), and `SHA-256` (10). Unsupported check IDs fail `UnsupportedCheck` under `CheckPolicy.Verify`; `CheckPolicy.AllowUnsupported` and `CheckPolicy.Ignore` admit them as described above.
+
+Refused explicitly with named `Error` variants: unknown check IDs (`UnsupportedCheck`), unsupported filters/options/reserved flags/padding (`UnsupportedFilter`), dictionary or memory caps (`DictionaryTooLarge`), output caps (`OutputTooLarge`), block caps (`TooManyBlocks`), declared/actual size mismatches (`SizeMismatch`), index/footer agreement (`IndexMismatch`, `FooterMismatch`), header/block/index/footer CRCs, block/buffer truncation (`Truncated`), malformed framing/VLIs (`Malformed`), corrupt LZMA2 streams (`Corrupt`), integrity mismatches (`ChecksumMismatch`), bad magic (`BadMagic`, `BadFooterMagic`), and trailing bytes/padding (`TrailingData`).
+
+### Incremental decode
 
 ```blood
-let d: xz.StreamDecoder = xz.StreamDecoder.new(xz.Options.default())
-let out: Vec<u8> = Vec.new<u8>()
-let n: u64 = xz.StreamDecoder.push(mut d, chunk, mut out)?
-let tail: u64 = xz.StreamDecoder.finish(mut d, mut out)?
-let consumed: u64 = xz.StreamDecoder.consumed(d)
-let done: bool = xz.StreamDecoder.finished(d)
+let dec: xz.StreamDecoder = xz.StreamDecoder.new(xz.Options {})
+let n: u64 = xz.StreamDecoder.feed(mut dec, fragment, mut out)?
+let summary: xz.StreamDecoder.Summary = xz.StreamDecoder.finish(move dec)?
+let consumed: u64 = summary.consumed
+let warnings: xz.UnsupportedWarnings = summary.unsupported_warnings
 ```
 
-`StreamDecoder.new(options)` is strict: unsupported check IDs fail `UnsupportedCheck` unless
-`options.ignore_check` skips payload verification. `with_warnings(options)` accepts them
-unverified and counts one warning per stream header (`unsupported_warnings(d)` returns
-`{ count, first_id }`); `ignore_check` suppresses warnings (zero/`None`).
+`StreamDecoder` validates the XZ framing, indexes, footers, checks, and filter chains across arbitrary input fragments, appending newly decoded bytes to `out`. `feed(mut d, input, mut out) -> u64` returns bytes appended and may be called with any fragment size; drained output grows geometrically bounded by one maximum 2 MiB LZMA2 chunk. `is_finished(d)` becomes true once a `single_stream` decoder reaches its first stream end (`feed` then returns 0 without consuming trailing bytes until finish). Strict failures are terminal: a failed `feed` marks the decoder failed and restores `out` to its entry length. Trailing non-magic bytes after a complete stream and padding fail immediately as `TrailingData` across fragments; a mismatching partial next-stream header fails `TrailingData`, matching magic with `Truncated`, and misaligned padding `TrailingData` (matching one-shot `xz.blood`). The `feed` verb matches `Transform.feed`; `finish(move d) -> StreamDecoder.Summary fails { Error }` consumes the decoder like `Transform.finish`, emits no bytes (filter tails flush at each block's end marker), validates complete streams and padding, and returns `Summary { consumed, unsupported_warnings }`. Read `consumed(d)` or `unsupported_warnings(d)` before calling finish when they are needed on failure. `Options` selects limits and `check_policy`, `max_memusage`, and `single_stream`. Probability state is retained per block; decoded work grows on demand through `lzma_ensure_cap_limited`, bounded by decoded bytes, the block output budget and declared size, dictionary plus trim slack, and one chunk or stored append, so no allocation is made from declared sizes. Equal blocks reuse bounded retained work capacity up to twice the useful cap or dictionary size without resizing or copying history.
 
-`push`/`finish` append decoded bytes and return the count; both are transactional per call
-(rollback only bytes added, mark failed, later calls fail). `finish` validates end of stream,
-padding, and truncation; `single_stream` stops after the first stream. `push_partial`/`finish_partial` keep emitted output before errors; `finish_partial` also
-decodes complete symbols from an EOF-truncated compressed chunk before `Truncated`/`Corrupt`
-(bounded by `max_out` and declared block size). Repeated finish returns 0; `SM_DONE`
-single-stream calls are no-ops until explicit finish, then push/partial fail `Malformed`; a
-failed decoder fails `Corrupt`.
+#### Partial-output and direct-sink decoding
 
-Direct-sink `push_sink<E>`/`finish_sink<E>` take `from {}` callbacks with owning self-contained
-error `E` and return `Result<u64, SinkFailure<E>>` (`.Decode { error, accepted }` or
-`.Sink { error, accepted }`). Output slices are valid only during the callback; copy/consume
-them immediately. `accepted` counts prior `Output` bytes accepted by `Ok(())`; rejecting a
-slice/event excludes it, stops callbacks, marks failed, and returns `SinkFailure.Sink`.
-Decoder errors return `SinkFailure.Decode` with accepted prefix; later calls are terminal and
-never call the sink. `finish_sink` mirrors `finish_partial` at EOF, but never parses headers
-or emits `Warning`; rejection during its complete-symbol prefix takes precedence over
-corrupt/truncated errors, and repeated `finish_sink` returns `Ok(0)` without callbacks.
+`feed_partial(mut d, input, mut out) -> u64 fails { Error }` and `finish_partial(move d, mut out) -> StreamDecoder.Summary fails { Error }` keep completed output emitted before an error visible in `out`, release pending Delta/BCJ filter tails for proven corruption errors (`Corrupt`/`SizeMismatch`), and match `liblzma` timing for trailing streams and corrupt chunks. Post-stream non-padding bytes buffer as a candidate next-stream header and are classified at the complete 12-byte header or EOF: an incomplete non-matching prefix fails `TrailingData`, matching magic fails `Truncated` at EOF, a complete candidate with mismatching magic fails `TrailingData` (matching one-shot `xz.blood`), and misaligned stream padding fails `TrailingData`. A malformed complete compressed LZMA2 chunk at an exact input boundary defers fallback without allocating or peeking until the next nonempty feed supplies one real lookahead byte or `finish_partial`/`finish_sink` resolves EOF; a stored chunk exceeding remaining declared block Compressed Size or Uncompressed Size recovers only the valid prefix (bounded by both declared limits and `max_out`) and fails at the declared boundary (`Corrupt` for Compressed Size, `SizeMismatch` for Uncompressed Size); EOF before the boundary keeps the available stored prefix and `finish_partial` reports `Truncated`. On EOF inside a compressed chunk, `finish_partial` decodes every complete symbol available from the buffered partial payload into `out` (bounded by `max_out` and declared block size), including a symbol whose final bit ends exactly at the input boundary before the next range-normalization byte, before reporting `Truncated`/`Corrupt`, without reading past the supplied input. Strict `feed` never defers or peeks: trailing mismatches and malformed chunks fail immediately and roll back `out` to its entry length.
 
-`push_sink_events<E>` takes `dispatch: |SinkEvent| -> Result<(), E> from {}` receiving
-`.Output { data }` and synchronous `.Warning { id, consumed_bytes, decoded_bytes }`. A `Warning`
-is delivered when a stream header with an unsupported check ID is parsed under `with_warnings`
-and not `ignore_check`, before any output decoded after it; counters are exact consumed-input
-and total-decoded values at that boundary. Warning count/first id increment before dispatch,
-even on rejection. Rejecting either event excludes it from `accepted`, stops callbacks, marks
-failed, and returns `SinkFailure.Sink` (0 for first warning rejection, or prior accepted output
-bytes for later warning rejection); later calls return `SinkFailure.Decode { error: Corrupt,
-accepted: 0 }` with zero callbacks. `push_sink` forwards `.Output` and ignores `.Warning`.
-Package tests pin rejection counters and terminality.
+Direct-sink decoding delivers output synchronously without an intermediate buffer: `feed_sink_events<E: std.Storable>(mut d, input, on_event) -> Result<u64, StreamDecoder.SinkError<E>>` calls `on_event` with `StreamDecoder.SinkEvent.Output { data }` slices valid only during the callback and `StreamDecoder.SinkEvent.Warning { id, consumed, decoded }` when a stream header records an unsupported check under `CheckPolicy.AllowUnsupported`. `feed_sink<E: std.Storable>(mut d, input, sink)` is the output-only wrapper and ignores warning events while keeping warning counters. `finish_sink<E: std.Storable>(move d, sink) -> Result<StreamDecoder.Summary, StreamDecoder.SinkError<E>>` is the consuming sink counterpart to `finish_partial`; a successful finish delivers no slices because filter tails flush at each block end marker. Rejecting an event or slice excludes it from `accepted`, stops immediately with no further callbacks, and marks the decoder terminally failed; `StreamDecoder.SinkError<E>.Sink { error, accepted }` reports the sink rejection with the logical bytes accepted during that call, while `.Decode { error, accepted }` reports decoder errors with the accepted prefix. Accepted counts slices that returned `Ok` during the call, not physical bytes persisted; a sink that writes part of a slice and then returns `Err` should carry physical progress in `E`. Warning counters and the first warning ID are recorded before dispatching a `Warning` event so a rejected warning is still counted. Subsequent calls on a failed decoder return `.Decode { error: Corrupt, accepted: 0 }` without invoking callbacks. Corrupt-chunk fallback and EOF partial-chunk finish commit only range-coder-advanced compressed bytes to `consumed(d)`: a valid 1..4-byte payload prefix counts its available bytes, a nonzero first range byte counts none, and a lookahead byte counts only when range normalization consumes it.
 
-With a single-stream XZ input whose header declares unsupported check ID 5, this returns owned
-output bytes and the first warning id:
+### Raw LZMA1 and LZMA2 decoding
 
 ```blood
-priv enum SinkFault { Reject }
+let raw1: Vec<u8> = xz.decode_lzma1_raw(input, xz.Lzma1Options {})?
+let raw2: Vec<u8> = xz.decode_lzma2_raw(input, xz.Lzma2Options { dict_size: 4096u64 })?
+let res: xz.DecodeResult = xz.decode_lzma2_raw_into(input, mut out, xz.Lzma2Options { single_stream: true })?
+```
 
-priv fn decode_events(unknown_xz: [u8]) -> Result<(Vec<u8>, u8), xz.SinkFailure<SinkFault>> {
-    let dec: xz.StreamDecoder = xz.StreamDecoder.with_warnings(xz.Options.default())
-    let out: Vec<u8> = Vec.new<u8>()
-    let id: u8 = 0u8
-    let _: u64 = xz.StreamDecoder.push_sink_events<SinkFault>(mut dec, unknown_xz) { event =>
-        match event {
-            .Output { data } => out.push_bytes(data),
-            .Warning { id: wid, .. } => {
-                if id == 0u8 { id = wid }
-            },
-        }
-        .Ok { value: () }
-    }?
-    let _: u64 = xz.StreamDecoder.finish_sink<SinkFault>(mut dec) { data =>
-        out.push_bytes(data)
-        .Ok { value: () }
-    }?
-    .Ok { value: (out, id) }
+`decode_lzma1_raw` / `decode_lzma1_raw_into` decode raw LZMA1 streams with `Lzma1Options` (`max_out`, `max_dict`, `dict_size`, `lc`/`lp`/`pb`, `uncompressed_size: Option<u64> = .None`, `single_stream`); `.None` requires an end-of-payload marker, while `.Some(size)` accepts the marker as optional after exactly `size` bytes (LZMA1EXT semantics). `decode_lzma2_raw` / `decode_lzma2_raw_into` decode raw LZMA2 streams with `Lzma2Options` (`max_out`, `max_dict`, `dict_size`, `single_stream`). Both `_into` forms append to `out` (options last), restore `out` on error, and return `DecodeResult { consumed, written }`. Trailing input fails `TrailingData` unless `single_stream` is set. Invalid option property combinations (`lc + lp > 4` or `pb > 4`) fail `Malformed`. Dictionary caps are checked after liblzma's 4096-byte minimum and 16-byte rounding, so `dict_size = 4095` requires `max_dict >= 4096`; the LZMA2 dictionary sentinel `0xffff_ffff` and near-`u64.MAX` values are kept unrounded to avoid overflow. The range decoder rejects an initial code of 0xffff_ffff, and direct-bit `code >= range` fails `Corrupt` before shifting or reading and after the loop, while raw LZMA1 reports exhausted input as `Truncated` and LZMA2 chunks map it to `Corrupt`.
+
+### Legacy .lzma, lzip, and incremental LZMA decoding
+
+```blood
+let alone: Vec<u8> = xz.decode_lzma_alone(input)?
+let lzip: Vec<u8> = xz.decode_lzip(input)?
+let dec: xz.LzmaStreamDecoder = xz.LzmaStreamDecoder.lzma_alone()
+let n: u64 = xz.LzmaStreamDecoder.feed(mut dec, fragment, mut out)?
+while n > 0u64 {
+    n = xz.LzmaStreamDecoder.feed(mut dec, b"", mut out)?
 }
+let sum: xz.LzmaStreamDecoder.Summary = xz.LzmaStreamDecoder.finish(move dec, mut out)?
+let raw1: xz.LzmaStreamDecoder = xz.LzmaStreamDecoder.lzma1_raw(xz.Lzma1Options { dict_size: 8_388_608u64 })?
+let raw2: xz.LzmaStreamDecoder = xz.LzmaStreamDecoder.lzma2_raw(xz.Lzma2Options { dict_size: 4096u64 })?
 ```
 
-`Options` limits are lifetime limits for a decoder: `max_out` caps total decoded bytes,
-`max_dict` caps the LZMA2 dictionary, `max_blocks` caps blocks across streams, and
-`single_stream` stops after the first stream. `consumed(d)` reports input bytes consumed
-monotonically (never decreasing across calls) and `finished(d)` reports completion;
-`consumed(d)` counts committed framing and successfully decoded compressed payload, not
-buffered read-ahead. Strict push/finish rollback and strict finish on a nondeferred truncated
-compressed chunk count only committed framing. Partial/sink routes (including EOF partial-chunk
-finish and corruption tail release) commit compressed bytes actually advanced by the range
-coder (clean 1..4-byte payload prefixes consume available bytes; an invalid first range byte
-consumes none); pending lookahead bytes are excluded and counted only when range normalization
-consumes them on resolution. Input progress is independent of output acceptance: when a sink
-rejects a slice, `accepted` excludes it but committed input progress (including fallback/EOF
-decode progress producing that slice) remains counted. Stored-chunk compressed-size overrun
-recovery consumes only bytes through the declared block compressed-size boundary; later bytes
-are never read. For standalone block decoding use `decode_block`.
+`decode_lzma_alone(input, options: LzmaDecodeOptions = LzmaDecodeOptions {})` and `decode_lzma_alone_into(input, mut out, options = LzmaDecodeOptions {})` decode LZMA_Alone `.lzma` containers with a 13-byte header, known or unknown uncompressed size, an optional end marker after a known size, and strict trailing-data rejection unless `single_stream`. `decode_lzip(input, options = LzmaDecodeOptions {})` / `decode_lzip_into(input, mut out, options = LzmaDecodeOptions {})` decode lzip `.lz` v0/v1 concatenated members with CRC32 and size checks, and `has_lzip_magic(input)` detects the four-byte magic. `LzmaDecodeOptions` defaults: `max_out`/`max_dict` = `DEFAULT_MAX_OUT`/`DEFAULT_MAX_DICT` (64 MiB), `max_streams` = 65,536, `max_memusage: Option<u64> = .None` (effective dictionary plus fixed LZMA1 base 65,984 bytes for legacy/raw LZMA1 or LZMA2 base 66,168 bytes for raw LZMA2; in `LzmaStreamDecoder`, `.Some(limit)` also bounds pending buffered input as noted below), `single_stream = false`, and `check_policy: CheckPolicy = .Verify`; one-shot decoders honor all fields. For lzip CRC32, `.Verify` and `.AllowUnsupported` verify the payload CRC (CRC32 is always supported), while `.Ignore` skips lzip payload CRC verification and still validates member/data sizes and framing; `.lzma`/raw streams have no payload checks. Errors restore `out` to its prior length.
 
-### Native XZ Utils 5.8.4 differences and bounds
+`.lzma` headers validate dictionary size as a power of two or `2^n + 2^(n-1)` (or the 32-bit sentinel `0xffff_ffff`); dictionary caps check the effective rounded dictionary size. `.lzma` known sizes at or above `2^38` fail `Malformed` and above `max_out` fail `OutputTooLarge`. The lzip dictionary-size byte has low 5 bits `b2log` (12..29) and high 3 bits `fracnum` (0..7, and must be 0 when `b2log == 12`); the dictionary size is `2^b2log - fracnum * 2^(b2log - 4)` bytes, covering 4 KiB..512 MiB. A first lzip member with fewer than 4 bytes fails `Truncated`, and 4+ bytes without the LZIP magic fail `BadMagic`. After at least one complete member, 1-3 trailing bytes matching a prefix of `LZIP` are consumed as trailing data and decoding succeeds (`consumed` includes them), any other trailing bytes are left unconsumed from the first non-matching byte, and a complete 4-byte `LZIP` magic starts another member whose partial or malformed header fails; `single_stream` stops after the first member.
 
-- Trailing-data timing is entry-point specific with one header parser: strict `push` rejects
-  non-magic/mismatching magic immediately (`TrailingData`, rollback); `push_partial`/`push_sink`
-  and finish counterparts buffer a candidate next header up to 12 bytes to match xz 5.8.4:
-  complete invalid header `Corrupt`, incomplete non-matching prefix at EOF `TrailingData`,
-  incomplete matching magic prefix `Truncated`; `single_stream` ignores trailing bytes.
-- Corrupt compressed-chunk fallback is route-specific. Strict `push` never peeks or defers: a
-  malformed complete compressed chunk fails immediately (`Corrupt`/`SizeMismatch`) with
-  rollback, and a mixed strict call on a deferred decoder fails immediately. Partial/sink
-  routes roll back the failed fast attempt and, when a chunk payload ends exactly at a fragment
-  boundary while declared block compressed size still permits another byte, retain bounded
-  payload/state until the next nonempty push supplies a real lookahead byte or finish resolves
-  EOF with no byte. Empty pushes do not resolve the wait; the lookahead byte is excluded while
-  pending and counted only if range normalization consumes it on resolution; no fake
-  byte/allocation is used and valid paths never defer. Proven corruption/`SizeMismatch` at
-  EOF/resolution releases pending reverse-filter tails with rejection precedence and accepted
-  counts recomputed afterward.
-- Stored LZMA2 chunks declaring more than remaining declared block compressed size follow
-  route-specific recovery: strict `push`/`finish` fail `Corrupt` immediately with rollback;
-  partial/sink routes recover only bytes inside declared compressed size (never reading past
-  it), capped by remaining declared uncompressed size (`SizeMismatch`) and `max_out`
-  (`OutputTooLarge`), failing `Corrupt` at the compressed-size boundary. EOF before it emits
-  available stored bytes and `finish_partial`/`finish_sink` reports `Truncated`.
-- Buffer bounds: direct unfiltered sink delivery allocates no intermediate `Vec`; Vec-returning
-  `push`/`push_partial` grow drained output geometrically and clamp a fitting chunk target to
-  one 2 MiB LZMA2 window (non-drained appends may exceed it). Filtered streams reuse two
-  ping-pong staging buffers and filter state; logical output per staging buffer is bounded by
-  one chunk window (at most 2 MiB per stage plus 15-byte BCJ tail; Delta keeps 256-byte
-  history), and retained capacities may round up by Vec growth. Buffered compressed-chunk
-  payload is bounded by one LZMA2 chunk header's 16-bit compressed size (at most 64 KiB);
-  fallback working data is bounded by the smallest of chunk unpack size, remaining `max_out`,
-  and remaining declared block size, never reading past supplied input or writing past its
-  output cap. Buffers are reused across chunks, not accumulated per call/stream.
+`LzmaStreamDecoder` incrementally decodes raw LZMA1/LZMA2, `.lzma`, and lzip streams. Constructors are `lzma_alone(options: LzmaDecodeOptions = LzmaDecodeOptions {})`, `lzip(options = LzmaDecodeOptions {})`, `lzma1_raw(options: Lzma1Options = Lzma1Options {}, max_memusage: Option<u64> = .None)`, and `lzma2_raw(options: Lzma2Options = Lzma2Options {}, max_memusage: Option<u64> = .None)`; the raw constructors validate properties, dictionary rounding against `max_dict`/`max_memusage`, and (for `Lzma1Options`) `uncompressed_size` against `max_out`. Raw constructors honor `max_out`, `max_dict`, `dict_size`, `single_stream`, and (LZMA1) `lc`/`lp`/`pb`/`uncompressed_size`. `lzma_alone` expects its 13-byte header via feed; `lzma1_raw` starts at the LZMA1 range stream (`.None` requires an end marker); `lzma2_raw` starts at its first control byte.
 
-## XZ encoding and filters
+`feed(mut d, input, mut out) -> u64` appends one bounded output batch and keeps unprocessed input buffered; call `feed(mut d, b"", mut out)` in a loop until it returns 0 before feeding the next fragment, since it drains the next bounded step of buffered input/output and returns 0 when no more buffered output can be produced without more input or finish (or when `is_finished(d)` is true). When `max_memusage` is `.Some(limit)`, `feed` also checks pending unread input (`unconsumed + input.len()`) before appending to the internal input buffer against `max(floor, limit - (dict + base))`, where `floor` is 65,600 bytes (64 KiB plus 64-byte lookahead) for `.lzma`/lzip/raw LZMA1 and 131,072 bytes (64 KiB chunk plus 64 KiB fragment) for raw LZMA2, so exact `dict + base` caps accept drained fragments up to 64 KiB; consumed prefixes are compacted with up to 25% buffer-capacity slack, the bound is re-checked when a `.lzma` or lzip header selects a dictionary size, and exceeding it marks the decoder failed with `Error.DictionaryTooLarge`. When `max_memusage` is `.None`, buffered input is not capped. The per-call target is 64 KiB (`LZMA_STREAM_OUTPUT_CHUNK`): LZMA1 can overshoot by up to 272 bytes for one match (`LZMA_MAX_MATCH - 1`), LZMA2 stored chunks stop at the target, and a complete raw LZMA2 compressed chunk is decoded atomically up to 2 MiB (`LZMA2_MAX_UNPACK`) and may add to preceding stored output from the same call. `finish(move d, mut out) -> LzmaStreamDecoder.Summary fails { Error }` declares EOF, loops draining all buffered input/output in those batches, validates lzip trailers/EOF truncation, consumes the decoder, and returns cumulative `consumed` input bytes plus bytes appended to `out` by finish. Complete output before an error stays in `out`, and a failed call marks the decoder terminally failed (later calls fail `Corrupt`). `is_finished(d)` reports completion/strict EOF acceptance, and `consumed(d)` counts input bytes monotonically. At an exact-end corrupt raw LZMA2 chunk, fallback waits without allocating or consuming a fake byte until the next nonempty feed supplies one real lookahead byte or finish resolves EOF; an empty feed does not resolve the wait. History grows on demand from decoded output only: `.lzma` headers claiming large uncompressed sizes or dictionaries and lzip headers with large dictionaries do not grow history upfront. `.lzma`/raw trailing fails `TrailingData` unless `single_stream`.
+
+Not supported: XZ streams larger than the caller's limits.
+
+## Inspection and block decode
 
 ```blood
-let preset: xz.LzmaOptions = xz.preset(6u64, false)?
-let base: xz.EncodeOptions = xz.EncodeOptions {
-    check: xz.Check.Sha256,
-    lzma: preset,
-    block_size: 1_048_576u64,
-}
-let opts: xz.EncodeOptions = xz.EncodeOptions.with_filters(base, [
+let info: xz.FileInfo = xz.inspect(input)?
+let limited: xz.FileInfo = xz.inspect(input, .Some(8_388_608u64))?
+let detail: xz.BlockDetail = xz.inspect_block(input, info.blocks[0u64])?
+let block_bytes: Vec<u8> = xz.decode_block(input, info.blocks[0u64])?
+```
+
+`inspect(input: [u8], max_memusage: Option<u64> = .None) -> FileInfo fails { InspectError }` parses
+whole-file metadata from stream headers, indexes, and footers only: stream and block offsets/sizes,
+stream padding, and a bitmask of observed check IDs. `FileInfo.streams` and `FileInfo.blocks`
+carry 1-based stream/block numbers and raw 4-bit check IDs (`0..=15`, usable with
+`Check.name_for_id` / `Check.size_for_id`); totals use `streams.len()` / `blocks.len()`. It validates
+stream-header/footer/index CRCs, stream flags, index records, padding, and stream boundaries, but
+does not parse block headers or decode payload bytes and does not verify payload checks (like
+`xz --list`).
+
+`max_memusage` caps native liblzma `lzma_index_memusage` accounting while scanning indexes backwards
+(`.None`, the default, disables the check). Before each stream's index records are materialized
+it checks the suffix streams already scanned plus the current stream, so `MemoryLimit(required)`
+reports the required bytes at the failing backward-scan step and covers backward-scan peaks.
+The record count is bounded by the index byte length and checked against `max_memusage` before any
+records are materialized; after `max_memusage`, backing block space (at least 8 padded bytes per
+record after the 12-byte stream header) and the index CRC-32 are validated, and cumulative padded
+block size is checked against that backing space before each `BlockRecord` is pushed. This limit is **index accounting and record materialization only, not an RSS
+bound**: caller input storage, returned vectors, and total process memory are not limited by it.
+`InspectError` has `EmptyFile`, `TooSmall`, `InvalidFormat`, `Corrupt`, `UnsupportedOptions`, and
+`MemoryLimit(required)`.
+
+`inspect_block(input: [u8], block: BlockInfo) -> BlockDetail fails { InspectError }` parses one
+block's header and check field metadata; `block` is expected to come from `inspect`, while bounds
+are still validated against `input`. It validates header CRC and reports header size, `has_compressed_size` /
+`has_uncompressed_size`, compressed size, decoded filters (`FilterInfo.Lzma2 { dict_size }`,
+`FilterInfo.Delta { distance }`, or `FilterInfo.Bcj { kind, start_offset }`), liblzma
+filter-chain spelling, payload check value hex (`check_value: Option<str>`, `.None` when there
+is no check; all 4-byte and 8-byte checks are little-endian integers printed as fixed-width
+lowercase hex, while 16-, 32-, and 64-byte checks use stream byte order), minimum XZ Utils version,
+and
+`memusage: Option<u64>` (decoder memory accounting, `.None` when the chain shape is invalid).
+Like `xz --list`, metadata inspection accepts block chains that would be refused by decoding
+(for example a misaligned BCJ start) and reports their metadata.
+
+`decode_block(input: [u8], block: BlockInfo, options: Options = Options {}) -> Vec<u8> fails { Error }`
+decodes one independently addressable block described by `block` (expected from `inspect`) from
+complete archive bytes; bounds are still validated against `input`. It validates the block header
+CRC/flags with the shared strict parser, filter chain, declared/index sizes, block padding, reverse
+transforms, payload check, dictionary and `max_memusage` caps, `max_out`, and exact uncompressed
+size, without decoding other blocks or reading the stream index/footer. `options.max_blocks` and
+`options.single_stream` are ignored because this decodes exactly one block; `max_out`, `max_dict`,
+`max_memusage`, and `check_policy` apply. `options.check_policy` follows the stream decoder:
+`.Verify` fails `UnsupportedCheck`, `.AllowUnsupported` decodes unsupported checks unverified, and
+`.Ignore` skips payload check verification. Refusals use named `Error` variants.
+
+Tests: `pkg/xz/inspect_tests.blood` covers `--list`-style metadata inspection, block header/filter/check detail, backward index-memory peaks, and bounded record materialization; `pkg/xz/xz_tests.blood` covers `decode_block` and `CheckPolicy` payload handling.
+
+## Encoder
+
+```blood
+let archive: Vec<u8> = xz.compress(input)
+let archive_crc32: Vec<u8> = xz.compress_with(input, xz.EncodeOptions { check: xz.Check.Crc32 })?
+let filtered: xz.BlockFilters = xz.BlockFilters.from_filters([
     xz.Filter.delta(4u32)?,
     xz.Filter.bcj(xz.Bcj.X86, 0u32)?,
 ])?
-let archive: Vec<u8> = xz.compress_with(input, opts)?
+let multi: xz.EncodeOptions = xz.EncodeOptions {
+    check: xz.Check.Sha256,
+    lzma: xz.preset(6u64)?,
+    block_size: .Some(1_048_576u64),
+    filters: filtered,
+    header: xz.BlockHeaderMode.Sized,
+}
+let framed: Vec<u8> = xz.compress_with(input, multi)?
 ```
 
-`compress(input)` stays infallible: one block for non-empty input with CRC64, LZMA2 preset 6,
-and a sized header; inputs above 4,294,967,295 bytes use stored chunks in that block.
-**`compress_with` migration:** it now returns `fails { EncodeError }` because options, filters,
-splits, header modes, and index sizes are validated; add `?` or handle `EncodeError`
-(`Options(OptionError)`, `Filters(FilterError)`, `InvalidSplits`, `InvalidIndexSize`,
-`InvalidHeaderMode`). Existing `EncodeOptions { check: ... }` literals default remaining fields.
+`compress(input)` stays infallible: one block for non-empty input with CRC64, LZMA2 preset 6, a sized header, and no prefix filters; inputs of 1–8 bytes and inputs above 4 GiB emit stored chunks in that block. `compress_with(input, options: EncodeOptions) -> Vec<u8> fails { EncodeError }` validates options, filters, block sizes, and framing and returns named `EncodeError` variants: `InvalidOptions(LzmaOptions.Error)`, `InvalidFilters(Filter.Error)`, `InvalidBlockSize`, `InvalidBlockRecord`, `InvalidIndexSize`. `EncodeError.InvalidOptions(.InputTooLarge)` also refuses a single block above 4,294,967,295 bytes, so split larger inputs with `block_size`.
 
-**`EncodeOptions` Copy usability:** intentionally `@derive(Copy)` (including `LzmaOptions` and
-`BlockFilters`) so option values reuse by value and through generic `T: std.Copy` bounds without
-cloning. Defaults: `check: Check.Crc64`, `lzma: LzmaOptions.default()` (preset 6),
-`block_size: 0` (one block), `filters: BlockFilters {}`, `header: BlockHeaderMode.Sized`;
-`with_filters` appends LZMA2, `with_chain` matches a validated `Chain`, and
-`BlockFilters.from_filters`/`from_chain` build `filters`. `LzmaOptions` fields (`dict_size`,
-`lc`, `lp`, `pb`, `mode`, `nice_len`, `mf`, `depth`) match XZ Utils 5.8.4 presets 0-9e; ranges:
-dictionary 4 KiB..1.5 GiB, `lc`/`lp`/`pb` 0..4 with `lc + lp <= 4`, `nice_len` 2..273, `depth`
-up to `2^32-1`; validation fails `OptionError`.
+`EncodeOptions` defaults (`EncodeOptions.default()` / `EncodeOptions {}`): `check: Check.Crc64`, `lzma: LzmaOptions {}` (preset 6), `block_size: .None` (one block for non-empty input; `.Some(n)` splits non-empty input into independently encoded blocks of at most `n` bytes; `.Some(0)` fails `InvalidBlockSize`), `filters: BlockFilters.empty()`, and `header: BlockHeaderMode.Sized`. `EncodeOptions` is not `Copy` (exceeds the 64-byte copy limit); `LzmaOptions`, `BlockFilters`, and the enums stay `Copy`. Existing `EncodeOptions { check: ... }` literals keep compiling; update exhaustive patterns without `..`.
 
-The encoder uses adaptive LZMA2 chunks with dictionary/state continuity, stored-run coalescing,
-stored fallback when compression is not smaller, and checks over original input. Per-block, raw,
-and LZMA_Alone calls reject input above 4,294,967,295 bytes (`OptionError.InputTooLarge`);
-`compress_with` can split larger inputs across blocks with `block_size`, and `StreamEncoder` is
-not 4 GiB-capped. Multi-block helpers (`plan_blocks`/`plan_blocks_even`, `encode_block`/
-`with_chain`, `encode_blocks`/`with_splits`, header/index/footer/trailer builders,
-`assemble_stream`) use `BlockRecord`/`EncodedBlock`; `BlockHeaderMode` selects `Unsized`
-(xz `-T1`), `Sized`, or `Reserved` (xz `-T0/-TN`).
+Multi-block framing pieces are public: `encode_stream_header(check) -> [u8; 12]`, `encode_block(input, options) -> EncodedBlock fails { EncodeError }`, and `encode_stream_trailer(blocks: [BlockRecord], check) -> Vec<u8> fails { EncodeError }` assemble a stream from independent blocks; `EncodedBlock` carries `bytes` and `info: BlockRecord { unpadded_size, uncompressed_size }`. `encode_stream_trailer` refuses records with `unpadded_size` outside `5..=0x7fff_ffff_ffff_fffc` (liblzma `UNPADDED_SIZE_MIN`), `uncompressed_size` at or above `2^63`, cumulative padded or uncompressed sizes above `2^63 - 1` (`InvalidBlockRecord`), or an index, Stream Footer Backward Size above `u32.MAX`, or total stream size above `2^63 - 1` (`InvalidIndexSize`). `BlockHeaderMode` selects `Unsized` (xz `-T1`, sizes omitted), `Sized` (default, sizes included with minimal padding), or `Reserved` (sizes included with xz multithreaded `-T0/-TN` reserved header space based on `block_size` or the LZMA2 dictionary size).
 
-`Filter.delta(distance)` accepts 1..=256, `Filter.bcj(kind, start_offset)` requires architecture
-alignment (`X86`, `PowerPc`, `Ia64`, `Arm`, `ArmThumb`, `Sparc`, `Arm64`, `RiscV`), and
-`Filter.lzma2(prop)` accepts 0..40. `validate_chain`/`Chain.new` accept 1..=4 encoding-order
-filters: final LZMA2, preceding Delta/BCJ, at most three size-changing; `Chain` exposes
-forward/reverse/in-place transforms, `Filter` validates/encodes properties and transforms, and
-`Transform.new/push/finish/pending` preserves tails across chunks and flushes at `finish`.
-Invalid properties, alignments, chains, or transforms fail `FilterError`.
-
-## Streaming encoding
+`BlockFilters.from_filters(filters)` accepts up to three Delta/BCJ prefix filters before LZMA2 (which is appended automatically) and returns a `Copy` `BlockFilters`; `BlockFilters.len(filters)` reports its count and `BlockFilters.empty()` is the empty constructor (its fields are private). `Filter.delta(distance)` accepts 1..=256, `Filter.bcj(kind, start_offset)` requires architecture alignment, and `Filter.lzma2(prop)` accepts 0..40; invalid properties, alignments, chains, or transforms fail `Filter.Error`. Checks cover the original uncompressed bytes even when prefix filters transform the payload.
 
 ```blood
-let enc: xz.StreamEncoder = xz.StreamEncoder.new(xz.EncodeOptions.default())?
-let out: Vec<u8> = Vec.new<u8>()
-let n: u64 = xz.StreamEncoder.push(mut enc, chunk, mut out)
-let f: u64 = xz.StreamEncoder.flush(mut enc, mut out)
-let tail: u64 = xz.StreamEncoder.finish(mut enc, mut out)
+let opts: xz.LzmaOptions = xz.preset(6u64)?
+let fast: xz.LzmaOptions = xz.preset(3u64, .Extreme)?
+let raw: Vec<u8> = xz.encode_lzma2_raw(input, opts)?
+let raw1: Vec<u8> = xz.encode_lzma1_raw(input, opts)?
+let alone: Vec<u8> = xz.encode_lzma_alone(input, opts)?
 ```
 
-`StreamEncoder.new(options)` creates an encoder for one complete stream with one unsized block
-(empty input emits an empty stream); `block_size`/`header` are ignored, while `check`, `lzma`,
-and `filters` are honored. `push` appends available bytes, `flush` closes the current chunk,
-`finish` appends padding/check, index, and footer and is idempotent; `header(enc)` returns the
-stream header and `finished(enc)` reports completion. These methods do not fail and chunk
-boundaries do not change output. Short inputs up to `min(dict_size, 1 MiB)` buffer in a prelude
-for byte-identical `encode_block` parity; longer inputs stream through the sliding window.
-Memory is bounded by dictionary, current chunk, lookahead/coalescing, and prelude buffers;
-stream length is not capped at 4 GiB.
+- `preset(level: u64, mode: PresetMode = .Normal)` returns the XZ Utils 5.8.4 preset table for levels `0..9`; `PresetMode.Extreme` selects the `0e..9e` variants. `LzmaOptions` defaults to preset 6 and fields are `dict_size` (4 KiB..1.5 GiB), `lc`/`lp`/`pb` (`0..4`, `lc + lp <= 4`), `nice_len` (`2..273`), `depth: Option<u32>` (`.None` selects the automatic XZ Utils depth for `match_finder` and `nice_len`; `.Some(1..=4294967295)` sets an explicit depth), `mode: LzmaMode` (`Fast`/`Normal`), and `match_finder: MatchFinder` (`Hc3`, `Hc4`, `Bt2`, `Bt3`, `Bt4`). Invalid fields and presets fail `LzmaOptions.Error` (`InvalidPreset`, `InvalidDictionary`, `InvalidLc`, `InvalidLp`, `InvalidPb`, `InvalidLcLpSum`, `InvalidNiceLen`, `InvalidDepth`; `.Some(0)` is invalid); `LzmaOptions.validate` checks the ranges.
+- `encode_lzma2_raw`, `encode_lzma1_raw` (with end-of-payload marker), and `encode_lzma_alone` (13-byte unknown-size header plus LZMA1 end marker) accept `options: LzmaOptions = LzmaOptions {}` (preset 6 defaults); inputs above 4,294,967,295 bytes fail `LzmaOptions.Error.InputTooLarge`.
+- The encoder uses adaptive LZMA2 chunks with dictionary/state/probability continuity, stored-run coalescing, and stored fallback when compression is not smaller. Inputs of 1–8 bytes and inputs above 4 GiB in `compress` emit stored chunks directly; all other inputs use the configured match finder and parser.
+- Symbols are literals (normal and matched), new matches, long rep-distance matches (`rep0`..`rep3`), and short 1-byte `rep0` matches. Fast mode uses bounded greedy/lazy parsing with a one-position read-only lookahead cache; normal mode uses a bounded optimal parser. No allocations depend on untrusted size claims, and every output stream is standard XZ verified with XZ Utils `xz -t` and `xz -dc`.
 
-`StreamEncoder.new_block(options)` omits stream header/index/footer and emits one unsized block
-via `push`/`flush` plus `finish_block(mut enc, mut out) -> BlockRecord` (idempotent); assemble
-multi-block streams from `encode_stream_header(check)` (or `header(enc)`), block frames, and
-`encode_stream_trailer(records, check)`; `finish` delegates to `finish_block`.
+## Streaming encoder
 
-`RawEncoder.new_lzma2(options, filters)`/`new_lzma1(options, filters)` stream raw LZMA2/LZMA1
-with validated Delta/BCJ filters; `new_lzma_alone(options)` emits the 13-byte unknown-size
-header and LZMA1 end marker. Constructors fail `EncodeError`; `push`/`flush`/`finish` do not
-fail (`flush` returns 0 for LZMA1/Alone), `finish` appends the end marker/header and is
-idempotent, and `finished(enc)` reports completion with the same chunk independence and
-short-input parity prelude.
+```blood
+let enc: xz.StreamEncoder = xz.StreamEncoder.new(xz.EncodeOptions { check: xz.Check.Crc64 })?
+let out: Vec<u8> = Vec.new<u8>()
+let _: u64 = xz.StreamEncoder.feed(mut enc, chunk, mut out)
+let _: u64 = xz.StreamEncoder.flush(mut enc, mut out)
+let _: u64 = xz.StreamEncoder.finish(move enc, mut out)
+```
 
-## Legacy formats and raw decoding
+- `StreamEncoder.new(options: EncodeOptions = EncodeOptions {}) -> StreamEncoder fails { EncodeError }` creates an incremental single-block XZ stream encoder. Options are validated (LZMA options, dictionary property, prefix filters, and `.Some(0)` block size); the encoder always emits an unsized block header (one header mode for `-T1`), so valid `block_size` and `header` values do not affect framing.
+- `StreamEncoder.header(enc) -> [u8; 12]` returns the selected stream header; `StreamEncoder.feed(mut enc, input, mut out) -> u64` appends newly available compressed bytes and returns the count; `StreamEncoder.flush(mut enc, mut out) -> u64` forces buffered input into emitted LZMA2 chunks and closes the current chunk without ending the block or stream; `StreamEncoder.finish(move enc, mut out) -> u64` consumes the encoder and appends block padding, check, index, and footer (its internally generated record uses the validated ready trailer path, so `finish` stays infallible).
+- `BlockEncoder` is the sealed block-only counterpart sharing the same streaming core: `BlockEncoder.new(options: EncodeOptions = EncodeOptions {}) -> BlockEncoder fails { EncodeError }`, `BlockEncoder.feed(mut enc, input, mut out) -> u64`, `BlockEncoder.flush(mut enc, mut out) -> u64`, and `BlockEncoder.finish(move enc, mut out) -> BlockRecord` produce one unsized block frame without a stream header, index, or footer for single-threaded multi-block assembly.
+- Memory is bounded by the dictionary window, the active LZMA2 chunk, small lookahead/coalescing buffers, and a short-stream prelude up to `min(dictionary, 1 MiB)`. Inputs within the prelude match ordinary `encode_block` unsized output byte for byte; longer inputs are chunk-independent across arbitrary feed sizes (1 B, 257 B, 4 KiB, 64 KiB) and emitted incrementally during `feed`. Prefix filters use streaming `Transform` state and checks cover the original uncompressed bytes. Prefix BCJ filters hold back up to a few trailing incomplete-instruction bytes until more input or `finish`, so those filtered tail bytes are not emitted by `flush` (for both `StreamEncoder` and `BlockEncoder`).
+- Non-EOF streaming retains `ENCODER_LOOKAHEAD_BYTES` (3345 bytes, at least `273 >= nice_len`) of lookahead past the current position so binary-tree match-finder comparisons stay full-data across feed and 2 MiB LZMA2 chunk boundaries. Explicit `flush` consumes the tail with shorter lookahead, so it clears BT match-finder hash roots in place while preserving the dictionary and LZMA2 continuation state; later chunks never inherit truncated tree order.
+- `LzmaStreamEncoder` mirrors the same incremental contract for standalone streams: `LzmaStreamEncoder.lzma1_raw(options: LzmaOptions = LzmaOptions {}, filters: [Filter] = []) -> LzmaStreamEncoder fails { EncodeError }` (raw LZMA1 with end marker), `LzmaStreamEncoder.lzma2_raw(options = LzmaOptions {}, filters = []) -> LzmaStreamEncoder fails { EncodeError }` (raw LZMA2 with `0x00` end marker), and `LzmaStreamEncoder.lzma_alone(options = LzmaOptions {}) -> LzmaStreamEncoder fails { EncodeError }` (13-byte unknown-size header plus LZMA1). `LzmaStreamEncoder.feed(mut enc, input, mut out) -> u64`, `LzmaStreamEncoder.flush(mut enc, mut out) -> u64` (raw LZMA2 only; raw LZMA1 and LZMA_Alone have no mid-stream sync flush and return 0; prefix BCJ filters still hold back incomplete-instruction tail bytes until more input or `finish`), and `LzmaStreamEncoder.finish(move enc, mut out) -> u64` advance and complete the stream. Prefix Delta/BCJ filters are validated and streamed; raw LZMA1/LZMA2 accept up to three prefix filters, while LZMA_Alone accepts none.
 
-`.lzma` (known or `LZMA_UNKNOWN_SIZE` with end marker) uses `lzma_decompress`/`_with`/`_into`;
-lzip `.lz` v0/v1 supports concatenated members and CRC32 with `lzip_decompress`/`_with`/`_into`
-and `lzip_magic`; both use `LegacyOptions` (`max_out`/`max_dict` 64 MiB, `max_streams` 65,536,
-`single_stream` false). `.lzma` trailing fails `TrailingData` unless `single_stream`; lzip
-leaves non-LZIP trailing data after a complete member unconsumed, rejects partial/malformed next
-headers, and stops after the first member under `single_stream`; lzip dictionaries are
-4 KiB..512 MiB. Raw LZMA decode uses `lzma1_decompress*` with `Lzma1Options` (`max_out`/`max_dict`
-64 MiB defaults, `dict_size`, lc/lp/pb, `uncompressed_size`/`LZMA_UNKNOWN_SIZE`, `single_stream`)
-and `lzma2_decompress*` with `Lzma2Options`; query helpers via `blood map pkg/xz/xz --docs`.
+## Checks and helpers
 
-Incremental constructors are `new_lzma`, `new_lzip`, `new_raw_lzma1(options, dict_size, props,
-known_size)`, and `new_raw_lzma2(options, dict_size)`. Raw LZMA1 known size above `max_out` fails
-`OutputTooLarge`; `LZMA_UNKNOWN_SIZE` requires an end marker; `.lzma` expects its 13-byte header
-via `push_partial`; raw LZMA2 starts at its first control byte. `LegacyStreamOptions` caps
-`max_out`/`max_dict` 64 MiB, `max_streams` 65,536, `max_memusage` `u64.MAX` (dictionary + fixed
-LZMA1 base 65,984 or LZMA2 base 66,168 bytes), `single_stream` false, and `ignore_check` false
-(skips lzip CRC32 only; size fields remain checked). `push_partial` decodes one batch bounded by
-`LEGACY_STREAM_OUTPUT_CHUNK` (64 KiB); `pump_partial` continues retained input without adding
-more and does not resolve deferred exact-end corrupt raw LZMA2; `finish_partial` declares EOF,
-resolves that deferred state without lookahead, and decodes remaining complete symbols or
-truncated LZMA2/raw payload before `Truncated`/`TrailingData`/`Corrupt` or check/size errors. A
-corrupt raw LZMA2 chunk ending exactly at a non-EOF boundary waits for the next nonempty push
-(one real lookahead byte, counted only if range normalization consumes it on resolution) or EOF,
-retaining bounded rolled-back state without fake bytes/allocation; valid paths never defer.
-Complete output before an error stays in `out` (no rollback); errors mark the decoder failed and
-later calls fail `Corrupt`. `finished(d)` reports completion/EOF acceptance; `consumed(d)` counts
-input bytes monotonically: deferred raw LZMA2 chunks count committed framing until resolved,
-partial control/header EOF bytes count available bytes, and failed/truncated compressed payloads
-commit only bytes advanced by the range coder (clean 1..4-byte prefixes consume available bytes;
-invalid first range bytes consume none; lookahead counts only when range normalization consumes
-it). Unread trailing/read-ahead bytes are excluded. `.lzma`/raw trailing fails `TrailingData`
-unless `single_stream`.
-
-`LzmaDecoderState` provides advanced incremental raw chunk decoding (`blood show --docs
-xz.LzmaDecoderState`); `decode_chunk_partial` with `max_unpack == 0` is a no-op (empty result, no
-output, no lookahead/state advance). One-shot raw/alone encode entry points validate through
-`LzmaOptions`/`OptionError`; prefer `RawEncoder` for bounded streaming.
+`crc64`, `crc64_from` (takes a seeded finalized CRC-64/XZ and input bytes, returns the finalized CRC-64/XZ, so `crc64(d) == crc64_from(0, d)`), `crc32`, `Check.{size,id,name_for_id,size_for_id}`, `lzma2_dict_size`, and `lzma2_dict_prop` are exported.
 
 ## Tests
+
+`pkg/xz/xz_tests.blood` embeds real XZ Utils 5.8.4 fixtures: empty and stored streams, CRC64/CRC32/None/SHA-256, compressed LZMA2, multi-chunk state continuation over 3 MB output, 3-block indexes, non-default `lc=0, lp=2, pb=1`, malformed/truncated/limit/option cases, encoder compression/fallback roundtrips across chunk boundaries and checks, dictionary-continuity and rep-distance/reset-after-stored-chunk tests, and a byte truncation plus single-bit-flip sweep. `pkg/xz/preset_tests.blood` covers the preset table, option validation, dictionary rounding, and raw LZMA2/LZMA1/LZMA_Alone roundtrips across presets, match finders, contexts, dictionary sizes, and adaptive chunking. `pkg/xz/filters_tests.blood` covers Delta/BCJ transforms, streaming boundaries, properties, chain validation, and native xz 5.8.4 filter-chain archive decoding (Delta plus all eight BCJ filters, multi-block chains, max_memusage boundaries, unsupported check warnings, single-stream, and rollback). `pkg/xz/lzma2_tests.blood` covers LZMA match-copy spans, raw LZMA1/LZMA2 decode (EOS, known size, properties, limits, single-stream, trailing), `LzmaDecoderState` reset/trim/work bounds, Copy struct size budgets, batched range direct bits, and partial-chunk decode with isolated data spans, explicit lookahead, and final-bit normalization at input boundaries. `pkg/xz/stream_tests.blood` covers the strict incremental `StreamDecoder`: all checks, native filtered streams, stored chunks, drained output, concatenation/padding, single_stream, check policies and warnings, limits, finish and terminal failure semantics, truncation/mutation errors, work growth bounds and reuse, and strict trailing classification. `pkg/xz/stream_sink_tests.blood` covers partial-output and direct-sink decoding: partial feed/finish, synchronous warning events, sink rejection accounting and terminal failure, filtered truncation parity and tail release, 12-byte trailing classification, corrupt-chunk fallback deferral/lookahead consumed counts, stored-chunk Compressed and Uncompressed Size overrun recovery, reset-mode lookahead consumption, and demand-grown work bounds for tiny declared and unsized blocks on partial/sink routes. `pkg/xz/xz_tests.blood` also checks filter-header partial-output precedence across strict and partial feeds. `pkg/xz/encode_tests.blood` covers multiblock framing and explicit split assembly, prefix filter properties/order and original-data checks, defaults/validation/`EncodeOptions` clone equality, sized/unsized/reserved block headers, trailer/index bound validation, and the `CFG_MAX_INPUT` input guard. `pkg/xz/stream_encode_tests.blood` covers short-stream parity with unsized `encode_block`, feed-size independence across compaction, incremental payload emission and explicit flush, filtered streaming and checks (including round-trips through `decompress`), option/validation errors, BlockEncoder block-only and multi-block assembly, LzmaStreamEncoder raw LZMA1/LZMA2/LZMA_Alone parity and flush behavior, parser-boundary determinism, >2 MiB straddling-prefix BT ordering for Bt4 Normal and Bt2/Bt3 Fast, and explicit-flush BT root resets across straddling prefixes. External verification also covered 70 KiB–3 MB raw/compressed/mixed streams, 46-block files, all checks, and `xz -t` / `xz -dc` on encoder output for repeated text, prose, binary runs, patterned/mixed data, chunk-boundary sizes, and random fallback. `pkg/xz/legacy_tests.blood` covers one-shot `.lzma`/`lzip` containers (known/unknown sizes, header validation, CRC32/size checks, check policy and memory limits, trailing and limits, overflow-safe output and dictionary boundaries, and lzip magic-prefix conventions); `pkg/xz/legacy_stream_tests.blood` covers incremental raw LZMA1/LZMA2 and `.lzma`/lzip decoding (split/truncated prefixes, known-size clipping, deferred corrupt-chunk fallback with lookahead, consumed counts, limits, empty-feed draining, multi-batch finish draining, and demand-only history growth).
 
 ```sh
 blood check pkg/xz/

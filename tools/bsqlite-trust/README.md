@@ -7,7 +7,7 @@ fuzz-only package exercising `bsqlite` without touching the host filesystem:
 |---|---|---|---|
 | `fuzz_record` | `bsqlite_fuzz_decode_record`, `bsqlite_fuzz_decode_page` | 100-byte DB header, varints, serial types, record scans, `decode_local_col`, page layout, cell bounds, `local_payload_size` | `FUZZ_RECORD_TRAP_SELFTEST=1` |
 | `fuzz_sql` | `bsqlite_fuzz_sql` | Raw `tokenize`/`parse_pragma`, `parse_select`/`parse_create_table`, ABI handle registry (`abi_open_volume`/`abi_prepare`/`abi_step`/`abi_finish`/`close_handle`), bounded multi-statement execution (<= 64 KiB, <= 32 statements, <= 128 steps/stmt) on `:memory:` under `std.sys.Fs.Empty` | `FUZZ_SQL_TRAP_SELFTEST=1` |
-| `fuzz_image` | `bsqlite_fuzz_image` | `parse_header`, ABI `abi_open_volume`, `Database.open_memory` (`.Reader` and `.Exclusive`) on raw images and a header-aligned copy when raw bytes lack a matching header (<= 256 KiB), plus `PRAGMA integrity_check`, `sqlite_master`, and bounded table/view scans (<= 128 steps/stmt) under `std.sys.Fs.Empty` | `FUZZ_IMAGE_TRAP_SELFTEST=1` |
+| `fuzz_image` | `bsqlite_fuzz_image` | `parse_header`, ABI `abi_open_volume`, `Database.open_memory` (`.Read` and `.Write`) on raw images and a header-aligned copy when raw bytes lack a matching header (<= 256 KiB), plus `PRAGMA integrity_check`, `sqlite_master`, and bounded table/view scans (<= 128 steps/stmt) under `std.sys.Fs.Empty` | `FUZZ_IMAGE_TRAP_SELFTEST=1` |
 | `fuzz_wal_shm` | `bsqlite_fuzz_wal` | `wal_cksum`, `inspect_index`, `parse_wal_header`, `check_frame` (<= 256 frames), `build_index`, `shm_region_prepare`/`shm_append_prepared`/`shm_append`, and `MemFs`-backed offline recovery, live `-shm` (with shared DMS lock), and writer adoption (<= 256 KiB) | `FUZZ_WAL_SHM_TRAP_SELFTEST=1` |
 
 `fuzz_record.c`, `fuzz_sql.c`, `fuzz_image.c`, and `fuzz_wal_shm.c` share
@@ -156,8 +156,8 @@ sampled crashed disk dumps via `--dump-dir`):
   (22 `sometimes` sites), and `std.tape.ShrinkCursor`. Covers `INSERT`,
   `INSERT OR REPLACE`, `UPDATE`, `DELETE` (including 4.5 KiB overflow payloads),
   `BEGIN`/`COMMIT`/`ROLLBACK`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`,
-  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`FULL`, plus
-  `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
+  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`EXTRA` in
+  `DELETE` mode; `FULL` and `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
   pages; `spill_cache` tracks `PRAGMA page_count >= 12` as a proxy), `PRAGMA wal_checkpoint`
   (`PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`), `VACUUM MAIN`, clean reopen,
   injected `EIO`/`ENOSPC`/`EINTR`/short-write faults, mid-operation `SimOp.Cut`
@@ -165,8 +165,8 @@ sampled crashed disk dumps via `--dump-dir`):
   double crashes during recovery. Checks `PRAGMA integrity_check = ok` and exact
   post-crash state against the in-memory model history (`bsqlite`'s
   `integrity_check` inspects live B-trees and secondary index contents; full
-  freelist and page-ownership checks come from standard `Database.open_writer`
-  admission, while the full-table scan checks row parity with model history
+  freelist and page-ownership checks also run upfront when passing `Database.open` `mode: .Write { admission: .Full }` (used on post-crash and final verification reopens; default `mode: .Write {}` is `.Trusted`),
+  while the full-table scan checks row parity with model history
   and stock `sqlite3` optionally cross-checks dumps on
   `--dump-dir`).
 - **DST-3 (`dst_linear.blood`)**: multi-connection deterministic concurrency

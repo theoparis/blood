@@ -442,13 +442,15 @@ if tree.find_first(0, "textarea") is .Some(textarea_id) {
   closes stay inside their HTML5 scope boundaries (`li`/`dt`/`dd` stop at special containers,
   table tags stop at their enclosing `table`/`tr`/section boundary), so nested tables stay nested
   and `li` directly inside `menu`/`nav`/`section`/`td` stays nested rather than escaping.
+  End tags other than `</template>` never close elements outside the nearest open `table`.
   Per-frame scope masks keep implied closing O(1) when no target is open and amortized O(1) per
   popped frame. Void elements follow the shared WHATWG §13.1.2 `HTML_VOID_TAGS` list.
-- `script` and `style` are raw text elements: their element node keeps content in `Node.text`
-  without markup parsing or entity decoding.
+- `script`, `style`, `iframe`, `xmp`, `noembed`, and `noframes` are raw text elements: their
+  element node keeps content in `Node.text` without markup parsing or entity decoding.
 - `title` and `textarea` are RCDATA elements: their element node keeps content in
   `Node.text`, decoded for character references but not parsed as child markup.
   `Tree.title()` returns the first title element's text in pre-order (including an empty title).
+- One newline right after `<pre>`, `<listing>`, or `<textarea>` is dropped, as in HTML5.
 - `template` and `noscript` are preserved as ordinary elements whose contents are parsed into
   child nodes. This keeps their text and markup queryable; it does not implement an HTML5
   template-contents fragment or the scripting-dependent raw-text mode for `noscript`.

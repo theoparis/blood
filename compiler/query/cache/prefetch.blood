@@ -1,0 +1,451 @@
+namespace blood.query;
+
+// Batched leaf and block prefetching and verbatim live-block copying during pack rewrites.
+/// Returns `true` iff the half-open intervals `spans` (each within `[0, expected]`) cover
+/// every byte of `[0, expected)` without gaps. Duplicate or overlapping intervals are merged
+/// after sorting so shared slices never double-count toward coverage.
+priv fn interval_covers_all(mut spans: Vec<(u64, u64)>, expected: u64) -> bool {
+    if expected == 0 || spans.len() == 0 { return false }
+    if spans.len() > 1 {
+        spans.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering {
+            if a.0 < b.0 { Ordering.Less }
+            else if a.0 > b.0 { Ordering.Greater }
+            else if a.1 < b.1 { Ordering.Less }
+            else if a.1 > b.1 { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+    if spans[0].0 != 0 { return false }
+    let covered = spans[0].1
+    for i in 1..spans.len() {
+        let (lo, hi) = spans[i]
+        if lo > covered { return false }
+        if hi > covered { covered = hi }
+    }
+    covered == expected
+}
+
+/// One unloaded non-splice leaf page or answer block admitted to a prefetch batch.
+@derive(Copy)
+priv struct PendingSpan { priv id: u32, priv span: Span }
+/// One leaf page or answer block copied into the prefetch slab, in batch order.
+@derive(Copy)
+priv struct RawSpan {
+    priv id: u32
+    priv off: u64
+    priv len: u64
+    priv plain: u64
+    priv digest: blood_core.ContentDigest
+}
+priv struct VerbatimJob {
+    priv span: RawSpan
+    priv form: BlockForm
+}
+
+priv fn decode_leaf_item(
+    job: RawSpan, raw: [u8],
+    mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
+) -> Option<Vec<Row>> {
+    if block_digest(raw) != job.digest {
+        vec_scratch_release(mut out, job.plain)
+        return .None
+    }
+    let decoded: Option<Vec<Row>> = if job.plain != 0 {
+        let ok = (try memo_decode_reused(raw, job.plain, mut scratch, mut out)).is_ok()
+        if !ok { return .None }
+        (try unpack_rows(out.view_of(), QUERY_UNPACK_LIMIT)).ok()
+    } else {
+        (try unpack_rows(raw, QUERY_UNPACK_LIMIT)).ok()
+    }
+    vec_scratch_release(mut out, job.plain)
+    let .Some(rows) = decoded else { return .None }
+    if !pg_validate_leaf_rows(rows, job.id) { return .None }
+    .Some(move rows)
+}
+
+/// Decode and validate `jobs[slice]` in order on one worker's scratch, returning `.None` for any
+/// damaged digest, frame, row bound, ordering, or page mismatch.
+priv fn decode_leaf_slice(
+    raw_all: [u8], jobs: [RawSpan], slice: WorkSlice,
+) -> Vec<Option<Vec<Row>>> {
+    let out: Vec<Option<Vec<Row>>> = Vec.with_capacity(slice.hi - slice.lo)
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let buf: Vec<u8> = []
+    for i in slice.lo..slice.hi {
+        let job = jobs[i]
+        let raw = raw_all[job.off..job.off + job.len]
+        out.push(decode_leaf_item(job, raw, mut scratch, mut buf))
+    }
+    out
+}
+
+priv fn cache_ensure_span_maps(mut cache: Cache, old: Image, need_base: bool, need_tail: bool) needs { std.sys.Fs } fails { CacheFault } {
+    if need_base { cache_ensure_memo_base(mut cache, old)? }
+    if need_tail && old.tail is .Some(_) { cache_ensure_memo_tail(mut cache, old)? }
+}
+
+priv fn batch_span_fits(hi: u64, lo: u64, batch_bytes: u64, raw_len: u64, max_bytes: u64) -> bool {
+    hi == lo || (raw_len <= max_bytes && batch_bytes <= max_bytes - raw_len)
+}
+
+priv fn image_append_span(mut cache: Cache, old: Image, span: Span, mut slab: std.bytes.Bytes, slab_len: u64) -> (u64, u64, u64) needs { std.sys.Fs } fails { CacheFault } {
+    if !span_in_image(old, span) { fail CacheFault.Damaged }
+    let raw_len = span.len.to_u64()
+    let plain_len = span.plain.to_u64()
+    if !fits_block(raw_len, plain_len) { fail CacheFault.Damaged }
+    let next_len = if span.at < old.base {
+        pack_map_append_span(cache.maps.base, span.at, raw_len, mut cache.raw_buf, mut slab, slab_len)?
+    } else {
+        pack_map_append_span(cache.maps.tail, span.at - old.base, raw_len, mut cache.raw_buf, mut slab, slab_len)?
+    }
+    (next_len, raw_len, plain_len)
+}
+
+priv fn release_oversized_batch_scratch(mut slab: std.bytes.Bytes, mut raw_buf: std.bytes.Bytes) {
+    if slab.cap() > PACK_SCRATCH_MAX { pack_scratch_release(mut slab) }
+    if raw_buf.cap() > PACK_SCRATCH_MAX { pack_scratch_release(mut raw_buf) }
+}
+
+priv fn prefetch_ensure_maps(mut cache: Cache, old: Image, todo: [PendingSpan])
+    needs { std.sys.Fs } fails { CacheFault } {
+    let need_base = false
+    let need_tail = false
+    for job in todo {
+        if job.span.at < old.base { need_base = true } else { need_tail = true }
+    }
+    cache_ensure_span_maps(mut cache, old, need_base, need_tail)?
+}
+
+/// Copy one bounded prefetch batch starting at `todo[lo]` into `slab` (from offset 0), returning
+/// `(next_lo, slab_len, jobs)`.
+priv fn prefetch_read_batch(
+    mut cache: Cache, old: Image, todo: [PendingSpan], lo: u64,
+    max_items: u64, max_bytes: u64, mut slab: std.bytes.Bytes,
+) -> (u64, u64, Vec<RawSpan>) needs { std.sys.Fs } fails { CacheFault } {
+    let hi = lo
+    let batch_bytes: u64 = 0
+    while hi < todo.len() && hi - lo < max_items {
+        let raw_len = todo[hi].span.len.to_u64()
+        if !batch_span_fits(hi, lo, batch_bytes, raw_len, max_bytes) { break }
+        batch_bytes += raw_len
+        hi += 1
+    }
+    let jobs: Vec<RawSpan> = Vec.with_capacity(hi - lo)
+    let slab_len: u64 = 0
+    for p in lo..hi {
+        let job = todo[p]
+        let span = job.span
+        let off = slab_len
+        let (next_len, raw_len, plain_len) =
+            image_append_span(mut cache, old, span, mut slab, slab_len)?
+        slab_len = next_len
+        jobs.push(RawSpan {
+            id: job.id, off, len: raw_len, plain: plain_len, digest: span.digest,
+        })
+    }
+    (hi, slab_len, jobs)
+}
+
+/// Prefetch unloaded non-splice leaf pages in bounded batches, reading their raw spans into one
+/// slab and decoding/validating them across the pool before making any row resident.
+priv fn prefetch_leaves(mut cache: Cache, pages: [u32]) needs { std.sys.Fs } fails { CacheFault } {
+    let .Some(old) = cache.image else { return }
+    load_directory(mut cache)?
+    let todo: Vec<PendingSpan> = Vec.with_capacity(pages.len())
+    for number in pages {
+        if cache.loaded.contains(number) { continue }
+        let .Some(leaf) = cache.graph.leaves.get_view(number) else { continue }
+        if leaf.block.form is .Splice { continue }
+        todo.push(PendingSpan { id: number, span: leaf.block.span })
+    }
+    if todo.len() < PAGE_PARALLEL_MIN { return }
+    prefetch_ensure_maps(mut cache, old, todo.view_of())?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer pack_scratch_release(mut slab)
+    defer pack_scratch_release(mut cache.raw_buf)
+    let lo: u64 = 0
+    while lo < todo.len() {
+        let (hi, slab_len, jobs) = prefetch_read_batch(
+            mut cache, old, todo.view_of(), lo,
+            LEAF_PREFETCH_BATCH_PAGES, LEAF_PREFETCH_BATCH_BYTES, mut slab,
+        )?
+        if slab_len != 0 {
+            let raw_all: [u8] = slab.view_of()[0..slab_len]
+            let jobs_view: [RawSpan] = jobs.view_of()
+            let decoded: Vec<Option<Vec<Row>>> = if jobs.len() < PAGE_PARALLEL_MIN {
+                decode_leaf_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
+            } else {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+                    let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
+                    let parts: Vec<Vec<Option<Vec<Row>>>> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<Option<Vec<Row>>> { decode_leaf_slice(raw_all, jobs_view, s) })
+                    join_slices(move parts, jobs.len())
+                }
+            }
+            let k: u64 = 0
+            for item in move decoded {
+                let job = jobs[k]
+                k += 1
+                match move item {
+                    .None => fail CacheFault.Damaged
+                    .Some(rows) => { pg_admit_leaf_rows(mut cache, job.id, move rows)? }
+                }
+            }
+        }
+        release_oversized_batch_scratch(mut slab, mut cache.raw_buf)
+        lo = hi
+    }
+}
+
+/// Decode and validate `jobs[slice]` in order on one worker's scratch, returning `.None` for
+/// any damaged digest or frame. Never inserts; the main thread installs only verified bytes.
+priv fn decode_block_slice(
+    raw_all: [u8], jobs: [RawSpan], slice: WorkSlice,
+) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(slice.hi - slice.lo)
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    for i in slice.lo..slice.hi {
+        let job = jobs[i]
+        let raw = raw_all[job.off..job.off + job.len]
+        if block_digest(raw) != job.digest { out.push(Option<Vec<u8>>.None); continue }
+        if job.plain == 0 { out.push(Option.Some(raw.to_vec())); continue }
+        let buf: Vec<u8> = Vec.with_capacity(std.num.min(job.plain, ZSTD_OUT_PREALLOC_CAP))
+        let ok = (try memo_decode_reused(raw, job.plain, mut scratch, mut buf)).is_ok()
+        if ok { out.push(Option.Some(move buf)) } else { out.push(Option<Vec<u8>>.None) }
+    }
+    out
+}
+
+/// Advisory prefetch of unloaded non-splice answer blocks in bounded slabs, decoding and
+/// validating them across the pool before inserting any into `cache.blocks`. Invalid spans
+/// at admission and per-block digest/decode failures in `decode_block_slice` are skipped;
+/// directory-load, pack-map-open, and slab-read `CacheFault`s propagate to the caller
+/// (`QuerySession.prefetch_outputs` drops them via `.ok()`).
+priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails { CacheFault } {
+    if cache.mode is .Cold || cache.cache_cap_bytes == 0 || ids.len() == 0 { return }
+    let .Some(old) = cache.image else { return }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.Tasks.width() }
+    if width <= 1 { return }
+    load_directory(mut cache)?
+    let seen = Set.new<u32>()
+    let todo: Vec<PendingSpan> = Vec.with_capacity(ids.len())
+    let planned_plain: u64 = 0
+    for id in ids {
+        if id == 0 || id == INLINE_EMPTY_DIAG_BLOCK || cache.blocks.contains(id) || !seen.insert(id) { continue }
+        let .Some(block) = cache.graph.blocks.get_view(id.to_u64() - 1) else { continue }
+        if block.form is .Splice { continue }
+        let span = block.span
+        let raw_len = span.len.to_u64()
+        let plain_len = span.plain.to_u64()
+        if !span_in_image(old, span) || !fits_block(raw_len, plain_len) { continue }
+        let add = if plain_len == 0 { raw_len } else { plain_len }
+        if add > cache.cache_cap_bytes || planned_plain > cache.cache_cap_bytes - add {
+            if todo.len() > 0 { break } else { continue }
+        }
+        planned_plain += add
+        todo.push(PendingSpan { id, span })
+    }
+    if todo.len() < BLOCK_PREFETCH_MIN { return }
+    prefetch_ensure_maps(mut cache, old, todo.view_of())?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer pack_scratch_release(mut slab)
+    defer pack_scratch_release(mut cache.raw_buf)
+    let lo: u64 = 0
+    while lo < todo.len() {
+        let (hi, slab_len, jobs) = prefetch_read_batch(
+            mut cache, old, todo.view_of(), lo,
+            BLOCK_PREFETCH_BATCH_BLOCKS, BLOCK_PREFETCH_BATCH_BYTES, mut slab,
+        )?
+        if slab_len != 0 {
+            let raw_all: [u8] = slab.view_of()[0..slab_len]
+            let jobs_view: [RawSpan] = jobs.view_of()
+            let decoded: Vec<Option<Vec<u8>>> = if jobs.len() < BLOCK_PREFETCH_MIN {
+                decode_block_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
+            } else {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+                    let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
+                    let parts: Vec<Vec<Option<Vec<u8>>>> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<Option<Vec<u8>>> { decode_block_slice(raw_all, jobs_view, s) })
+                    join_slices(move parts, jobs.len())
+                }
+            }
+            let k: u64 = 0
+            for item in move decoded {
+                let job = jobs[k]
+                k += 1
+                match move item {
+                    .None => ()
+                    .Some(bytes) => {
+                        cache_block_insert(mut cache, job.id, move bytes, true)
+                        cache.stats.work.answer_blocks += 1
+                    }
+                }
+            }
+        }
+        release_oversized_batch_scratch(mut slab, mut cache.raw_buf)
+        lo = hi
+    }
+}
+
+/// Verify every job's raw bytes against its stored BLAKE3 digest in `slice`.
+priv fn verify_verbatim_slice(raw_all: [u8], jobs: [VerbatimJob], slice: WorkSlice) -> bool {
+    for i in slice.lo..slice.hi {
+        let s = jobs[i].span
+        if block_digest(raw_all[s.off..s.off + s.len]) != s.digest { return false }
+    }
+    true
+}
+
+/// During a full `.Base` rewrite, copies every self-contained old answer block whose decoded
+/// bytes are 100% covered by live `BlobRef`s in `page_rows` verbatim without decompressing or
+/// recompressing, including prefixed `StdPrefix` bases. Eligible blocks are read into one slab
+/// per batch and their BLAKE3 digests verified across the pool before writing the batch
+/// back-to-back; the verified digest is stored without re-hashing. Must run while `w.queue` and
+/// `w.run.blocks` are empty so `w.next` stays contiguous 1-based.
+priv fn copy_live_blocks_verbatim(fd: std.os.Fd, mut w: Writer, mut cache: Cache, page_rows: [u64], empty_diag: blood_core.ContentDigest) needs { std.sys.Fs } fails { CacheFault } {
+    if !(w.kind is .Base) || w.keep != 0 || w.origin != 0 { return }
+    if w.queue.len() != 0 || w.open_len != 0 || w.held.len() != 0 || w.run.blocks.len() != 0 || w.next != 1 { return }
+    if cache.seed is .Some(_) || cache.foreign { return }
+    let .Some(old) = cache.image else { return }
+    load_directory(mut cache)?
+    let n_blocks = cache.graph.blocks.len()
+    if n_blocks == 0 { return }
+    let eligible = Vec.filled(n_blocks, false)
+    let expected = Vec.filled(n_blocks, 0u64)
+    let any_eligible = false
+    for i in 0..n_blocks {
+        if i + 1 >= INLINE_EMPTY_DIAG_BLOCK.to_u64() { break }
+        if cache.graph.blocks[i].form is .Splice { continue }
+        let span = cache.graph.blocks[i].span
+        let raw_len = span.len.to_u64()
+        let plain_len = span.plain.to_u64()
+        if !fits_block(raw_len, plain_len) || !span_in_image(old, span) { continue }
+        let id = (i + 1).to_u32()
+        // Keep unverified resident blocks on the `blob_bytes` path so per-slice digests run.
+        if cache.blocks.contains(id) && !cache.verified_blocks.contains(id) { continue }
+        eligible[i] = true
+        expected[i] = if plain_len == 0 { raw_len } else { plain_len }
+        any_eligible = true
+    }
+    if !any_eligible { return }
+    let covered: Vec<u64> = Vec.filled(n_blocks, 0u64)
+    let spilled: Vec<bool> = Vec.filled(n_blocks, false)
+    let extra = Map.new<u32, Vec<(u64, u64)>>()
+    for row in page_rows {
+        if pg_vacant(cache.rows[row]) { continue }
+        for memo in cache.rows[row].memos {
+            for cached in memo.outputs {
+                if cached_is_inline_empty_diag(cached, empty_diag) { continue }
+                let blob = cached.blob
+                if blob.block == 0 || blob.block == INLINE_EMPTY_DIAG_BLOCK { continue }
+                let b = blob.block.to_u64()
+                if b <= w.keep || b > n_blocks { continue }
+                let idx = b - 1
+                if !eligible[idx] { continue }
+                let start = blob.start.to_u64()
+                let len = blob.len.to_u64()
+                let want = expected[idx]
+                if len == 0 || start > want || len > want - start {
+                    eligible[idx] = false
+                    if spilled[idx] { let _ = extra.remove(blob.block) }
+                    continue
+                }
+                if !spilled[idx] {
+                    if start == covered[idx] {
+                        covered[idx] = start + len
+                    } else {
+                        spilled[idx] = true
+                        if covered[idx] > 0 { extra.push_entry(blob.block, (0u64, covered[idx])) }
+                        extra.push_entry(blob.block, (start, start + len))
+                    }
+                } else {
+                    extra.push_entry(blob.block, (start, start + len))
+                }
+            }
+        }
+    }
+    let keep_ids: Vec<u32> = []
+    for i in 0..n_blocks {
+        if !eligible[i] { continue }
+        let id = (i + 1).to_u32()
+        let full = if !spilled[i] {
+            expected[i] != 0 && covered[i] == expected[i]
+        } else {
+            match extra.remove(id) {
+                .Some(spans) => interval_covers_all(mut spans, expected[i])
+                .None => false
+            }
+        }
+        if full { keep_ids.push(id) }
+    }
+    if keep_ids.len() == 0 { return }
+    let next_remap: Vec<u32> = Vec.filled(n_blocks, 0u32)
+    let need_base = false
+    let need_tail = false
+    for id in keep_ids {
+        let span = cache.graph.blocks[id.to_u64() - 1].span
+        if span.at < old.base { need_base = true } else { need_tail = true }
+    }
+    cache_ensure_span_maps(mut cache, old, need_base, need_tail)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer pack_scratch_release(mut slab)
+    defer pack_scratch_release(mut cache.raw_buf)
+    let slab_len: u64 = 0
+    let lo: u64 = 0
+    while lo < keep_ids.len() {
+        let hi = lo
+        let batch_bytes: u64 = 0
+        while hi < keep_ids.len() && hi - lo < VERBATIM_BATCH_BLOCKS {
+            let id = keep_ids[hi]
+            let raw_len = cache.graph.blocks[id.to_u64() - 1].span.len.to_u64()
+            if !batch_span_fits(hi, lo, batch_bytes, raw_len, VERBATIM_BATCH_BYTES) { break }
+            batch_bytes += raw_len
+            hi += 1
+        }
+        if w.next >= INLINE_EMPTY_DIAG_BLOCK.to_u64() || hi - lo > INLINE_EMPTY_DIAG_BLOCK.to_u64() - w.next { fail CacheFault.Exhausted }
+        let jobs: Vec<VerbatimJob> = Vec.with_capacity(hi - lo)
+        for p in lo..hi {
+            let id = keep_ids[p]
+            let span = cache.graph.blocks[id.to_u64() - 1].span
+            let form = cache.graph.blocks[id.to_u64() - 1].form
+            let off = slab_len
+            let (next_len, raw_len, plain_len) = image_append_span(mut cache, old, span, mut slab, slab_len)?
+            slab_len = next_len
+            jobs.push(VerbatimJob {
+                span: RawSpan { id, off, len: raw_len, plain: plain_len, digest: span.digest },
+                form,
+            })
+        }
+        {
+            let raw_all: [u8] = slab.view_of()[0..slab_len]
+            let jobs_view: [VerbatimJob] = jobs.view_of()
+            let verified = if jobs.len() >= 2 && (jobs.len() >= COMPRESS_PARALLEL_MIN || slab_len >= 262_144u64) {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+                    let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
+                    let parts: Vec<bool> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> bool { verify_verbatim_slice(raw_all, jobs_view, s) })
+                    let all = true
+                    for part in parts { if !part { all = false } }
+                    all
+                }
+            } else {
+                verify_verbatim_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
+            }
+            if !verified { fail CacheFault.Damaged }
+            if lo == 0 { w.run.blocks.reserve(keep_ids.len()) }
+            if w.end < w.origin || slab_len > std.u64.MAX - w.end { fail CacheFault.Exhausted }
+            flush_write_all(fd, w.end - w.origin, raw_all)?
+        }
+        for job in jobs {
+            let s = job.span
+            let span = Span {
+                at: w.end + s.off, len: s.len.to_u32(), plain: s.plain.to_u32(), digest: s.digest,
+            }
+            w.run.blocks.push(StoredBlock { span, form: job.form })
+            next_remap[(s.id - 1).to_u64()] = w.next.to_u32()
+            w.next += 1
+        }
+        w.end += slab_len
+        slab_len = 0
+        release_oversized_batch_scratch(mut slab, mut cache.raw_buf)
+        lo = hi
+    }
+    w.remap = move next_remap
+}

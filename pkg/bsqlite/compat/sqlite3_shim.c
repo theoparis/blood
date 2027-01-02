@@ -6868,6 +6868,331 @@ BS_EXPORT int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, voi
     return SQLITE_NOTFOUND;
 }
 
+#define BS_FMT_MAX_FIELD 4096
+
+static void bs_fmt_putc(char *buf, size_t cap, size_t *pos, char ch) {
+    if (*pos + 1u < cap) {
+        buf[(*pos)++] = ch;
+    }
+}
+
+static void bs_fmt_putn(char *buf, size_t cap, size_t *pos, const char *s, size_t n) {
+    if (*pos + 1u >= cap || n == 0u) return;
+    size_t rem = cap - 1u - *pos;
+    if (n > rem) n = rem;
+    memcpy(buf + *pos, s, n);
+    *pos += n;
+}
+
+static void bs_fmt_pad(char *buf, size_t cap, size_t *pos, char ch, size_t count) {
+    if (*pos + 1u >= cap || count == 0u) return;
+    size_t rem = cap - 1u - *pos;
+    if (count > rem) count = rem;
+    memset(buf + *pos, (unsigned char)ch, count);
+    *pos += count;
+}
+
+static void bs_fmt_put_padded(char *buf, size_t cap, size_t *pos,
+                              const char *s, size_t n, int width, int left) {
+    size_t w = width > 0 ? (size_t)width : 0u;
+    if (!left && w > n) bs_fmt_pad(buf, cap, pos, ' ', w - n);
+    bs_fmt_putn(buf, cap, pos, s, n);
+    if (left && w > n) bs_fmt_pad(buf, cap, pos, ' ', w - n);
+}
+
+static size_t bs_fmt_json_char_len(unsigned char uc) {
+    if (uc == '"' || uc == '\\' || uc == '\b' || uc == '\f' ||
+        uc == '\n' || uc == '\r' || uc == '\t') {
+        return 2u;
+    }
+    return uc < 0x20u ? 6u : 1u;
+}
+
+static void bs_fmt_put_json_char(char *buf, size_t cap, size_t *pos, unsigned char uc) {
+    static const char hex[] = "0123456789abcdef";
+    char esc = 0;
+    switch (uc) {
+        case '"':  esc = '"';  break;
+        case '\\': esc = '\\'; break;
+        case '\b': esc = 'b';  break;
+        case '\f': esc = 'f';  break;
+        case '\n': esc = 'n';  break;
+        case '\r': esc = 'r';  break;
+        case '\t': esc = 't';  break;
+        default: break;
+    }
+    if (esc) {
+        bs_fmt_putc(buf, cap, pos, '\\');
+        bs_fmt_putc(buf, cap, pos, esc);
+    } else if (uc < 0x20u) {
+        char u[6] = { '\\', 'u', '0', '0', hex[(uc >> 4) & 0xfu], hex[uc & 0xfu] };
+        bs_fmt_putn(buf, cap, pos, u, 6u);
+    } else {
+        bs_fmt_putc(buf, cap, pos, (char)uc);
+    }
+}
+
+static void bs_fmt_advance_snprintf(char *buf, size_t cap, size_t *pos, int n) {
+    if (n <= 0) {
+        buf[*pos] = '\0';
+        return;
+    }
+    size_t rem = cap - 1u - *pos;
+    *pos += (size_t)n < rem ? (size_t)n : rem;
+}
+
+/* Format into buf using a static, allocation-free SQLite printf subset (%q, %Q,
+ * %w, %z, %j, %J, %r, NULL-safe %s, %c, and libc-delegated numeric/pointer
+ * conversions with l/ll length modifiers). Always NUL-terminates buf when
+ * cap > 0, continues consuming arguments past truncation so %z buffers are
+ * still freed, and stops on unknown specifiers or %n to keep va_list aligned.
+ * Subset differences from SQLite: numeric conversions (d/i/u/o/x/X/e/E/f/g/G),
+ * %p, Inf/NaN, and decimal point follow libc snprintf (including %-05d, %05.2d,
+ * %.0d on 0, and %.17g); %r ignores '+', space, and '0' flags and precision;
+ * ',', '!', and '#' on %q/%Q are ignored; %c emits a single byte; width on %%
+ * is ignored; %n stops without writing (leaving any later %z unconsumed). */
+static void bs_sqlite_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    if (!fmt) return;
+    size_t pos = 0u;
+    const char *p = fmt;
+    while (*p != '\0') {
+        if (*p != '%') {
+            const char *start = p;
+            while (*p != '\0' && *p != '%') p++;
+            bs_fmt_putn(buf, cap, &pos, start, (size_t)(p - start));
+            continue;
+        }
+        p++;
+        if (*p == '\0') {
+            bs_fmt_putc(buf, cap, &pos, '%');
+            break;
+        }
+        int flag_left = 0, flag_plus = 0, flag_space = 0, flag_alt = 0, flag_zero = 0;
+        for (;;) {
+            if (*p == '-') flag_left = 1;
+            else if (*p == '+') flag_plus = 1;
+            else if (*p == ' ') flag_space = 1;
+            else if (*p == '#') flag_alt = 1;
+            else if (*p == '0') flag_zero = 1;
+            else if (*p == ',' || *p == '!') { /* accepted SQLite flags */ }
+            else break;
+            p++;
+        }
+        int width = 0;
+        if (*p == '*') {
+            int w = va_arg(ap, int);
+            if (w < 0) {
+                flag_left = 1;
+                width = (w == INT_MIN) ? 0 : -w;
+            } else {
+                width = w;
+            }
+            if (width > BS_FMT_MAX_FIELD) width = BS_FMT_MAX_FIELD;
+            p++;
+        } else if (*p >= '0' && *p <= '9') {
+            while (*p >= '0' && *p <= '9') {
+                if (width < BS_FMT_MAX_FIELD) {
+                    width = width * 10 + (*p - '0');
+                    if (width > BS_FMT_MAX_FIELD) width = BS_FMT_MAX_FIELD;
+                }
+                p++;
+            }
+        }
+        int prec = 0;
+        int has_prec = 0;
+        if (*p == '.') {
+            p++;
+            if (*p == '*') {
+                int pr = va_arg(ap, int);
+                if (pr >= 0) {
+                    has_prec = 1;
+                    prec = pr;
+                } else if (pr > INT_MIN) {
+                    has_prec = 1;
+                    prec = -pr;
+                }
+                p++;
+            } else {
+                has_prec = 1;
+                while (*p >= '0' && *p <= '9') {
+                    int d = *p - '0';
+                    if (prec <= (INT_MAX - d) / 10) prec = prec * 10 + d;
+                    else prec = INT_MAX;
+                    p++;
+                }
+            }
+        }
+        /* Length modifier: only SQLite's l and ll ('z' and 'j' are conversions). */
+        int len_mod = 0; /* 0=none, 1=l, 2=ll */
+        if (*p == 'l') {
+            p++;
+            if (*p == 'l') { len_mod = 2; p++; }
+            else len_mod = 1;
+        }
+        char conv = *p;
+        if (conv == '\0') break;
+        p++;
+
+        if (conv == '%') {
+            bs_fmt_putc(buf, cap, &pos, '%');
+        } else if (conv == 'c') {
+            char ch = (char)(unsigned char)va_arg(ap, int);
+            size_t rep = (has_prec && prec > 0) ? (size_t)prec : 1u;
+            size_t w = width > 0 ? (size_t)width : 0u;
+            if (!flag_left && w > rep) bs_fmt_pad(buf, cap, &pos, ' ', w - rep);
+            bs_fmt_pad(buf, cap, &pos, ch, rep);
+            if (flag_left && w > rep) bs_fmt_pad(buf, cap, &pos, ' ', w - rep);
+        } else if (conv == 's' || conv == 'z') {
+            char *dyn = (conv == 'z') ? va_arg(ap, char *) : NULL;
+            const char *s = (conv == 'z') ? dyn : va_arg(ap, const char *);
+            if (!s) s = "";
+            size_t slen = has_prec ? strnlen(s, (size_t)prec) : strlen(s);
+            bs_fmt_put_padded(buf, cap, &pos, s, slen, width, flag_left);
+            if (dyn) sqlite3_free(dyn);
+        } else if (conv == 'q' || conv == 'Q' || conv == 'w') {
+            const char *s = va_arg(ap, const char *);
+            if (!s) {
+                const char *lit = (conv == 'Q') ? "NULL" : "(NULL)";
+                size_t llen = (conv == 'Q') ? 4u : 6u;
+                if (has_prec && (size_t)prec < llen) llen = (size_t)prec;
+                bs_fmt_put_padded(buf, cap, &pos, lit, llen, width, flag_left);
+            } else {
+                size_t in_len = has_prec ? strnlen(s, (size_t)prec) : strlen(s);
+                char qch = (conv == 'w') ? '"' : '\'';
+                size_t w = width > 0 ? (size_t)width : 0u;
+                size_t out_len = (conv == 'Q') ? 2u : 0u;
+                if (w > 0u) {
+                    for (size_t i = 0u; i < in_len && out_len < w; i++) {
+                        out_len += (s[i] == qch) ? 2u : 1u;
+                    }
+                }
+                if (!flag_left && w > out_len) bs_fmt_pad(buf, cap, &pos, ' ', w - out_len);
+                if (conv == 'Q') bs_fmt_putc(buf, cap, &pos, '\'');
+                for (size_t i = 0u; i < in_len && pos + 1u < cap; i++) {
+                    if (s[i] == qch) bs_fmt_putc(buf, cap, &pos, qch);
+                    bs_fmt_putc(buf, cap, &pos, s[i]);
+                }
+                if (conv == 'Q') bs_fmt_putc(buf, cap, &pos, '\'');
+                if (flag_left && w > out_len) bs_fmt_pad(buf, cap, &pos, ' ', w - out_len);
+            }
+        } else if (conv == 'j' || conv == 'J') {
+            const char *s = va_arg(ap, const char *);
+            if (!s) {
+                const char *lit = (conv == 'J') ? "null" : "";
+                size_t llen = (conv == 'J') ? 4u : 0u;
+                bs_fmt_put_padded(buf, cap, &pos, lit, llen, width, flag_left);
+            } else {
+                size_t in_len = has_prec ? strnlen(s, (size_t)prec) : strlen(s);
+                size_t w = width > 0 ? (size_t)width : 0u;
+                size_t out_len = (conv == 'J') ? 2u : 0u;
+                if (w > 0u) {
+                    for (size_t i = 0u; i < in_len && out_len < w; i++) {
+                        out_len += bs_fmt_json_char_len((unsigned char)s[i]);
+                    }
+                }
+                if (!flag_left && w > out_len) bs_fmt_pad(buf, cap, &pos, ' ', w - out_len);
+                if (conv == 'J') bs_fmt_putc(buf, cap, &pos, '"');
+                for (size_t i = 0u; i < in_len && pos + 1u < cap; i++) {
+                    bs_fmt_put_json_char(buf, cap, &pos, (unsigned char)s[i]);
+                }
+                if (conv == 'J') bs_fmt_putc(buf, cap, &pos, '"');
+                if (flag_left && w > out_len) bs_fmt_pad(buf, cap, &pos, ' ', w - out_len);
+            }
+        } else if (conv == 'r') {
+            long long v = (len_mod == 2) ? va_arg(ap, long long)
+                        : (len_mod == 1) ? (long long)va_arg(ap, long)
+                        : (long long)va_arg(ap, int);
+            unsigned long long uv = (v < 0) ? (0ull - (unsigned long long)v) : (unsigned long long)v;
+            unsigned long long m100 = uv % 100ull;
+            const char *suf = "th";
+            if (m100 < 11ull || m100 > 13ull) {
+                if (m100 % 10ull == 1ull) suf = "st";
+                else if (m100 % 10ull == 2ull) suf = "nd";
+                else if (m100 % 10ull == 3ull) suf = "rd";
+            }
+            char tmp[32];
+            int n = snprintf(tmp, sizeof(tmp), "%lld%s", v, suf);
+            if (n > 0) {
+                size_t tn = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
+                bs_fmt_put_padded(buf, cap, &pos, tmp, tn, width, flag_left);
+            }
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' ||
+                   conv == 'o' || conv == 'x' || conv == 'X') {
+            int is_signed = (conv == 'd' || conv == 'i');
+            int cprec = prec > BS_FMT_MAX_FIELD ? BS_FMT_MAX_FIELD : prec;
+            char sub[48];
+            size_t sp = 0u;
+            sub[sp++] = '%';
+            if (flag_left) sub[sp++] = '-';
+            if (is_signed && flag_plus) sub[sp++] = '+';
+            else if (is_signed && flag_space) sub[sp++] = ' ';
+            if (!is_signed && conv != 'u' && flag_alt) sub[sp++] = '#';
+            if (flag_zero && !flag_left && !has_prec) sub[sp++] = '0';
+            if (width > 0) sp += (size_t)snprintf(sub + sp, sizeof(sub) - sp, "%d", width);
+            if (has_prec) sp += (size_t)snprintf(sub + sp, sizeof(sub) - sp, ".%d", cprec);
+            if (len_mod == 2) { sub[sp++] = 'l'; sub[sp++] = 'l'; }
+            else if (len_mod == 1) { sub[sp++] = 'l'; }
+            sub[sp++] = conv;
+            sub[sp] = '\0';
+            if (is_signed) {
+                if (len_mod == 2) {
+                    long long v = va_arg(ap, long long);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                } else if (len_mod == 1) {
+                    long v = va_arg(ap, long);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                } else {
+                    int v = va_arg(ap, int);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                }
+            } else {
+                if (len_mod == 2) {
+                    unsigned long long v = va_arg(ap, unsigned long long);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                } else if (len_mod == 1) {
+                    unsigned long v = va_arg(ap, unsigned long);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                } else {
+                    unsigned int v = va_arg(ap, unsigned int);
+                    if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+                }
+            }
+        } else if (conv == 'f' || conv == 'e' ||
+                   conv == 'E' || conv == 'g' || conv == 'G') {
+            int cprec = prec > BS_FMT_MAX_FIELD ? BS_FMT_MAX_FIELD : prec;
+            char sub[48];
+            size_t sp = 0u;
+            sub[sp++] = '%';
+            if (flag_left) sub[sp++] = '-';
+            if (flag_plus) sub[sp++] = '+';
+            else if (flag_space) sub[sp++] = ' ';
+            if (flag_alt) sub[sp++] = '#';
+            if (flag_zero && !flag_left) sub[sp++] = '0';
+            if (width > 0) sp += (size_t)snprintf(sub + sp, sizeof(sub) - sp, "%d", width);
+            if (has_prec) sp += (size_t)snprintf(sub + sp, sizeof(sub) - sp, ".%d", cprec);
+            sub[sp++] = conv;
+            sub[sp] = '\0';
+            double v = va_arg(ap, double);
+            if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+        } else if (conv == 'p') {
+            void *v = va_arg(ap, void *);
+            char sub[32];
+            size_t sp = 0u;
+            sub[sp++] = '%';
+            if (flag_left) sub[sp++] = '-';
+            if (width > 0) sp += (size_t)snprintf(sub + sp, sizeof(sub) - sp, "%d", width);
+            sub[sp++] = 'p';
+            sub[sp] = '\0';
+            if (pos + 1u < cap) bs_fmt_advance_snprintf(buf, cap, &pos, snprintf(buf + pos, cap - pos, sub, v));
+        } else {
+            break;
+        }
+    }
+    buf[pos] = '\0';
+}
+
 BS_EXPORT void sqlite3_log(int iErrCode, const char *zFormat, ...) {
     (void)pthread_mutex_lock(&bs_config_mtx);
     void (*fn)(void *, int, const char *) = bs_log_fn;
@@ -6877,7 +7202,7 @@ BS_EXPORT void sqlite3_log(int iErrCode, const char *zFormat, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, zFormat);
-    (void)vsnprintf(buf, sizeof(buf), zFormat, ap);
+    bs_sqlite_vsnprintf(buf, sizeof(buf), zFormat, ap);
     va_end(ap);
     fn(arg, iErrCode, buf);
 }

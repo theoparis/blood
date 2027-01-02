@@ -1,0 +1,419 @@
+namespace linker.macho
+
+// Clean-room `LC_DYLD_CHAINED_FIXUPS` builder per `mach-o/fixup-chains.h`.
+// Emits `DYLD_CHAINED_PTR_64_OFFSET` (6) with 16 KiB pages, 4-byte stride,
+// and automatic selection of `DYLD_CHAINED_IMPORT` / `ADDEND` / `ADDEND64`.
+
+priv const FX_MAX_SEGS: u64 = 256
+priv const FX_MAX_PAGES_PER_SEG: u64 = 65_535
+priv const FX_STARTS_OFF: u64 = 32 // 28-byte header padded to 8-byte alignment
+priv const FX_SEG_HDR_SIZE: u64 = 22
+priv const FX_REBASE_LIMIT: u64 = 1u64 << 36
+priv const FX_MAX_IMPORTS: u64 = 1u64 << 24
+priv const FX_NAME_OFF_23_LIMIT: u64 = 1u64 << 23
+priv const FX_I32_MIN: i64 = -2_147_483_648
+priv const FX_I32_MAX: i64 = 2_147_483_647
+
+/// Writable segment descriptor eligible to hold chained fixup sites.
+@derive(Copy, Eq, Show)
+priv struct FixupSeg {
+    priv seg_idx: u32,
+    priv vm_off: u64,
+    priv file_off: u64,
+    priv file_size: u64,
+}
+
+/// One 8-byte rebase or bind fixup site inside a `FixupSeg`.
+@derive(Copy, Eq, Show)
+priv struct FixupSite {
+    priv seg_idx: u32,
+    priv seg_off: u64,
+    priv is_bind: bool,
+    priv target_off: u64,
+    priv import_sym: u32,
+    priv addend: i64,
+}
+
+/// One imported symbol referenced by bind `FixupSite`s.
+priv struct ImportSym {
+    priv name: Vec<u8>,
+    priv lib_ordinal: i32,
+    priv weak_import: bool,
+}
+
+/// Encoded `LC_DYLD_CHAINED_FIXUPS` payload and `(file_off, word)` image patches.
+priv struct BuiltFixups {
+    priv payload: Vec<u8>,
+    priv patches: Vec<(u64, u64)>,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct FxSiteKey {
+    seg_idx: u32,
+    seg_off: u64,
+    idx: u32,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct FxBindKey {
+    import_sym: u32,
+    addend: i64,
+}
+
+/// Binary search a sorted, deduplicated `FxBindKey` slice for `(import_sym, addend)`.
+priv fn fx_find_bind(table: [FxBindKey], import_sym: u32, addend: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = table[mid]
+        if cur.import_sym < import_sym || (cur.import_sym == import_sym && cur.addend < addend) {
+            lo = mid + 1
+        } else if cur.import_sym > import_sym || (cur.import_sym == import_sym && cur.addend > addend) {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Pack a signed `lib_ordinal` in `-15..=240` into an 8-bit unsigned field.
+@inline
+priv fn fx_pack_ord8(ord: i32) -> u32 {
+    let v: i32 = if ord < 0 { 256 + ord } else { ord }
+    v.to_u32() & 0xFF
+}
+
+/// Pack a signed `lib_ordinal` in `-15..=65520` into a 16-bit unsigned field.
+@inline
+priv fn fx_pack_ord16(ord: i32) -> u64 {
+    let v: i32 = if ord < 0 { 65_536 + ord } else { ord }
+    v.to_u64() & 0xFFFF
+}
+
+/// Build the 8-byte-padded `LC_DYLD_CHAINED_FIXUPS` payload and in-image pointer
+/// chain patches. The returned `payload` is always non-empty, even when `sites`
+/// and `imports` are both empty.
+priv fn build_chained_fixups(
+    total_segs: u64,
+    writable_segs: [FixupSeg],
+    imports: [ImportSym],
+    sites: [FixupSite],
+    max_bytes: u64,
+) -> BuiltFixups fails { linker.core.Error } {
+    let u32_max = std.u32.MAX.to_u64()
+    let cap = if max_bytes < u32_max { max_bytes } else { u32_max }
+
+    if total_segs == 0 || total_segs > FX_MAX_SEGS {
+        fail linker.core.Error.of(.BadOptions, "LC_DYLD_CHAINED_FIXUPS", "invalid total segment count $total_segs")
+    }
+    if sites.len() > u32_max {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "fixup site count exceeds u32")
+    }
+
+    // Map LC_SEGMENT_64 index -> index in `writable_segs`.
+    let seg_map: Vec<u32> = Vec.filled(total_segs, linker.core.NIL)
+    for wi in 0..writable_segs.len() {
+        let ws = writable_segs[wi]
+        let si = ws.seg_idx.to_u64()
+        if si >= total_segs {
+            fail linker.core.Error.of(.BadOptions, "LC_DYLD_CHAINED_FIXUPS", "writable segment index $si out of range")
+        }
+        if seg_map[si] != linker.core.NIL {
+            fail linker.core.Error.of(.BadOptions, "LC_DYLD_CHAINED_FIXUPS", "duplicate writable segment index $si")
+        }
+        if (ws.file_size % MACHO_PAGE_SIZE) != 0 {
+            fail linker.core.Error.of(.BadAlignment, "LC_DYLD_CHAINED_FIXUPS", "writable segment $si file_size is not 16 KiB aligned")
+        }
+        if ws.file_size / MACHO_PAGE_SIZE > FX_MAX_PAGES_PER_SEG {
+            fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "writable segment $si exceeds 65535 pages")
+        }
+        seg_map[si] = wi.to_u32()
+    }
+
+    // Validate imports and build the NUL-terminated symbol string pool.
+    let sym_pool: Vec<u8> = []
+    let name_offs: Vec<u64> = Vec.with_capacity(imports.len())
+    let need_wide_ord = false
+    let need_wide_name = false
+    if !imports.is_empty() {
+        if cap < 1 {
+            fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained fixups exceed size limit")
+        }
+        sym_pool.push(0) // Reserve offset 0 so every symbol has name_offset >= 1.
+        for imp in imports {
+            let nm = imp.name.view_of()
+            if nm.is_empty() {
+                fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "empty chained-fixup import symbol name")
+            }
+            if nm.len() > linker.core.MAX_NAME_BYTES {
+                fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup import symbol name exceeds limit")
+            }
+            if std.bytes.find_byte_opt(nm, 0) is .Some(_) {
+                fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "chained-fixup import symbol name contains NUL")
+            }
+            if imp.lib_ordinal < -3 || imp.lib_ordinal > 65_520 {
+                fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "invalid chained-fixup library ordinal")
+            }
+            if imp.lib_ordinal > 240 {
+                need_wide_ord = true
+            }
+            let noff = sym_pool.len()
+            let need_bytes = nm.len() + 1
+            if need_bytes > cap - noff {
+                fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup symbol pool exceeds size limit")
+            }
+            if noff >= FX_NAME_OFF_23_LIMIT {
+                need_wide_name = true
+            }
+            name_offs.push(noff)
+            sym_pool.push_bytes(nm)
+            sym_pool.push(0)
+        }
+    }
+
+    // Validate all fixup sites and collect deterministic sort keys.
+    let keys: Vec<FxSiteKey> = Vec.with_capacity(sites.len())
+    let need_addend32 = false
+    let need_addend64 = false
+    let bind_count: u64 = 0
+    for i in 0..sites.len() {
+        let s = sites[i]
+        let si = s.seg_idx.to_u64()
+        if si >= total_segs || seg_map[si] == linker.core.NIL {
+            fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "fixup site references non-writable segment $si")
+        }
+        let seg = writable_segs[seg_map[si].to_u64()]
+        if !linker.core.range_ok(seg.file_size, s.seg_off, 8) {
+            fail linker.core.Error.of(.RelocOutOfBounds, "LC_DYLD_CHAINED_FIXUPS", "fixup site lies outside segment file_size")
+        }
+        if (s.seg_off & 3) != 0 {
+            fail linker.core.Error.of(.BadAlignment, "LC_DYLD_CHAINED_FIXUPS", "fixup site is not 4-byte aligned")
+        }
+        if (s.seg_off % MACHO_PAGE_SIZE) + 8 > MACHO_PAGE_SIZE {
+            fail linker.core.Error.of(.BadAlignment, "LC_DYLD_CHAINED_FIXUPS", "fixup site straddles a 16 KiB page boundary")
+        }
+        if s.is_bind {
+            if s.import_sym.to_u64() >= imports.len() {
+                fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "fixup bind import index out of range")
+            }
+            if s.addend < FX_I32_MIN || s.addend > FX_I32_MAX {
+                need_addend64 = true
+            } else if s.addend < 0 || s.addend > 255 {
+                need_addend32 = true
+            }
+            bind_count += 1
+        } else if s.target_off >= FX_REBASE_LIMIT {
+            fail linker.core.Error.of(.RelocOverflow, "LC_DYLD_CHAINED_FIXUPS", "chained rebase target offset exceeds 36 bits")
+        }
+        keys.push(FxSiteKey { seg_idx: s.seg_idx, seg_off: s.seg_off, idx: i.to_u32() })
+    }
+    if keys.len() > 1 {
+        keys.sort()
+    }
+
+    // Reject duplicate or overlapping 8-byte fixup sites within the same segment.
+    for i in 1..keys.len() {
+        let prev = keys[i - 1]
+        let cur = keys[i]
+        if prev.seg_idx == cur.seg_idx && prev.seg_off + 8 > cur.seg_off {
+            fail linker.core.Error.of(.MalformedObject, "LC_DYLD_CHAINED_FIXUPS", "overlapping or duplicate chained fixup sites")
+        }
+    }
+
+    // Select imports format and (for ADDEND / ADDEND64) build sorted unique (import_sym, addend) table.
+    let imports_format: u32 = if need_wide_ord || need_wide_name || need_addend64 {
+        DYLD_CHAINED_IMPORT_ADDEND64
+    } else if need_addend32 {
+        DYLD_CHAINED_IMPORT_ADDEND
+    } else {
+        DYLD_CHAINED_IMPORT
+    }
+
+    let bind_table: Vec<FxBindKey> = []
+    let imports_count: u64 = 0
+    if imports_format == DYLD_CHAINED_IMPORT {
+        imports_count = imports.len()
+    } else if bind_count > 0 {
+        let raw_binds: Vec<FxBindKey> = Vec.with_capacity(bind_count)
+        for k in keys.view_of() {
+            let s = sites[k.idx.to_u64()]
+            if s.is_bind {
+                raw_binds.push(FxBindKey { import_sym: s.import_sym, addend: s.addend })
+            }
+        }
+        if raw_binds.len() > 1 {
+            raw_binds.sort()
+        }
+        for i in 0..raw_binds.len() {
+            let b = raw_binds[i]
+            if i == 0 || b != raw_binds[i - 1] {
+                bind_table.push(b)
+            }
+        }
+        imports_count = bind_table.len()
+    }
+    if imports_count > FX_MAX_IMPORTS {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup import count exceeds 24-bit ordinal limit")
+    }
+
+    // Reserve header (32 B) + dyld_chained_starts_in_image header (4 + 4 * total_segs).
+    let starts_hdr_end = FX_STARTS_OFF + 4 + total_segs * 4
+    if starts_hdr_end > cap {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained fixups exceed size limit")
+    }
+    let payload: Vec<u8> = Vec.filled(starts_hdr_end, 0)
+    put_u32_le(mut payload, FX_STARTS_OFF, total_segs.to_u32())
+
+    // Emit dyld_chained_starts_in_segment for each segment with >= 1 fixup site,
+    // and encode per-page pointer chains into `patches`.
+    let patches: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    let kp: u64 = 0
+    while kp < keys.len() {
+        let seg_idx = keys[kp].seg_idx
+        let kq = kp + 1
+        while kq < keys.len() && keys[kq].seg_idx == seg_idx {
+            kq += 1
+        }
+        let seg = writable_segs[seg_map[seg_idx.to_u64()].to_u64()]
+        let last_page = keys[kq - 1].seg_off / MACHO_PAGE_SIZE
+        let page_count = last_page + 1
+        let seg_info_size = FX_SEG_HDR_SIZE + page_count * 2
+
+        pad_zero(mut payload, 8)?
+        let seg_info_abs = payload.len()
+        let .Some(after_seg) = linker.core.checked_add(seg_info_abs, seg_info_size) else {
+            fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained fixups size overflow")
+        }
+        if after_seg > cap {
+            fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained fixups exceed size limit")
+        }
+        let seg_info_rel = seg_info_abs - FX_STARTS_OFF
+        put_u32_le(mut payload, FX_STARTS_OFF + 4 + seg_idx.to_u64() * 4, seg_info_rel.to_u32())
+
+        payload.push_u32_le(seg_info_size.to_u32())
+        payload.push_u16_le(MACHO_PAGE_SIZE.to_u16())
+        payload.push_u16_le(DYLD_CHAINED_PTR_64_OFFSET)
+        payload.push_u64_le(seg.vm_off)
+        payload.push_u32_le(0) // max_valid_pointer
+        payload.push_u16_le(page_count.to_u16())
+
+        let ps_base = payload.len()
+        for _ in 0..page_count {
+            payload.push_u16_le(DYLD_CHAINED_PTR_START_NONE)
+        }
+
+        let r = kp
+        while r < kq {
+            let page = keys[r].seg_off / MACHO_PAGE_SIZE
+            let first_in_page = keys[r].seg_off % MACHO_PAGE_SIZE
+            put_u16_le(mut payload, ps_base + page * 2, first_in_page.to_u16())
+            let re = r + 1
+            while re < kq && keys[re].seg_off / MACHO_PAGE_SIZE == page {
+                re += 1
+            }
+            for j in r..re {
+                let s = sites[keys[j].idx.to_u64()]
+                let next: u64 = if j + 1 < re {
+                    (keys[j + 1].seg_off - s.seg_off) / 4
+                } else {
+                    0
+                }
+                let word: u64 = if s.is_bind {
+                    let (ordinal, inline_addend): (u64, u64) = if imports_format == DYLD_CHAINED_IMPORT {
+                        (s.import_sym.to_u64(), s.addend.to_u64())
+                    } else {
+                        let .Some(bi) = fx_find_bind(bind_table.view_of(), s.import_sym, s.addend) else {
+                            fail linker.core.Error.of(.Internal, "LC_DYLD_CHAINED_FIXUPS", "missing deduplicated bind import entry")
+                        }
+                        (bi, 0)
+                    }
+                    (ordinal & 0xFF_FFFF) | ((inline_addend & 0xFF) << 24) | (next << 51) | (1u64 << 63)
+                } else {
+                    (s.target_off & 0xF_FFFF_FFFF) | (next << 51)
+                }
+                let .Some(foff) = linker.core.checked_add(seg.file_off, s.seg_off) else {
+                    fail linker.core.Error.of(.RelocOverflow, "LC_DYLD_CHAINED_FIXUPS", "fixup site file offset overflow")
+                }
+                patches.push((foff, word))
+            }
+            r = re
+        }
+        kp = kq
+    }
+
+    // Align imports table to 8 bytes and check remaining size budget up front.
+    pad_zero(mut payload, 8)?
+    let imports_offset = payload.len()
+    let entry_sz: u64 = if imports_format == DYLD_CHAINED_IMPORT_ADDEND64 {
+        16
+    } else if imports_format == DYLD_CHAINED_IMPORT_ADDEND {
+        8
+    } else {
+        4
+    }
+    let .Some(imports_bytes) = linker.core.checked_mul(imports_count, entry_sz) else {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup imports table overflow")
+    }
+    let .Some(symbols_offset) = linker.core.checked_add(imports_offset, imports_bytes) else {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup symbols offset overflow")
+    }
+    let .Some(raw_end) = linker.core.checked_add(symbols_offset, sym_pool.len()) else {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup payload length overflow")
+    }
+    let .Some(padded_end) = linker.core.align_up(raw_end, 8) else {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained-fixup padded length overflow")
+    }
+    if padded_end > cap {
+        fail linker.core.Error.limit("LC_DYLD_CHAINED_FIXUPS", "chained fixups exceed size limit")
+    }
+
+    payload.reserve(padded_end - imports_offset)
+    if imports_format == DYLD_CHAINED_IMPORT {
+        for i in 0..imports.len() {
+            let imp = imports[i]
+            let ord = fx_pack_ord8(imp.lib_ordinal)
+            let weak: u32 = if imp.weak_import { 1 } else { 0 }
+            let noff = name_offs[i].to_u32()
+            payload.push_u32_le(ord | (weak << 8) | (noff << 9))
+        }
+    } else if imports_format == DYLD_CHAINED_IMPORT_ADDEND {
+        for b in bind_table.view_of() {
+            let ii = b.import_sym.to_u64()
+            let imp = imports[ii]
+            let ord = fx_pack_ord8(imp.lib_ordinal)
+            let weak: u32 = if imp.weak_import { 1 } else { 0 }
+            let noff = name_offs[ii].to_u32()
+            let abits = (linker.core.i64_to_bits(b.addend) & 0xFFFF_FFFF).to_u32()
+            payload.push_u32_le(ord | (weak << 8) | (noff << 9))
+            payload.push_u32_le(abits)
+        }
+    } else {
+        for b in bind_table.view_of() {
+            let ii = b.import_sym.to_u64()
+            let imp = imports[ii]
+            let ord = fx_pack_ord16(imp.lib_ordinal)
+            let weak: u64 = if imp.weak_import { 1 } else { 0 }
+            let noff = name_offs[ii]
+            payload.push_u64_le(ord | (weak << 16) | (noff << 32))
+            payload.push_u64_le(linker.core.i64_to_bits(b.addend))
+        }
+    }
+
+    if !sym_pool.is_empty() {
+        payload.push_bytes(sym_pool.view_of())
+    }
+    pad_zero(mut payload, 8)?
+
+    // Fill dyld_chained_fixups_header (28 B; bytes 28..32 stay 0).
+    put_u32_le(mut payload, 0, 0) // fixups_version
+    put_u32_le(mut payload, 4, FX_STARTS_OFF.to_u32())
+    put_u32_le(mut payload, 8, imports_offset.to_u32())
+    put_u32_le(mut payload, 12, symbols_offset.to_u32())
+    put_u32_le(mut payload, 16, imports_count.to_u32())
+    put_u32_le(mut payload, 20, imports_format)
+    put_u32_le(mut payload, 24, 0) // symbols_format (uncompressed)
+
+    BuiltFixups { payload, patches }
+}

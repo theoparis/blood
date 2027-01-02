@@ -142,6 +142,8 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.FLAG_QUIT, surfConsts.get('FLAG_QUIT'))
   assert.equal(abi.FLAG_HAS_FOCUS_VALUE, surfConsts.get('FLAG_HAS_FOCUS_VALUE'))
   assert.equal(abi.FLAG_MODAL, surfConsts.get('FLAG_MODAL'))
+  assert.equal(abi.FLAG_UNCHANGED, surfConsts.get('FLAG_UNCHANGED'))
+  assert.equal(abi.FLAG_POINTER_CAPTURE, surfConsts.get('FLAG_POINTER_CAPTURE'))
   assert.equal(abi.SURFACE_VISIBLE, surfConsts.get('SURFACE_VISIBLE'))
   assert.equal(abi.SURFACE_OVERLAY, surfConsts.get('SURFACE_OVERLAY'))
   assert.equal(abi.CTRL_OVERLAY, surfConsts.get('CTRL_OVERLAY'))
@@ -292,6 +294,16 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['focus', 'EV_FOCUS'], ['mods', 'EV_MODS'], ['preedit', 'EV_PREEDIT'],
     ['commit', 'EV_COMMIT'], ['a11yAction', 'EV_A11Y_ACTION'],
   ]) assert.equal(abi.EV[k], evConsts.get(c), `${c} drift`)
+  for (const [k, c] of [
+    ['none', 'WHEEL_PHASE_NONE'], ['mayBegin', 'WHEEL_PHASE_MAY_BEGIN'],
+    ['began', 'WHEEL_PHASE_BEGAN'], ['changed', 'WHEEL_PHASE_CHANGED'],
+    ['stationary', 'WHEEL_PHASE_STATIONARY'], ['ended', 'WHEEL_PHASE_ENDED'],
+    ['cancelled', 'WHEEL_PHASE_CANCELLED'],
+  ]) assert.equal(abi.WHEEL_PHASE[k], evConsts.get(c), `${c} drift`)
+  for (const c of [
+    'WHEEL_PHASE_SHIFT', 'WHEEL_MOMENTUM_SHIFT', 'WHEEL_PHASE_MASK',
+    'WHEEL_MOMENTUM_MASK', 'WHEEL_PRECISE',
+  ]) assert.equal(abi[c], evConsts.get(c), `${c} drift`)
   for (const [k, c] of [
     ['press', 'A11Y_ACT_PRESS'], ['focus', 'A11Y_ACT_FOCUS'], ['voice', 'A11Y_ACT_VOICE'],
   ]) assert.equal(abi.A11Y_ACT[k], evConsts.get(c), `${c} drift`)

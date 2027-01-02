@@ -17,7 +17,12 @@
 /// exits, even if the call later traps through a host jump buffer, never enters an arena, or exits
 /// its thread inside a C callback. A call that never allocates never touches the key.
 ///
-/// **A trap refuses one call instead of killing the host.** Every guarded `@export` / `@c_fn`
+/// **A trap refuses one call instead of killing the host (`blame` and `brief`).** Under release
+/// `--trap abort` (`TrapMode.Abort`), [[cdylib_firewall]] is off: wrappers and `@blood_rt_run_job`
+/// omit `_setjmp` and `@__blood_trap_guard_reset`, traps execute `@llvm.trap()` + `unreachable`
+/// immediately in the host with no stderr, and the three trap-query hooks return `0` / `""`
+/// (arena retention, image pinning, and `blood_thread_enter`/`leave` stay active). Otherwise,
+/// every guarded `@export` / `@c_fn`
 /// wrapper opens its own `_setjmp` boundary, saves the one it found (an enclosing call's, or
 /// none) and publishes its own as `@__blood_export_jmp`. The exceptions are `signal_safe`
 /// callbacks and bare runtime hooks ([[bare_runtime_export_hook]]), which
@@ -44,14 +49,19 @@
 /// in one process each keep their own surface (`blood.drive_core.cdylib_host_hooks_for`).
 namespace compiler;
 
-/// `--cdylib` / `--staticlib` on a native target: keep the foreign thread's arena and arm the trap
-/// firewall at every guarded `@export` and `@c_fn`, nested ones included. The exceptions are
-/// `signal_safe` callbacks and bare runtime hooks ([[bare_runtime_export_hook]]), which
-/// emit a bare wrapper, and provably trap-free pure leaves (`export_trap_free_leaf`), which
-/// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. A freestanding/wasm
-/// library traps with `unreachable` and has no host process.
-pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
+/// `--cdylib` / `--staticlib` on a native target: keeps each foreign thread's arena across
+/// calls, pins the image before registering thread-exit destructors, skips process-wide
+/// crash-handler installation, and exports the five host C hooks.
+pub fn cdylib_embedded(mode: RtMode, target: LlvmTarget) -> bool {
     mode is RtMode.Library && !target_is_wasm(target)
+}
+
+/// Whether a native `--cdylib` / `--staticlib` arms the `_setjmp` trap firewall at every guarded
+/// `@export` and `@c_fn`, nested ones included. Disabled under `TrapMode.Abort`, where traps
+/// terminate immediately via `@llvm.trap()`. Exceptions are `signal_safe` callbacks, bare runtime
+/// hooks ([[bare_runtime_export_hook]]), and provably trap-free pure leaves.
+pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget, trap: TrapMode) -> bool {
+    cdylib_embedded(mode, target) && !(trap is TrapMode.Abort)
 }
 
 /// Whether a target has a native thread-exit destructor hook that allocating code registers via
@@ -109,6 +119,97 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
     )
 }
 
+/// Whether `@__blood_arena_thread_attach` pins the owning image before registering a thread-exit
+/// destructor. `RtMode.Library` (`--cdylib` and `--staticlib`) may be unloaded via `dlclose` or
+/// `FreeLibrary`; process-owned executables cannot be unloaded and skip the pin. Apple app
+/// destinations (`TargetProfile.is_apple_app()`) build a static archive the app links and signs,
+/// never a loaded library, so they also skip the pin and import no `dlopen`/`dladdr`/
+/// `_NSGetMachExecuteHeader`.
+@derive(Copy, std.Eq)
+priv enum ImagePin {
+    ProcessOwned,
+    PinBeforeAttach,
+}
+
+priv const EMBED_DECL_DLOPEN: str = base_c_decl_for("dlopen", .B64)
+priv const EMBED_DECL_DLOPEN_WEAK: str = base_c_decl_extern_weak("dlopen", .B64, "")
+priv const EMBED_DECL_DLOPEN_WEAK_NONLAZY: str = base_c_decl_extern_weak("dlopen", .B64, NONLAZYBIND_ATTR)
+
+/// Emits the unit-private, idempotent `@__blood_pin_image` helper (latched in
+/// `RtRoot[ROOT_IMAGE_PINNED]` so `std.rt` can observe residency without loader calls) that
+/// keeps the image containing `@__blood_arena_thread_dtor` mapped for the rest of the process.
+///
+/// Uses an acquire/release atomic latch with no spin lock across `dlopen` or `GetModuleHandleExA`,
+/// which avoids deadlocking on Blood's own attach latch; a library constructor running inside
+/// `dlopen` that spawns and joins a worker entering Blood can still block on the OS loader lock.
+/// Returns `true` once pinned (or when running inside the main executable / a static ELF image
+/// with no dynamic loader); returns `false` on failure without latching so callers skip destructor
+/// registration (fail closed) and later attempts may retry.
+priv fn write_image_pin_helper(mut out: str, target: LlvmTarget) {
+    let pal = ptr_bytes(target_ptr_width(target))
+    let pin_ptr = "getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_IMAGE_PINNED})"
+    let check_ir = "  %st = load atomic i32, ptr $pin_ptr acquire, align 4\n  %already = icmp eq i32 %st, 1\n  br i1 %already, label %ok, label %probe\n"
+    let tail_ir = "latch:\n  store atomic i32 1, ptr $pin_ptr release, align 4\n  br label %ok\nok:\n  ret i1 true\nfail:\n  ret i1 false\n}\n\n"
+    if target_is_windows(target) {
+        // GET_MODULE_HANDLE_EX_FLAG_PIN (1) | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) = 5.
+        ensure_rt_decl(mut out, "@GetModuleHandleExA", CRASH_DECL_GET_MODULE_HANDLE_EX_A)
+        out.push("define private i1 @__blood_pin_image() cold noinline #0 {\nentry:\n  %hmod = alloca ptr, align $pal\n${check_ir}")
+        out.push("probe:\n  store ptr null, ptr %hmod, align $pal\n  %rc = call i32 @GetModuleHandleExA(i32 5, ptr @__blood_arena_thread_dtor, ptr %hmod)\n  %pinned = icmp ne i32 %rc, 0\n  br i1 %pinned, label %latch, label %fail\n")
+        out.push(tail_ir)
+        return
+    }
+    let dl_flags: i32 = if target_is_darwin(target) {
+        // Darwin: RTLD_LAZY (0x1) | RTLD_NOLOAD (0x10) | RTLD_NODELETE (0x80) = 0x91 (145).
+        ensure_rt_decl(mut out, "@dladdr", "declare i32 @dladdr(ptr, ptr) nounwind")
+        ensure_rt_decl(mut out, "@dlopen", EMBED_DECL_DLOPEN)
+        ensure_rt_decl(mut out, "@_NSGetMachExecuteHeader", "declare ptr @_NSGetMachExecuteHeader() nounwind")
+        out.push("define private i1 @__blood_pin_image() cold noinline #0 {\nentry:\n  %info = alloca [4 x ptr], align $pal\n${check_ir}")
+        out.push("probe:\n  %rc = call i32 @dladdr(ptr @__blood_arena_thread_dtor, ptr %info)\n  %got = icmp ne i32 %rc, 0\n  br i1 %got, label %chk_main, label %fail\n")
+        out.push("chk_main:\n  %fbp = getelementptr inbounds [4 x ptr], ptr %info, i64 0, i64 1\n  %fb = load ptr, ptr %fbp, align $pal\n  %mh = call ptr @_NSGetMachExecuteHeader()\n  %is_main = icmp eq ptr %fb, %mh\n  br i1 %is_main, label %latch, label %chk_name\n")
+        145
+    } else {
+        // ELF (glibc, musl, LP64 Bionic): RTLD_LAZY (0x1) | RTLD_NOLOAD (0x4) | RTLD_NODELETE (0x1000) = 0x1005 (4101).
+        // `extern_weak` lets static executables without libdl link; missing symbols still check AT_BASE.
+        let nonlazy = target_uses_nonlazybind(target)
+        let nonlazy_attr = c_nonlazybind_attr(target)
+        let dlopen_decl = if nonlazy { EMBED_DECL_DLOPEN_WEAK_NONLAZY } else { EMBED_DECL_DLOPEN_WEAK }
+        let aux_decl = if nonlazy { CRASH_DECL_GETAUXVAL_NONLAZY } else { CRASH_DECL_GETAUXVAL }
+        ensure_rt_decl(mut out, "@dladdr", "declare extern_weak i32 @dladdr(ptr, ptr) nounwind${nonlazy_attr}")
+        ensure_rt_decl(mut out, "@dlopen", dlopen_decl)
+        ensure_rt_decl(mut out, "@getauxval", aux_decl)
+        out.push("define private i1 @__blood_pin_image() cold noinline #0 {\nentry:\n  %info = alloca [4 x ptr], align $pal\n  %minfo = alloca [4 x ptr], align $pal\n${check_ir}")
+        out.push("probe:\n  %has_da = icmp ne ptr @dladdr, null\n  %has_do = icmp ne ptr @dlopen, null\n  %has_dl = and i1 %has_da, %has_do\n  br i1 %has_dl, label %query, label %chk_static\n")
+        out.push("query:\n  %rc = call i32 @dladdr(ptr @__blood_arena_thread_dtor, ptr %info)\n  %got = icmp ne i32 %rc, 0\n  br i1 %got, label %chk_entry, label %chk_static\n")
+        // Static glibc/musl links `dladdr` yet returns 0 with AT_BASE (7) == 0 (no interpreter).
+        out.push("chk_static:\n  %base = call i64 @getauxval(i64 7)\n  %no_interp = icmp eq i64 %base, 0\n  br i1 %no_interp, label %latch, label %fail\n")
+        // Compare against AT_ENTRY (9) so a staticlib in a PIE or non-PIE main executable is
+        // recognized even after chdir (glibc dlopen(argv[0], RTLD_NOLOAD) returns NULL for main).
+        out.push("chk_entry:\n  %ent = call i64 @getauxval(i64 9)\n  %has_ent = icmp ne i64 %ent, 0\n  br i1 %has_ent, label %chk_main, label %chk_name\n")
+        out.push("chk_main:\n  %ep = inttoptr i64 %ent to ptr\n  %mrc = call i32 @dladdr(ptr %ep, ptr %minfo)\n  %mgot = icmp ne i32 %mrc, 0\n  br i1 %mgot, label %cmp_main, label %chk_name\n")
+        out.push("cmp_main:\n  %fbp = getelementptr inbounds [4 x ptr], ptr %info, i64 0, i64 1\n  %fb = load ptr, ptr %fbp, align $pal\n  %mfbp = getelementptr inbounds [4 x ptr], ptr %minfo, i64 0, i64 1\n  %mfb = load ptr, ptr %mfbp, align $pal\n  %is_main = icmp eq ptr %fb, %mfb\n  br i1 %is_main, label %latch, label %chk_name\n")
+        4101
+    }
+    out.push("chk_name:\n  %fn = load ptr, ptr %info, align $pal\n  %has_fn = icmp ne ptr %fn, null\n  br i1 %has_fn, label %chk_ne, label %fail\n")
+    out.push("chk_ne:\n  %c0 = load i8, ptr %fn, align 1\n  %ne = icmp ne i8 %c0, 0\n  br i1 %ne, label %open, label %fail\n")
+    out.push("open:\n  %h = call i64 @dlopen(ptr nocapture readonly %fn, i32 $dl_flags)\n  %pinned = icmp ne i64 %h, 0\n  br i1 %pinned, label %latch, label %fail\n")
+    out.push(tail_ir)
+}
+
+/// Darwin attach gate: load the `TLS_FLAGS` word from `@__blood_rt_tls` and branch to `%done`
+/// when a managed-worker bit is set, else to the `next_lbl` label. Mirrors `MANAGED_WORKER_BITS`
+/// in `std/rt/buf.blood`.
+priv fn thread_attach_worker_gate_ir(next_lbl: str) -> str {
+    let mask = std.rt.POOL_WORKER_BIT | std.rt.BLK_WORKER_BIT | std.rt.DEDICATED_THREAD_BIT
+    let word = std.rt.TLS_FLAGS / 8u64
+    let out = "  %atp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n"
+    out.push("  %afp = getelementptr inbounds [64 x i64], ptr %atp, i64 0, i64 $word\n")
+    out.push("  %afl = load i64, ptr %afp, align 8\n")
+    out.push("  %awk = and i64 %afl, $mask\n")
+    out.push("  %amg = icmp ne i64 %awk, 0\n")
+    out.push("  br i1 %amg, label %done, label %$next_lbl\n")
+    out
+}
+
 /// `@__blood_arena_thread_attach`: register this thread's exit hook, so the thread's exit frees
 /// its arena and flushes its buffer cache. Its callers decide when: a non-null `STATE_ARENA_BASE`
 /// store (`state_cell_set` and `@__blood_rt_state_set`), a direct non-zero buffer-cache `RtTls`
@@ -121,28 +222,63 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
 /// destructors use, runs first. It appends on every call, so `@__blood_arena_attached` keeps it to
 /// one registration. It also runs inside `exit()`, before `atexit` handlers that may still call in,
 /// so the main thread, whose memory the process gives back anyway, is marked but never registered.
-pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
+/// Blood-managed workers (`POOL_WORKER_BIT`, `BLK_WORKER_BIT`, `DEDICATED_THREAD_BIT`) skip both
+/// registration and the latch: they run `worker_teardown` on exit, then `pool_thread_entry` and
+/// POSIX `thread_entry` clear their worker bit after teardown, so a later foreign thread-local
+/// destructor that calls back in registers once.
+priv fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget, pin: ImagePin) {
+    let need_pin = pin is .PinBeforeAttach
     if target_is_darwin(target) {
-        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
-        out.push("mark:\n  store i8 1, ptr %ap, align 1\n  %mn = call i32 @pthread_main_np()\n  %main = icmp ne i32 %mn, 0\n  br i1 %main, label %done, label %bind\n")
-        out.push("bind:\n  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n  br label %done\ndone:\n  ret void\n}\n\n")
+        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n")
+        out.push("  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n")
+        out.push("  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n")
+        out.push("  br i1 %has, label %done, label %mark\n")
+        if need_pin {
+            out.push("mark:\n  %mn = call i32 @pthread_main_np()\n  %main = icmp ne i32 %mn, 0\n")
+            out.push("  br i1 %main, label %mark_done, label %pin\n")
+            out.push("pin:\n  %pinned = call i1 @__blood_pin_image()\n")
+            out.push("  br i1 %pinned, label %gate, label %done\ngate:\n")
+            out.push(thread_attach_worker_gate_ir("bind"))
+            out.push("bind:\n  store i8 1, ptr %ap, align 1\n")
+            out.push("  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n")
+            out.push("  br label %done\nmark_done:\n  store i8 1, ptr %ap, align 1\n")
+            out.push("  br label %done\ndone:\n  ret void\n}\n\n")
+        } else {
+            out.push("mark:\n")
+            out.push(thread_attach_worker_gate_ir("store"))
+            out.push("store:\n  store i8 1, ptr %ap, align 1\n")
+            out.push("  %mn = call i32 @pthread_main_np()\n")
+            out.push("  %main = icmp ne i32 %mn, 0\n  br i1 %main, label %done, label %bind\n")
+            out.push("bind:\n  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n")
+            out.push("  br label %done\ndone:\n  ret void\n}\n\n")
+        }
         return
     }
     let pal = ptr_bytes(target_ptr_width(target))
     // A non-null `pthread_setspecific`/`FlsSetValue` registration token, NOT an export-frame word-4
     // sentinel: the pthread/FLS TLS runtime only needs a non-null value to fire the exit dtor.
     let tok: str = if pal == 4u64 { "inttoptr (i32 1 to ptr)" } else { "inttoptr (i64 1 to ptr)" }
+    // Pin outside the 0/1/2 create latch so a thread blocked in the OS loader never stalls another
+    // thread holding the loader lock; once `ok == 2`, the image is already pinned.
+    let unready_lbl: str = if need_pin { "pin" } else { "claim" }
+    let pin_blk: str = if need_pin {
+        "pin:\n  %pinned = call i1 @__blood_pin_image()\n  br i1 %pinned, label %claim, label %done\n"
+    } else {
+        ""
+    }
     out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  br label %retry\n")
     // One claim loop for both platforms: a thread that loses the create race re-reads and re-enters
     // it rather than giving up, so every thread that ever adopts a block also ends up bound to the
     // key and its exit frees that block. Giving up on a lost race leaked one block per racing thread.
     if target_is_windows(target) {
-        out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_fls_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %claim\n")
+        out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_fls_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %$unready_lbl\n")
+        out.push(pin_blk)
         out.push("claim:\n  %kx = cmpxchg ptr @__blood_arena_fls_ok, i8 0, i8 1 acq_rel acquire\n  %won = extractvalue { i8, i1 } %kx, 1\n  br i1 %won, label %create, label %retry\n")
         out.push("create:\n  %fl = call i32 @FlsAlloc(ptr @__blood_arena_thread_dtor)\n  %ok = icmp ne i32 %fl, -1\n  br i1 %ok, label %got, label %fail\ngot:\n  store i32 %fl, ptr @__blood_arena_fls, align 4\n  store atomic i8 2, ptr @__blood_arena_fls_ok release, align 1\n  br label %bind\nfail:\n  store atomic i8 0, ptr @__blood_arena_fls_ok release, align 1\n  br label %done\n")
         out.push("bind:\n  %key = load i32, ptr @__blood_arena_fls, align 4\n  %sr = call i32 @FlsSetValue(i32 %key, ptr $tok)\n  br label %done\n")
     } else {
-        out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %claim\n")
+        out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %$unready_lbl\n")
+        out.push(pin_blk)
         out.push("claim:\n  %kx = cmpxchg ptr @__blood_arena_key_ok, i8 0, i8 1 acq_rel acquire\n  %won = extractvalue { i8, i1 } %kx, 1\n  br i1 %won, label %create, label %retry\n")
         out.push("create:\n  %rc = call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)\n  %ok = icmp eq i32 %rc, 0\n  br i1 %ok, label %created, label %fail\ncreated:\n  store atomic i8 2, ptr @__blood_arena_key_ok release, align 1\n  br label %bind\nfail:\n  store atomic i8 0, ptr @__blood_arena_key_ok release, align 1\n  br label %done\n")
         out.push("bind:\n  %key = load i32, ptr @__blood_arena_key, align 4\n  %sr = call i32 @pthread_setspecific(i32 %key, ptr $tok)\n  br label %done\n")
@@ -194,12 +330,23 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 /// - `i32 blood_last_trap_code(void)` is the last refused call's 1-based trap kind, 0 for none.
 /// - `const char *blood_last_trap_msg(void)` is its 1 KiB message on this thread (never null).
 /// - `i32 blood_cdylib_last_trap(void)` is 1 when the last `@export` call here was refused.
-pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitSym>) {
+/// Under `TrapMode.Abort`, the three trap-query hooks return constant `0`, `""`, and `0`.
+pub fn write_embed_api(
+    mut out: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+    trap: TrapMode = TrapMode.Blame,
+) {
     let dll = embed_dll(target)
     let flush_call = buf_flush_call_ir(buf_flush)
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
     out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\n")
     out.push("entry:\n  call void @__blood_arena_foreign_exit()\n${flush_call}  ret void\n}\n\n")
+    if trap is TrapMode.Abort {
+        out.push("@.blood_empty_trap_msg = private unnamed_addr constant [1 x i8] zeroinitializer, align 1\n")
+        out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  ret i32 0\n}\n\n")
+        out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  ret ptr @.blood_empty_trap_msg\n}\n\n")
+        out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  ret i32 0\n}\n\n")
+        return
+    }
     out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
     out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
     out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
@@ -207,24 +354,38 @@ pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitS
 
 /// Thread-exit hook globals, `@__blood_arena_thread_attach`, and `@__blood_arena_thread_dtor`,
 /// shared by every native runtime-owning image ([[thread_exit_hook]]).
-priv fn write_thread_exit_runtime(
-    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+priv fn write_thread_exit_runtime_for(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>, pin: ImagePin,
 ) {
-    // Only `@__blood_arena_thread_attach` is called from other units; the key/FLS state and
-    // destructor stay unit-private like `@__blood_altstack_key` and `@__blood_altstack_dtor`.
+    // Only `@__blood_arena_thread_attach` is called from other units; the key/FLS state, pin
+    // helper, and destructor stay unit-private like `@__blood_altstack_key` and `@__blood_altstack_dtor`.
     write_embed_globals(mut out, "private ", target)
-    write_thread_arena_attach(mut out, link, target)
+    if pin is .PinBeforeAttach { write_image_pin_helper(mut out, target) }
+    write_thread_arena_attach(mut out, link, target, pin)
     write_thread_arena_dtor(mut out, "private ", target, buf_flush)
 }
 
-/// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
-/// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses).
-pub fn write_cdylib_embed_runtime(
+priv fn write_thread_exit_runtime(
     mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
 ) {
-    write_thread_exit_runtime(mut out, link, target, buf_flush)
-    write_trap_guard_reset(mut out, link)
-    write_embed_api(mut out, target, buf_flush)
+    write_thread_exit_runtime_for(mut out, link, target, buf_flush, .ProcessOwned)
+}
+
+/// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
+/// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses). Apple app
+/// targets skip the image pin because their static archive is never unloaded.
+pub fn write_cdylib_embed_runtime(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+    trap: TrapMode = TrapMode.Blame,
+) {
+    let pin = if target_profile(target).is_apple_app() {
+        ImagePin.ProcessOwned
+    } else {
+        ImagePin.PinBeforeAttach
+    }
+    write_thread_exit_runtime_for(mut out, link, target, buf_flush, pin)
+    if !(trap is TrapMode.Abort) { write_trap_guard_reset(mut out, link) }
+    write_embed_api(mut out, target, buf_flush, trap)
 }
 
 /// Borrowed names of one [[unwind_store_lo_insts]] emission.
@@ -577,6 +738,13 @@ pub fn push_trap_guard_reset_decl(mut traps: TrapSiteTable, mode: RtMode) {
     traps.sites.push(decl_row("@__blood_trap_guard_reset", "declare ${link}void @__blood_trap_guard_reset() nounwind"))
 }
 
+/// Declare `@__blood_arena_scratch_reset` on `traps.sites` (deduped by symbol) for framed native
+/// library `@export` wrappers, including under `TrapMode.Abort` where `setjmp` is omitted.
+pub fn push_arena_scratch_reset_decl(mut traps: TrapSiteTable, mode: RtMode) {
+    let link = rt_visibility(mode)
+    traps.sites.push(decl_row("@__blood_arena_scratch_reset", "declare ${link}void @__blood_arena_scratch_reset() noinline nounwind"))
+}
+
 /// The declarations an embedded `@export` wrapper's unit needs, once each: the runtime entry points
 /// it calls, the thread-local jump slot it reads and the target's `setjmp` declaration (a unit may
 /// carry many wrappers, so they go through `Emit.traps`, which dedupes by symbol).
@@ -585,9 +753,8 @@ pub fn push_embed_wrapper_decls(mut e: Emit, mode: RtMode, target: LlvmTarget) {
         e.traps.sites.push(row)
     }
     e.traps.sites.push(rt_cell_row(mode, target, .Tls))
-    let link = rt_visibility(mode)
     push_trap_guard_reset_decl(mut e.traps, mode)
-    e.traps.sites.push(decl_row("@__blood_arena_scratch_reset", "declare ${link}void @__blood_arena_scratch_reset() noinline nounwind"))
+    push_arena_scratch_reset_decl(mut e.traps, mode)
     let sj = target_setjmp_abi(target)
     e.traps.sites.push(decl_row("@${sj.setjmp_sym}", sj.setjmp_decl))
     // MSVC's two-argument `_setjmp` takes the frame the jump buffer records, as `ffi/ccall.blood` passes it:

@@ -2,8 +2,9 @@
 /// `g_temp_nb` temporary `O_NONBLOCK` coordination, bounded/async writes, and termios/VT restore.
 ///
 /// Every function here except the three normal-context heap helpers (`te_ensure_snap_cap`,
-/// `te_release_snaps`, `te_copy_snap_contents`) is async-signal-safe, `@overflow(wrap)`, and
-/// strictly free of allocations, `provide` blocks, locks, TLS, and implicit traps.
+/// `te_release_snaps`, `te_copy_snap_contents`) is async-signal-safe, `@overflow(wrap)` (or
+/// arithmetic-free), and strictly free of allocations, `provide` blocks, locks, TLS, and implicit
+/// traps.
 namespace std.rt;
 
 @inline
@@ -514,6 +515,7 @@ priv fn te_clear_restore_flags(st: u64) {
     te_st_u32(st, TE_OFF_VT_RESTORED, 0u32, std.sync.Ordering.Release)
     te_st_u32(st, TE_OFF_COOKED_RESTORED, 0u32, std.sync.Ordering.Release)
     te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0u32, std.sync.Ordering.Release)
+    te_st_u32(st, TE_OFF_SUSPENDED, 0, .Release)
 }
 
 @overflow(wrap)
@@ -547,8 +549,11 @@ priv fn te_write_until(
     if len_in == 0u64 { return (0i32, 0u64) }
     if has_deadline && deadline < 0i64 { return (std.os.EIO, 0u64) }
     if te_write_aborted(st, mode) { return (std.os.EINTR, 0u64) }
-    let flags: i32 = TermExitSigSys.fcntl(fd, std.os.F_GETFL, 0i32)
-    if flags < 0i32 { return (te_get_errno(), 0u64) }
+    let flags: i32 = te_fcntl_getfl_retry(fd)
+    if flags < 0 {
+        let e: i32 = te_get_errno()
+        return (if e != 0 { e } else { std.os.EIO }, 0)
+    }
     let changed_flags: bool = (flags & std.os.O_NONBLOCK) == 0i32
     let shares_owned: bool = false
     if changed_flags {
@@ -654,6 +659,34 @@ priv fn te_write_all_async(fd: i32, p_in: u64, left_in: u64) needs { TermExitSig
 
 // ---- Termios cooked restoration and VT teardown ----
 
+/// Maximum `EINTR`-interrupted `tcsetattr` or `tcgetattr` attempts when applying or reading
+/// `termios`.
+priv const COOKED_EINTR_LIMIT: i32 = 16
+
+/// Default VT drain budget (ms) for normal-exit `restore_with_mode` teardown.
+priv const NORMAL_RESTORE_BUDGET_MS: i64 = 1000
+
+/// Normalizes a failure code before storing it in sticky `TE_OFF_RESUME_ERR`, mapping `EINTR`
+/// and non-positive values to `EIO` so caller `EINTR` retry loops cannot spin forever.
+/// Async-signal-safe and arithmetic-free.
+@inline
+priv fn sticky_resume_errno(code: i32) -> i32 {
+    if code > 0 && code != std.os.EINTR { code } else { std.os.EIO }
+}
+
+/// Abort policy and restore-flag handling for `apply_termios_verified`.
+@derive(Copy)
+priv enum TermiosApply {
+    /// Restoring cooked `termios`: aborts only on crash claim and keeps restore flags intact.
+    Cooked,
+    /// Re-entering raw `termios` inside a transaction: aborts when `TE_OFF_PHASE != TE_WRITING`
+    /// (or on crash claim) and clears cooked/flags-restored bits before `tcsetattr`.
+    RawTransaction,
+    /// Re-entering raw `termios` inside `te_suspend_self`: aborts on crash claim, pending fatal
+    /// signal, or phase leaving `TE_SUSPENDING`, and clears cooked/flags-restored bits first.
+    RawResume,
+}
+
 @overflow(wrap)
 priv fn te_cooked_force(s: u64) needs { TermExitSigSys } {
     if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) { return }
@@ -661,7 +694,7 @@ priv fn te_cooked_force(s: u64) needs { TermExitSigSys } {
     if tty < 0i32 { return }
     let attrs: std.sys.TtyMode = te_load_termios(s, TE_CL_ATTRS)
     let tries: i32 = 0i32
-    while tries < 16i32 {
+    while tries < COOKED_EINTR_LIMIT {
         if TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs) == 0i32 || te_get_errno() != std.os.EINTR {
             break ()
         }
@@ -669,43 +702,70 @@ priv fn te_cooked_force(s: u64) needs { TermExitSigSys } {
     }
 }
 
+/// Applies `attrs` to `tty` with `TCSANOW` and verifies via `tcgetattr`, capping both `EINTR`
+/// loops at `COOKED_EINTR_LIMIT`. Returns `0` or a positive `errno`. Async-signal-safe.
 @overflow(wrap)
-priv fn te_cooked(st: u64, s: u64) -> i32 needs { TermExitSigSys } {
+priv fn apply_termios_verified(
+    st: u64, tty: i32, attrs: std.sys.TtyMode, mode: TermiosApply,
+) -> i32 needs { TermExitSigSys } {
     if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) { return std.os.ENOSYS }
-    let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
-    if tty < 0i32 { return 0i32 }
-    let attrs: std.sys.TtyMode = te_load_termios(s, TE_CL_ATTRS)
-    loop {
-        let op: i32 = te_tty_op_enter(st)
-        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+    let (abort_mode, clear_restored): (i32, bool) = match mode {
+        .Cooked => (TE_WRITE_UNBOUNDED, false),
+        .RawTransaction => (TE_WRITE_TRANSACTION, true),
+        .RawResume => (TE_WRITE_RESUME, true),
+    }
+    let set_tries: i32 = 0
+    while set_tries < COOKED_EINTR_LIMIT {
+        let op = te_tty_op_enter(st)
+        if te_write_aborted(st, abort_mode) {
             te_tty_op_leave(st, op)
             return std.os.EINTR
         }
-        let rc: i32 = TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs)
-        let tc_errno: i32 = te_get_errno()
-        if rc == 0i32 {
-            let got: std.sys.TtyMode = te_zero_termios()
-            let grc: i32 = loop {
-                let r: i32 = TermExitSigSys.tcgetattr(tty, mut got)
-                if r >= 0i32 || te_get_errno() != std.os.EINTR
-                    || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32
+        if clear_restored {
+            te_st_u32(st, TE_OFF_COOKED_RESTORED, 0, .Release)
+            te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0, .Release)
+        }
+        let rc = TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs)
+        let tc_errno = te_get_errno()
+        if rc == 0 {
+            let got = te_zero_termios()
+            let get_tries: i32 = 0
+            let grc: i32 = -1
+            let got_errno = std.os.EINTR
+            while get_tries < COOKED_EINTR_LIMIT {
+                grc = TermExitSigSys.tcgetattr(tty, mut got)
+                got_errno = te_get_errno()
+                if grc >= 0
+                    || got_errno != std.os.EINTR
+                    || te_write_aborted(st, abort_mode)
                 {
-                    break r
+                    break
                 }
+                get_tries += 1
             }
-            let got_errno: i32 = te_get_errno()
             te_tty_op_leave(st, op)
-            if grc < 0i32 {
-                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+            if grc < 0 {
+                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) != 0 {
                     return std.os.EINTR
                 }
-                return if got_errno != 0i32 { got_errno } else { std.os.EIO }
+                return if got_errno > 0 { got_errno } else { std.os.EIO }
             }
-            return if te_termios_eq(got, attrs) { 0i32 } else { std.os.EIO }
+            return if te_termios_eq(got, attrs) { 0 } else { std.os.EIO }
         }
         te_tty_op_leave(st, op)
-        if tc_errno != std.os.EINTR { return tc_errno }
+        if tc_errno != std.os.EINTR {
+            return if tc_errno > 0 { tc_errno } else { std.os.EIO }
+        }
+        set_tries += 1
     }
+    std.os.EINTR
+}
+
+priv fn te_cooked(st: u64, s: u64) -> i32 needs { TermExitSigSys } {
+    if std.os.target() is .Windows | .Wasm { return std.os.ENOSYS }
+    let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
+    if tty < 0i32 { return 0i32 }
+    apply_termios_verified(st, tty, te_load_termios(s, TE_CL_ATTRS), .Cooked)
 }
 
 @overflow(wrap)
@@ -743,14 +803,103 @@ priv fn te_restore_abnormal_tail(st: u64, s: u64, offset: u64) -> (i32, bool, bo
     (err, saw_epipe, saw_short)
 }
 
-@overflow(wrap)
+/// Ordering and VT drain budget for `restore_with_mode`.
+@derive(Copy)
+priv enum RestoreMode {
+    /// Normal-context teardown: VT inverse bytes (bounded by `budget_ms`) before cooked termios.
+    Normal { budget_ms: i64 },
+    /// Abnormal or signal teardown: cooked termios first, then 25 ms bounded VT tail.
+    Abnormal,
+}
+
+/// Deadline policy for `replay_resume_with_budget`.
+@derive(Copy)
+priv enum ReplayBudget {
+    /// Per-segment signal-safe defaults (25 ms short, 150 ms long `on_bytes` and palette).
+    PerSegment,
+    /// One shared monotonic deadline (ms) across `on_bytes`, property slots, and palette.
+    SharedDeadline { at_ms: i64 },
+}
+
+/// Whether `rollback_resume_locked` writes VT inverse bytes when `TE_OFF_VT_RESTORED == 0`.
+@derive(Copy)
+priv enum RollbackVt { WriteIfDirty, SkipOnPipe }
+
+/// Whether `rollback_resume_locked` restores cooked `termios` only when `TE_OFF_COOKED_RESTORED`
+/// is `0`, or unconditionally whenever the slot owns a TTY.
+@derive(Copy)
+priv enum RollbackCooked { IfDirty, Always }
+
+/// Rolls back a failed or interrupted resume to cooked `termios`, VT inverse bytes (unless
+/// `SkipOnPipe`), and saved descriptor flags. Returns `(first_err, saw_epipe, saw_short)` where
+/// `first_err == 0` iff rollback completed cleanly. Async-signal-safe and arithmetic-free.
+priv fn rollback_resume_locked(
+    st: u64,
+    s: u64,
+    vt_mode: RollbackVt,
+    cooked_mode: RollbackCooked = .IfDirty,
+) -> (i32, bool, bool) needs { TermExitSigSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return (std.os.ENOSYS, false, false) }
+    let rb_err: i32 = 0
+    let saw_epipe = false
+    let saw_short = false
+    if te_get_fd(s, TE_CL_TTY_ENC) >= 0
+        && (cooked_mode is .Always || te_ld_u32(st, TE_OFF_COOKED_RESTORED, .Acquire) == 0)
+    {
+        let ce = te_cooked(st, s)
+        if ce == 0 && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) == 0 {
+            te_st_u32(st, TE_OFF_COOKED_RESTORED, 1, .Release)
+        } else {
+            rb_err = if ce > 0 { ce } else { std.os.EINTR }
+        }
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) != 0 {
+            te_cooked_force(s)
+        }
+    }
+    if te_ld_u32(st, TE_OFF_VT_RESTORED, .Acquire) == 0 {
+        if vt_mode is .WriteIfDirty && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) == 0 {
+            let (ve, se, ss) = te_restore_abnormal_tail(st, s, 0)
+            saw_epipe = se
+            saw_short = ss
+            if ve == 0 && !se && !ss {
+                te_set_vt_restored(st, 1)
+            } else if rb_err == 0 {
+                rb_err = if ve > 0 { ve } else { std.os.EIO }
+            }
+        } else if rb_err == 0 {
+            rb_err = if vt_mode is .SkipOnPipe { std.os.EPIPE } else { std.os.EINTR }
+        }
+    }
+    let (pfe, flags_done) = te_restore_pair_flags(st, s, false)
+    if (pfe != 0 || !flags_done) && rb_err == 0 {
+        rb_err = if pfe > 0 { pfe } else { std.os.EIO }
+    }
+    (rb_err, saw_epipe, saw_short)
+}
+
 priv fn te_restore_ex(st: u64, s: u64, abnormal: bool) -> (i32, bool, bool) needs { TermExitSigSys } {
+    let mode: RestoreMode = if abnormal {
+        .Abnormal
+    } else {
+        .Normal { budget_ms: NORMAL_RESTORE_BUDGET_MS }
+    }
+    restore_with_mode(st, s, mode)
+}
+
+@overflow(wrap)
+priv fn restore_with_mode(
+    st: u64, s: u64, mode: RestoreMode,
+) -> (i32, bool, bool) needs { TermExitSigSys } {
     if s == 0u64 { return (0i32, false, false) }
     let err: i32 = 0i32
     let le: bool = false
     let ls: bool = false
     let skip_cooked: bool = te_ld_u32(st, TE_OFF_COOKED_RESTORED, std.sync.Ordering.Acquire) != 0u32
     let skip_vt: bool = te_ld_u32(st, TE_OFF_VT_RESTORED, std.sync.Ordering.Acquire) != 0u32
+    let (abnormal, budget_ms): (bool, i64) = match mode {
+        .Abnormal => (true, 0),
+        .Normal { budget_ms } => (false, budget_ms),
+    }
     if abnormal {
         if !skip_cooked {
             err = te_cooked(st, s)
@@ -771,7 +920,7 @@ priv fn te_restore_ex(st: u64, s: u64, abnormal: bool) -> (i32, bool, bool) need
         let slen: u64 = rt_load_u64(s, TE_CL_LEN)
         let sbytes: u64 = rt_load_u64(s, TE_CL_BYTES_PTR)
         if !skip_vt {
-            let dl: i64 = te_deadline_after_ms(if slen > 256u64 { 1000i64 } else { 250i64 })
+            let dl: i64 = te_deadline_after_ms(budget_ms)
             let (we, wd): (i32, u64) = te_write_until(st, out_fd, sbytes, slen, true, dl, TE_WRITE_TRANSACTION)
             err = we
             done = wd
@@ -811,37 +960,56 @@ priv fn te_restore(st: u64, s: u64, abnormal: bool) -> i32 needs { TermExitSigSy
     te_restore_ex(st, s, abnormal).0
 }
 
+@inline
 @overflow(wrap)
-priv fn te_replay_resume_bytes(st: u64, s: u64, mode: i32) -> (i32, bool) needs { TermExitSigSys } {
+priv fn replay_segment_deadline(
+    budget: ReplayBudget, default_ms: i64,
+) -> i64 needs { TermExitSigSys } {
+    match budget {
+        .PerSegment => te_deadline_after_ms(default_ms),
+        .SharedDeadline { at_ms } => at_ms,
+    }
+}
+
+/// Replays `on_bytes`, property slots `0..TE_PROP_SLOTS`, and palette bytes under `budget`.
+/// Returns `(err, wrote_any, saw_short)`. Async-signal-safe when `mode == TE_WRITE_RESUME`.
+@overflow(wrap)
+priv fn replay_resume_with_budget(
+    st: u64, s: u64, mode: i32, budget: ReplayBudget,
+) -> (i32, bool, bool) needs { TermExitSigSys } {
     let wrote_any: bool = false
+    let saw_short = false
     let out_fd: i32 = te_get_fd(s, TE_CL_OUT_ENC)
     let on_bytes: u64 = rt_load_u64(s, TE_CL_ON_BYTES)
     let on_len: u64 = rt_load_u64(s, TE_CL_ON_LEN)
     if on_bytes != 0u64 && on_len > 0u64 {
-        let dl: i64 = te_deadline_after_ms(if on_len > 256u64 { 150i64 } else { 25i64 })
+        let dl = replay_segment_deadline(budget, if on_len > 256 { 150 } else { 25 })
         let (err, wrote): (i32, u64) = te_write_until(st, out_fd, on_bytes, on_len, true, dl, mode)
         if wrote > 0u64 { wrote_any = true }
-        if err != 0i32 { return (err, wrote_any) }
+        if wrote > 0 && wrote < on_len { saw_short = true }
+        if err != 0i32 { return (err, wrote_any, saw_short) }
     }
     let i: u64 = 0u64
     while i < TE_PROP_SLOTS {
         let plen: u64 = rt_load_u64(s, TE_CL_PROP_LEN + (i * 8u64))
         if plen > 0u64 {
-            let dl: i64 = te_deadline_after_ms(25i64)
+            let dl = replay_segment_deadline(budget, 25)
             let paddr: u64 = s + TE_CL_PROP_BYTES + (i * TE_PROP_CAP)
             let (err, wrote): (i32, u64) = te_write_until(st, out_fd, paddr, plen, true, dl, mode)
             if wrote > 0u64 { wrote_any = true }
-            if err != 0i32 { return (err, wrote_any) }
+            if wrote > 0 && wrote < plen { saw_short = true }
+            if err != 0i32 { return (err, wrote_any, saw_short) }
         }
         i = i + 1u64
     }
     let pal_bytes: u64 = rt_load_u64(s, TE_CL_PAL_BYTES)
     let pal_len: u64 = rt_load_u64(s, TE_CL_PAL_LEN)
     if pal_bytes != 0u64 && pal_len > 0u64 {
-        let dl: i64 = te_deadline_after_ms(150i64)
+        let dl = replay_segment_deadline(budget, 150)
         let (err, wrote): (i32, u64) = te_write_until(st, out_fd, pal_bytes, pal_len, true, dl, mode)
         if wrote > 0u64 { wrote_any = true }
-        if err != 0i32 { return (err, wrote_any) }
+        if wrote > 0 && wrote < pal_len { saw_short = true }
+        if err != 0i32 { return (err, wrote_any, saw_short) }
     }
-    (0i32, wrote_any)
+    (0i32, wrote_any, saw_short)
 }

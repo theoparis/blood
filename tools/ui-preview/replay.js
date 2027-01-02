@@ -9,6 +9,9 @@ import { decodeTrap, formatTrap } from '../../pkg/ui/web/js/trap.js'
 await assertAbiSync()
 await import('../../pkg/ui/web/js/window_render_test.js')
 await import('../../pkg/ui/web/js/window_trap_test.js')
+await import('../../pkg/ui/web/js/mobile_viewport_test.js')
+await import('../../pkg/ui/web/js/touch_scroll_test.js')
+await import('../../pkg/ui/web/js/embed_test.js')
 
 const bytes = await readFile(`${process.argv[2] ?? 'target/ui-preview'}/surface.wasm`)
 const previewModule = new WebAssembly.Module(bytes)
@@ -31,11 +34,12 @@ assert.ok(!WebAssembly.Module.exports(previewModule).some(e => e.name === "blood
 }
 
 for (const reduced of [false, true]) {
-  const ui = await openWindow(bytes, 416, 134, reduced)
+  const ui = await openWindow(reduced ? previewModule : bytes, 416, 134, reduced)
   let time = 0
   const step = (...args) => ui.step(time += 1000/120, ...args)
   const first = step()
   assert.equal(first.abi, ABI_VERSION)
+  assert.equal(first.unchanged, false)
   const [a,b,c] = first.controls
   assert.equal(a.role, ROLE.switch)
   assert.equal(a.flags & A11Y_FLAG.checked, A11Y_FLAG.checked)
@@ -105,8 +109,20 @@ for (const reduced of [false, true]) {
   }
   assert.deepEqual(frame.wakeup, { kind: 'idle' })
   assert.equal(find(frame).rect[1], b.rect[1])
+  const idleTick = step()
+  assert.equal(idleTick.unchanged, true)
+  assert.equal(idleTick.count, frame.count)
+  assert.equal(idleTick.quads, frame.quads)
+  assert.equal(idleTick.runs, frame.runs)
+  assert.equal(idleTick.controls, frame.controls)
+  const idleScroll = step(EV.scroll, 0, 0, -160)
+  assert.equal(idleScroll.unchanged, true)
+  assert.equal(idleScroll.controls, frame.controls)
   assert.equal(find(action(a.id & 0xffffffffn)).flags & 1, 0)
-  assert.equal(find(action(a.id)).flags & 1, 1)
+  const toggled = action(a.id)
+  assert.equal(toggled.unchanged, false)
+  assert.notEqual(toggled.controls, frame.controls)
+  assert.equal(find(toggled).flags & 1, 1)
   // Reversal during motion, resizing, then dropping a click outside.
   action(a.id)
   frame = step(EV.resize, 0, 500*16, 134*16)

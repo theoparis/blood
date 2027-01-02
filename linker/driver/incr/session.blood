@@ -1,0 +1,233 @@
+namespace linker.driver
+
+// Resident in-process incremental linking session (`caps: []`).
+//
+// Keeps a decoded `ldincr.State` and its pinned `ldcore.Options` alive across
+// repeated edits without re-reading, re-decoding, cloning, or re-encoding the
+// sidecar. Callers can either patch an in-memory image via `patch_image` or
+// drive ELF file-backed `pwrite` + `fsync` via `plan` / `validate_commit` / `commit`,
+// and persist a v14 sidecar on demand with `encode` or `encode_par`.
+
+/// Result of `IncrSession.patch_image`.
+pub enum SessionOutcome {
+    /// Empty change list and matching image header; neither `image` nor `generation` changed.
+    Noop { generation: u64 },
+    /// Patch applied, verified, and committed into the resident `State`.
+    Patched { plan: linker.incr.PatchPlan, rehashed: u64 },
+    /// Incremental patching could not proceed; caller must run a full relink
+    /// and reset the session with `IncrSession.replace_state`.
+    FullRelink { reason: linker.incr.FallbackReason },
+}
+
+/// Resident owner of an `ldincr.State` and matching `ldcore.Options`.
+pub struct IncrSession {
+    priv state: linker.incr.State,
+    priv options: linker.core.Options,
+    priv want_oh: [u8; 32],
+    priv poisoned: bool,
+}
+
+/// Create a resident session from an existing `ldincr.State` and `ldcore.Options`.
+/// Validates the state header and checks `options_hash` equality immediately.
+pub fn IncrSession.new(move state: linker.incr.State, move options: linker.core.Options) -> IncrSession fails { linker.incr.FallbackReason } {
+    let _ = state.check_header()?
+    let want_tgt: linker.incr.Target = match options.target {
+        .ElfX64 => .ElfX64,
+        .ElfArm64 => .ElfArm64,
+        .MachArm64 => .MachArm64,
+        _ => fail .OptionsChanged,
+    }
+    if state.target != want_tgt || incr_ineligible_reason(options) is .Some(_) {
+        fail .OptionsChanged
+    }
+    let want_oh = options_hash(options)
+    if !std.bytes.eq(state.options_hash[0..32], want_oh[0..32]) {
+        fail .OptionsChanged
+    }
+    if want_tgt.is_elf() && !elf_pie_flags_match(ElfPieFlags { is_pie: state.is_pie, is_dyn_pie: state.is_dyn_pie }, options.kind) {
+        fail .CorruptSidecar
+    }
+    IncrSession { state, options, want_oh, poisoned: false }
+}
+
+/// Current committed generation of the resident `State`.
+pub fn IncrSession.generation(s: IncrSession) -> u64 { s.state.generation }
+
+/// Output target of the resident `State`.
+pub fn IncrSession.target(s: IncrSession) -> linker.incr.Target { s.state.target }
+
+/// Expected linked image byte length.
+pub fn IncrSession.image_len(s: IncrSession) -> u64 { s.state.image_len }
+
+/// Protected header byte length.
+pub fn IncrSession.header_len(s: IncrSession) -> u64 { s.state.header_len }
+
+/// Expected 64-bit tag of `image[0..header_len]`.
+pub fn IncrSession.header_tag(s: IncrSession) -> u64 { s.state.header_tag }
+
+/// True if a prior `patch_image` failed after mutating `image`/`state` (post-write
+/// verifier or Mach-O UUID/codesign step); call `replace_state` before reusing.
+pub fn IncrSession.is_poisoned(s: IncrSession) -> bool { s.poisoned }
+
+/// Return `(file_off, capacity, tag)` for a slot index (for file-backed callers
+/// checking preimages and retagging `plan.retag_slots`).
+pub fn IncrSession.slot_window(s: IncrSession, slot_idx: u32) -> Option<(u64, u64, u64)> {
+    let si = slot_idx.to_u64()
+    if si >= s.state.slots.len() { return .None }
+    let rec = s.state.slots[si]
+    .Some((rec.file_off, rec.capacity, rec.tag))
+}
+
+/// O(1) header and image-identity check for a zero-change (no-op) cycle.
+pub fn IncrSession.check_noop(s: IncrSession, image_len: u64, header: [u8]) -> () fails { linker.incr.FallbackReason } {
+    if s.poisoned { fail .CorruptSidecar }
+    let _ = s.state.check_header()?
+    if !std.bytes.eq(s.state.options_hash[0..32], s.want_oh[0..32]) {
+        fail .OptionsChanged
+    }
+    if image_len != s.state.image_len || header.len() != s.state.header_len {
+        fail .ImageSizeMismatch
+    }
+    if linker.incr.window_tag(header) != s.state.header_tag {
+        fail .PreimageMismatch
+    }
+}
+
+/// Plan a zero-clone incremental delta against the resident `State` without
+/// mutating it.
+pub fn IncrSession.plan(s: IncrSession, move changes: Vec<ShardInput>) -> linker.incr.DeltaOutcome {
+    if s.poisoned { return .FullRelink { reason: .CorruptSidecar } }
+    plan_incremental_delta(s.state, move changes, s.options)
+}
+
+/// Validate `commit` against the resident `State` and `plan` before writing to an
+/// ELF output file. Rejects `MachArm64` with `OptionsChanged` (use `patch_image`
+/// so `LC_UUID`, `header_tag`, and `LC_CODE_SIGNATURE` are refreshed together).
+pub fn IncrSession.validate_commit(s: IncrSession, commit: linker.incr.StateCommit, plan: linker.incr.PatchPlan) -> () fails { linker.incr.FallbackReason } {
+    if s.poisoned { fail .CorruptSidecar }
+    if s.state.target == .MachArm64 { fail .OptionsChanged }
+    commit.validate_for(s.state, plan)?
+}
+
+/// Commit a `StateCommit` into the resident ELF `State` in place after the caller
+/// has written, verified, and synced `plan.writes` to the output file.
+/// `retags` carries `(slot_idx, tag, tag2)` computed from the post-write slot
+/// bytes for every entry in `plan.retag_slots` (must match in length and index).
+/// Rejects `MachArm64` with `OptionsChanged` (use `patch_image`). Any failure
+/// after `validate_for` (mismatched `retags` or commit failure) poisons the
+/// session because the caller has already written the output file.
+pub fn IncrSession.commit(
+    mut s: IncrSession,
+    plan: linker.incr.PatchPlan,
+    move commit: linker.incr.StateCommit,
+    retags: [(u32, u64, u64)],
+) -> () fails { linker.incr.FallbackReason } {
+    if s.poisoned { fail .CorruptSidecar }
+    if s.state.target == .MachArm64 { fail .OptionsChanged }
+    commit.validate_for(s.state, plan)?
+    if retags.len() != plan.retag_slots.len() {
+        s.poisoned = true
+        fail .CorruptSidecar
+    }
+    for i in 0..retags.len() {
+        if retags[i].0 != plan.retag_slots[i] {
+            s.poisoned = true
+            fail .CorruptSidecar
+        }
+    }
+    match try s.state.commit(move commit) {
+        .Ok(_) => {}
+        .Err(reason) => {
+            s.poisoned = true
+            fail reason
+        }
+    }
+    for rt in retags {
+        let ri = rt.0.to_u64()
+        s.state.slots[ri].tag = rt.1
+        s.state.slots[ri].tag2 = rt.2
+    }
+}
+
+/// Plan, apply, structurally verify, and commit `changes` against an in-memory
+/// `image` without cloning or encoding the resident `State`.
+/// Empty `changes` returns `.Noop` in O(1) without bumping `generation`.
+/// On `.FullRelink` before writes begin, `image` and the session are unchanged;
+/// if post-write verification (or Mach-O UUID/codesign refresh) fails, the
+/// session is marked poisoned (`is_poisoned() == true`) and `image` must be
+/// replaced by a full relink.
+pub fn IncrSession.patch_image(
+    mut s: IncrSession,
+    move changes: Vec<ShardInput>,
+    mut image: Vec<u8>,
+) -> SessionOutcome {
+    if s.poisoned {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    if changes.is_empty() {
+        if image.len() < s.state.header_len {
+            return .FullRelink { reason: .ImageSizeMismatch }
+        }
+        match try s.check_noop(image.len(), image[0..s.state.header_len]) {
+            .Ok(_) => return .Noop { generation: s.state.generation },
+            .Err(reason) => return .FullRelink { reason },
+        }
+    }
+    let (plan, commit) = match plan_incremental_delta(s.state, move changes, s.options) {
+        .Patched { plan: p, commit: c } => (p, c),
+        .FullRelink { reason } => return .FullRelink { reason },
+    }
+    if s.state.target == .MachArm64 {
+        let prev_gen = s.state.generation
+        match try apply_macho_patch_commit(mut image, plan, move commit, mut s.state, s.options) {
+            .Ok(rehashed) => .Patched { plan, rehashed },
+            .Err(reason) => {
+                if s.state.generation != prev_gen {
+                    s.poisoned = true
+                }
+                .FullRelink { reason }
+            }
+        }
+    } else {
+        match try linker.incr.apply_and_commit(plan, move commit, mut s.state, mut image) {
+            .Ok(_) => {}
+            .Err(reason) => return .FullRelink { reason },
+        }
+        let is_pic = s.options.kind != .StaticExec
+        if (try linker.elf.verify_emitted(image.view_of(), s.options.page_size, is_pic)) is .Err(_) {
+            s.poisoned = true
+            return .FullRelink { reason: .PreimageMismatch }
+        }
+        .Patched { plan, rehashed: 0 }
+    }
+}
+
+/// Replace the resident `State` and `Options` after a full relink, clearing poison.
+pub fn IncrSession.replace_state(mut s: IncrSession, move state: linker.incr.State, move options: linker.core.Options) -> () fails { linker.incr.FallbackReason } {
+    let fresh = IncrSession.new(move state, move options)?
+    s = move fresh
+}
+
+/// Encode the resident `State` to a deterministic SHA-256-protected v14 sidecar.
+pub fn IncrSession.encode(s: IncrSession) -> Vec<u8> fails { linker.core.Error } {
+    if s.poisoned {
+        fail linker.core.Error.of(.Internal, "ld", "cannot encode poisoned IncrSession")
+    }
+    s.state.encode()?
+}
+
+/// Parallel twin of `IncrSession.encode` using up to `threads` workers (clamped
+/// to 64). Byte-identical to `IncrSession.encode` across all thread counts.
+pub fn IncrSession.encode_par(s: IncrSession, threads: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { linker.core.Error } {
+    if s.poisoned {
+        fail linker.core.Error.of(.Internal, "ld", "cannot encode poisoned IncrSession")
+    }
+    s.state.encode_par(threads)?
+}
+
+/// Consume the session and return the owned `ldincr.State`.
+/// Fails with `CorruptSidecar` if the session is poisoned.
+pub fn IncrSession.into_state(move s: IncrSession) -> linker.incr.State fails { linker.incr.FallbackReason } {
+    if s.poisoned { fail .CorruptSidecar }
+    s.state
+}

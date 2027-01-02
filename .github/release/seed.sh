@@ -12,7 +12,8 @@
 # Whatever the source, the archive must match the SHA-256 in seed.json before it is unpacked.
 #
 # In Actions the seed lands in $RUNNER_TEMP/seed and its directory is appended to $GITHUB_PATH.
-# Elsewhere it lands in ${TMPDIR:-/tmp}/seed (or $BLOOD_SEED_DIR) and the PATH line is printed.
+# Elsewhere it lands in ${XDG_CACHE_HOME:-$HOME/.cache}/blood/seed (or $BLOOD_SEED_DIR) and the
+# PATH line is printed.
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 1 ] || die "usage: seed.sh <platform>"
@@ -24,29 +25,60 @@ validate_seed_manifest "$manifest"
 tag=$(jq -er '.tag' "$manifest")
 sha256=$(jq -er --arg p "$platform" '.sha256[$p]' "$manifest") ||
   die "$manifest has no sha256 for $platform."
-[[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid sha256 for $platform in $manifest."
+is_sha256 "$sha256" || die "Invalid sha256 for $platform in $manifest."
 
 archive="blood-${tag#v}-$platform.tar.gz"
-dir="${BLOOD_SEED_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/seed}"
+if [ -n "${BLOOD_SEED_DIR:-}" ]; then
+  dir="$BLOOD_SEED_DIR"
+elif [ -n "${RUNNER_TEMP:-}" ]; then
+  dir="$RUNNER_TEMP/seed"
+elif [[ "${XDG_CACHE_HOME:-}" == /* ]]; then
+  dir="$XDG_CACHE_HOME/blood/seed"
+elif [ -n "${HOME:-}" ]; then
+  dir="$HOME/.cache/blood/seed"
+else
+  die "Set BLOOD_SEED_DIR, RUNNER_TEMP, XDG_CACHE_HOME, or HOME to choose a seed directory."
+fi
+while :; do
+  dir="${dir%"${dir##*[!/]}"}"
+  case "$dir" in
+    */.) dir="${dir%/.}" ;;
+    *) break ;;
+  esac
+done
+[ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != ".." ] && [ "${dir##*/}" != ".." ] ||
+  die "Invalid seed directory."
 token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
 if [ -n "${BLOOD_RELEASE_REPO:-}" ]; then
+  is_repo_slug "$BLOOD_RELEASE_REPO" || die "Invalid BLOOD_RELEASE_REPO '$BLOOD_RELEASE_REPO' (expected owner/repo)."
   repos=("$BLOOD_RELEASE_REPO")
 else
   repos=()
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then repos+=("$GITHUB_REPOSITORY"); fi
+  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    is_repo_slug "$GITHUB_REPOSITORY" || die "Invalid GITHUB_REPOSITORY '$GITHUB_REPOSITORY' (expected owner/repo)."
+    repos+=("$GITHUB_REPOSITORY")
+  fi
   if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
 fi
 
 umask go-w
-mkdir -p "$dir"
-chmod go-w "$dir" || die "Could not clear group/other write bits on $dir (check directory ownership)."
-cd "$dir"
+[ ! -L "$dir" ] || die "Seed directory $dir must not be a symlink."
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+  die "Seed directory $dir exists and is not a directory."
+fi
+mkdir -p -- "$dir"
+parent_phys=$(cd -P -- "$(dirname -- "$dir")" && pwd -P) || die "Could not resolve parent of seed directory $dir."
+leaf=$(basename -- "$dir")
+cd -P -- "$dir" || exit 1
+[ "$(pwd -P)" = "${parent_phys%/}/$leaf" ] || die "Seed directory $dir must be a real directory, not a symlink."
+[ -O . ] || die "Seed directory $dir is not owned by the current user."
+chmod go-w . || die "Could not clear group/other write bits on $dir (check directory ownership)."
 rm -f "$archive"
 from=
 for repo in "${repos[@]}"; do
   url="https://github.com/$repo/releases/download/$tag/$archive"
-  if curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"; then
+  if curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"; then
     from=$url
     break
   fi

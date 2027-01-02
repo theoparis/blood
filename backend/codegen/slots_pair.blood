@@ -1,0 +1,882 @@
+namespace backend.codegen
+
+// Shared RA spill-slot ordering (Smith's rule: `weight / width`, plus optional
+// frequency-weighted co-access chaining for paired load/store targets).
+
+priv const SL_PAIR_MAX_SLOTS: u64 = 4096
+priv const SL_PAIR_RECENT: u64 = 16
+priv const SL_PAIR_BATCH_GAP: u32 = 32
+priv const SL_PAIR_INST_GAP: u32 = 12
+priv const SL_PAIR_CROSS_GAP: u32 = 16
+priv const SL_PAIR_MAX_RAW_EDGES: u64 = 65_536
+// Post-compaction unique-edge threshold: stop recording new edges once reached (does not truncate).
+priv const SL_PAIR_MAX_EDGES: u64 = 16_384
+priv const SL_PAIR_MAX_COMPACTS: u8 = 4
+priv const SL_PAIR_TICK_LIMIT: u32 = 0x7FFF_0000
+
+@derive(Copy, Eq)
+priv enum SlSpillMode {
+    Plain,
+    Paired,
+}
+
+@derive(Copy)
+priv struct SlPairEdge {
+    priv key: u64,
+    priv weight: u64,
+}
+
+@derive(Copy)
+priv struct SlRecentEdit {
+    priv busy: u64,
+    priv slot: u32,
+    priv pos: u32,
+    priv inst_seq: u32,
+    priv reg: u8,
+    priv kind: u8,
+}
+
+priv struct SlSpillAcc {
+    priv counts: Vec<u64>,
+    priv widths: Vec<u8>,
+    priv n: u64,
+    priv max_unit: u8,
+}
+
+priv struct SlPairScan {
+    priv recent: Vec<SlRecentEdit>,
+    priv edges: Vec<SlPairEdge>,
+    priv cursor: u64,
+    priv tick: u32,
+    priv inst_seq: u32,
+    priv compacts: u8,
+    priv full: bool,
+}
+
+priv struct SlChains {
+    priv deg: Vec<u8>,
+    priv nbr0: Vec<u32>,
+    priv nbr1: Vec<u32>,
+    priv other_end: Vec<u32>,
+}
+
+priv fn sl_spill_edit_unit(e: Edit, max_unit: u8) -> u8 {
+    if max_unit == 2 {
+        if e.class == .Int || e.units == 1 { 1 } else { 2 }
+    } else if e.units == 0 {
+        1
+    } else {
+        e.units
+    }
+}
+
+priv fn sl_spill_vreg_unit(ra: RaFunc, v: VReg, max_unit: u8) -> u8 {
+    if v.is_none() { return max_unit }
+    let vu = ra.vreg_units[v.idx()]
+    if max_unit == 2 {
+        if vu == 1 { 1 } else { 2 }
+    } else if vu == 0 {
+        1
+    } else {
+        vu
+    }
+}
+
+priv fn sl_spill_record(loc: Loc, u: u8, weight: u64, mut acc: SlSpillAcc) -> bool {
+    let .Stack(s) = loc else { return true }
+    let su = s.to_u64()
+    let uu = u.to_u64()
+    if (u != 1 && u != 2 && u != 4) || u > acc.max_unit || (su & (uu - 1)) != 0 || su + uu > acc.n {
+        return false
+    }
+    if weight > 0 {
+        let nw = ra_sat_add(acc.counts[su], weight, SL_ALL_ONES)
+        acc.counts[su] = nw
+    }
+    if u > acc.widths[su] { acc.widths[su] = u }
+    true
+}
+
+priv fn sl_spill_record_list(lists: [Vec<Edit>], mut acc: SlSpillAcc) -> bool {
+    let max_unit = acc.max_unit
+    for i in 0..lists.len() {
+        let es = lists[i].view_of()
+        for ei in 0..es.len() {
+            let e = es[ei]
+            let u = sl_spill_edit_unit(e, max_unit)
+            if !sl_spill_record(e.from, u, 1, mut acc) { return false }
+            if !sl_spill_record(e.to, u, 1, mut acc) { return false }
+        }
+    }
+    true
+}
+
+priv fn sl_spill_record_allocs(ra: RaFunc, res: RaResult, weight: u64, mut acc: SlSpillAcc) -> bool {
+    let max_unit = acc.max_unit
+    let allocs = res.allocs.view_of()
+    let operands = ra.operands.view_of()
+    for oi in 0..allocs.len() {
+        let loc = allocs[oi]
+        if loc.is_stack() {
+            let u = sl_spill_vreg_unit(ra, operands[oi].vreg, max_unit)
+            if !sl_spill_record(loc, u, weight, mut acc) { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sl_pair_key(s1: u32, s2: u32, is_16b: bool) -> u64 {
+    let lo: u64 = if s1 < s2 { s1.to_u64() } else { s2.to_u64() }
+    let hi: u64 = if s1 < s2 { s2.to_u64() } else { s1.to_u64() }
+    let tag: u64 = if is_16b { 0x8000_0000_0000_0000 } else { 0 }
+    tag | (lo << 32) | hi
+}
+
+@overflow(wrap)
+priv fn sl_pair_unpack(key: u64) -> (u64, u64, u8) {
+    let a = (key >> 32) & 0x7FFF_FFFF
+    let b = key & SL_U32_MAX
+    let u: u8 = if (key >> 63) != 0 { 2 } else { 1 }
+    (a, b, u)
+}
+
+@overflow(wrap)
+priv fn sl_pair_reg_bit(reg: u8) -> u64 {
+    if reg >= 64 { return 0 }
+    let one: u64 = 1
+    one << reg.to_u64()
+}
+
+priv fn sl_compact_pair_edges(mut edges: Vec<SlPairEdge>) {
+    if edges.len() < 2 { return }
+    edges.sort_by { a, b =>
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+    }
+    let out: u64 = 0
+    for i in 1..edges.len() {
+        let e = edges[i]
+        if e.key == edges[out].key {
+            let nw = ra_sat_add(edges[out].weight, e.weight, SL_ALL_ONES)
+            edges[out].weight = nw
+        } else {
+            out += 1
+            edges[out] = e
+        }
+    }
+    edges.truncate(out + 1)
+}
+
+priv fn sl_pair_reset(mut scan: SlPairScan) {
+    scan.recent.clear()
+    scan.cursor = 0
+    scan.tick = 0
+    scan.inst_seq = 0
+}
+
+priv fn sl_pair_push(mut scan: SlPairScan, s1: u32, s2: u32, is_16b: bool, weight: u64) {
+    if scan.full || weight == 0 { return }
+    if scan.edges.len() >= SL_PAIR_MAX_RAW_EDGES {
+        if scan.compacts >= SL_PAIR_MAX_COMPACTS {
+            scan.full = true
+            return
+        }
+        sl_compact_pair_edges(mut scan.edges)
+        scan.compacts += 1
+        if scan.edges.len() >= SL_PAIR_MAX_EDGES {
+            scan.full = true
+            return
+        }
+    }
+    scan.edges.push(SlPairEdge { key: sl_pair_key(s1, s2, is_16b), weight })
+}
+
+priv fn sl_pair_note_rw(mut scan: SlPairScan, rd: u64, wr: u64) {
+    let rw = rd | wr
+    if rw == 0 { return }
+    let rn = scan.recent.len()
+    if rn == 0 { return }
+    let rs: [SlRecentEdit] = scan.recent.slice_mut(0, rn)
+    for i in 0..rn {
+        let r = rs[i]
+        if r.slot == NO_SLOT { continue }
+        let add = if (r.kind & 1) != 0 { rw } else { wr }
+        if add != 0 {
+            r.busy = r.busy | add
+            rs[i] = r
+        }
+    }
+}
+
+priv fn sl_spill_edit_pair_info(e: Edit) -> Option<(u32, u8, u8)> {
+    let is_fp = e.class != .Int
+    if !is_fp && e.units != 1 { return .None }
+    if is_fp && e.units != 1 && e.units != 2 { return .None }
+    let base_kind: u8 = if is_fp {
+        if e.units == 2 { 6 } else { 2 }
+    } else {
+        0
+    }
+    match e.from {
+        .Reg(p) => {
+            let .Stack(s) = e.to else { return .None }
+            .Some((s, p.id, base_kind))
+        }
+        .Stack(s) => {
+            let .Reg(p) = e.to else { return .None }
+            .Some((s, p.id, base_kind | 1))
+        }
+        _ => .None,
+    }
+}
+
+priv fn sl_pair_observe_edit(mut scan: SlPairScan, e: Edit, bw: u64) {
+    if scan.full { return }
+    if scan.tick >= SL_PAIR_TICK_LIMIT {
+        sl_pair_reset(mut scan)
+    }
+    let info = sl_spill_edit_pair_info(e)
+    if info is .Some(tup) {
+        let (slot, reg, kind) = tup
+        let is_load = (kind & 1) != 0
+        let is_16b = (kind & 4) != 0
+        let rbit = sl_pair_reg_bit(reg)
+        let rn = scan.recent.len()
+        for i in 0..rn {
+            let r = scan.recent[i]
+            if r.slot == NO_SLOT || r.kind != kind || r.slot == slot { continue }
+            let same_batch = r.inst_seq == scan.inst_seq
+            if is_load {
+                if r.reg == reg || (r.busy & rbit) != 0 { continue }
+            } else if same_batch {
+                if (r.busy & rbit) != 0 { continue }
+            } else if (r.busy & sl_pair_reg_bit(r.reg)) != 0 {
+                continue
+            }
+            let dist = scan.tick - r.pos
+            let ew: u64 = 0
+            if same_batch {
+                if dist > SL_PAIR_BATCH_GAP { continue }
+                ew = bw * 4
+            } else {
+                if scan.inst_seq - r.inst_seq > SL_PAIR_INST_GAP || dist > SL_PAIR_CROSS_GAP { continue }
+                ew = bw
+            }
+            sl_pair_push(mut scan, r.slot, slot, is_16b, ew)
+        }
+    }
+    let rd: u64 = if e.from is .Reg(sp) { sl_pair_reg_bit(sp.id) } else { 0 }
+    let wr: u64 = if e.to is .Reg(dp) { sl_pair_reg_bit(dp.id) } else { 0 }
+    sl_pair_note_rw(mut scan, rd, wr)
+    if e.to is .Stack(ds) {
+        let rn = scan.recent.len()
+        for i in 0..rn {
+            if scan.recent[i].slot == ds { scan.recent[i].slot = NO_SLOT }
+        }
+    }
+    if info is .Some(tup) {
+        let (slot, reg, kind) = tup
+        if (kind & 1) != 0 {
+            let rn = scan.recent.len()
+            for i in 0..rn {
+                let r = scan.recent[i]
+                if r.slot == slot && (r.kind & 1) != 0 { scan.recent[i].slot = NO_SLOT }
+            }
+        }
+        let item = SlRecentEdit { busy: 0, slot, pos: scan.tick, inst_seq: scan.inst_seq, reg, kind }
+        if scan.recent.len() < SL_PAIR_RECENT {
+            scan.recent.push(item)
+        } else {
+            let ci = scan.cursor
+            scan.recent[ci] = item
+            scan.cursor = (ci + 1) & (SL_PAIR_RECENT - 1)
+        }
+    }
+    scan.tick += 1
+}
+
+priv fn sl_spill_scan_slice(edits: [Edit], bw: u64, mut acc: SlSpillAcc, mut scan: SlPairScan) -> bool {
+    let max_unit = acc.max_unit
+    for ei in 0..edits.len() {
+        let e = edits[ei]
+        let u = sl_spill_edit_unit(e, max_unit)
+        if !sl_spill_record(e.from, u, bw, mut acc) { return false }
+        if !sl_spill_record(e.to, u, bw, mut acc) { return false }
+        sl_pair_observe_edit(mut scan, e, bw)
+    }
+    true
+}
+
+priv fn sl_spill_blocks_partition(ra: RaFunc, res: RaResult) -> bool {
+    let ni = ra.insts.len()
+    if ra.blocks.is_empty() || res.before_edits.len() != ni || res.after_edits.len() != ni {
+        return false
+    }
+    let expect: u64 = 0
+    for b in 0..ra.blocks.len() {
+        let bs = ra.blocks[b].inst_start.to_u64()
+        let be = ra.blocks[b].inst_end.to_u64()
+        if bs != expect || be < bs || be > ni { return false }
+        expect = be
+    }
+    expect == ni
+}
+
+priv fn sl_spill_block_weights(ra: RaFunc) -> Vec<u64> {
+    let nb = ra.blocks.len()
+    if nb == 0 { return [] }
+    let reachable: Vec<bool> = []
+    let postorder: Vec<u32> = []
+    let stack: Vec<RaDfsFrame> = []
+    ra_compute_postorder(ra, mut reachable, mut postorder, mut stack)
+    let is_cold: Vec<bool> = []
+    let info = ra_select_block_weights(ra, postorder.view_of(), mut is_cold)
+    let out: Vec<u64> = Vec.with_capacity<u64>(nb)
+    for b in 0..nb {
+        out.push(ra_block_weight(ra.blocks[b].weight, ra.blocks[b].loop_depth, is_cold[b], info))
+    }
+    out
+}
+
+priv fn sl_spill_collect_paired(
+    ra: RaFunc,
+    res: RaResult,
+    mut acc: SlSpillAcc,
+    mut scan: SlPairScan,
+) -> bool {
+    let bws = sl_spill_block_weights(ra)
+    let nb = bws.len()
+    let n_allocs = res.allocs.len()
+    let max_unit = acc.max_unit
+    if sl_spill_blocks_partition(ra, res) {
+        let bwv = bws.view_of()
+        let blocks = ra.blocks.view_of()
+        let insts = ra.insts.view_of()
+        let operands = ra.operands.view_of()
+        let allocs = res.allocs.view_of()
+        let dead_insts = res.dead_insts.view_of()
+        let n_dead = dead_insts.len()
+        let before_edits = res.before_edits.view_of()
+        let after_edits = res.after_edits.view_of()
+        for b in 0..nb {
+            let bw = bwv[b]
+            let bs = blocks[b].inst_start.to_u64()
+            let be = blocks[b].inst_end.to_u64()
+            sl_pair_reset(mut scan)
+            for ii in bs..be {
+                let be_s = before_edits[ii].view_of()
+                if !be_s.is_empty() && !sl_spill_scan_slice(be_s, bw, mut acc, mut scan) {
+                    return false
+                }
+                let dead = ii < n_dead && dead_insts[ii]
+                if !dead {
+                    let ri = insts[ii]
+                    let barrier = (ri.flags & (RA_INST_CALL | RA_INST_BRANCH | RA_INST_RET)) != 0 || ri.clobber != 0
+                    let track_rw = !barrier && !scan.full && !scan.recent.is_empty()
+                    let rd: u64 = 0
+                    let wr: u64 = 0
+                    let os = ri.op_start.to_u64()
+                    let oe = os + ri.op_len.to_u64()
+                    let olim = if oe < n_allocs { oe } else { n_allocs }
+                    for oi in os..olim {
+                        let loc = allocs[oi]
+                        if loc.is_stack() {
+                            let u = sl_spill_vreg_unit(ra, operands[oi].vreg, max_unit)
+                            if !sl_spill_record(loc, u, bw, mut acc) { return false }
+                        } else if track_rw {
+                            if loc is .Reg(p) {
+                                let bit = sl_pair_reg_bit(p.id)
+                                if operands[oi].kind == .Use { rd = rd | bit } else { wr = wr | bit }
+                            }
+                        }
+                    }
+                    if barrier || scan.tick >= SL_PAIR_TICK_LIMIT {
+                        sl_pair_reset(mut scan)
+                    } else if !scan.full {
+                        sl_pair_note_rw(mut scan, rd, wr)
+                        scan.inst_seq += 1
+                        scan.tick += 1
+                    }
+                }
+                let ae_s = after_edits[ii].view_of()
+                if !ae_s.is_empty() && !sl_spill_scan_slice(ae_s, bw, mut acc, mut scan) {
+                    return false
+                }
+            }
+        }
+        // Validate width/alignment of any operand slot not referenced by live insts.
+        if !sl_spill_record_allocs(ra, res, 0, mut acc) { return false }
+    } else {
+        for i in 0..res.before_edits.len() {
+            sl_pair_reset(mut scan)
+            if !sl_spill_scan_slice(res.before_edits[i].view_of(), 1, mut acc, mut scan) { return false }
+        }
+        for i in 0..res.after_edits.len() {
+            sl_pair_reset(mut scan)
+            if !sl_spill_scan_slice(res.after_edits[i].view_of(), 1, mut acc, mut scan) { return false }
+        }
+        if !sl_spill_record_allocs(ra, res, 1, mut acc) { return false }
+    }
+    for b in 0..res.edge_edits.len() {
+        let bw: u64 = if b < nb { bws[b] } else { 1 }
+        for si in 0..res.edge_edits[b].len() {
+            if res.edge_edits[b][si].is_empty() { continue }
+            let ew = bw
+            if b < nb && si < ra.blocks[b].succs.len() {
+                let s = ra.blocks[b].succs[si].to_u64()
+                if s < nb && bws[s] < ew { ew = bws[s] }
+            }
+            sl_pair_reset(mut scan)
+            if !sl_spill_scan_slice(res.edge_edits[b][si].view_of(), ew, mut acc, mut scan) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn sl_spill_filter_edges(mut edges: Vec<SlPairEdge>, is_head: [bool], widths: [u8]) -> bool {
+    sl_compact_pair_edges(mut edges)
+    let n = widths.len()
+    let out: u64 = 0
+    let has_non_adj = false
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let (a, b, eu) = sl_pair_unpack(e.key)
+        if a < n && b < n && is_head[a] && is_head[b] && widths[a] == eu && widths[b] == eu {
+            if a + eu.to_u64() != b { has_non_adj = true }
+            edges[out] = e
+            out += 1
+        }
+    }
+    edges.truncate(out)
+    has_non_adj
+}
+
+priv fn sl_spill_build_chains(n: u64, mut edges: Vec<SlPairEdge>, picked: [bool]) -> SlChains {
+    edges.sort_by { a, b =>
+        if a.weight > b.weight {
+            .Less
+        } else if a.weight < b.weight {
+            .Greater
+        } else if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let deg: Vec<u8> = Vec.filled<u8>(n, 0)
+    let nbr0: Vec<u32> = Vec.filled<u32>(n, NO_SLOT)
+    let nbr1: Vec<u32> = Vec.filled<u32>(n, NO_SLOT)
+    let other_end: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { other_end.push(i.to_u32()) }
+    for i in 0..edges.len() {
+        let (u, v, _) = sl_pair_unpack(edges[i].key)
+        if picked[u] != picked[v] { continue }
+        let uu = u.to_u32()
+        let vv = v.to_u32()
+        if deg[u] < 2 && deg[v] < 2 && other_end[u] != vv {
+            let eu = other_end[u]
+            let ev = other_end[v]
+            if nbr0[u] == NO_SLOT { nbr0[u] = vv } else { nbr1[u] = vv }
+            if nbr0[v] == NO_SLOT { nbr0[v] = uu } else { nbr1[v] = uu }
+            deg[u] += 1
+            deg[v] += 1
+            other_end[eu.to_u64()] = ev
+            other_end[ev.to_u64()] = eu
+        }
+    }
+    SlChains { deg: move deg, nbr0: move nbr0, nbr1: move nbr1, other_end: move other_end }
+}
+
+priv fn sl_spill_chain_start(ch: SlChains, counts: [u64], seed: u32) -> u32 {
+    let prev: u32 = NO_SLOT
+    let cur = seed
+    while ch.deg[cur.to_u64()] == 2 {
+        let cv = cur.to_u64()
+        let n0 = ch.nbr0[cv]
+        let n1 = ch.nbr1[cv]
+        let next = if n0 != prev { n0 } else { n1 }
+        prev = cur
+        cur = next
+    }
+    let e0 = cur
+    let e1 = ch.other_end[e0.to_u64()]
+    if e0 == e1 { return e0 }
+    let c0 = counts[e0.to_u64()]
+    let c1 = counts[e1.to_u64()]
+    if c0 > c1 { e0 } else if c1 > c0 { e1 } else if e0 < e1 { e0 } else { e1 }
+}
+
+priv fn sl_spill_emit_chain_order(
+    ch: SlChains,
+    seeds: [u32],
+    widths: [u8],
+    counts: [u64],
+    tw: u8,
+    mut seen: Vec<bool>,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    for si in 0..seeds.len() {
+        let id = seeds[si]
+        let iu = id.to_u64()
+        if seen[iu] || widths[iu] != tw { continue }
+        let start = sl_spill_chain_start(ch, counts, id)
+        let prev: u32 = NO_SLOT
+        let cur = start
+        while cur != NO_SLOT {
+            let cv = cur.to_u64()
+            seen[cv] = true
+            out.push(cur)
+            let n0 = ch.nbr0[cv]
+            let n1 = ch.nbr1[cv]
+            let next = if n0 != prev { n0 } else { n1 }
+            prev = cur
+            cur = next
+        }
+    }
+}
+
+priv fn sl_spill_improves_adj(edges: [SlPairEdge], widths: [u8], map: [u32]) -> bool {
+    let orig_score: u64 = 0
+    let new_score: u64 = 0
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        let (a, b, _) = sl_pair_unpack(e.key)
+        let w = widths[a].to_u64()
+        if a + w == b {
+            orig_score = ra_sat_add(orig_score, e.weight, SL_ALL_ONES)
+        }
+        let ma = map[a].to_u64()
+        let mb = map[b].to_u64()
+        if (ma < mb && ma + w == mb) || (mb < ma && mb + w == ma) {
+            new_score = ra_sat_add(new_score, e.weight, SL_ALL_ONES)
+        }
+    }
+    new_score > orig_score
+}
+
+priv fn sl_spill_place(mut map: Vec<u32>, orig: u64, w: u64, cur: u64) -> Option<u64> {
+    let dst = align_up_u64(cur, w)
+    if dst > SL_U32_MAX || w > SL_U32_MAX - dst { return .None }
+    for k in 0..w { map[orig + k] = (dst + k).to_u32() }
+    .Some(dst + w)
+}
+
+priv fn sl_spill_place_list(mut map: Vec<u32>, hot: [u32], widths: [u8], tw: u8, cur_in: u64) -> Option<u64> {
+    let cur = cur_in
+    for hi in 0..hot.len() {
+        let orig = hot[hi].to_u64()
+        if widths[orig] == tw {
+            let .Some(next) = sl_spill_place(mut map, orig, tw.to_u64(), cur) else { return .None }
+            cur = next
+        }
+    }
+    .Some(cur)
+}
+
+priv fn sl_spill_place_unpicked(
+    mut map: Vec<u32>,
+    mut picked: Vec<bool>,
+    order: [u32],
+    tw: u8,
+    cur_in: u64,
+) -> Option<u64> {
+    let cur = cur_in
+    let w = tw.to_u64()
+    for oi in 0..order.len() {
+        let orig = order[oi].to_u64()
+        if !picked[orig] {
+            picked[orig] = true
+            let .Some(next) = sl_spill_place(mut map, orig, w, cur) else { return .None }
+            cur = next
+        }
+    }
+    .Some(cur)
+}
+
+priv fn sl_spill_fill_gap(mut map: Vec<u32>, mut picked: Vec<bool>, widths: [u8], align_w: u64, cur_in: u64) -> Option<u64> {
+    let n = widths.len()
+    let cur = cur_in
+    let gi: u64 = 0
+    while gi < n && (cur & (align_w - 1)) != 0 {
+        let w = widths[gi].to_u64()
+        if !picked[gi] && w == 1 {
+            picked[gi] = true
+            let .Some(next) = sl_spill_place(mut map, gi, 1, cur) else { return .None }
+            cur = next
+        }
+        gi += w
+    }
+    .Some(cur)
+}
+
+priv fn sl_spill_place_remaining(mut map: Vec<u32>, picked: [bool], widths: [u8], tw: u8, cur_in: u64) -> Option<u64> {
+    let n = widths.len()
+    let cur = cur_in
+    let j: u64 = 0
+    while j < n {
+        let w = widths[j].to_u64()
+        if !picked[j] && widths[j] == tw {
+            let .Some(next) = sl_spill_place(mut map, j, w, cur) else { return .None }
+            cur = next
+        }
+        j += w
+    }
+    .Some(cur)
+}
+
+priv fn sl_spill_place_chained(
+    mut map: Vec<u32>,
+    mut picked: Vec<bool>,
+    acc: SlSpillAcc,
+    hot: [u32],
+    chunks: [SlItem],
+    mut edges: Vec<SlPairEdge>,
+) -> Option<u64> {
+    let n = acc.n
+    let chains = sl_spill_build_chains(n, mut edges, picked.view_of())
+    let cold_seeds: Vec<u32> = []
+    for ci in 0..chunks.len() {
+        let id = chunks[ci].id
+        if !picked[id.to_u64()] { cold_seeds.push(id) }
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(n, false)
+    let ordered: Vec<u32> = Vec.with_capacity<u32>(hot.len())
+    // Place 8B hot chains first (tighter 64-bit LDP/STP imm7 and LDUR/STUR imm9),
+    // fill any odd 8B gap, then place 16B hot chains (128-bit imm7 is twice as wide).
+    sl_spill_emit_chain_order(chains, hot, acc.widths.view_of(), acc.counts.view_of(), 1, mut seen, mut ordered)
+    let .Some(c1) = sl_spill_place_list(mut map, ordered.view_of(), acc.widths.view_of(), 1, 0) else { return .None }
+    let .Some(c2) = sl_spill_fill_gap(mut map, mut picked, acc.widths.view_of(), 2, c1) else { return .None }
+    sl_spill_emit_chain_order(chains, hot, acc.widths.view_of(), acc.counts.view_of(), 2, mut seen, mut ordered)
+    let .Some(c3) = sl_spill_place_list(mut map, ordered.view_of(), acc.widths.view_of(), 2, c2) else { return .None }
+    let cur = c3
+    let tw: u8 = acc.max_unit
+    while tw >= 1 {
+        if !cold_seeds.is_empty() {
+            sl_spill_emit_chain_order(chains, cold_seeds.view_of(), acc.widths.view_of(), acc.counts.view_of(), tw, mut seen, mut ordered)
+            let .Some(cc) = sl_spill_place_unpicked(mut map, mut picked, ordered.view_of(), tw, cur) else { return .None }
+            cur = cc
+        }
+        let .Some(cr) = sl_spill_place_remaining(mut map, picked.view_of(), acc.widths.view_of(), tw, cur) else { return .None }
+        cur = cr
+        tw = tw / 2
+    }
+    .Some(cur)
+}
+
+priv fn sl_spill_place_plain(
+    mut map: Vec<u32>,
+    mut picked: Vec<bool>,
+    widths: [u8],
+    hot: [u32],
+    max_unit: u8,
+    max_w: u64,
+) -> Option<u64> {
+    let cur: u64 = 0
+    if max_unit == 2 {
+        // Place 8B hot slots first (tighter 64-bit LDP/STP imm7 and LDUR/STUR imm9),
+        // then fill any odd 8B gap before 16B hot slots (128-bit imm7 is twice as wide).
+        let .Some(c1) = sl_spill_place_list(mut map, hot, widths, 1, cur) else { return .None }
+        let .Some(c2) = sl_spill_fill_gap(mut map, mut picked, widths, 2, c1) else { return .None }
+        let .Some(c3) = sl_spill_place_list(mut map, hot, widths, 2, c2) else { return .None }
+        cur = c3
+    } else {
+        let tw: u8 = max_unit
+        while tw >= 1 {
+            let .Some(next) = sl_spill_place_list(mut map, hot, widths, tw, cur) else { return .None }
+            cur = next
+            tw = tw / 2
+        }
+        let .Some(cg) = sl_spill_fill_gap(mut map, mut picked, widths, max_w, cur) else { return .None }
+        cur = cg
+    }
+    let tw: u8 = max_unit
+    while tw >= 1 {
+        let .Some(next) = sl_spill_place_remaining(mut map, picked.view_of(), widths, tw, cur) else { return .None }
+        cur = next
+        tw = tw / 2
+    }
+    .Some(cur)
+}
+
+priv fn sl_order_spill_slots(
+    ra: RaFunc,
+    res: RaResult,
+    base_gap: u64,
+    window_bytes: u64,
+    max_unit: u8,
+    high_end: bool,
+    mode: SlSpillMode,
+    mut map: Vec<u32>,
+) -> u64 {
+    let n = res.spill_units.to_u64()
+    if n < 2 || n > 0x0FFF_FFFF || base_gap >= window_bytes { return n }
+    let avail = window_bytes - base_gap
+    let need_bytes = if high_end { align_up_u64(n, 2) * 8 } else { n * 8 }
+    let fits = need_bytes <= avail
+    if avail < 8 || (fits && mode == .Plain) { return n }
+    if fits && n > SL_PAIR_MAX_SLOTS { return n }
+    let acc = SlSpillAcc {
+        counts: Vec.filled<u64>(n, 0),
+        widths: Vec.filled<u8>(n, 1),
+        n,
+        max_unit,
+    }
+    let scan = SlPairScan {
+        recent: [],
+        edges: [],
+        cursor: 0,
+        tick: 0,
+        inst_seq: 0,
+        compacts: 0,
+        full: mode == .Plain || n > SL_PAIR_MAX_SLOTS || max_unit != 2,
+    }
+    if mode == .Paired {
+        if !sl_spill_collect_paired(ra, res, mut acc, mut scan) { return n }
+    } else {
+        if !sl_spill_record_list(res.before_edits.view_of(), mut acc) { return n }
+        if !sl_spill_record_list(res.after_edits.view_of(), mut acc) { return n }
+        for b in 0..res.edge_edits.len() {
+            if !sl_spill_record_list(res.edge_edits[b].view_of(), mut acc) { return n }
+        }
+        if !sl_spill_record_allocs(ra, res, 1, mut acc) { return n }
+    }
+    // Aligned power-of-2 accesses are laminar: fold nested counts into each maximal chunk head.
+    let chunks: Vec<SlItem> = Vec.with_capacity<SlItem>(n)
+    let is_head: Vec<bool> = if mode == .Paired && !scan.edges.is_empty() {
+        Vec.filled<bool>(n, false)
+    } else {
+        []
+    }
+    let track_head = !is_head.is_empty()
+    let max_w: u64 = 1
+    let fi: u64 = 0
+    while fi < n {
+        if track_head { is_head[fi] = true }
+        let w = acc.widths[fi].to_u64()
+        if w > max_w { max_w = w }
+        let sum = acc.counts[fi]
+        for k in 1..w { sum = ra_sat_add(sum, acc.counts[fi + k], SL_ALL_ONES) }
+        acc.counts[fi] = sum
+        if sum > 0 {
+            chunks.push(SlItem { size: w, align: 0, uses: sum, id: fi.to_u32(), is_bucket: false })
+        }
+        fi += w
+    }
+    if chunks.is_empty() { return n }
+    if fits && chunks.len() < 2 { return n }
+    let use_chains = false
+    if track_head {
+        let has_non_adj = sl_spill_filter_edges(mut scan.edges, is_head.view_of(), acc.widths.view_of())
+        if fits && !has_non_adj { return n }
+        use_chains = !scan.edges.is_empty()
+    } else if fits {
+        return n
+    }
+    chunks.sort_by { a, b =>
+        let sc = sl_smith_cmp(a.uses, a.size, b.uses, b.size)
+        if sc > 0 {
+            .Less
+        } else if sc < 0 {
+            .Greater
+        } else if a.size < b.size {
+            .Less
+        } else if a.size > b.size {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    // Both backends round the spill area up to 16 bytes, leaving 1 unit of padding
+    // above the highest slot on `high_end` when all chunks are 8B and `n` is odd.
+    let tail_pad: u64 = if high_end && max_w == 1 && (n & 1) != 0 { 1 } else { 0 }
+    let avail_units = avail / 8
+    if avail_units <= tail_pad { return n }
+    let rem_win = avail_units - tail_pad
+    let hot: Vec<u32> = Vec.with_capacity<u32>(if chunks.len() < rem_win { chunks.len() } else { rem_win })
+    let picked: Vec<bool> = Vec.filled<bool>(n, false)
+    for ci in 0..chunks.len() {
+        if rem_win == 0 { break }
+        let ch = chunks[ci]
+        if ch.size <= rem_win {
+            picked[ch.id.to_u64()] = true
+            hot.push(ch.id)
+            rem_win -= ch.size
+        }
+    }
+    if hot.is_empty() { return n }
+    map.reserve(n)
+    for _ in 0..n { map.push(0) }
+    let placed = if use_chains {
+        sl_spill_place_chained(mut map, mut picked, acc, hot.view_of(), chunks.view_of(), mut scan.edges)
+    } else {
+        sl_spill_place_plain(mut map, mut picked, acc.widths.view_of(), hot.view_of(), max_unit, max_w)
+    }
+    let .Some(cur0) = placed else {
+        map.clear()
+        return n
+    }
+    let cur = cur0
+    if high_end {
+        let top = align_up_u64(cur, max_w)
+        if top > SL_U32_MAX {
+            map.clear()
+            return n
+        }
+        let mi: u64 = 0
+        while mi < n {
+            let w = acc.widths[mi].to_u64()
+            let dst = top - map[mi].to_u64() - w
+            for k in 0..w { map[mi + k] = (dst + k).to_u32() }
+            mi += w
+        }
+        cur = top
+    }
+    if fits && (cur * 8 > avail || !sl_spill_improves_adj(scan.edges.view_of(), acc.widths.view_of(), map.view_of())) {
+        map.clear()
+        return n
+    }
+    cur
+}
+
+/// Pack the hottest aligned spill chunks (by `count / width`) into the `window_bytes`
+/// region near `SP` (or near `FP` when `high_end`), subtracting `base_gap` bytes that
+/// sit between the anchor register and the spill area (outgoing args for `SP`; save
+/// areas, variadic RSA, and alignment padding for `FP`). Preserves chunk alignment
+/// and laminar nesting. Returns the new spill-unit count (`>= res.spill_units`), or
+/// leaves `map` empty and returns `res.spill_units` when no reordering applies.
+pub fn order_spill_slots(
+    ra: RaFunc,
+    res: RaResult,
+    base_gap: u64,
+    window_bytes: u64,
+    max_unit: u8,
+    high_end: bool,
+    mut map: Vec<u32>,
+) -> u64 {
+    sl_order_spill_slots(ra, res, base_gap, window_bytes, max_unit, high_end, .Plain, mut map)
+}
+
+/// Like `order_spill_slots`, but weights accesses by block frequency / PGO weight
+/// and greedily chains co-accessed same-class, same-width, same-direction spill
+/// slots into adjacent offsets (including when all spills already fit in
+/// `window_bytes`) so paired load/store targets such as AArch64 can emit `ldp`/`stp`.
+pub fn order_spill_slots_paired(
+    ra: RaFunc,
+    res: RaResult,
+    base_gap: u64,
+    window_bytes: u64,
+    max_unit: u8,
+    high_end: bool,
+    mut map: Vec<u32>,
+) -> u64 {
+    sl_order_spill_slots(ra, res, base_gap, window_bytes, max_unit, high_end, .Paired, mut map)
+}

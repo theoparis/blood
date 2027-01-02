@@ -1,0 +1,1088 @@
+namespace backend.ll
+
+// Call ABI packing, argument parsing, and direct/indirect call lowering.
+
+priv fn lli_sig_matches_call(m: backend.ir.Module, sid: backend.ir.SigId, cc: backend.ir.CallConv, flat_args: [backend.ir.Val], f: backend.ir.Func, ret_tys: [backend.ir.Ty]) -> bool {
+    let si = sid.idx()
+    if m.sigs[si].cc != cc { return false }
+    if m.sigs[si].rets.len() != ret_tys.len() { return false }
+    for i in 0..ret_tys.len() {
+        if m.sigs[si].rets[i] != ret_tys[i] { return false }
+    }
+    let pc = m.sigs[si].params.len()
+    if m.sigs[si].variadic {
+        if flat_args.len() < pc { return false }
+    } else {
+        if flat_args.len() != pc { return false }
+    }
+    for i in 0..pc {
+        if f.ty_of(flat_args[i]) != m.sigs[si].params[i].ty { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum LliVarTail {
+    Plain,
+    DarwinStack,
+    FullSig,
+}
+
+priv fn lli_variadic_tail_needs_sig(cur: LliCursor, m: backend.ir.Module, fixed_count: u64, arg_params: [backend.ir.Param]) -> LliVarTail fails { Error } {
+    if arg_params.len() <= fixed_count { return .Plain }
+    let has_byval = false
+    let has_abi = false
+    let has_v256 = false
+    for i in fixed_count..arg_params.len() {
+        let p = arg_params[i]
+        if (p.attrs & backend.ir.PATTR_BYVAL) != 0 {
+            has_byval = true
+            has_abi = true
+        } else if (p.attrs & backend.ir.PATTR_GROUP_CONT) != 0 || p.align_log2 > 3 {
+            has_abi = true
+        }
+        if p.ty.is_vec() && p.ty.bits() == 256 {
+            has_v256 = true
+        }
+    }
+    if !has_abi { return .Plain }
+    if lli_is_darwin_arm64(m.triple) {
+        if has_byval {
+            fail lli_unsup(cur, "byval on variadic argument is not supported on Darwin ARM64")
+        }
+        return .DarwinStack
+    }
+    if has_v256 {
+        fail lli_unsup(cur, "variadic call combining byval/aggregate ABI attrs with 256-bit vector is not supported")
+    }
+    .FullSig
+}
+
+priv fn lli_has_vararg_group(params: [backend.ir.Param], fixed_count: u64) -> bool {
+    for i in fixed_count..params.len() {
+        if (params[i].attrs & backend.ir.PATTR_GROUP_CONT) != 0 { return true }
+    }
+    false
+}
+
+/// Convert a scalar ABI slot value (<= 8 bytes) to its exact zero-extended `i64` bit pattern.
+priv fn lli_abi_scalar_to_i64(mut f: backend.ir.Func, blk: backend.ir.BlockId, v: backend.ir.Val, odd_bits: u8) -> backend.ir.Val {
+    let ty = f.ty_of(v)
+    let bits = match ty {
+        .I64 => v,
+        .I1 | .I8 | .I16 | .I32 => f.unary(blk, .ZExt, .I64, v),
+        .F32 => {
+            let i32v = f.unary(blk, .Bitcast, .I32, v)
+            f.unary(blk, .ZExt, .I64, i32v)
+        }
+        .F64 => f.unary(blk, .Bitcast, .I64, v),
+        .Ptr => f.unary(blk, .PtrToInt, .I64, v),
+        _ => v,
+    }
+    if odd_bits != 0 && odd_bits < 64 {
+        let one: u64 = 1
+        let mask = (one << odd_bits.to_u64()) - 1
+        let mv = f.iconst(blk, .I64, mask)
+        return f.bin(blk, .And, .I64, bits, mv)
+    }
+    bits
+}
+
+priv fn lli_or_word(mut f: backend.ir.Func, blk: backend.ir.BlockId, cur: backend.ir.Val, part: backend.ir.Val) -> backend.ir.Val {
+    if cur.id == backend.ir.NONE { part } else { f.bin(blk, .Or, .I64, cur, part) }
+}
+
+/// Pack a flattened Darwin ARM64 variadic aggregate argument into contiguous little-endian `i64`
+/// words when it contains sub-8-byte or non-8-byte-aligned fields (e.g. `[2/3/4 x float]`).
+/// Returns `true` if packed words were appended, `false` to keep the raw flat elements.
+priv fn lli_pack_darwin_vararg_group(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    atid: u32,
+    fields: [LliFlatField],
+    raw_args: [backend.ir.Val],
+    start: u64,
+    align_log2: u8,
+    mut out_args: Vec<backend.ir.Val>,
+    mut out_params: Vec<backend.ir.Param>,
+) -> bool fails { Error } {
+    let fc = fields.len()
+    if fc < 2 { return false }
+    let (sz, _) = lli_ty_layout(ctx, atid)?
+    if sz == 0 { return false }
+    let nwords = (sz + 7) / 8
+    let needs_pack = nwords != fc
+    for k in 0..fc {
+        let vb = f.ty_of(raw_args[start + k]).bytes().to_u64()
+        if vb == 0 || vb > 8 { return false }
+        if vb < 8 || fields[k].off != k * 8 || fields[k].odd_bits != 0 {
+            needs_pack = true
+        }
+    }
+    if !needs_pack { return false }
+    let words: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(nwords)
+    for _ in 0..nwords { words.push(backend.ir.Val.none()) }
+    for k in 0..fc {
+        let fld = fields[k]
+        let v = raw_args[start + k]
+        let eb: u64 = if fld.odd_bits != 0 {
+            (fld.odd_bits.to_u64() + 7) / 8
+        } else {
+            f.ty_of(v).bytes().to_u64()
+        }
+        let bits = lli_abi_scalar_to_i64(mut f, blk, v, fld.odd_bits)
+        let w0 = fld.off / 8
+        let bo = fld.off % 8
+        if w0 < nwords {
+            let lo = if bo == 0 {
+                bits
+            } else {
+                let sh = f.iconst(blk, .I64, bo * 8)
+                f.bin(blk, .Shl, .I64, bits, sh)
+            }
+            let cur = words[w0]
+            words[w0] = lli_or_word(mut f, blk, cur, lo)
+        }
+        if bo + eb > 8 && w0 + 1 < nwords {
+            let rsh = f.iconst(blk, .I64, 64 - bo * 8)
+            let hi = f.bin(blk, .LShr, .I64, bits, rsh)
+            let cur_hi = words[w0 + 1]
+            words[w0 + 1] = lli_or_word(mut f, blk, cur_hi, hi)
+        }
+    }
+    for w in 0..nwords {
+        let wv = if words[w].id == backend.ir.NONE { f.iconst(blk, .I64, 0) } else { words[w] }
+        out_args.push(wv)
+        let pattrs: u16 = if w == 0 { 0 } else { backend.ir.PATTR_GROUP_CONT }
+        let pal: u8 = if w == 0 { align_log2 } else { 0 }
+        out_params.push(backend.ir.Param { ty: .I64, attrs: pattrs, byval_size: 0, align_log2: pal })
+    }
+    true
+}
+
+/// On Darwin ARM64, variadic arguments are always passed on the stack in 8-byte-aligned slots,
+/// and `ir.Sig` cannot carry `PATTR_GROUP_CONT` past `fixed_count` without treating them as
+/// named register args. Pack multi-field variadic aggregates with sub-8-byte elements into `i64`
+/// words so their fields land contiguously at their natural byte offsets.
+priv fn lli_pack_darwin_varargs(
+    ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    is_variadic: bool,
+    fixed_count: u64,
+    mut sc: LliCallScratch,
+) -> bool fails { Error } {
+    if !is_variadic || !lli_is_darwin_arm64(m.triple) { return false }
+    if !lli_has_vararg_group(sc.arg_params.view_of(), fixed_count) { return false }
+    let out_args: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(sc.flat_args.len())
+    let out_params: Vec<backend.ir.Param> = Vec.with_capacity<backend.ir.Param>(sc.arg_params.len())
+    let fi: u64 = 0
+    let any_packed = false
+    for ai in 0..sc.arg_tids.len() {
+        let atid = sc.arg_tids[ai]
+        if lli_to_ir_ty(ctx.types, atid) is .Some(it) {
+            if it != .Void {
+                out_args.push(sc.flat_args[fi])
+                out_params.push(sc.arg_params[fi])
+                fi += 1
+            }
+            continue
+        }
+        let .Some(fields) = lli_flatten_ty(ctx, atid, LLI_MAX_FLAT_SIG)? else {
+            fail lli_unsup(ctx.lex, "unsupported aggregate argument in variadic call")
+        }
+        let fc = fields.len()
+        if fc == 0 { continue }
+        let packed = if fi >= fixed_count && fc >= 2 {
+            let al = sc.arg_params[fi].align_log2
+            lli_pack_darwin_vararg_group(
+                ctx, mut f, blk, atid, fields.view_of(),
+                sc.flat_args.view_of(), fi, al, mut out_args, mut out_params,
+            )?
+        } else {
+            false
+        }
+        if packed {
+            any_packed = true
+        } else {
+            for k in 0..fc {
+                out_args.push(sc.flat_args[fi + k])
+                out_params.push(sc.arg_params[fi + k])
+            }
+        }
+        fi += fc
+    }
+    sc.flat_args = move out_args
+    sc.arg_params = move out_params
+    any_packed
+}
+
+priv fn lli_merge_fixed_abi_attrs(mut dst: Vec<backend.ir.Param>, src: [backend.ir.Param]) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    for i in 0..n {
+        let sp = src[i]
+        let sa = sp.attrs & backend.ir.PATTR_ABI_MASK
+        if sa != 0 || sp.byval_size != 0 || sp.align_log2 != 0 {
+            dst[i].attrs = dst[i].attrs | sa
+            if dst[i].byval_size == 0 && sp.byval_size != 0 {
+                dst[i].byval_size = sp.byval_size
+            }
+            if dst[i].align_log2 == 0 && sp.align_log2 != 0 {
+                dst[i].align_log2 = sp.align_log2
+            }
+        }
+        if (dst[i].attrs & (backend.ir.PATTR_SRET | backend.ir.PATTR_BYVAL)) != 0 || dst[i].ty != .Ptr {
+            dst[i].ptr_align_log2 = 0
+        } else if dst[i].ptr_align_log2 == 0 && sp.ptr_align_log2 != 0 {
+            dst[i].ptr_align_log2 = sp.ptr_align_log2
+        }
+    }
+}
+
+priv fn lli_lower_call(
+    mut ctx: ImportState,
+    mut m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    tail_flags: u8,
+) -> LliVal fails { Error } {
+    let sc = std.mem.replace(mut fctx.call_scratch, lli_call_scratch_new())
+    let res = lli_lower_call_body(mut ctx, mut m, mut f, mut fctx, mut sc, blk, tail_flags)?
+    fctx.call_scratch = move sc
+    res
+}
+
+priv fn lli_pack_call_result(
+    mut ctx: ImportState,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    ret_tid: u32,
+    vals: [backend.ir.Val],
+    fl: u8,
+) -> LliVal fails { Error } {
+    // Keep packed 64-bit vector ABI results raw for musttail calls so no
+    // unpack or repack instructions separate the call from its immediate ret.
+    if (fl & backend.ir.CALL_MUSTTAIL) != 0 && lli_ty_has_vec64(ctx.types, ret_tid) {
+        let start = ctx.multi_pool.len().to_u32()
+        let n = vals.len()
+        for i in 0..n { ctx.multi_pool.push(vals[i]) }
+        return .RawAbi(start, n.to_u32())
+    }
+    lli_unpack_abi_flat(mut ctx, mut f, blk, ret_tid, vals)?
+}
+
+priv fn lli_emit_direct_call(
+    mut ctx: ImportState,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    fid: backend.ir.FuncId,
+    ret_tid: u32,
+    flat_args: [backend.ir.Val],
+    ret_tys: [backend.ir.Ty],
+    fl: u8,
+    ex: u8,
+) -> LliVal fails { Error } {
+    if lli_is_direct_ir_tid(ret_tid) {
+        let rty: backend.ir.Ty = if ret_tid == LLI_TID_VOID { .Void } else { ret_tys[0] }
+        let v = f.call_scalar(blk, fid, flat_args, rty, fl, ex)
+        if ret_tid == LLI_TID_VOID { return .Empty }
+        return .Scalar(v)
+    }
+    let res = f.call(blk, fid, flat_args, ret_tys, fl, ex)
+    lli_pack_call_result(mut ctx, mut f, blk, ret_tid, res, fl)?
+}
+
+priv fn lli_emit_indirect_call(
+    mut ctx: ImportState,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    callee_ptr: backend.ir.Val,
+    sid: backend.ir.SigId,
+    ret_tid: u32,
+    flat_args: [backend.ir.Val],
+    ret_tys: [backend.ir.Ty],
+    fl: u8,
+    ex: u8,
+) -> LliVal fails { Error } {
+    if lli_is_direct_ir_tid(ret_tid) {
+        let rty: backend.ir.Ty = if ret_tid == LLI_TID_VOID { .Void } else { ret_tys[0] }
+        let v = f.call_indirect_scalar(blk, callee_ptr, sid, flat_args, rty, fl, ex)
+        if ret_tid == LLI_TID_VOID { return .Empty }
+        return .Scalar(v)
+    }
+    let res = f.call_indirect(blk, callee_ptr, sid, flat_args, ret_tys, fl, ex)
+    lli_pack_call_result(mut ctx, mut f, blk, ret_tid, res, fl)?
+}
+
+@derive(Copy, Eq, Show)
+priv enum LliCallArgMode {
+    Plain,
+    Intrinsic,
+    InlineAsm,
+}
+
+@derive(Copy, Eq)
+priv struct LliCallArgState {
+    pub params_ready: bool,
+    pub flat_ready: bool,
+    pub arg_imm_mask: u64,
+}
+
+// Backfill zero-attr params for deferred direct-IR tids (void..=ptr; excludes label/token/opaque).
+priv fn lli_backfill_arg_params(mut sc: LliCallScratch) {
+    let n = sc.arg_tids.len()
+    sc.arg_params.reserve(n)
+    for i in 0..n {
+        let tid = sc.arg_tids[i]
+        if tid != LLI_TID_VOID { sc.arg_params.push(backend.ir.Param.plain(lli_prim_ir_ty(tid))) }
+    }
+}
+
+priv fn lli_backfill_args(mut sc: LliCallScratch) {
+    let n = sc.flat_args.len()
+    sc.args.reserve(n)
+    for i in 0..n { let v = sc.flat_args[i]; sc.args.push(.Scalar(v)) }
+}
+
+@inline(always)
+priv fn lli_is_plain_ret_head(src: str, t: LliTok) -> bool {
+    let m = t.meta
+    if m == lli_word_meta(3) || m == lli_word_meta(2) {
+        let b = src.byte(t.start.to_u64())
+        return b == 'i' || (m == lli_word_meta(3) && b == 'p')
+    }
+    m == lli_word_meta(4) && src.byte(t.start.to_u64()) == 'v'
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lli_parse_call_arg_attrs(mut ctx: ImportState) -> LliParsedParamAttrs fails { Error } {
+    let pt = lli_tok(ctx.lex, 0)
+    let ptag = pt.meta & LLI_TOK_KIND_MASK
+    let zero = LliParsedParamAttrs { attrs: 0, noundef: false, nonnull: false, byval_size: 0, deref_bytes: 0, align: 0, byval_align: 0, alignstack: 0 }
+    if ptag == LLI_TAG_STR { return lli_parse_param_attrs(mut ctx)? }
+    if ptag != LLI_TAG_WORD { return zero }
+    let pn = lli_meta_raw_len(pt.meta)
+    if pn < 4 || pn > 23 { return zero }
+    let ps = pt.start.to_u64()
+    let b0 = ctx.lex.src.byte(ps)
+    if b0 < 'a' || b0 > 'z' { return zero }
+    if (pn == 4 && (lli_src_eq(ctx.lex.src, ps, "null", 4) || lli_src_eq(ctx.lex.src, ps, "true", 4))) ||
+       (pn == 5 && lli_src_eq(ctx.lex.src, ps, "false", 5)) { return zero }
+    if pn == 7 && lli_src_eq(ctx.lex.src, ps, "noundef", 7) {
+        let nt = lli_tok(ctx.lex, 1)
+        let ntag = nt.meta & LLI_TOK_KIND_MASK
+        let nb: u8 = if ntag == LLI_TAG_WORD && lli_meta_raw_len(nt.meta) >= 4 { ctx.lex.src.byte(nt.start.to_u64()) } else { 0 }
+        if ntag != LLI_TAG_STR && (nb < 'a' || nb > 'z') {
+            ctx.lex.pos += 1
+            return LliParsedParamAttrs { attrs: 0, noundef: true, nonnull: false, byval_size: 0, deref_bytes: 0, align: 0, byval_align: 0, alignstack: 0 }
+        }
+    }
+    lli_parse_param_attrs(mut ctx)?
+}
+
+// True when the next token begins a source-level ConstantInt or ConstantFP literal
+// (excludes %local, @global, undef, poison, null, and constant expressions).
+@inline(always)
+priv fn lli_is_imm_operand_tok(cur: LliCursor) -> bool {
+    let tok = lli_tok(cur, 0)
+    if (tok.meta & LLI_TOK_KIND_MASK) != LLI_TAG_WORD { return false }
+    let s = tok.start.to_u64()
+    let e = lli_tok_end(cur, tok)
+    if e <= s { return false }
+    let n = e - s
+    let b0 = cur.src.byte(s)
+    if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' { return true }
+    if (b0 == 's' || b0 == 'u') && n > 3 && cur.src.byte(s + 1) == '0' {
+        let b2 = cur.src.byte(s + 2)
+        return b2 == 'x' || b2 == 'X'
+    }
+    if n == 4 && b0 == 't' { return lli_src_eq(cur.src, s, "true", 4) }
+    if n == 5 && b0 == 'f' { return lli_src_eq(cur.src, s, "false", 5) }
+    if n == 15 && b0 == 'z' { return lli_src_eq(cur.src, s, "zeroinitializer", 15) }
+    false
+}
+
+@overflow(wrap)
+priv fn lli_parse_call_args(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    mut sc: LliCallScratch,
+    blk: backend.ir.BlockId,
+    mode: LliCallArgMode,
+) -> LliCallArgState fails { Error } {
+    lli_expect_tag(mut ctx.lex, LLI_TAG_LPAREN, "'(' for call arguments")?
+    sc.args.clear()
+    sc.arg_tids.clear()
+    sc.arg_aligns.clear()
+    sc.arg_params.clear()
+    sc.flat_args.clear()
+    sc.noundef_args.clear()
+    let params_ready = false
+    let flat_ready = mode == .Plain
+    let arg_imm_mask: u64 = 0
+    if lli_tag(ctx.lex, 0) != LLI_TAG_RPAREN {
+        while true {
+            let at = lli_parse_ty(mut ctx)?
+            if at == ctx.prims.meta || (!lli_is_non_half_prim_tid(at) && ctx.types.tys[lli_resolve_ty(ctx.types, at).to_u64()].kind == .Metadata) {
+                let mk = lli_tag(ctx.lex, 0)
+                if mk == LLI_TAG_META || mk == LLI_TAG_META_STR || mk == LLI_TAG_BANG {
+                    lli_skip_meta_node(mut ctx.lex)?
+                } else {
+                    let _ = lli_parse_ty(mut ctx)?
+                    lli_skip_const_val(mut ctx.lex)?
+                }
+            } else {
+                let pa = lli_parse_call_arg_attrs(mut ctx)?
+                let is_imm = mode == .Intrinsic && sc.args.len() < 64 && lli_is_imm_operand_tok(ctx.lex)
+                let check_ce = mode == .Intrinsic && !is_imm && sc.args.len() < 64 &&
+                    (lli_tok(ctx.lex, 0).meta & LLI_TOK_KIND_MASK) == LLI_TAG_WORD
+                if check_ce { ctx.last_const_imm = false }
+                let av = lli_parse_operand(mut ctx, m, mut f, fctx, blk, at)?
+                if mode == .Plain {
+                    let is_direct = lli_is_direct_ir_tid(at)
+                    if params_ready || !is_direct || pa.attrs != 0 || (pa.align | pa.alignstack) != 0 || (pa.deref_bytes | pa.byval_size) != 0 {
+                        if !params_ready { lli_backfill_arg_params(mut sc); params_ready = true }
+                        let pal2: u8 = if pa.attrs == 0 && pa.alignstack == 0 { 0 } else { lli_param_abi_align_log2(ctx.lex, pa)? }
+                        let .Some(_) = lli_push_flat_params(ctx, at, pa, pal2, mut sc.arg_params)? else {
+                            fail lli_unsup(ctx.lex, "unsupported aggregate argument in call")
+                        }
+                    }
+                    sc.arg_tids.push(at)
+                    if pa.noundef && pa.byval_size == 0 && !fctx.pending_facts.is_empty() && av is .Scalar(nsv) {
+                        sc.noundef_args.push(nsv)
+                    }
+                    if flat_ready && is_direct && av is .Scalar(sv) {
+                        sc.flat_args.push(sv)
+                    } else {
+                        if flat_ready { lli_backfill_args(mut sc); flat_ready = false }
+                        sc.args.push(av)
+                    }
+                } else {
+                    if mode == .Intrinsic {
+                        let idx = sc.args.len()
+                        if idx < 64 && (is_imm || (check_ce && ctx.last_const_imm)) {
+                            let one: u64 = 1
+                            arg_imm_mask = arg_imm_mask | (one << idx)
+                        }
+                        sc.arg_aligns.push(pa.align)
+                    }
+                    sc.arg_tids.push(at)
+                    sc.args.push(av)
+                }
+            }
+            if !lli_eat_tag(mut ctx.lex, LLI_TAG_COMMA) { break }
+        }
+    }
+    lli_expect_tag(mut ctx.lex, LLI_TAG_RPAREN, "')' after call arguments")?
+    LliCallArgState { params_ready, flat_ready, arg_imm_mask }
+}
+
+priv fn lli_lower_builtin_call(
+    ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    callee_tok: LliTok,
+    callee_quoted: str,
+    ret_tid: u32,
+    tail_flags: u8,
+    args: [LliVal],
+) -> Option<LliVal> fails { Error } {
+    let callee_is_quoted = lli_tok_quoted(callee_tok)
+    if ctx.opts.math_no_errno && args.len() == 1 {
+        let is_sqrt = if callee_is_quoted { callee_quoted == "sqrt" } else { lli_tok_eq(ctx.lex, callee_tok, "sqrt") }
+        if is_sqrt && (lli_to_ir_ty(ctx.types, ret_tid) ?? .Void) == .F64 {
+            let x = lli_val_as_scalar(ctx, args[0], "sqrt")?
+            if f.ty_of(x) == .F64 { return .Some(.Scalar(f.unary(blk, .FSqrt, .F64, x))) }
+        }
+        let is_sqrtf = if callee_is_quoted { callee_quoted == "sqrtf" } else { lli_tok_eq(ctx.lex, callee_tok, "sqrtf") }
+        if is_sqrtf && (lli_to_ir_ty(ctx.types, ret_tid) ?? .Void) == .F32 {
+            let x = lli_val_as_scalar(ctx, args[0], "sqrtf")?
+            if f.ty_of(x) == .F32 { return .Some(.Scalar(f.unary(blk, .FSqrt, .F32, x))) }
+        }
+    }
+
+    if (tail_flags & backend.ir.CALL_MUSTTAIL) == 0 && args.len() == 4 {
+        let chk_opt: Option<backend.ir.Val> = if callee_is_quoted {
+            if callee_quoted.len() >= 12 && callee_quoted.byte(0) == '_' {
+                lli_lower_mem_chk(ctx.types, m, mut f, blk, callee_quoted, ret_tid, args)
+            } else { .None }
+        } else {
+            let cs = callee_tok.start.to_u64()
+            let ce = lli_tok_end(ctx.lex, callee_tok)
+            let clen = ce - cs
+            if (clen == 12 || clen == 13) && ctx.lex.src.byte(cs) == '_' {
+                let cnv: view str = ctx.lex.src[cs..ce]
+                lli_lower_mem_chk(ctx.types, m, mut f, blk, cnv, ret_tid, args)
+            } else { .None }
+        }
+        if chk_opt is .Some(rv) {
+            if rv.id == backend.ir.NONE { return .Some(.Empty) }
+            return .Some(.Scalar(rv))
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum LliCallRetFact {
+    Plain,
+    EmitRange(LliRangeMeta),
+    EmitNonNull,
+    PendingRange(LliRangeMeta),
+    PendingNonNull,
+}
+
+// Attach an unconditional or deferred return fact to a lowered call result.
+// When `min_inst > 0` (intrinsics), a value defined before `min_inst` is a
+// passthrough of an earlier SSA value: emit `Assume` at `blk` instead of
+// stamping `ValFact` on an earlier dominating def, and skip pending facts so
+// later uses of the original operand are not treated as poison-UB sinks.
+priv fn lli_attach_call_ret_fact(
+    ctx: ImportState,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+    ret_tid: u32,
+    res: LliVal,
+    fact: LliCallRetFact,
+    min_inst: u64,
+) {
+    let fresh = true
+    if min_inst != 0 {
+        fresh = false
+        if res is .Scalar(sv) {
+            if f.def_inst(sv) is .Some(did) {
+                fresh = did.idx() >= min_inst
+            }
+        }
+    }
+    match fact {
+        .Plain => {}
+        .EmitRange(rng) => {
+            if fresh { lli_attach_range_fact(ctx, mut f, blk, ret_tid, res, rng) }
+            else { lli_emit_range_assume(ctx, mut f, blk, ret_tid, res, rng) }
+        }
+        .EmitNonNull => {
+            if fresh { lli_attach_nonnull_fact(ctx.types, mut f, blk, ret_tid, res) }
+            else { lli_emit_nonnull_assume(ctx.types, mut f, blk, ret_tid, res) }
+        }
+        .PendingRange(rng) => {
+            if fresh { lli_record_pending_range(ctx, f, mut fctx, blk, ret_tid, res, rng) }
+        }
+        .PendingNonNull => {
+            if fresh { lli_record_pending_nonnull(ctx.types, f, mut fctx, blk, ret_tid, res) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn lli_lower_call_body(
+    mut ctx: ImportState,
+    mut m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    mut fctx: ImportFuncState,
+    mut sc: LliCallScratch,
+    blk: backend.ir.BlockId,
+    tail_flags: u8,
+) -> LliVal fails { Error } {
+    let cc: backend.ir.CallConv = .C
+    let cc_attrs: u64 = 0
+    let call_noundef = false
+    let call_nonnull = false
+    let h0 = lli_tok(ctx.lex, 0)
+    // Common return types (iN len 2..3, ptr, void) cannot start FMF, cconv, ret attrs, or addrspace.
+    if !lli_is_plain_ret_head(ctx.lex.src, h0) {
+        if h0.meta == lli_word_meta(7) && lli_src_eq(ctx.lex.src, h0.start.to_u64(), "noundef", 7) &&
+           lli_is_plain_ret_head(ctx.lex.src, lli_tok(ctx.lex, 1)) {
+            ctx.lex.pos += 1
+            call_noundef = true
+        } else {
+            lli_skip_fmf(mut ctx.lex)
+            let (pcc, pcca) = lli_parse_cconv(mut ctx)?
+            cc = pcc
+            cc_attrs = pcca
+            let ret_pa = lli_parse_param_attrs(mut ctx)?
+            call_noundef = ret_pa.noundef
+            call_nonnull = ret_pa.nonnull
+            if lli_cur_meta(ctx.lex) == lli_word_meta(9) && lli_eat_kw(mut ctx.lex, "addrspace") {
+                lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LPAREN, LLI_TAG_RPAREN)?
+            }
+        }
+    }
+    let ret_tid = lli_parse_ty(mut ctx)?
+    lli_set_res_tid(mut ctx, ret_tid)
+    // Optional explicit function-type parameter list, e.g. `call i32 (ptr, ...) @printf(...)`.
+    let has_fnty = false
+    let fnty_variadic = false
+    if lli_tag(ctx.lex, 0) == LLI_TAG_LPAREN {
+        has_fnty = true
+        sc.fnty_params.clear()
+        ctx.lex.pos += 1
+        if lli_tag(ctx.lex, 0) != LLI_TAG_RPAREN {
+            while true {
+                if lli_eat_tag(mut ctx.lex, LLI_TAG_ELLIPSIS) {
+                    fnty_variadic = true
+                    break
+                }
+                let pt = lli_parse_ty(mut ctx)?
+                let pa = lli_parse_param_attrs(mut ctx)?
+                let pal2 = lli_param_abi_align_log2(ctx.lex, pa)?
+                let .Some(_) = lli_push_flat_params(ctx, pt, pa, pal2, mut sc.fnty_params)? else {
+                    fail lli_unsup(ctx.lex, "unsupported aggregate param in call function type")
+                }
+                if !lli_eat_tag(mut ctx.lex, LLI_TAG_COMMA) { break }
+            }
+        }
+        lli_expect_tag(mut ctx.lex, LLI_TAG_RPAREN, "')' after call function type")?
+    }
+    // Callee: direct @global (common), inline asm, or indirect pointer.
+    let is_asm = false
+    let asm_sideeffect = false
+    let asm_str = ""
+    let asm_constraints = ""
+    let is_global = false
+    let is_llvm = false
+    let callee_tok = lli_tok_eof()
+    let callee_quoted = ""
+    let callee_ptr = backend.ir.Val.none()
+    let ctok = lli_tok(ctx.lex, 0)
+    let ctag = ctok.meta & LLI_TOK_KIND_MASK
+    if ctag == LLI_TAG_GLOBAL {
+        is_global = true
+        callee_tok = ctok
+        ctx.lex.pos += 1
+        if lli_tok_quoted(callee_tok) {
+            callee_quoted = lli_decode_str(ctx.lex, callee_tok, ctx.lex.pos - 1, "callee symbol")?
+            is_llvm = callee_quoted.starts_with("llvm.")
+        } else {
+            let craw = lli_meta_raw_len(callee_tok.meta)
+            is_llvm = craw >= 5 &&
+                ctx.lex.src.byte(callee_tok.start.to_u64()) == 'l' &&
+                lli_tok_starts_with(ctx.lex, callee_tok, "llvm.")
+        }
+    } else if ctok.meta == lli_word_meta(3) && lli_eat_kw(mut ctx.lex, "asm") {
+        is_asm = true
+        while true {
+            if lli_eat_kw(mut ctx.lex, "sideeffect") {
+                asm_sideeffect = true
+            } else if lli_eat_kw(mut ctx.lex, "alignstack") ||
+                      lli_eat_kw(mut ctx.lex, "inteldialect") ||
+                      lli_eat_kw(mut ctx.lex, "unwind") {
+                continue
+            } else {
+                break
+            }
+        }
+        asm_str = lli_take_ident(mut ctx.lex, .Str, "inline asm string")?
+        lli_expect_tag(mut ctx.lex, LLI_TAG_COMMA, "',' in inline asm")?
+        asm_constraints = lli_take_ident(mut ctx.lex, .Str, "inline asm constraints")?
+    } else {
+        let ptr_tid = ctx.prims.ptr
+        callee_ptr = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, ptr_tid, "indirect callee")?
+    }
+
+    // Fast-skip debug/metadata-only intrinsics.
+    if is_llvm {
+        let skip_intr = if lli_tok_quoted(callee_tok) {
+            callee_quoted.starts_with("llvm.dbg.") || callee_quoted.starts_with("llvm.experimental.noalias.scope.decl")
+        } else {
+            if lli_meta_raw_len(callee_tok.meta) >= 9 {
+                let b5 = ctx.lex.src.byte(callee_tok.start.to_u64() + 5)
+                (b5 == 'd' && lli_tok_starts_with(ctx.lex, callee_tok, "llvm.dbg.")) ||
+                (b5 == 'e' && lli_tok_starts_with(ctx.lex, callee_tok, "llvm.experimental.noalias.scope.decl"))
+            } else {
+                false
+            }
+        }
+        if skip_intr {
+            if ret_tid != LLI_TID_VOID {
+                if lli_tok_quoted(callee_tok) {
+                    lli_need_void_ret(ctx, ret_tid, callee_quoted)?
+                } else {
+                    let cs = callee_tok.start.to_u64()
+                    let ce = lli_tok_end(ctx.lex, callee_tok)
+                    let cnv: view str = ctx.lex.src[cs..ce]
+                    lli_need_void_ret(ctx, ret_tid, cnv)?
+                }
+            }
+            let is_dbg_decl = ctx.meta.dbg.enabled &&
+                !lli_tok_quoted(callee_tok) &&
+                lli_tok_eq(ctx.lex, callee_tok, "llvm.dbg.declare")
+            let decl_opt: Option<LliPendingDbgVar> = if is_dbg_decl {
+                lli_parse_dbg_declare_args(mut ctx, f, fctx, true)?
+            } else {
+                lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LPAREN, LLI_TAG_RPAREN)?
+                .None
+            }
+            while true {
+                let (ok, _) = lli_parse_fn_attr_opt(mut ctx, false)?
+                if !ok { break }
+            }
+            if lli_tag(ctx.lex, 0) == LLI_TAG_LBRACKET { lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LBRACKET, LLI_TAG_RBRACKET)? }
+            if decl_opt is .Some(_) {
+                ctx.meta.dbg.last_dbg_id = LLI_NO_META
+            }
+            lli_skip_trailing_meta(mut ctx)?
+            if decl_opt is .Some(pv0) {
+                let pv = pv0
+                pv.loc_id = ctx.meta.dbg.last_dbg_id
+                ctx.meta.dbg.pending_vars.push(pv)
+            }
+            return .Empty
+        }
+    }
+
+    // Parse call arguments.
+    let arg_mode: LliCallArgMode = if is_llvm { .Intrinsic } else if is_asm { .InlineAsm } else { .Plain }
+    let arg_state = lli_parse_call_args(mut ctx, m, mut f, fctx, mut sc, blk, arg_mode)?
+    let params_ready = arg_state.params_ready
+    let flat_ready = arg_state.flat_ready
+
+    // Trailing call-site fn attrs, operand bundles, metadata.
+    let call_attrs = cc_attrs
+    let call_speculatable = false
+    while true {
+        let atok = lli_tok(ctx.lex, 0)
+        let atag = atok.meta & LLI_TOK_KIND_MASK
+        if atag == LLI_TAG_WORD {
+            let alen = lli_meta_raw_len(atok.meta)
+            if alen < 3 { break }
+            let s0 = atok.start.to_u64()
+            let b0 = ctx.lex.src.byte(s0)
+            // Reject common next-instruction opcodes absent from lli_match_fn_attr.
+            if b0 == 't' || b0 == 'l' || (b0 == 'r' && alen < 8) || (b0 == 'u' && alen != 7) ||
+               (b0 == 's' && (alen == 5 || (alen == 6 && ctx.lex.src.byte(s0 + 1) == 'w'))) ||
+               (b0 == 'c' && alen == 4 && ctx.lex.src.byte(s0 + 1) == 'a') {
+                break
+            }
+        } else if atag != LLI_TAG_ATTR_REF && atag != LLI_TAG_STR {
+            break
+        }
+        let (ok, fa) = lli_parse_fn_attr_opt(mut ctx, false)?
+        if !ok { break }
+        call_attrs = call_attrs | fa.bits
+        if fa.speculatable { call_speculatable = true }
+    }
+    let callee_is_quoted = lli_tok_quoted(callee_tok)
+    if lli_tag(ctx.lex, 0) == LLI_TAG_LBRACKET {
+        let is_assume = is_llvm && (if callee_is_quoted {
+            callee_quoted == "llvm.assume"
+        } else {
+            lli_tok_eq(ctx.lex, callee_tok, "llvm.assume")
+        })
+        if is_assume && f.sep_storage.len() < backend.ir.SEP_STORAGE_CAP && lli_entry_safe_for_sep_storage(f, blk) {
+            lli_parse_assume_bundles(mut ctx, m, mut f, fctx, blk)?
+        } else {
+            lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LBRACKET, LLI_TAG_RBRACKET)?
+        }
+    }
+    let call_rng = LliRangeMeta { valid: false, lo: 0, hi: 0 }
+    if lli_tag(ctx.lex, 0) == LLI_TAG_COMMA {
+        let meta = lli_parse_trailing_meta(mut ctx)?
+        call_rng = meta.rng
+        call_nonnull = call_nonnull || meta.nonnull
+        call_noundef = call_noundef || meta.noundef
+    }
+    let not_musttail = (tail_flags & backend.ir.CALL_MUSTTAIL) == 0
+    let ret_fact: LliCallRetFact = .Plain
+    if not_musttail {
+        if call_rng.valid {
+            if call_noundef { ret_fact = .EmitRange(call_rng) } else { ret_fact = .PendingRange(call_rng) }
+        } else if call_nonnull {
+            if call_noundef { ret_fact = .EmitNonNull } else { ret_fact = .PendingNonNull }
+        }
+    }
+
+    if is_asm {
+        let spec = LliInlineAsm {
+            blk,
+            ret_tid,
+            sideeffect: asm_sideeffect,
+            text: move asm_str,
+            constraints: move asm_constraints,
+            call_attrs,
+            speculatable: call_speculatable,
+        }
+        return lli_lower_inline_asm(mut ctx, mut m, mut f, spec, sc.args, sc.arg_tids)?
+    }
+
+    if is_llvm {
+        if !callee_is_quoted {
+            let cs = callee_tok.start.to_u64()
+            let ce = lli_tok_end(ctx.lex, callee_tok)
+            let cnv: view str = ctx.lex.src[cs..ce]
+            let mres = lli_lower_mem_intrinsic(
+                ctx, mut f, blk, cnv, ret_tid, sc.args, sc.arg_tids, sc.arg_aligns,
+                arg_state.arg_imm_mask,
+            )?
+            if lli_apply_mem_result(mut fctx, mres) {
+                return .Empty
+            }
+        }
+        let cname = if callee_is_quoted { callee_quoted } else { lli_decode_str(ctx.lex, callee_tok, ctx.lex.pos, "callee symbol")? }
+        if !fctx.pending_facts.is_empty() && cname == "llvm.assume" && !sc.args.is_empty() {
+            if sc.args[0] is .Scalar(ac) {
+                lli_flush_poison_sink(ctx, mut f, mut fctx, blk, ac)
+            }
+        }
+        let pre_ni = f.insts.len()
+        let ires = lli_lower_intrinsic(mut ctx, mut m, mut f, mut fctx, blk, cname, ret_tid, sc.args, sc.arg_tids, sc.arg_aligns, arg_state.arg_imm_mask)?
+        if !(ret_fact is .Plain) && !cname.starts_with("llvm.invariant.start") {
+            lli_attach_call_ret_fact(ctx, mut f, mut fctx, blk, ret_tid, ires, ret_fact, pre_ni)
+        }
+        return ires
+    }
+
+    if is_global {
+        let nargs0 = if flat_ready { sc.flat_args.len() } else { sc.args.len() }
+        let may_chk = nargs0 == 4 && not_musttail &&
+            (callee_is_quoted || (lli_meta_raw_len(callee_tok.meta) >= 12 && ctx.lex.src.byte(callee_tok.start.to_u64()) == '_'))
+        if (ctx.opts.math_no_errno && nargs0 == 1) || may_chk {
+            if flat_ready { lli_backfill_args(mut sc) }
+            if lli_lower_builtin_call(ctx, m, mut f, blk, callee_tok, callee_quoted, ret_tid, tail_flags, sc.args)? is .Some(bv) {
+                return bv
+            }
+        }
+    }
+
+    if !lli_flat_ret_tys_into(ctx, ret_tid, mut sc.ret_tys)? {
+        fail lli_unsup(ctx.lex, "unsupported aggregate return type in call (max 4 scalar fields)")
+    }
+
+    if !flat_ready {
+        sc.flat_args.clear()
+        let nargs = sc.args.len()
+        sc.flat_args.reserve(nargs)
+        for i in 0..nargs {
+            let atid = sc.arg_tids[i]
+            let aval = sc.args[i]
+            if lli_is_non_half_prim_tid(atid) && aval is .Scalar(sv) {
+                sc.flat_args.push(sv)
+            } else {
+                lli_val_to_abi_flat(ctx, mut f, blk, atid, aval, mut sc.flat_args)?
+            }
+        }
+    }
+
+    let fl = tail_flags
+    if (call_attrs & backend.ir.FATTR_COLD) != 0 { fl = fl | backend.ir.CALL_COLD }
+    if (call_attrs & backend.ir.FATTR_NORETURN) != 0 { fl = fl | backend.ir.CALL_NORETURN }
+    if (call_attrs & backend.ir.FATTR_RETURNS_TWICE) != 0 { fl = fl | backend.ir.CALL_RETURNS_TWICE }
+    if (call_attrs & backend.ir.FATTR_NOINLINE) != 0 { fl = fl | backend.ir.CALL_NOINLINE }
+    let ex: u8 = 0
+    if (call_attrs & backend.ir.FATTR_ALWAYS_INLINE) != 0 { ex = ex | backend.ir.CALL_EX_ALWAYS_INLINE }
+    if (call_attrs & backend.ir.FATTR_INLINE_HINT) != 0 { ex = ex | backend.ir.CALL_EX_INLINE_HINT }
+    if (call_attrs & backend.ir.FATTR_CONVERGENT) != 0 { ex = ex | backend.ir.CALL_EX_CONVERGENT }
+
+    if !sc.noundef_args.is_empty() && (fl & backend.ir.CALL_MUSTTAIL) == 0 {
+        for i in 0..sc.noundef_args.len() {
+            lli_flush_poison_sink(ctx, mut f, mut fctx, blk, sc.noundef_args[i])
+        }
+    }
+
+    let force_var_sig = false
+    if is_global {
+        let fid_opt: Option<backend.ir.FuncId> = if callee_is_quoted {
+            lli_find_user_func(m, callee_quoted)
+        } else {
+            let cs = callee_tok.start.to_u64()
+            let ce32 = lli_tok_end_u32(ctx.lex, callee_tok)
+            let ce = ce32.to_u64()
+            if lli_span_map_lookup_span(ctx.mod_state.func_spans, ctx.lex.src, cs, ce) is .Some(fid_u32) {
+                .Some(backend.ir.FuncId { id: fid_u32 })
+            } else {
+                let found: Option<backend.ir.FuncId> = {
+                    let cnv: view str = ctx.lex.src[cs..ce]
+                    lli_find_user_func(m, cnv)
+                }
+                if found is .Some(fid) {
+                    lli_span_map_insert(mut ctx.mod_state.func_spans, ctx.lex.src, callee_tok.start, ce32, fid.id)
+                }
+                found
+            }
+        }
+        if fid_opt is .Some(fid) {
+            let fattrs = m.funcs[fid.idx()].attrs
+            if (fattrs & backend.ir.FATTR_CONVERGENT) != 0 { ex = ex | backend.ir.CALL_EX_CONVERGENT }
+            if (fattrs & backend.ir.FATTR_COLD) != 0 { fl = fl | backend.ir.CALL_COLD }
+            if (fattrs & backend.ir.FATTR_NORETURN) != 0 && m.callee_attrs_trusted(fid.idx(), false) {
+                fl = fl | backend.ir.CALL_NORETURN
+            }
+            if (fattrs & backend.ir.FATTR_RETURNS_TWICE) != 0 { fl = fl | backend.ir.CALL_RETURNS_TWICE }
+            let dsig = m.funcs[fid.idx()].sig
+            let dvar = m.sigs[dsig.idx()].variadic
+            let dfpc = m.sigs[dsig.idx()].params.len()
+            if dvar {
+                if !params_ready { lli_backfill_arg_params(mut sc); params_ready = true }
+                let vt = lli_variadic_tail_needs_sig(ctx.lex, m, dfpc, sc.arg_params.view_of())?
+                if vt != .Plain { fctx.va_abi_bound = true }
+                force_var_sig = vt == .FullSig
+            }
+            if !force_var_sig && lli_sig_matches_call(m, dsig, cc, sc.flat_args, f, sc.ret_tys) {
+                if dvar {
+                    if lli_pack_darwin_varargs(ctx, m, mut f, blk, dvar, dfpc, mut sc)? {
+                        fctx.va_abi_bound = true
+                    }
+                }
+                let dres = lli_emit_direct_call(mut ctx, mut f, blk, fid, ret_tid, sc.flat_args, sc.ret_tys, fl, ex)?
+                if (fl & backend.ir.CALL_MUSTTAIL) == 0 && !(ret_fact is .Plain) {
+                    lli_attach_call_ret_fact(ctx, mut f, mut fctx, blk, ret_tid, dres, ret_fact, 0)
+                }
+                return dres
+            }
+            callee_ptr = f.func_addr(blk, fid)
+        } else {
+            // lli_find_user_func already returned .None, so check globals only.
+            let gid_opt: Option<backend.ir.GlobalId> = if callee_is_quoted {
+                m.global_by_name.lookup_str(callee_quoted)
+            } else {
+                let cs = callee_tok.start.to_u64()
+                let ce = lli_tok_end(ctx.lex, callee_tok)
+                let cnv: view str = ctx.lex.src[cs..ce]
+                m.global_by_name.lookup_str(cnv)
+            }
+            let .Some(gid) = gid_opt else {
+                let bad = if callee_is_quoted { callee_quoted } else { lli_decode_str(ctx.lex, callee_tok, ctx.lex.pos, "callee symbol")? }
+                fail lli_malformed(ctx.lex, "unknown global symbol '@$bad'")
+            }
+            callee_ptr = lli_emit_sym_addr(m, mut f, blk, .Global(gid), 0)
+        }
+    }
+
+    if !params_ready { lli_backfill_arg_params(mut sc) }
+    let sid = if has_fnty {
+        let fp = std.mem.replace(mut sc.fnty_params, [])
+        let use_full_var = if fnty_variadic {
+            if force_var_sig {
+                true
+            } else {
+                let vt = lli_variadic_tail_needs_sig(ctx.lex, m, fp.len(), sc.arg_params.view_of())?
+                if vt != .Plain { fctx.va_abi_bound = true }
+                vt == .FullSig
+            }
+        } else {
+            false
+        }
+        let out_sid = if use_full_var {
+            lli_merge_fixed_abi_attrs(mut sc.arg_params, fp.view_of())
+            m.intern_sig_parts(cc, true, sc.arg_params.view_of(), sc.ret_tys.view_of())
+        } else {
+            lli_merge_fixed_abi_attrs(mut fp, sc.arg_params.view_of())
+            if fnty_variadic {
+                if lli_pack_darwin_varargs(ctx, m, mut f, blk, fnty_variadic, fp.len(), mut sc)? {
+                    fctx.va_abi_bound = true
+                }
+            }
+            m.intern_sig_parts(cc, fnty_variadic, fp.view_of(), sc.ret_tys.view_of())
+        }
+        sc.fnty_params = move fp
+        out_sid
+    } else {
+        m.intern_sig_parts(cc, force_var_sig, sc.arg_params.view_of(), sc.ret_tys.view_of())
+    }
+    if cc == .C {
+        if lli_ty_has_scalar_half(ctx.types, ret_tid) {
+            fail lli_unsup(ctx.lex, "scalar half in indirect C calling convention call")
+        }
+        for i in 0..sc.arg_tids.len() {
+            if lli_ty_has_scalar_half(ctx.types, sc.arg_tids[i]) {
+                fail lli_unsup(ctx.lex, "scalar half in indirect C calling convention call")
+            }
+        }
+    }
+    let ires = lli_emit_indirect_call(mut ctx, mut f, blk, callee_ptr, sid, ret_tid, sc.flat_args, sc.ret_tys, fl, ex)?
+    if (fl & backend.ir.CALL_MUSTTAIL) == 0 && !(ret_fact is .Plain) {
+        lli_attach_call_ret_fact(ctx, mut f, mut fctx, blk, ret_tid, ires, ret_fact, 0)
+    }
+    ires
+}
+
+// True iff `blk` is the function entry block and no prior instruction in it can
+// write memory, call out, or diverge/trap before reaching `llvm.assume` (non-volatile
+// loads are permitted because a trapping load cannot precede any later write, and
+// two reads cannot conflict).
+priv fn lli_entry_safe_for_sep_storage(f: backend.ir.Func, blk: backend.ir.BlockId) -> bool {
+    if f.entry.is_none() || blk.id != f.entry.id { return false }
+    let bi = blk.idx()
+    if bi >= f.blocks.len() { return false }
+    let ni = f.blocks[bi].insts.len()
+    for i in 0..ni {
+        let iid = f.blocks[bi].insts[i]
+        if iid.is_none() || iid.idx() >= f.insts.len() { return false }
+        let inst = f.insts[iid.idx()]
+        if inst.op == .Nop || inst.op == .Assume || inst.op == .LifetimeStart || inst.op == .LifetimeEnd {
+            continue
+        }
+        if inst.op == .Load {
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+            continue
+        }
+        if !inst.op.is_pure_notrap() { return false }
+    }
+    true
+}
+
+priv fn lli_parse_sep_storage_args(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+) fails { Error } {
+    let save_pos = ctx.lex.pos
+    ctx.lex.pos += 1
+    let t0 = lli_parse_ty(mut ctx)?
+    if t0 == ctx.prims.ptr && lli_tag(ctx.lex, 0) != LLI_TAG_RPAREN {
+        let a = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, t0, "separate_storage arg 0")?
+        if lli_eat_tag(mut ctx.lex, LLI_TAG_COMMA) {
+            let t1 = lli_parse_ty(mut ctx)?
+            if t1 == ctx.prims.ptr && lli_tag(ctx.lex, 0) != LLI_TAG_RPAREN {
+                let b = lli_parse_scalar_op(mut ctx, m, mut f, fctx, blk, t1, "separate_storage arg 1")?
+                if lli_tag(ctx.lex, 0) == LLI_TAG_RPAREN {
+                    ctx.lex.pos += 1
+                    f.add_sep_storage(a, b)
+                    return
+                }
+            }
+        }
+    }
+    ctx.lex.pos = save_pos
+    lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LPAREN, LLI_TAG_RPAREN)?
+}
+
+// Parse `[ "tag"(...), ... ]` on a safe entry-block `llvm.assume`, recording
+// `"separate_storage"(ptr a, ptr b)` hints and skipping all other bundles.
+priv fn lli_parse_assume_bundles(
+    mut ctx: ImportState,
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    fctx: ImportFuncState,
+    blk: backend.ir.BlockId,
+) fails { Error } {
+    lli_expect_tag(mut ctx.lex, LLI_TAG_LBRACKET, "'[' in operand bundle")?
+    while lli_tag(ctx.lex, 0) != LLI_TAG_RBRACKET {
+        if lli_tag(ctx.lex, 0) != LLI_TAG_STR {
+            fail lli_malformed(ctx.lex, "expected operand bundle tag string")
+        }
+        let tag_tok = lli_tok(ctx.lex, 0)
+        let is_sep = lli_tok_eq(ctx.lex, tag_tok, "separate_storage")
+        ctx.lex.pos += 1
+        if lli_tag(ctx.lex, 0) != LLI_TAG_LPAREN {
+            fail lli_malformed(ctx.lex, "expected '(' after operand bundle tag")
+        }
+        if is_sep && f.sep_storage.len() < backend.ir.SEP_STORAGE_CAP {
+            lli_parse_sep_storage_args(mut ctx, m, mut f, fctx, blk)?
+        } else {
+            lli_skip_balanced_tag(mut ctx.lex, LLI_TAG_LPAREN, LLI_TAG_RPAREN)?
+        }
+        if !lli_eat_tag(mut ctx.lex, LLI_TAG_COMMA) { break }
+    }
+    lli_expect_tag(mut ctx.lex, LLI_TAG_RBRACKET, "']' in operand bundle")?
+}

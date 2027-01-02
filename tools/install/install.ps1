@@ -922,11 +922,44 @@ function Test-BloodStdStoreSlotIntact {
     }
 }
 
+function ConvertTo-BloodCanonicalVersion {
+    <#
+    .SYNOPSIS
+        Validates a canonical X.Y.Z version string (matching install.sh is_semver)
+        with at most one leading lowercase 'v', ASCII digits only, and no leading
+        zeros, prerelease suffix, build metadata, or surrounding whitespace.
+        Returns the normalized X.Y.Z string, or $null when invalid.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+
+    if ([string]::IsNullOrEmpty($Version)) { return $null }
+    if ($Version -cmatch '\Av?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
+        return $Matches[1]
+    }
+    return $null
+}
+
+function Test-BloodRepoSlug {
+    <#
+    .SYNOPSIS
+        Validates a GitHub 'owner/repo' slug without '.' or '..' path segments.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Repo)
+
+    if ([string]::IsNullOrEmpty($Repo)) { return $false }
+    if ($Repo -cnotmatch '\A([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)\z') { return $false }
+    $owner = $Matches[1]
+    $name = $Matches[2]
+    if ($Repo.Contains('..') -or $owner -eq '.' -or $name -eq '.') { return $false }
+    return $true
+}
+
 function Select-BloodReleaseTag {
     <#
     .SYNOPSIS
-        Extracts the first non-draft, non-prerelease tag_name from a GitHub releases API response
-        safely under Set-StrictMode -Version Latest without throwing PropertyNotFoundException
+        Extracts the first non-draft, non-prerelease canonical X.Y.Z (optional single
+        leading 'v') tag_name from a GitHub releases API response safely under
+        Set-StrictMode -Version Latest without throwing PropertyNotFoundException
         on empty arrays, $null, or objects lacking draft/prerelease/tag_name/assets properties.
         When -WindowsArch is set, also requires a matching blood-<ver>-windows-<arch>.zip asset.
     #>
@@ -949,9 +982,10 @@ function Select-BloodReleaseTag {
         if ($null -eq $tagProp) { continue }
         $tagVal = [string]$tagProp.Value
         if ([string]::IsNullOrWhiteSpace($tagVal)) { continue }
-        $tag = $tagVal.Trim()
+        $ver = ConvertTo-BloodCanonicalVersion -Version $tagVal
+        if ($null -eq $ver) { continue }
+        $tag = $tagVal
         if ($checkZip) {
-            $ver = $tag.TrimStart('v')
             $wantZip = "blood-$ver-windows-$WindowsArch.zip"
             $assetsProp = $item.PSObject.Properties['assets']
             if ($null -eq $assetsProp -or $null -eq $assetsProp.Value) { continue }
@@ -1206,7 +1240,10 @@ function Assert-BloodHttpsUrl {
 }
 
 function Get-BloodGitHubHeaders {
-    param([string]$TargetUrl = "")
+    param(
+        [string]$TargetUrl = "",
+        [string]$Repo = ""
+    )
 
     $headers = @{
         "User-Agent" = "blood-windows-installer/1.0"
@@ -1214,13 +1251,35 @@ function Get-BloodGitHubHeaders {
     }
     $token = $env:GITHUB_TOKEN
     if ([string]::IsNullOrWhiteSpace($token)) { $token = $env:GH_TOKEN }
-    if (-not [string]::IsNullOrWhiteSpace($token)) {
-        $allowAuth = [string]::IsNullOrWhiteSpace($TargetUrl)
-        if (-not $allowAuth) {
-            $u = $null
-            if ([Uri]::TryCreate($TargetUrl, [UriKind]::Absolute, [ref]$u)) {
-                $h = $u.Host.ToLowerInvariant()
-                if ($h -eq "api.github.com" -or $h -eq "github.com") {
+    if (-not [string]::IsNullOrWhiteSpace($token) -and
+        -not [string]::IsNullOrWhiteSpace($TargetUrl) -and
+        (Test-BloodRepoSlug -Repo $Repo)) {
+        $allowAuth = $false
+        $u = $null
+        if ([Uri]::TryCreate($TargetUrl, [UriKind]::Absolute, [ref]$u) -and
+            $u.Scheme.Equals("https", [System.StringComparison]::OrdinalIgnoreCase) -and
+            $u.IsDefaultPort -and
+            [string]::IsNullOrEmpty($u.UserInfo) -and
+            [string]::IsNullOrEmpty($u.Fragment) -and
+            -not $TargetUrl.Contains('#') -and
+            -not $TargetUrl.Contains('\') -and
+            -not $TargetUrl.Contains('%') -and
+            -not $u.AbsolutePath.Contains('%') -and
+            $TargetUrl -notmatch '/\.\.?(?:/|\?|\z)') {
+            $h = $u.Host.ToLowerInvariant()
+            $p = $u.AbsolutePath
+            if ($h -eq "api.github.com") {
+                $apiPrefix = "/repos/$Repo/releases"
+                if ($p.Equals($apiPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $p.Equals("$apiPrefix/latest", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $allowAuth = $true
+                }
+            } elseif ($h -eq "github.com") {
+                $dlPrefix = "/$Repo/releases/download/"
+                if ([string]::IsNullOrEmpty($u.Query) -and
+                    -not $TargetUrl.Contains('?') -and
+                    $p.StartsWith($dlPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+                    $p.Length -gt $dlPrefix.Length) {
                     $allowAuth = $true
                 }
             }
@@ -1295,11 +1354,11 @@ function Resolve-BloodInitialArchiveVersion {
     )
 
     if (-not (Test-BloodVersionUnresolved -Version $Version)) {
-        $trimmed = $Version.Trim()
-        if ($trimmed -match '^[vV][0-9]') {
-            return $trimmed.Substring(1)
+        $canon = ConvertTo-BloodCanonicalVersion -Version $Version
+        if ($null -eq $canon) {
+            throw "Invalid -Version '$Version': expected X.Y.Z (e.g. 0.1.0)."
         }
-        return $trimmed
+        return $canon
     }
     $fromName = Get-BloodVersionFromArchiveName -ArchiveFileName $ArchiveFileName
     if (-not [string]::IsNullOrWhiteSpace($fromName)) {
@@ -1359,15 +1418,15 @@ function Resolve-BloodReleaseDownloadUrls {
         }
     }
 
-    if ($Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z' -or $Repo.Contains('..')) {
+    if (-not (Test-BloodRepoSlug -Repo $Repo)) {
         throw "Invalid -Repo '$Repo': expected a GitHub 'owner/repo' slug."
     }
 
-    Enable-BloodTls12
-    $resolvedVer = $Version.Trim()
-    if (Test-BloodVersionUnresolved -Version $resolvedVer) {
+    $resolvedVer = $null
+    if (Test-BloodVersionUnresolved -Version $Version) {
+        Enable-BloodTls12
         $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-        $headers = Get-BloodGitHubHeaders -TargetUrl $apiUrl
+        $headers = Get-BloodGitHubHeaders -TargetUrl $apiUrl -Repo $Repo
         $prevProgress = $ProgressPreference
         $ProgressPreference = 'SilentlyContinue'
         $resolvedTag = $null
@@ -1406,21 +1465,30 @@ function Resolve-BloodReleaseDownloadUrls {
         if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
             throw "Could not resolve latest release tag with a windows-$canonArch ZIP from $apiUrl (or non-draft, non-prerelease fallback releases)."
         }
-        $resolvedVer = $resolvedTag.TrimStart('v')
+        $resolvedVer = ConvertTo-BloodCanonicalVersion -Version $resolvedTag
+        if ($null -eq $resolvedVer) {
+            throw "Invalid release tag '$resolvedTag': expected X.Y.Z (e.g. 0.1.0)."
+        }
     } else {
-        $resolvedVer = $resolvedVer.TrimStart('v')
+        $resolvedVer = ConvertTo-BloodCanonicalVersion -Version $Version
+        if ($null -eq $resolvedVer) {
+            throw "Invalid -Version '$Version': expected X.Y.Z (e.g. 0.1.0)."
+        }
     }
 
     $tag = "v$resolvedVer"
     $archiveName = "blood-$resolvedVer-windows-$canonArch.zip"
     $base = "https://github.com/$Repo/releases/download/$tag"
-    $finalChkUrl = if ([string]::IsNullOrWhiteSpace($ChecksumsUrl)) { "$base/SHA256SUMS.txt" } else { $ChecksumsUrl }
-    [void](Assert-BloodHttpsUrl -Url "$base/$archiveName" -Label "ArchiveUrl")
-    [void](Assert-BloodHttpsUrl -Url $finalChkUrl -Label "ChecksumsUrl")
+    $finalArchiveUrl = "$base/$archiveName"
+    $usesDefaultChecksums = [string]::IsNullOrWhiteSpace($ChecksumsUrl)
+    $finalChkUrl = if ($usesDefaultChecksums) { "$base/SHA256SUMS.txt" } else { $ChecksumsUrl }
+    if (-not $usesDefaultChecksums) {
+        [void](Assert-BloodHttpsUrl -Url $finalChkUrl -Label "ChecksumsUrl")
+    }
     return [pscustomobject]@{
         Version      = $resolvedVer
         ArchiveName  = $archiveName
-        ArchiveUrl   = "$base/$archiveName"
+        ArchiveUrl   = $finalArchiveUrl
         ChecksumsUrl = $finalChkUrl
     }
 }
@@ -2236,6 +2304,14 @@ function Invoke-BloodInstall {
         [string]$EnvRegistrySubKey = "Environment"
     )
 
+    if (-not (Test-BloodVersionUnresolved -Version $Version)) {
+        $canonVersion = ConvertTo-BloodCanonicalVersion -Version $Version
+        if ($null -eq $canonVersion) {
+            throw "Invalid -Version '$Version': expected X.Y.Z (e.g. 0.1.0)."
+        }
+        $Version = $canonVersion
+    }
+
     $normalizedExpectedSha = ""
     if ($PSBoundParameters.ContainsKey('ExpectedSha256') -or -not [string]::IsNullOrEmpty($ExpectedSha256)) {
         if ($null -eq $ExpectedSha256 -or $ExpectedSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
@@ -2374,17 +2450,20 @@ function Invoke-BloodInstall {
 
             $archiveFileName = [System.IO.Path]::GetFileName($urls.ArchiveName)
             $downloadTemp = New-BloodPrivateDownloadDirectory
-            # Release tags may contain path components; keep the published name
-            # only for checksum lookup and the receipt, never for local staging.
+            # Keep the published archive name only for checksum lookup and the
+            # receipt, never for local staging.
             $localArchive = Join-Path $downloadTemp "archive.zip"
             $localChecksums = Join-Path $downloadTemp "SHA256SUMS.txt"
+            $isDefaultRelease = [string]::IsNullOrWhiteSpace($ArchiveUrl)
+            $chkAuthRepo = if ($isDefaultRelease -and [string]::IsNullOrWhiteSpace($ChecksumsUrl)) { $Repo } else { "" }
+            $arcAuthRepo = if ($isDefaultRelease) { $Repo } else { "" }
 
             Enable-BloodTls12
             $prevProgress = $ProgressPreference
             $ProgressPreference = 'SilentlyContinue'
             try {
                 Write-Host "Downloading $($urls.ChecksumsUrl) ..."
-                $chkHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ChecksumsUrl
+                $chkHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ChecksumsUrl -Repo $chkAuthRepo
                 Invoke-WebRequest -Uri $urls.ChecksumsUrl -OutFile $localChecksums -Headers $chkHeaders -UseBasicParsing
                 $checksumsText = [System.IO.File]::ReadAllText($localChecksums)
                 $expectedSha = Find-BloodArchiveChecksum -ChecksumsContent $checksumsText -ArchiveFileName $archiveFileName
@@ -2401,7 +2480,7 @@ function Invoke-BloodInstall {
                     throw "SHA-256 mismatch for '$archiveFileName'! Release SHA256SUMS.txt has $expectedSha, expected manifest digest $normalizedExpectedSha. Aborting before download."
                 }
                 Write-Host "Downloading $($urls.ArchiveUrl) ..."
-                $arcHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ArchiveUrl
+                $arcHeaders = Get-BloodGitHubHeaders -TargetUrl $urls.ArchiveUrl -Repo $arcAuthRepo
                 Invoke-WebRequest -Uri $urls.ArchiveUrl -OutFile $localArchive -Headers $arcHeaders -UseBasicParsing
             } finally {
                 $ProgressPreference = $prevProgress

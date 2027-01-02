@@ -1,0 +1,614 @@
+/// Advisory warm-wave prefetching and prior-read / link-output pre-admission for `ReadyFrontier`.
+namespace blood.query
+
+priv fn can_pre_admit_prior(cache: Cache, wave: Wave) -> bool {
+    cache.parent is .Some(_) && !(cache.mode is .Cold) && !wave.reconcile &&
+        !wave_is_dirty(wave) && wave.gap is .None && wave.dag.loan is .None
+}
+
+priv fn can_pre_admit_link(cache: Cache, wave: Wave) -> bool {
+    can_pre_admit_prior(cache, wave) &&
+        !cache.options_changed && !cache.instance_changed &&
+        !(cache.seed is .Some(_) && seed_phase_stale(cache, .Link)) &&
+        wave.planner.pin is .None
+}
+
+/// Before an unaffected `.Link` claim replays, speculatively wait on the small set of
+/// uncomputed products a ranked dirty edit invalidated that the link's prior memo read
+/// (`Instance.CheckedUnit` / `.Calls`), so their changed or equal outputs settle first.
+priv fn frontier_await_ranked_dirty_link_deps<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, stage: S,
+    at: blood_core.SnapshotId, i: u64, p: blood_core.Product
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if !wave.ranked || wave.invalidated.len() == 0 || wave.invalidated.len() > RANKED_LINK_DIRTY_MAX ||
+        wave.invalidated.contains(p) { return false }
+    try {
+        let p_ord = cache.ordinals.find(task_subject(p.subject, p.specialization))?
+        if p_ord == 0 { return false }
+        let link_task = (p_ord.to_u64() << 4) | phase_code(p.phase)
+        let ids: Vec<blood_core.DefId> = []
+        let seen_ids = Set.new<blood_core.DefId>()
+        for inv in wave.invalidated.items_view() {
+            if wave.computed.contains(inv) { continue }
+            let .Member(id) = inv.subject else { continue }
+            if wave.removed.contains(id) { continue }
+            if seen_ids.insert(id) { ids.push(id) }
+        }
+        let deps: Vec<blood_core.Product> = []
+        let seen_deps = Set.new<blood_core.Product>()
+        for id in ids {
+            let inst = member_product(id, .Instance)
+            if wave.computed.contains(inst) { continue }
+            let inst_ord = cache.ordinals.find(task_subject(.Member(id), .None))?
+            if inst_ord == 0 { continue }
+            let probe = blood_core.Probe { domain: wave.domains.at(.Instance), product: inst }
+            let .Some((at_row, slot)) = read_memo_slot(mut cache, probe)? else { continue }
+            let inst_task = ((inst_ord.to_u64() << 4) | phase_code(.Instance)).to_u32()
+            let checked: Option<blood_core.ContentDigest> = .None
+            let calls: Option<blood_core.ContentDigest> = .None
+            for saved in cache.rows[at_row].memos[slot].outputs {
+                if saved.facet is .CheckedUnit { checked = .Some(saved.blob.digest) }
+                else if saved.facet is .Calls { calls = .Some(saved.blob.digest) }
+            }
+            let linked = false
+            if checked is .Some(digest) {
+                for reader in readers(mut cache, .Output { task: inst_task, facet: .CheckedUnit, seen: .Present(digest) })? {
+                    if reader == link_task { linked = true; break }
+                }
+            }
+            if !linked && calls is .Some(digest) {
+                for reader in readers(mut cache, .Output { task: inst_task, facet: .Calls, seen: .Present(digest) })? {
+                    if reader == link_task { linked = true; break }
+                }
+            }
+            if !linked { continue }
+            let phases: Vec<blood_core.Phase> = []
+            if joint_offers(stage, at, inst) {
+                phases.push(.Contract)
+                phases.push(.Check)
+                phases.push(.Access)
+            }
+            phases.push(.Instance)
+            for phase in phases {
+                let dep = member_product(id, phase)
+                if wave.computed.contains(dep) || wave.target_affected.contains(dep) { continue }
+                if f.index.get_cloned(dep) is .Some(ex) && f.todo[ex].kind is .Dropped { continue }
+                if seen_deps.insert(dep) { deps.push(dep) }
+            }
+        }
+        if deps.len() == 0 { return false }
+        let waited = frontier_await_hints_as(mut f, wave, i, deps.view_of(), true)
+        if waited {
+            for dep in deps {
+                if dep.phase is .Instance { note_link_fresh_inst(mut f, i, dep) }
+            }
+        }
+        waited
+    } catch { fault => fail QueryFault.Cache(fault) }
+}
+
+/// Batch-fault non-resident K2 inputs from a prior `.Link` memo in one descriptor open.
+/// Strictly a prefetch: errors are ignored here so only reads `stage_link` actually makes
+/// can surface faults, a failed batch open still copies the resident prefix without retrying
+/// the open, and no observation is recorded.
+priv fn pre_admit_link_inputs(mut owner: blood.store_v2.Session, mut wave: Wave, keys: [blood_core.InputKey]) needs { std.sys.Fs } {
+    if keys.len == 0 { return }
+    let fence = owner.view().fence()
+    let at = fence.head
+    let to_admit: Vec<blood_core.InputKey> = []
+    let seen = Set.new<blood_core.InputKey>()
+    for key in keys {
+        if !seen.insert(key) { continue }
+        if wave_memo_inputs_fresh(wave, fence) && wave.admitted.contains(key) { continue }
+        if (try blood_core.SnapshotSource.fetch(owner.view(), at, key)) is .Ok { value } && value.stability is .Sealed { continue }
+        to_admit.push(key)
+        if to_admit.len() >= LINK_PREADMIT_INPUT_LIMIT { break }
+    }
+    if to_admit.len() == 0 { return }
+    let admit_res: Option<()> = try blood.store_v2.Session.admit_inputs(mut owner, to_admit.view_of())
+    let admit_ok = admit_res is .Some(_)
+    for key in to_admit {
+        if !admit_ok && (try blood_core.SnapshotSource.fetch(owner.view(), at, key)).is_err() { break }
+        if (try frontier_input(mut owner, mut wave, key)).is_err() { break }
+    }
+}
+
+/// Prefetch is worthwhile only on a warm image with a parallel task pool.
+priv fn prefetch_can_run(cache: Cache) -> bool {
+    if cache.mode is .Cold || cache.image is .None { return false }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.Tasks.width() }
+    width > 1
+}
+
+/// Records an unseen unloaded leaf page while returning the lookup-only ordinal.
+priv fn prefetch_record_page(mut cache: Cache, p: blood_core.Product, skip: bool, mut seen_pages: Set<u32>, mut pages: Vec<u32>) -> u32 needs { std.sys.Fs } {
+    if skip { return 0u32 }
+    let ord: u32 = (try cache.ordinals.find(task_subject(p.subject, p.specialization))).ok() ?? 0u32
+    if ord == 0 || cache.index.contains(ord) { return ord }
+    let page = pg_page_of(ord)
+    if cache.loaded.contains(page) || !seen_pages.insert(page) { return ord }
+    pages.push(page)
+    ord
+}
+
+/// Finds the memo slot for `p` inside an already indexed ordinal row.
+priv fn prefetch_memo_index(cache: Cache, wave: Wave, ord: u32, p: blood_core.Product) -> Option<(u64, u64)> {
+    let Option.Some(at) = cache.index.get_cloned(ord) else { return .None }
+    let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
+    let mi: u64 = cache.rows[at].memos.len()
+    for j in 0..cache.rows[at].memos.len() {
+        if cache.rows[at].memos[j].probe == probe { mi = j; break }
+    }
+    if mi >= cache.rows[at].memos.len() { return .None }
+    .Some((at, mi))
+}
+
+/// Queues one unseen unloaded answer block for the parallel prefetch pass.
+priv fn prefetch_queue_block(cache: Cache, okey: blood_core.OutputKey, bid: u32, mut seen_blocks: Set<u32>, mut blocks: Vec<u32>) {
+    if bid == 0 || bid == INLINE_EMPTY_DIAG_BLOCK || cache.blocks.contains(bid) || cache.objects.contains(okey) { return }
+    if !seen_blocks.insert(bid) { return }
+    blocks.push(bid)
+}
+
+/// Loads the queued leaf pages in parallel; `false` on a decode fault.
+priv fn prefetch_flush_pages(mut cache: Cache, pages: [u32]) -> bool needs { std.sys.Fs } {
+    if pages.len() >= PAGE_PARALLEL_MIN {
+        if (try prefetch_leaves(mut cache, pages)).is_err() { return false }
+    }
+    true
+}
+
+/// Advisory parallel prefetch of unloaded memo leaf pages for `products`. Already-indexed ordinals
+/// and loaded pages are skipped by `prefetch_record_page`.
+priv fn prefetch_product_pages(
+    mut cache: Cache, products: [blood_core.Product],
+) needs { std.sys.Fs } {
+    if products.len() < PAGE_PARALLEL_MIN || !prefetch_can_run(cache) { return }
+    let seen_pages = Set.new<u32>()
+    let pages: Vec<u32> = Vec.with_capacity(products.len())
+    for p in products {
+        let _ = prefetch_record_page(mut cache, p, false, mut seen_pages, mut pages)
+    }
+    let _ = prefetch_flush_pages(mut cache, pages.view_of())
+}
+
+/// Decodes the queued answer blocks in parallel; faults stay advisory.
+priv fn prefetch_flush_blocks(mut cache: Cache, blocks: [u32]) needs { std.sys.Fs } {
+    if blocks.len() >= BLOCK_PREFETCH_MIN {
+        let _ = (try prefetch_blocks(mut cache, blocks)).ok()
+    }
+}
+
+/// Advisory prefetch of the leaf pages and unloaded answer blocks behind the prior `.Link`
+/// output keys about to be pre-admitted. Lookup-only and best-effort like
+/// `QuerySession.prefetch_outputs`: absent ordinals, damaged spans and decode failures are
+/// skipped so the caller's exact reads still report any `CacheFault` in access order, and no
+/// ordinal is ever interned on a `.ReadOnly` wave.
+priv fn prefetch_link_outputs(mut cache: Cache, wave: Wave, keys: [blood_core.OutputKey]) needs { std.sys.Fs } {
+    if keys.len() == 0 || !prefetch_can_run(cache) { return }
+    let pages: Vec<u32> = Vec.with_capacity(keys.len())
+    let ords: Vec<u32> = Vec.with_capacity(keys.len())
+    let seen_pages = Set.new<u32>()
+    for key in keys {
+        let p = key.provider
+        let computed = wave.computed.contains(p)
+        let skip_ord = computed && !wave.lazy_facets.contains(key)
+        ords.push(prefetch_record_page(mut cache, p, skip_ord, mut seen_pages, mut pages))
+    }
+    if !prefetch_flush_pages(mut cache, pages.view_of()) { return }
+    let blocks: Vec<u32> = []
+    let seen_blocks = Set.new<u32>()
+    for ki in 0..keys.len() {
+        let ord = ords[ki]
+        if ord == 0 { continue }
+        let key = keys[ki]
+        let p = key.provider
+        let Option.Some((at, mi)) = prefetch_memo_index(cache, wave, ord, p) else { continue }
+        for saved in cache.rows[at].memos[mi].outputs {
+            if saved.facet != key.facet { continue }
+            prefetch_queue_block(cache, output_key(p, saved.facet), saved.blob.block, mut seen_blocks, mut blocks)
+        }
+    }
+    prefetch_flush_blocks(mut cache, blocks.view_of())
+}
+
+/// Serve clean facets into `f.saved` or speculatively enqueue unresolved prior `.Link` output
+/// producers before the link producer's first pass. Returns `true` if claim `i` now waits on
+/// at least one pre-admitted producer.
+fn ReadyFrontier.pre_admit_link_outputs<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, owner: blood.store_v2.Session,
+    mut wave: Wave, stage: S, i: u64, p: blood_core.Product, keys: [blood_core.OutputKey]
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if keys.len == 0 { return false }
+    prefetch_link_outputs(mut cache, wave, keys)
+    let depth = f.todo[i].depth + 1
+    let at = owner.view().fence().head
+    let pre_seen = Set.new<blood_core.Product>()
+    let changed_seeded = Set.new<blood_core.DefId>()
+    let enqueued: u64 = 0
+    let ranked_dirty = wave.ranked && wave.invalidated.len() != 0
+    let clean_deps: Vec<blood_core.Product> = []
+    for key in keys {
+        if enqueued >= LINK_PREADMIT_OUTPUT_LIMIT { break }
+        let dep = key.provider
+        if dep == p { continue }
+        if dep.subject is .Member(id) && wave.removed.contains(id) { continue }
+        if wave.target_affected.contains(dep) { continue }
+        if cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase) { continue }
+        if member_rank(dep.phase) >= member_rank(.Link) { continue }
+        if key.facet is .CheckedUnit && wave.dropped_units.contains(dep) { continue }
+        // Propagate `Cache` (so `engine` retries cold) and fatal store/invariant faults
+        // (including `Unavailable`), matching `scan_link_prior`, `replay_task`, `prior_ring`,
+        // and `f.restore`. Skip a hint only on non-cache per-claim missing-entry faults.
+        match (try frontier_facet(mut f, mut cache, mut wave, key)) {
+            .Ok { value: true } => continue
+            .Ok { value: false } => ()
+            .Err(QueryFault.MissingMemo) | .Err(QueryFault.MissingFacet) => continue
+            .Err(fault) => fail fault
+        }
+        if !pre_seen.insert(dep) { continue }
+        if f.index.get_cloned(dep) is .Some(existing) && f.todo[existing].kind is .Dropped { continue }
+        if ranked_dirty && !(wave.invalidated.contains(dep) && !wave.computed.contains(dep)) {
+            if enqueued + clean_deps.len() < LINK_PREADMIT_OUTPUT_LIMIT { clean_deps.push(dep) }
+            continue
+        }
+        f.pre_admit_link_enqueue(mut wave, stage, at, i, dep, depth, mut changed_seeded)
+        enqueued += 1
+    }
+    if ranked_dirty {
+        for dep in clean_deps {
+            if enqueued >= LINK_PREADMIT_OUTPUT_LIMIT { break }
+            f.pre_admit_link_enqueue(mut wave, stage, at, i, dep, depth, mut changed_seeded)
+            enqueued += 1
+        }
+    }
+    enqueued != 0
+}
+
+/// Seed a directly edited member's lower phases and speculatively enqueue `dep` for claim `i`.
+priv fn ReadyFrontier.pre_admit_link_enqueue<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut wave: Wave, stage: S, at: blood_core.SnapshotId,
+    i: u64, dep: blood_core.Product, depth: u64, mut changed_seeded: Set<blood_core.DefId>
+) {
+    // Seed a directly edited member's own lower phases (for joint-offering stages) so
+    // they settle first in ascending band order and unchanged callers cut off on replay.
+    if (wave.selection || wave.publication is .ReadOnly) &&
+        dep.phase is .Instance | .Unit | .CountedUnit &&
+        dep.subject is .Member(id) && changed_seeded.insert(id) &&
+        (wave.changed.contains(blood.store_v2.member(id, .Form)) ||
+            wave.changed.contains(blood.store_v2.member(id, .Binding))) &&
+        joint_offers(stage, at, member_product(id, .Instance)) {
+        for phase in [blood_core.Phase.Contract, blood_core.Phase.Check, blood_core.Phase.Access] {
+            let seed_p = member_product(id, phase)
+            if wave.computed.contains(seed_p) || wave.target_affected.contains(seed_p) { continue }
+            if f.index.get_cloned(seed_p) is .Some(ex) && f.todo[ex].kind is .Dropped { continue }
+            let _ = f.enqueue_as(seed_p, depth + 1, true)
+        }
+    }
+    let n = f.enqueue_as(dep, depth, true)
+    f.todo[i].needs += 1
+    f.todo[n].readers.push(i)
+}
+
+/// Restore unaffected retained operands (when `restore` is set) and pre-admit missing prior
+/// `.Link` dependencies as speculative hints once before `stage_link`'s first attempt.
+priv fn frontier_pre_admit_link<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session,
+    mut wave: Wave, stage: S, i: u64, p: blood_core.Product, restore: bool
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    f.todo[i].ahead = .Released
+    let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+    let found = try { read_memo_slot(mut cache, probe)? }
+        catch { fault => fail QueryFault.Cache(fault) }
+    let .Some((row, slot)) = found else {
+        let _ = f.link_fresh.remove(i)
+        return false
+    }
+    let empty = cache.rows[row].memos[slot].reads.len() == 0 ||
+        cache.rows[row].memos[slot].outputs.len() == 0 ||
+        cache.rows[row].memos[slot].peers.len() != 0
+    if empty {
+        let _ = f.link_fresh.remove(i)
+        if restore && cache.rows[row].memos[slot].operands.len() != 0 {
+            let prior = cache.rows[row].memos[slot]
+            try { restore_operands(mut cache, mut wave, mut f.saved, prior)? } catch { fault => fail QueryFault.Cache(fault) }
+        }
+        return false
+    }
+    let missed_in: Vec<blood_core.InputKey> = []
+    let missed_out: Vec<blood_core.OutputKey> = []
+    try { scan_link_prior(mut cache, mut wave, mut f.saved, row, slot, restore, mut missed_in, mut missed_out)? }
+        catch { fault => fail QueryFault.Cache(fault) }
+    pre_admit_link_inputs(mut owner, mut wave, missed_in.view_of())
+    let waited = f.pre_admit_link_outputs(
+        mut cache, owner, mut wave, stage, i, p, missed_out.view_of(),
+    )?
+    // Record prior `.Calls` providers not served from `f.saved`; `pre_admit_link_calls` filters
+    // these initial seeds by `wave.produced` after settlement so non-selection (BranchGreen) waves
+    // never decode unchanged replayed `.Calls` rows while keeping them in `seen`.
+    note_link_fresh_calls(mut f, wave, i, missed_out.view_of())
+    waited
+}
+
+priv fn note_link_fresh_calls(
+    mut f: ReadyFrontier, wave: Wave, link: u64, keys: [blood_core.OutputKey],
+) {
+    for key in keys {
+        let dep = key.provider
+        if dep.phase is .Instance && key.facet is .Calls && !f.saved.contains(key) &&
+            (!wave.computed.contains(dep) || wave.produced.contains(dep))
+        {
+            note_link_fresh_inst(mut f, link, dep)
+        }
+    }
+}
+
+priv fn note_link_fresh_inst(
+    mut f: ReadyFrontier, link: u64, dep: blood_core.Product,
+) {
+    let idx = f.link_fresh.ensure(link, LinkFreshCalls {})
+    let vals = f.link_fresh.values_view_mut()
+    if vals[idx].seen.insert(dep) { vals[idx].seeds.push(dep) }
+}
+
+priv fn ReadyFrontier.facet_resident(
+    f: ReadyFrontier, wave: Wave, key: blood_core.OutputKey,
+) -> bool {
+    (wave.computed.contains(key.provider) && !wave.lazy_facets.contains(key) &&
+        !(key.facet is .CheckedUnit && wave.dropped_units.contains(key.provider))) ||
+        f.saved.contains(key)
+}
+
+priv fn ReadyFrontier.resident_unit_calls(
+    f: ReadyFrontier, wave: Wave, dep: blood_core.Product,
+) -> Option<Vec<UnitCall>> {
+    if wave.computed.get_view(dep) is .Some(rows) {
+        if outputs_refused(rows.view_of()) { return .None }
+        return predecode_close_calls(rows.view_of())
+    }
+    let .Some(.Some(.Ready(bytes))) = f.saved.get_view(output_key(dep, .Calls)) else {
+        return .None
+    }
+    decode_unit_calls(bytes.view_of())
+}
+
+/// Follow newly reachable `.Calls` from `.Instance`s settled while pre-admitting a warm `.Link`
+/// claim, loading or speculatively enqueuing missing callee `.Calls` (plus `.StepEdges` when step
+/// tracking is active) and uncounted `.DevRow` projections so `stage_link` avoids a full-graph
+/// retry on closure or new-callee edits. `state.seen` and `LINK_PREADMIT_FOLLOW_LIMIT` bound
+/// cycles and growing recursion; `stage_link` still enforces `INST_BUDGET` and `ProviderCycle`.
+priv fn pre_admit_link_calls<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, owner: blood.store_v2.Session,
+    mut wave: Wave, stage: S, i: u64, p: blood_core.Product,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(state) = f.link_fresh.remove(i) else { return false }
+    if wave.issues.len() != 0 { return false }
+    if !state.seeds.is_empty() {
+        let seeds = std.mem.replace(mut state.seeds, [])
+        if !wave.produced.is_empty() {
+            for dep in seeds {
+                if wave.produced.contains(dep) { state.pending.push(dep) }
+            }
+        }
+    }
+    if state.pending.is_empty() { return false }
+    let at = owner.view().fence().head
+    if !joint_offers(stage, at, state.pending[0]) { return false }
+    let (target_mask, dev_image) = match wave.parameters.get_view(close_target_key()) {
+        .Some(bytes) => match (try blood_core.unpacked<CloseTarget>(bytes.view_of())).ok() {
+            .Some(target) => (close_target_mask(target), target.dev_image)
+            .None => (blood.TARGET_OS_ALL, false)
+        }
+        .None => (blood.TARGET_OS_ALL, false)
+    }
+    let track_steps = dev_image || p.subject is .Group(_)
+    let queued_keys = Set.new<blood_core.OutputKey>()
+    while !state.pending.is_empty() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+        let work = std.mem.replace(mut state.pending, [])
+        let new_keys: Vec<blood_core.OutputKey> = []
+        let next_pending: Vec<blood_core.Product> = []
+        let wi: u64 = 0
+        while wi < work.len() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+            let dep = work[wi]
+            wi += 1
+            let .Some(children) = f.resident_unit_calls(wave, dep) else { continue }
+            for call in children {
+                if !call_live_on(call.target_mask, target_mask) { continue }
+                let inst = call.key.instance()
+                if inst.subject is .Member(id) && wave.removed.contains(id) { continue }
+                let calls_key = output_key(inst, .Calls)
+                let step_key = output_key(inst, .StepEdges)
+                let row_key = output_key(call.key.projection(false), .DevRow)
+                let counted_key = output_key(call.key.projection(true), .DevRow)
+                let need_calls = !f.facet_resident(wave, calls_key)
+                let need_steps = track_steps && !f.facet_resident(wave, step_key)
+                let need_row = !f.facet_resident(wave, row_key) &&
+                    !f.facet_resident(wave, counted_key)
+                let scan_inst = !f.saved.contains(calls_key) && !state.seen.contains(inst)
+                if !need_calls && !need_steps && !need_row && !scan_inst { continue }
+                if state.followed >= LINK_PREADMIT_FOLLOW_LIMIT { break }
+                let touched = false
+                if need_calls && queued_keys.insert(calls_key) {
+                    new_keys.push(calls_key)
+                    touched = true
+                }
+                if need_steps && queued_keys.insert(step_key) {
+                    new_keys.push(step_key)
+                    touched = true
+                }
+                if need_row && queued_keys.insert(row_key) {
+                    new_keys.push(row_key)
+                    touched = true
+                }
+                if scan_inst && state.seen.insert(inst) {
+                    if need_calls { next_pending.push(inst) } else { work.push(inst) }
+                    touched = true
+                }
+                if touched { state.followed += 1 }
+            }
+        }
+        state.pending = move next_pending
+        if new_keys.is_empty() { continue }
+        let waited = f.pre_admit_link_outputs(
+            mut cache, owner, mut wave, stage, i, p, new_keys.view_of(),
+        )?
+        if waited {
+            if !state.pending.is_empty() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+                f.link_fresh.insert(i, move state)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv struct PriorReadBatch {
+    priv cut: u32 = 0u32
+    priv inputs: Vec<blood_core.InputKey> = []
+    priv outputs: Vec<blood_core.OutputKey> = []
+    priv candidates: Vec<(u32, blood_core.OutputKey)> = []
+    priv seen_out: Set<blood_core.OutputKey> = Set.new()
+    priv pending_refs: Set<u32> = Set.new()
+}
+
+/// Store input kinds safe to batch-admit speculatively from a prior memo.
+priv fn prior_input_admissible(kind: blood_core.InputKind) -> bool {
+    kind is .Form | .Binding | .Candidates | .Membership
+}
+
+/// Facets `frontier_facet` may serve via `serve_facet` without placing the provider in
+/// `wave.computed`. `.Instance` keeps `.Calls` and `.Parameters` on full replay so callers
+/// that discover generic callees still run `record_parameters`.
+priv fn facet_servable(key: blood_core.OutputKey) -> bool {
+    match key.provider.phase {
+        .Contract | .Access => true
+        .Instance => key.facet is .Abi | .Failure
+        .Bake => key.facet is .BakedValue
+        _ => false
+    }
+}
+
+priv fn ReadyFrontier.scan_prior_read(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, ref: u32, mut batch: PriorReadBatch,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if batch.pending_refs.contains(ref) { return }
+    let bit = ref.to_u64()
+    let .Some(.Observation { node, foreign }) = cache.ordinals.resolve(ref)? else {
+        fail CacheFault.Damaged
+    }
+    let seed_obs = may_compact_memos(cache, wave)
+    match node {
+        .Library(_) => { let _ = f.preadmit_seen.set(bit) }
+        .Input(k) => {
+            let _ = f.preadmit_seen.set(bit)
+            if k.subject is .Member(id) && wave.removed.contains(id) { return }
+            if seed_obs { seed_prior_input_obs(mut cache, mut wave.obs, k, foreign, ref)? }
+            if !prior_input_admissible(k.kind) { return }
+            batch.inputs.push(k)
+        }
+        .Output { task, facet, seen } => {
+            let dep = task_product(mut cache, task.to_u64())?
+            let removed = dep.subject is .Member(id) && wave.removed.contains(id)
+            let stale_seed = cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase)
+            if removed || stale_seed || wave.target_affected.contains(dep) {
+                let _ = f.preadmit_seen.set(bit)
+                return
+            }
+            let key = output_key(dep, facet)
+            if seed_obs {
+                seed_prior_output_obs(mut cache, mut wave.obs, key, task, foreign, seen, ref)?
+            }
+            if wave.computed.contains(dep) {
+                let _ = f.preadmit_seen.set(bit)
+                if wave.lazy_facets.contains(key) && batch.seen_out.insert(key) {
+                    batch.outputs.push(key)
+                }
+                return
+            }
+            if !facet_servable(key) || f.saved.contains(key) {
+                let _ = f.preadmit_seen.set(bit)
+                return
+            }
+            // Keep ineligible or not-yet-proven outputs out of `preadmit_seen` so a later round
+            // can still open a settled lazy facet or serve a newly proven provider, with no walk.
+            let _ = batch.pending_refs.insert(ref)
+            if !wave.facets_only || f.index.contains(dep) ||
+                wave.scheduled.contains(dep) || wave.invalidated.contains(dep)
+            {
+                return
+            }
+            if !product_known_clean(wave, dep) && batch.cut <= 1u32 { return }
+            if batch.seen_out.insert(key) { batch.candidates.push((ref, key)) }
+        }
+    }
+}
+
+/// Retain only uncomputed candidates already proven clean in O(1) (`memo_known_clean`), rejecting
+/// absent, peer-bearing, and unresolved memos before `prefetch_link_outputs` or `serve_facet` so
+/// speculative pre-admission performs zero transitive proof walks.
+priv fn ReadyFrontier.keep_known_clean_outputs(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, mut batch: PriorReadBatch,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if batch.candidates.len() == 0 { return }
+    let unverified = [
+        key.provider for (_, key) in batch.candidates
+        if !wave.verified_clean.contains(key.provider)
+    ]
+    if unverified.len() != 0 { prefetch_product_pages(mut cache, unverified.view_of()) }
+    for (ref, key) in batch.candidates {
+        let dep = key.provider
+        let probe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+        let bit = ref.to_u64()
+        let .Some((at, si)) = read_memo_slot(mut cache, probe)? else {
+            let _ = f.preadmit_seen.set(bit)
+            continue
+        }
+        if memo_known_clean(wave, cache.rows[at].memos[si], batch.cut) {
+            let _ = f.preadmit_seen.set(bit)
+            batch.outputs.push(key)
+        } else if !memo_rememberable(wave, cache.rows[at].memos[si], 1u64) {
+            let _ = f.preadmit_seen.set(bit)
+        }
+    }
+}
+
+/// Batch-fault non-resident store inputs and serve already-proven-clean `facet_servable` facets
+/// (plus open lazy facets on settled providers) from the prior memos of freshly dispatched warm
+/// member and unit claims before their first worker pass. Uses only the cached `wave.cut` and
+/// `memo_known_clean`, so it performs zero `proof_reads` and never rescans `wave.invalidated`.
+/// Strictly advisory: skipped on dirty/gapped waves, enqueues no claims, records no observations,
+/// and propagates `CacheFault` (matching `pre_admit_link_outputs`) so `engine` retries cold.
+priv fn frontier_pre_admit_prior_reads(
+    mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session,
+    mut wave: Wave, fresh: [blood_core.Product],
+) needs { std.sys.Fs } fails { QueryFault } {
+    if fresh.len() == 0 || !can_pre_admit_prior(cache, wave) { return }
+    let batch = PriorReadBatch { cut: cached_clean_prefix(wave) }
+    let library = cache.library
+    try {
+        for p in fresh {
+            let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+            let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { continue }
+            let rlen = cache.rows[row].memos[slot].reads.len()
+            for j in 0..rlen {
+                let ref = cache.rows[row].memos[slot].reads[j]
+                if (ref != 0 && ref == library) || f.preadmit_seen.get(ref.to_u64()) { continue }
+                f.scan_prior_read(mut cache, mut wave, ref, mut batch)?
+                if batch.inputs.len() == LINK_PREADMIT_INPUT_LIMIT {
+                    pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
+                    batch.inputs.clear()
+                }
+            }
+        }
+        f.keep_known_clean_outputs(mut cache, wave, mut batch)?
+    } catch { fault => fail QueryFault.Cache(fault) }
+    if batch.inputs.len() != 0 {
+        pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
+    }
+    if batch.outputs.len() != 0 {
+        prefetch_link_outputs(mut cache, wave, batch.outputs.view_of())
+        for key in batch.outputs.view_of() {
+            let _ = frontier_try_warm_facet(mut f, mut cache, mut wave, key, true)?
+        }
+    }
+}

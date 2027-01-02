@@ -4394,12 +4394,14 @@ extern int sqlite3_set_errmsg(sqlite3 *db, int errcode, const char *zErrMsg);
 
 static int g_log_count = 0;
 static int g_log_last_code = 0;
-static char g_log_last_msg[256];
+static size_t g_log_last_len = 0;
+static char g_log_last_msg[2048];
 
 static void test_log_cb(void *arg, int code, const char *msg) {
     int *tag = (int *)arg;
     if (tag && *tag == 77) g_log_count++;
     g_log_last_code = code;
+    g_log_last_len = msg ? strlen(msg) : 0;
     snprintf(g_log_last_msg, sizeof(g_log_last_msg), "%s", msg ? msg : "");
 }
 
@@ -4728,6 +4730,89 @@ static void test_introspection_and_config(void) {
     CHECK_EQ_INT(g_log_count, 1);
     CHECK_EQ_INT(g_log_last_code, SQLITE_WARNING);
     CHECK(strcmp(g_log_last_msg, "hello bsqlite 7") == 0);
+
+    /* SQLite-specific format specifiers, NULL strings, %z ownership, and truncation. */
+    sqlite3_log(SQLITE_ERROR, "table=%Q row=%d msg=%s", "users", 42, "locked");
+    CHECK_EQ_INT(g_log_last_code, SQLITE_ERROR);
+    CHECK(strcmp(g_log_last_msg, "table='users' row=42 msg=locked") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "q=%q Q=%Q w=%w", "a'b", "c'd", "e\"f");
+    CHECK(strcmp(g_log_last_msg, "q=a''b Q='c''d' w=e\"\"f") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "s=[%s] q=%q Q=%Q w=%w j=[%j] J=%J z=[%z] n=%d",
+                (const char *)NULL, (const char *)NULL, (const char *)NULL,
+                (const char *)NULL, (const char *)NULL, (const char *)NULL,
+                (char *)NULL, 9);
+    CHECK(strcmp(g_log_last_msg, "s=[] q=(NULL) Q=NULL w=(NULL) j=[] J=null z=[] n=9") == 0);
+    sqlite3_log(SQLITE_NOTICE, "%.2J %.2q %.2Q",
+                (const char *)NULL, (const char *)NULL, (const char *)NULL);
+    CHECK(strcmp(g_log_last_msg, "null (N NU") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "j=%j J=%J r=%r,%r,%r,%r pct=%%",
+                "a\"b\nc\x01", "x\\y", 1, 2, 3, 11);
+    CHECK(strcmp(g_log_last_msg, "j=a\\\"b\\nc\\u0001 J=\"x\\\\y\" r=1st,2nd,3rd,11th pct=%") == 0);
+
+    sqlite3_log(SQLITE_NOTICE, "prec=%.3s %.3q %.3Q w=[%5s][%-5s] hex=%04x ll=%lld f=%.2f",
+                "abcdef", "a'bcdef", "a'bcdef", "hi", "hi", 0x2a, -1234567890123LL, 1.5);
+    CHECK(strcmp(g_log_last_msg, "prec=abc a''b 'a''b' w=[   hi][hi   ] hex=002a ll=-1234567890123 f=1.50") == 0);
+
+    {
+        sqlite3_int64 mem_before = sqlite3_memory_used();
+        char *dyn = (char *)sqlite3_malloc(16);
+        CHECK(dyn != NULL);
+        memcpy(dyn, "owned", 6);
+        sqlite3_log(SQLITE_NOTICE, "z=%zdone %d", dyn, 5);
+        CHECK(strcmp(g_log_last_msg, "z=owneddone 5") == 0);
+        CHECK(sqlite3_memory_used() == mem_before);
+
+        /* Truncation stays NUL-terminated at 1023 bytes and still frees trailing %z. */
+        char long_s[1500];
+        memset(long_s, 'x', sizeof(long_s) - 1u);
+        long_s[sizeof(long_s) - 1u] = '\0';
+        char *dyn_tail = (char *)sqlite3_malloc(16);
+        CHECK(dyn_tail != NULL);
+        memcpy(dyn_tail, "tail", 5);
+        sqlite3_log(SQLITE_NOTICE, "%s %z", long_s, dyn_tail);
+        CHECK_EQ_INT((int)g_log_last_len, 1023);
+        CHECK(g_log_last_msg[0] == 'x' && g_log_last_msg[1022] == 'x' && g_log_last_msg[1023] == '\0');
+        CHECK(sqlite3_memory_used() == mem_before);
+    }
+
+    /* Trailing bare % is kept; incomplete, unknown, and unsupported length specs stop. */
+    sqlite3_log(SQLITE_NOTICE, "head%");
+    CHECK(strcmp(g_log_last_msg, "head%") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%5");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ztail");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ftail", 1.5);
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Ld");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%Lztail");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+    sqlite3_log(SQLITE_NOTICE, "head%hd");
+    CHECK(strcmp(g_log_last_msg, "head") == 0);
+
+    /* Edge cases: %*p width 0, %n, INT_MIN width, negative .* precision, LLONG_MIN %llr. */
+    {
+        int sentinel = 1234;
+        char want_p[64];
+        snprintf(want_p, sizeof(want_p), "%p", (void *)&sentinel);
+        sqlite3_log(SQLITE_NOTICE, "%*p", 0, (void *)&sentinel);
+        CHECK(strcmp(g_log_last_msg, want_p) == 0);
+        sqlite3_log(SQLITE_NOTICE, "ab%ncd", &sentinel);
+        CHECK(strcmp(g_log_last_msg, "ab") == 0);
+        CHECK_EQ_INT(sentinel, 1234);
+        sqlite3_log(SQLITE_NOTICE, "%*s", INT_MIN, "hi");
+        CHECK_EQ_INT((int)g_log_last_len, 2);
+        CHECK(strcmp(g_log_last_msg, "hi") == 0);
+        const char raw[3] = { 'a', 'b', 'c' };
+        sqlite3_log(SQLITE_NOTICE, "%.*s", -2, raw);
+        CHECK(strcmp(g_log_last_msg, "ab") == 0);
+        sqlite3_log(SQLITE_NOTICE, "%llr", LLONG_MIN);
+        CHECK(strcmp(g_log_last_msg, "-9223372036854775808th") == 0);
+    }
 
     /* SQLITE_CONFIG_LOG is allowed anytime (even while initialized). */
     CHECK_EQ_INT(sqlite3_config(SQLITE_CONFIG_LOG, NULL, NULL), SQLITE_OK);

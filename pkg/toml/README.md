@@ -129,7 +129,8 @@ appends to `out` after it has validated the whole document.
   and underflow to signed zero.
 - Four-digit years include `0000`. Second `60` is allowed at a possible UTC
   month boundary, accounting for the offset. Without an offset, the local date
-  can be the last or first day of the month. A time alone has no date to check.
+  can be the last day of the month, or the first day before `23:59:60` (since
+  RFC 3339 offsets stop at `+23:59`). A time alone has no date to check.
   The parser does not consult a historical leap-second list.
 - Up to 64 containers below the root and 64 segments per document key.
   An array of tables contributes two levels (array and item). A path may have

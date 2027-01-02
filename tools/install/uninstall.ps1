@@ -10,8 +10,9 @@
     Blood bin entry from HKCU\Environment\Path while preserving REG_EXPAND_SZ
     and broadcasting WM_SETTINGCHANGE("Environment").
 
-    Preserves %LOCALAPPDATA%\blood (caches, toolchain probes, keys) unless
-    -PurgeCache is explicitly passed.
+    Preserves %LOCALAPPDATA%\blood\cache unless -PurgeCache is explicitly passed.
+    Other entries under %LOCALAPPDATA%\Blood (such as installed toolchains) are
+    always preserved.
 
 .EXAMPLE
     pwsh -File "%LOCALAPPDATA%\Programs\Blood\uninstall.ps1"
@@ -220,6 +221,70 @@ function Resolve-BloodUninstallFileSystemPath {
     } catch {
         throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
     }
+}
+
+function Resolve-BloodUninstallLocalAppDataRoot {
+    <#
+    .SYNOPSIS
+        Validates and resolves LOCALAPPDATA as a non-padded, fully qualified
+        Windows FileSystem path (drive-absolute or UNC, no device/verbatim prefix,
+        no ASCII control characters, and no '.' or '..' segments), matching
+        compiler/host/cache_paths.blood cache_override_dir.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Refusing -PurgeCache: LOCALAPPDATA is unset or empty."
+    }
+    if (-not $Path.Equals($Path.Trim(), [System.StringComparison]::Ordinal)) {
+        throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' must not have leading or trailing whitespace."
+    }
+    if ($Path -match '[\x00-\x1F\x7F]') {
+        throw "Refusing -PurgeCache: LOCALAPPDATA contains control characters."
+    }
+    if ($Path.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or
+        $Path.StartsWith('\\.\', [System.StringComparison]::Ordinal) -or
+        $Path.StartsWith('//?/', [System.StringComparison]::Ordinal) -or
+        $Path.StartsWith('//./', [System.StringComparison]::Ordinal)) {
+        throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' must not use a device or verbatim prefix."
+    }
+
+    $rest = ""
+    if ($Path -cmatch '\A[A-Za-z]:[\\/](.*)\z') {
+        $rest = $Matches[1]
+    } elseif ($Path -cmatch '\A(?:\\\\|//)([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*))?\z') {
+        $server = $Matches[1]
+        $share = $Matches[2]
+        if ($server -eq '.' -or $server -eq '..' -or $server -eq '?' -or $share -eq '.' -or $share -eq '..') {
+            throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' is not a valid UNC path."
+        }
+        if ($Matches.ContainsKey(3) -and $null -ne $Matches[3]) {
+            $rest = $Matches[3]
+        }
+    } else {
+        throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' must be an absolute drive or UNC filesystem path."
+    }
+
+    if (-not [string]::IsNullOrEmpty($rest)) {
+        foreach ($seg in ($rest -split '[\\/]+')) {
+            if ($seg -eq '.' -or $seg -eq '..') {
+                throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' must not contain '.' or '..' segments."
+            }
+        }
+    }
+
+    $sepTrimmed = $Path -replace '[\\/]+\z', ''
+    if (-not $sepTrimmed.Equals($sepTrimmed.Trim(), [System.StringComparison]::Ordinal)) {
+        throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' must not have trailing whitespace before path separators."
+    }
+
+    $resolved = Resolve-BloodUninstallFileSystemPath -Path $Path -ParameterName "LOCALAPPDATA"
+    if ($resolved.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or
+        $resolved.StartsWith('\\.\', [System.StringComparison]::Ordinal) -or
+        ($resolved -cnotmatch '\A[A-Za-z]:\\' -and $resolved -cnotmatch '\A\\\\[^\\]+\\[^\\]+')) {
+        throw "Refusing -PurgeCache: LOCALAPPDATA '$Path' did not resolve to an absolute drive or UNC filesystem path."
+    }
+    return Remove-BloodTrailingSeparators -Path $resolved
 }
 
 function Get-BloodAttributesOrNull {
@@ -1490,6 +1555,19 @@ function Invoke-BloodUninstall {
     $normalizedEntries = Assert-BloodManifestDestinationsSafe -Root $resolvedRoot -Manifest $manifest -ReturnEntries
     $plan = New-BloodUninstallPlan -Root $resolvedRoot -Manifest $manifest -NormalizedEntries $normalizedEntries
 
+    $rawLocalAppData = if (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {
+        $env:LOCALAPPDATA
+    } else {
+        [System.Environment]::GetFolderPath("LocalApplicationData")
+    }
+    $localAppDataRoot = $null
+    $cacheDir = $null
+    if ($PurgeCache) {
+        $localAppDataRoot = Resolve-BloodUninstallLocalAppDataRoot -Path $rawLocalAppData
+        $cacheDir = Join-Path (Join-Path $localAppDataRoot "blood") "cache"
+        Assert-BloodOwnedPathChainSafe -Root $localAppDataRoot -Path $cacheDir
+    }
+
     $binDir = Join-Path $resolvedRoot "bin"
     $shareBloodDir = Join-Path $resolvedRoot "share\blood"
     $currentPtrRel = "share\blood\std-store.current"
@@ -1747,23 +1825,26 @@ function Invoke-BloodUninstall {
     [void](Remove-BloodDirIfEmpty (Join-Path $resolvedRoot "share"))
     $rootRemoved = Remove-BloodDirIfEmpty $resolvedRoot
 
-    # 7. User cache/data preservation (%LOCALAPPDATA%\blood kept unless -PurgeCache)
-    $cacheDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        Join-Path $env:LOCALAPPDATA "blood"
-    } else {
-        Join-Path ([System.Environment]::GetFolderPath("LocalApplicationData")) "blood"
-    }
+    # 7. User cache preservation (%LOCALAPPDATA%\blood\cache kept unless -PurgeCache)
     $cachePurged = $false
     if ($PurgeCache) {
-        if (Test-Path -LiteralPath $cacheDir) {
-            Remove-Item -LiteralPath $cacheDir -Recurse -Force
+        Assert-BloodOwnedPathChainSafe -Root $localAppDataRoot -Path $cacheDir
+        $cacheExt = Get-BloodNormalizedExtendedPath -Path $cacheDir
+        $cacheAttrs = Get-BloodAttributesOrNull -Path $cacheExt
+        if ($null -ne $cacheAttrs) {
+            Remove-BloodPathForce -Root $localAppDataRoot -Path $cacheDir
             $cachePurged = $true
-            Write-Host "Purged Blood cache/data directory: $cacheDir"
+            Write-Host "Purged Blood cache directory: $cacheDir"
         } else {
-            Write-Host "No Blood cache/data directory found at: $cacheDir"
+            Write-Host "No Blood cache directory found at: $cacheDir"
         }
     } else {
-        Write-Host "Preserved user caches/keys in '$cacheDir' (pass -PurgeCache to remove)."
+        $cacheDisplay = if (-not [string]::IsNullOrWhiteSpace($rawLocalAppData)) {
+            Join-Path (Join-Path $rawLocalAppData "blood") "cache"
+        } else {
+            "%LOCALAPPDATA%\blood\cache"
+        }
+        Write-Host "Preserved user cache in '$cacheDisplay' (pass -PurgeCache to remove)."
     }
 
     if ($rootRemoved) {

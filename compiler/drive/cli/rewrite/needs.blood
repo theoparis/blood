@@ -1,0 +1,517 @@
+/// Type-checked `propagate-needs` pass driver for `blood rewrite`.
+///
+/// Runs after `.Rename`, `bytes-to-vec`, and `.Replace`, and before `leading-dot` and syntax-only
+/// `.Pass` rules. Inspects `Stage.Check` `Code.ServiceWiring` missing-service diagnostics and
+/// iteratively adds `needs { S }` to local `priv fn` headers (and to authorized root `main` entries
+/// when `S` is a public Blood service with a `default` layer that passes entry-root checking),
+/// stopping with explicit notes at public API boundaries, `test` blocks, `impl`/`trait`/`layer`/
+/// `service` bodies, `@export`/`@c_fn` functions, `std.Unsafe`, `extern service`s, `std.mem.Arena`
+/// on `main`, and out-of-`--in` callers.
+///
+/// Every candidate round is re-staged and re-checked across the full local workspace (so callers
+/// outside `--in` are observed). Every newly added `needs` entry is verified to resolve to the
+/// exact target service in the function's `FrontSigRow`, and any edit that fails staging, fails
+/// signature or entry-root checking, leaves its own missing-service diagnostic unresolved, or
+/// introduces a non-`ServiceWiring` error on a definition without one at baseline is reverted and
+/// noted.
+/// Classification, state tracking, verification, and round inspection live in `needs/`.
+namespace blood.drive
+
+priv const MAX_PROPAGATE_NEEDS_ROUNDS: u64 = 24
+priv const NEEDS_HOLD_UNRESOLVED: str =
+    "`propagate-needs` skipped edits whose service path failed to resolve"
+
+/// Insertion shape for one `fn` header's `needs` clause, anchored in post-`.Replace` `base` bytes.
+@derive(Copy, Eq)
+priv enum NeedsAnchor {
+    /// Insert `", S1, S2"` right after the last existing `needs` path token.
+    Append { at: u64 }
+    /// Replace whitespace inside an empty single-line `needs { }` with `" S1, S2 "`.
+    FillEmpty { from: u64, to: u64 }
+    /// Insert `" S1, S2"` right after `{` of an empty `needs { ... }` holding a comment or newline.
+    InsertEmpty { at: u64 }
+    /// Insert `" needs { S1, S2 }"` right after `)`, the return type, or the `from` clause.
+    InsertClause { at: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum TargetRole { PrivateFn, EntryMain }
+
+@derive(Copy, Eq)
+priv enum PrivScope { Namespace, FileOnly }
+
+@derive(Copy, Eq)
+priv enum ServiceKind { Unsafe, Foreign, Arena, Blood { has_default: bool } }
+
+@derive(Eq, Ord, Hash)
+priv struct NeedPair { priv owner: blood_core.DefName, priv service: blood_core.DefName }
+
+priv struct AddedNeed { priv service: blood_core.DefName, priv spelling: str, priv display: str }
+
+priv struct NeedsTarget {
+    priv name: blood_core.DefName
+    priv display: str
+    priv path: str
+    priv lexical: str
+    priv base_from: u64
+    priv base_to: u64
+    priv role: TargetRole
+    priv anchor: NeedsAnchor
+    priv added: Vec<AddedNeed> = []
+}
+
+priv struct ParsedNeedsFile {
+    priv base: str
+    priv tree: Option<blood.Surface> = .None
+    priv item_by_lo: Map<u64, u64> = Map.new()
+    priv parse_failed: bool = false
+}
+
+@derive(Eq, Ord)
+priv struct PendingNeedsNote {
+    priv path: str
+    priv base_at: Option<u64>
+    priv symbol: str
+    priv message: str
+}
+
+priv struct ServiceInfo {
+    priv name: blood_core.DefName
+    priv display: str
+    priv visibility: blood.query.Visibility
+    priv kind: ServiceKind
+}
+
+priv enum WiringDiagKind {
+    Missing { slot: blood.SlotPath }
+    BodyBoundary {
+        slot: Option<blood.SlotPath>,
+        body: blood.MissingNeedsBody,
+        limit: blood.MissingNeedsLimit,
+        fallback_name: str,
+    }
+    OtherRefusal { slot: Option<blood.SlotPath>, hint: str }
+}
+
+@derive(Eq, Hash)
+priv enum WiringTarget {
+    Service { name: blood_core.DefName }
+    Unresolved { label: str }
+}
+
+@derive(Eq, Hash)
+priv enum WiringKeyKind {
+    Missing
+    BodyBoundary { body: str }
+    OtherRefusal { hint: str }
+}
+
+/// Stable cross-round identity for one `Code.ServiceWiring` diagnostic on a definition.
+@derive(Eq, Hash)
+priv struct WiringKey {
+    priv owner: blood_core.DefName
+    priv kind: WiringKeyKind
+    priv target: WiringTarget
+}
+
+priv enum FnNeedGate { Edit(TargetRole), Note(str) }
+
+priv struct ProposedNeed {
+    priv owner: blood_core.DefName
+    priv service: blood_core.DefName
+    priv spelling: str
+    priv display: str
+}
+
+priv struct RevertItem { priv pair: NeedPair, priv message: str }
+
+/// Cross-round state keyed by `DefName` (unique per admitted snapshot, stable across ephemeral
+/// overlay prepares where `DefId` may be freshly minted and differs from `ingest.Lineage`).
+priv struct NeedsState {
+    priv files: std.BTreeMap<str, ParsedNeedsFile> = std.BTreeMap.new()
+    priv targets: std.BTreeMap<blood_core.DefName, NeedsTarget> = std.BTreeMap.new()
+    priv refused: std.BTreeSet<NeedPair> = std.BTreeSet.new()
+    priv refused_notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+    priv last_edits: std.BTreeMap<str, Vec<blood.rewrite.SpanEdit>> = std.BTreeMap.new()
+    priv last_shifts: Map<str, blood.rewrite.SpanUnshiftIndex> = Map.new()
+    priv base_locs: Map<blood_core.DefName, (str, u64)> = Map.new()
+    priv baseline_any_bad: Set<blood_core.DefName> = Set.new()
+    priv baseline_wiring: Set<WiringKey> = Set.new()
+    priv baseline_non_wiring_bad: Set<blood_core.DefName> = Set.new()
+    priv service_cache: Map<blood_core.DefName, Option<ServiceInfo>> = Map.new()
+    priv scratch: blood.ParseScratch = blood.parse_scratch_new()
+}
+
+priv struct NeedsReadIndex {
+    /// Current-round `DefId` for each tracked target in `NeedsState.targets`.
+    priv target_ids: Map<blood_core.DefName, blood_core.DefId> = Map.new()
+    priv decl_path: Map<blood_core.DefName, str> = Map.new()
+    priv decl_lexical: Map<blood_core.DefName, str> = Map.new()
+    priv file_only: Set<blood_core.DefName> = Set.new()
+}
+
+priv struct NeedsFileAccess {
+    priv root: str
+    priv max_bytes: u64
+    priv fmt: blood.diag.RenderFormat
+    priv post_texts: Map<str, str>
+}
+
+priv struct ProposalBatch {
+    priv items: Vec<ProposedNeed> = []
+    priv pairs: Set<NeedPair> = Set.new()
+    priv spellings: Map<blood_core.DefName, Vec<(blood_core.DefName, str)>> = Map.new()
+    priv notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+}
+
+priv enum RoundDecision {
+    Revert { items: Vec<RevertItem>, hold: Option<str> }
+    Propose { items: Vec<ProposedNeed>, notes: std.BTreeSet<PendingNeedsNote>, entry_ok: bool }
+    Converged { notes: std.BTreeSet<PendingNeedsNote> }
+}
+
+priv fn needs_qfault_error(
+    fault: blood.query.QueryFault, fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi)
+}
+
+priv fn copy_pairs(pairs: [NeedPair]) -> Vec<NeedPair> { [p.clone() for p in pairs] }
+
+/// Render one `SpanEdit` for `anchor` given a non-empty, sorted slice of escaped service spellings.
+priv fn render_needs_edit(anchor: NeedsAnchor, spellings: Vec<str>) -> blood.rewrite.SpanEdit {
+    let joined = std.text.join(spellings, ", ")
+    match anchor {
+        .Append { at } => blood.rewrite.SpanEdit { lo: at, hi: at, after: ", $joined" }
+        .FillEmpty { from, to } => blood.rewrite.SpanEdit { lo: from, hi: to, after: " $joined " }
+        .InsertEmpty { at } => blood.rewrite.SpanEdit { lo: at, hi: at, after: " $joined" }
+        .InsertClause { at } =>
+            blood.rewrite.SpanEdit { lo: at, hi: at, after: " needs { $joined }" }
+    }
+}
+
+/// Locate the exact `needs` insertion point inside a parsed top-level `SurfaceItemKind.Fn` from
+/// [[blood.parse_item_header]]'s header spans (sliced up to the body `{` so large bodies are not
+/// scanned).
+priv fn find_needs_anchor(
+    base: str, tree: blood.Surface, item: blood.SurfaceItem, mut scratch: blood.ParseScratch,
+) -> Option<NeedsAnchor> {
+    let .Fn { needs_row, body, .. } = item.kind else { return .None }
+    if body.index() >= tree.exprs.len() { return .None }
+    let body_lo = tree.exprs[body.index()].span.lo.to_u64()
+    let item_lo = item.span.lo.to_u64()
+    if item_lo > body_lo || body_lo > base.len()
+        || !std.text.is_char_boundary(base, item_lo)
+        || !std.text.is_char_boundary(base, body_lo)
+    {
+        return .None
+    }
+    let hdr = blood.parse_item_header(base[item_lo..body_lo], mut scratch) ?? return .None
+    if hdr.tok_hi >= scratch.tokens.len() || !(scratch.tokens[hdr.tok_hi].kind is .End) {
+        return .None
+    }
+    if item_lo + hdr.name_span.lo.to_u64() != item.name_span.lo.to_u64()
+        || item_lo + hdr.name_span.hi.to_u64() != item.name_span.hi.to_u64()
+    {
+        return .None
+    }
+    let hn = hdr.needs_clause ?? return .None
+    match hn.row {
+        .Some(row) => {
+            if needs_row is .None { return .None }
+            if row.last_item_hi is .Some(rel_hi) {
+                let at = item_lo + rel_hi.to_u64()
+                if at > body_lo || !blood.rewrite.is_edit_boundary(base, at) { return .None }
+                return .Some(.Append { at })
+            }
+            let from = item_lo + row.open.hi.to_u64()
+            let to = item_lo + row.close.lo.to_u64()
+            if from > to || to > body_lo
+                || !blood.rewrite.is_edit_boundary(base, from)
+                || !blood.rewrite.is_edit_boundary(base, to)
+            {
+                return .None
+            }
+            let inner: [u8] = base[from..to]
+            for b in inner {
+                if b != ' ' && b != '\t' { return .Some(.InsertEmpty { at: from }) }
+            }
+            .Some(.FillEmpty { from, to })
+        }
+        .None => {
+            if needs_row is .Some { return .None }
+            let at = item_lo + hn.insert_at.to_u64()
+            if at > body_lo || !blood.rewrite.is_edit_boundary(base, at) { return .None }
+            .Some(.InsertClause { at })
+        }
+    }
+}
+
+/// Convert post-`.Replace` `PendingNeedsNote`s into sorted, deduplicated `RewriteNoteJson` rows,
+/// unshifting offsets back through prior `.Replace`, `bytes-to-vec`, and `.Rename` edits in one
+/// advancing cursor pass per layer so `line:col` matches the file on disk.
+priv fn flush_needs_notes(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    mut state: NeedsState,
+    move notes: std.BTreeSet<PendingNeedsNote>,
+    mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    while state.refused_notes.pop_first() is .Some(n) { let _ = notes.insert(move n) }
+    if notes.is_empty() { return .Ok(()) }
+    let by_file: std.BTreeMap<str, Vec<PendingNeedsNote>> = std.BTreeMap.new()
+    while notes.pop_first() is .Some(n) {
+        let key = n.path.clone()
+        let list = by_file.remove(key) ?? []
+        list.push(move n)
+        by_file.insert(key, move list)
+    }
+    while by_file.pop_first() is .Some((path, rows)) {
+        let has_at = for r in rows { if r.base_at is .Some { break true } } else { false }
+        if !has_at || !rp.digests.contains(path) {
+            for r in move rows {
+                rp.notes.push(RewriteNoteJson {
+                    path: r.path, line: 1, col: 1, symbol: r.symbol, message: r.message,
+                })
+            }
+            continue
+        }
+        let prior_layers: Vec<Vec<blood.rewrite.SpanEdit>> = match rp.files.get_view(path) {
+            .Some(pf) => collect_prior_layers_rev(pf, .PostReplace)
+            .None => []
+        }
+        let orig_owned: Option<str> = if prior_layers.len() > 0 {
+            match read_replace_text(
+                mut disk, access.root, path, access.max_bytes,
+                rp.digests.get_cloned(path), access.fmt,
+            ) {
+                .Ok(t) => .Some(t)
+                .Err(err) => return .Err(err)
+            }
+        } else {
+            if ensure_base_file(mut disk, access, rp.digests, mut state, path) is .Err(err) {
+                return .Err(err)
+            }
+            .None
+        }
+        let offsets: Vec<u64> = []
+        for r in rows { if r.base_at is .Some(off) { offsets.push(off) } }
+        unshift_offsets_rev(prior_layers.view_of(), mut offsets)
+        let lcs = match orig_owned {
+            .Some(t) => blood.drive_core.byte_to_line_cols(t, offsets.view_of())
+            .None => match state.files.get_view(path) {
+                .Some(pf) => blood.drive_core.byte_to_line_cols(pf.base, offsets.view_of())
+                .None => blood.drive_core.byte_to_line_cols("", offsets.view_of())
+            }
+        }
+        let oi: u64 = 0
+        for r in move rows {
+            let (line, col): (u64, u64) = if r.base_at is .Some {
+                let lc = lcs[oi]
+                oi += 1
+                (lc.line, lc.col)
+            } else { (1, 1) }
+            rp.notes.push(RewriteNoteJson {
+                path: r.path, line, col, symbol: r.symbol, message: r.message,
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Plan type-check-verified `propagate-needs` edits onto `rp` using the strictly discovered
+/// `program` (splicing prior `.Rename`, `bytes-to-vec`, and `.Replace` edits when `digest_mode` is
+/// `.Verify`). Returns an optional `--to` toolchain-pin hold reason when propagation could not
+/// finish cleanly (baseline group fault, round cap, or unresolved service path); ordinary boundary
+/// notes do not hold the pin.
+priv fn apply_propagate_needs_plan(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    move program: blood.drive_core.PkgProgram,
+    filters: [(str, str)],
+    opts: RewriteOptions,
+    digest_mode: DigestMode,
+    fmt: blood.diag.RenderFormat,
+    mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
+    max_rounds: u64 = MAX_PROPAGATE_NEEDS_ROUNDS,
+) -> Result<Option<str>, blood.diag.Rendered> needs { std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let sp_open = blood.drive_core.start_span(mut prof, .OpenStore)
+        // Omit `check_names`/`check_paths` so callers outside `--in` are checked in every round.
+        let opened = open_rewrite_check_env(mut disk, root, opts, fmt)
+        let _ = blood.drive_core.finish_span(mut prof, sp_open)
+        let (env, store_lease, scratch_db) = match move opened {
+            .Ok(triple) => move triple
+            .Err(err) => return .Err(err)
+        }
+        defer release_cli_store_lease(move store_lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+
+        let (base_overrides, post_texts) = if digest_mode is .Verify {
+            match build_planned_overrides(
+                mut disk, root, opts.max_file_bytes, fmt, rp, .PostReplace,
+            ) {
+                .Ok(pair) => pair
+                .Err(err) => return .Err(err)
+            }
+        } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
+
+        let init_read = match prepare_rewrite_read_profiled(
+            mut env, root, program.clone(), base_overrides, fmt, mut prof,
+        ) {
+            .Ok(r) => r
+            .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => return .Err(rendered)
+        }
+        if reconcile_rewrite_digests(
+            init_read.program, init_read.observed, digest_mode, fmt, mut rp,
+        ) is .Err(err) {
+            init_read.cs.close()
+            return .Err(err)
+        }
+        let mounted_prog = init_read.program.clone()
+        let (baseline_any_bad, has_group) = collect_rewrite_issue_baseline(mut init_read.cs)
+        let state = NeedsState { baseline_any_bad }
+        if !has_group { record_baseline_issues(mut init_read.cs, mut state) }
+        if has_group {
+            init_read.cs.close()
+            rp.notes.push(RewriteNoteJson {
+                path: "propagate-needs", line: 1, col: 1, symbol: "",
+                message: "skipped `propagate-needs`: workspace has a baseline group check failure",
+            })
+            return .Ok(.Some("`propagate-needs` was skipped due to a baseline group check failure"))
+        }
+
+        let access = NeedsFileAccess {
+            root: root.clone(), max_bytes: opts.max_file_bytes, fmt, post_texts: move post_texts,
+        }
+        let cap_hold = "`propagate-needs` did not finish within $max_rounds rounds"
+        let cap_drop =
+            "dropped `propagate-needs` edits: verification did not settle within $max_rounds rounds"
+        let cur_read_opt: Option<Qv2Read> = .Some(move init_read)
+        let round_added: Vec<NeedPair> = []
+        let final_notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+        let hold_reason: Option<str> = .None
+        let verified = false
+        let cur_round: u64 = 0
+
+        while cur_round <= max_rounds {
+            let .Some(cur_read) = std.mem.take(mut cur_read_opt) else { break }
+            let decision_res = inspect_needs_round(
+                mut disk, access, rp.digests, filters, mut cur_read, mut state,
+                round_added.view_of(),
+            )
+            cur_read.cs.close()
+            let decision = match move decision_res {
+                .Ok(d) => d
+                .Err(err) => return .Err(err)
+            }
+            match move decision {
+                .Converged { notes } => {
+                    final_notes = move notes
+                    verified = true
+                    break
+                }
+                .Revert { items, hold } => {
+                    if hold_reason is .None && hold is .Some(h) { hold_reason = .Some(h) }
+                    apply_reverts(mut state, move items)
+                    round_added = []
+                    if cur_round >= max_rounds {
+                        push_pending_note(mut final_notes, "propagate-needs", .None, "", cap_drop)
+                        if hold_reason is .None { hold_reason = .Some(cap_hold) }
+                        break
+                    }
+                    cur_round += 1
+                }
+                .Propose { items, notes, entry_ok } => {
+                    if cur_round >= max_rounds {
+                        if entry_ok {
+                            final_notes = move notes
+                            verified = true
+                            let msg = "stopped `propagate-needs` after $max_rounds rounds; re-run"
+                            push_pending_note(mut final_notes, "propagate-needs", .None, "", msg)
+                        } else {
+                            push_pending_note(
+                                mut final_notes, "propagate-needs", .None, "", cap_drop,
+                            )
+                        }
+                        if hold_reason is .None { hold_reason = .Some(cap_hold) }
+                        break
+                    }
+                    cur_round += 1
+                    round_added = apply_proposals(mut state, move items)
+                }
+            }
+
+            // Stage and check the updated overlay; on `StageRejected`, blame and revert the
+            // offending entries from `round_added` (or abort cleanly if none remain to blame).
+            let staged_ok = false
+            loop {
+                let round_ovs = match build_needs_overrides(
+                    mut state, base_overrides.view_of(), fmt,
+                ) {
+                    .Ok(v) => v
+                    .Err(err) => return .Err(err)
+                }
+                match prepare_rewrite_read_profiled(
+                    mut env, root, program.clone(), round_ovs, fmt, mut prof,
+                ) {
+                    .Ok(next_read) => {
+                        if reconcile_rewrite_digests(
+                            next_read.program, next_read.observed, .Verify, fmt, mut rp,
+                        ) is .Err(err) {
+                            next_read.cs.close()
+                            return .Err(err)
+                        }
+                        cur_read_opt = .Some(move next_read)
+                        staged_ok = true
+                        break
+                    }
+                    .Err(.StageRejected { observed, faults, .. }) => {
+                        if reconcile_rewrite_digests(
+                            mounted_prog, observed, .Verify, fmt, mut rp,
+                        ) is .Err(err) {
+                            return .Err(err)
+                        }
+                        if hold_reason is .None { hold_reason = .Some(NEEDS_HOLD_UNRESOLVED) }
+                        if round_added.len() == 0 || cur_round >= max_rounds {
+                            push_pending_note(
+                                mut final_notes, "propagate-needs", .None, "",
+                                "dropped `propagate-needs` edits: overlay failed to resolve",
+                            )
+                            break
+                        }
+                        let blamed = blame_stage_rejection(
+                            faults.view_of(), state, round_added.view_of(),
+                        )
+                        let rev: Vec<RevertItem> = []
+                        push_revert_pairs(
+                            mut rev, blamed.view_of(),
+                            "service path failed to resolve (check deps or shadowing)",
+                        )
+                        apply_reverts(mut state, move rev)
+                        let blamed_set = std.BTreeSet.new<NeedPair>()
+                        for p in move blamed { let _ = blamed_set.insert(p) }
+                        round_added = [p.clone() for p in round_added if !blamed_set.contains(p)]
+                        cur_round += 1
+                    }
+                    .Err(.Fatal(err)) => return .Err(err)
+                }
+            }
+            if !staged_ok { break }
+        }
+
+        if flush_needs_notes(mut disk, access, mut state, move final_notes, mut rp) is .Err(err) {
+            return .Err(err)
+        }
+        if verified {
+            while state.last_edits.pop_first() is .Some((path, edits)) {
+                if edits.len() == 0 { continue }
+                let pf = rp.files.remove(path) ?? PlannedFile {}
+                pf.propagate_needs_edits = move edits
+                rp.files.insert(path, move pf)
+            }
+        }
+        .Ok(hold_reason)
+    }
+}

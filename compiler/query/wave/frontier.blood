@@ -1,0 +1,1350 @@
+/// `ReadyFrontier` queue state, refusal provenance, dependency waits, wakeups, and ring queues.
+namespace blood.query
+
+/// The rank queue feeds explicit roots and later wakes into the same graph
+/// as producer demands. Each task has a stable first-discovery index. A
+/// band is a FIFO in that order; a retry follows its last settled provider.
+/// The tile bound limits live proposals, not eligibility for parallel work.
+priv const FRONTIER_TILE: u64 = 1024
+
+/// A wide pool takes four tiles per round: 32 lanes drain one 1,024-claim tile in a few
+/// microbatches, so the round barrier, not the work, set the pace. Narrow pools keep the tile.
+priv fn frontier_tile(width: u64) -> u64 {
+    if width >= 16 { FRONTIER_TILE * 4 } else { FRONTIER_TILE }
+}
+
+/// Warm `.Check` rounds settle most claims on their first pass after `pre_admit_prior_reads`, so
+/// cap them at a quarter of `tile` (256 below 16 workers, 1,024 from 16) to bound live `TypedCore`
+/// proposals and let newly demanded `.Contract`s settle before the next slice.
+priv const WARM_CHECK_TILE_DIV: u64 = 4
+
+/// Demand state for a frontier claim. `Speculative` claims are enqueued strictly as
+/// pre-admission hints from a prior `.Link` or `.Access` ring memo and are quarantined from
+/// surfacing errors, gaps, or serial ring solves until a `Demanded` claim promotes them.
+@derive(Copy)
+priv enum ClaimKind {
+    Demanded
+    Speculative
+    // Speculative claim whose dependency dropped while other waits remain in flight.
+    Aborting
+    // Speculative claim dropped with `needs == 0` and no `readers`; eligible for promotion.
+    Dropped
+}
+
+/// Replay proof state for one claim, scoped strictly to one `ReadyFrontier`: `wave.changed` is
+/// immutable and `wave.computed` entries are write-once, even across `ReadyFrontier.promote`.
+/// `Suspect(read)` and `HintSuspect(read)` preserve cutoff (and `await_replay_suspect` waits) while
+/// an uncomputed dependency may settle unchanged; `HintSuspect` re-probes only via bounded
+/// `check_replay_hint`. `Refuted` records a failure that cannot turn clean later in this frontier.
+@derive(Copy, Eq)
+priv enum ClaimReplay {
+    Unknown
+    Suspect(u32)
+    HintSuspect(u32)
+    Refuted
+}
+
+priv struct PendingClaim {
+    priv readers: Vec<u64> = []
+    priv depth: u64
+    priv needs: u64 = 0
+    priv gap: Option<blood_core.Gap> = .None
+    priv started: bool = false
+    // Monotonic cache of `wave.computed.contains(p)` within this one `ReadyFrontier`.
+    priv settled: bool = false
+    priv ahead: Ahead = .Open
+    priv kind: ClaimKind = .Demanded
+    // Replay proof state remembered on wakeups within this one `ReadyFrontier`.
+    priv replay: ClaimReplay = .Unknown
+    // Distinct `Instance` callees already eagerly followed for this `.Link` claim, and its cap.
+    priv followed: u64 = 0
+    priv follow_budget: u64 = 0
+    priv follow_target_mask: u16 = blood.TARGET_OS_ALL
+    // The claims this one waits on while `ahead` is `.Waiting` or `.Suspect`.
+    priv early: Vec<u64> = []
+}
+
+/// Where a claim that has not run stands with waits taken before its first pass.
+@derive(Copy)
+priv enum Ahead {
+    // May still take lookahead waits.
+    Open
+    // Holds lookahead waits (`await_hints`) and has not run since taking them.
+    Waiting
+    // Holds partial `ClaimReplay.Suspect` waits; `wake` omits them from `refusal.deps`.
+    Suspect
+    // Dropped its early waits to run once (`ReadyFrontier.release`); takes no more.
+    Released
+}
+
+/// Whether a claim reaches another through lookahead waits alone, within `FRONTIER_AHEAD_SCAN`.
+@derive(Copy)
+priv enum EarlyReach { Found, Clear, Unknown }
+
+/// Claims and early edges one lookahead reach check may visit before it stops and answers `Unknown`.
+/// Keep `<= 64` to match the fixed-size stack scratch in `ReadyFrontier.reach`.
+priv const FRONTIER_AHEAD_SCAN: u64 = 64
+
+@derive(Eq, Hash, Copy)
+priv struct CallEdge { priv link: u64, priv callee: u64 }
+
+/// Prior-memo `.Instance` seeds (scanned only if freshly produced in `wave.produced`) and newly
+/// discovered transitive `.Instance` callees awaiting `.Calls` scan before a warm `.Link` claim's
+/// first attempt.
+priv struct LinkFreshCalls {
+    priv seeds: Vec<blood_core.Product> = []
+    priv pending: Vec<blood_core.Product> = []
+    priv seen: Set<blood_core.Product> = Set.new()
+    priv followed: u64 = 0
+}
+
+priv struct ReadyFrontier {
+    /// Active transitive `.Calls` edges per `.Link`, mapped to the parent instance index
+    /// (`.None` for a direct `.Link` demand) so eager following can spot growing providers.
+    priv following: Map<CallEdge, Option<u64>> = Map.new()
+    priv lanes: Vec<Lane> = []
+    priv arrivals: ReadyQueue = ReadyQueue {}
+    // Ready claims held above `rank_cap` on a small ranked warm wave until `clean_prefix` advances.
+    priv rank_wait: ReadyQueue = ReadyQueue {}
+    priv rank_cap: u32 = std.u32.MAX
+    // Finite (< u32.MAX) high-water mark of `rank_cap` while `bands` is non-empty.
+    priv rank_floor: u32 = 0
+    priv rank_fallback: RankFallback = .Idle
+    priv index: Map<blood_core.Product, u64> = Map.new()
+    priv todo: Vec<PendingClaim> = []
+    priv bands: Vec<Vec<u64>> = []
+    priv at: Vec<u64> = []
+    priv first: u64 = 0
+    priv settled: u64 = 0
+    // Prefix `wave.computed[0..marked]` whose indexed claims already carry `PendingClaim.settled`.
+    priv marked: u64 = 0
+    // `wave.produced.len()` at the last warm lane expiration.
+    priv last_produced: u64 = 0
+    // Verified individual facets, never partial entries in wave.computed.
+    priv saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+    // Distinct `.Link` or `.Test` claims ever enqueued; `saved_operand_mode` moves only when `<= 1`
+    // so multi-link selection waves decide in O(1) without rescanning settled claims.
+    priv link_claims: u64 = 0
+    // Per-`.Link` queue of dirty or newly followed `.Instance`s to scan before its first attempt.
+    priv link_fresh: Map<u64, LinkFreshCalls> = Map.new()
+    // Speculative wait rounds spent by `try_link_delta` per `.Link` claim before falling back.
+    priv link_delta_waits: Map<u64, u8> = Map.new()
+    // Access-on-Access wait edges so far, and the count the last sink scan saw (`frontier_pair`).
+    priv loops: u64 = 0
+    priv scanned: u64 = 0
+    // Heads of sinks a paired round could not solve jointly; only `frontier_stall` retries them.
+    priv unpaired: Set<blood_core.Product> = Set.new()
+    // Worker hints (`lookahead`) for a reader not yet popped, keyed by that reader. Cold only.
+    priv hints: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
+    // Speculative specialized claims waiting for an earlier caller to record their `inst_key`.
+    priv param_waits: Map<blood_core.InputKey, Vec<u64>> = Map.new()
+    // Demanded claims waiting on an in-flight `.Access` `.CheckedUnit` rematerialization.
+    priv remat_waiters: Map<blood_core.Product, Vec<u64>> = Map.new()
+    // Subset of `wave.remat_units` awaiting one dispatch in `frontier_tasks`, so a stale duplicate
+    // band entry cannot dispatch the same rematerialization twice.
+    priv remat_queued: Set<blood_core.Product> = Set.new()
+    // Active `prior_ring` leader claim index per member so sibling peers park once instead of
+    // repeating `replay_group`, `prior_ring`, and `await_prior_ring_deps`.
+    priv ring_owner: Map<blood_core.Product, u64> = Map.new()
+    // Leaders that have already scanned their `prior_ring`'s external `.Access` deps once.
+    priv ring_scanned: Set<u64> = Set.new()
+    // Ready `prior_ring` leaders deferred while a round already held tasks, indexed by band (lazy).
+    priv ring_ready: Vec<Vec<u64>> = []
+    priv ring_ready_at: Vec<u64> = []
+    // Observation ordinals already scanned and permanently settled by `pre_admit_prior_reads`.
+    // Bits are set only after `ordinals.observation` validates `ref <= MAX_ORDINAL`.
+    priv preadmit_seen: std.BitSet = std.BitSet.new()
+    // Requested worker width for frontier batches (`frontier_round`/`frontier_stall`) and serial group solves.
+    priv solve_width: u64 = 1
+    // Dirty-only refusal attribution state transferred onto `Wave` when `wave.issues.len() != 0`.
+    priv refusal: RefusalProvenance = RefusalProvenance {}
+}
+
+/// Dirty-only wave-local refusal attribution state: verified refused provider dependencies,
+/// barrier-verified blocked products, and tainted products (SCC rings, serial solves, hint-cycle
+/// releases, and in-progress speculative promotions) that fail closed during attribution.
+priv struct RefusalProvenance {
+    priv deps: Map<blood_core.Product, Vec<blood_core.Product>> = Map.new()
+    priv verified: Set<blood_core.Product> = Set.new()
+    priv tainted: Set<blood_core.Product> = Set.new()
+    priv pending_access: Map<blood_core.Product, blood_core.Product> = Map.new()
+}
+
+priv fn refusal_add_dep(mut rp: RefusalProvenance, p: blood_core.Product, dep: blood_core.Product) {
+    if p.subject is .Group(_) || p.phase is .Link || p.specialization is .Some(_) || dep == p ||
+        rp.tainted.contains(p) { return }
+    if !rp.has_dep(p, dep) { rp.deps.push_entry<blood_core.Product, blood_core.Product>(p, dep) }
+}
+
+priv fn RefusalProvenance.has_dep(rp: RefusalProvenance, p: blood_core.Product, dep: blood_core.Product) -> bool {
+    let .Some(existing) = rp.deps.get_view(p) else { return false }
+    for prev in existing.view_of() { if prev == dep { return true } }
+    false
+}
+
+priv fn refusal_taint(mut rp: RefusalProvenance, p: blood_core.Product) {
+    let _ = rp.tainted.insert(p)
+}
+
+/// Overwrites `dst.deps`, `dst.verified`, and `dst.pending_access`, and unions only `tainted`
+/// (safe because `continue_readonly_wave` rejects dirty waves).
+priv fn refusal_merge_into(move src: RefusalProvenance, mut dst: RefusalProvenance) {
+    let RefusalProvenance { deps, verified, tainted, pending_access } = move src
+    dst.deps = move deps
+    dst.verified = move verified
+    dst.pending_access = move pending_access
+    for p in tainted.items_view() { let _ = dst.tainted.insert(p) }
+}
+
+/// Fast clean-wave guard shared by refusal-provenance recording and checks.
+priv fn wave_is_dirty(wave: Wave) -> bool {
+    wave.issues.len() != 0 || wave.had_issues
+}
+
+/// True when `p` is settled in `wave.computed` with a `.Rejected`, `.Failed`, or `.Blocked` output.
+/// Clean waves short-circuit before touching `wave.computed`.
+priv fn wave_product_is_refused(wave: Wave, p: blood_core.Product) -> bool {
+    if !wave_is_dirty(wave) { return false }
+    let .Some(rows) = wave.computed.get_view(p) else { return false }
+    outputs_refused(rows.view_of())
+}
+
+/// True when `p` is settled in `wave.computed` with a root-cause (`.Rejected` or `.Failed`) output
+/// and no `.Blocked` output. Clean waves short-circuit before touching `wave.computed`.
+priv fn wave_product_has_root_refusal(wave: Wave, p: blood_core.Product) -> bool {
+    if !wave_is_dirty(wave) { return false }
+    let .Some(rows) = wave.computed.get_view(p) else { return false }
+    let has_root = false
+    for out in rows.view_of() {
+        if out.answer is .Rejected(_) | .Failed(_) { has_root = true }
+        else if out.answer is .Blocked(_) { return false }
+    }
+    has_root
+}
+
+/// Taint every refused member in `members` directly (catching replacements of existing
+/// `wave.computed` entries such as lent stubs) plus any newly appended refused product in
+/// `wave.computed[before..]` after an SCC ring or serial solve.
+priv fn wave_taint_refusals(mut wave: Wave, members: [blood_core.Product], before: u64) {
+    if !wave_is_dirty(wave) { return }
+    for p in members {
+        if wave_product_is_refused(wave, p) { refusal_taint(mut wave.refusal, p) }
+    }
+    let end = wave.computed.len()
+    for k in before..end {
+        let p = wave.computed.keys_view()[k]
+        if wave_product_is_refused(wave, p) { refusal_taint(mut wave.refusal, p) }
+    }
+}
+
+priv fn prior_access_eligible(
+    cache: Cache,
+    wave: Wave,
+    rp: RefusalProvenance,
+    p: blood_core.Product,
+    bp: blood_core.Product,
+) -> bool {
+    cache.parent is .Some(_) && !wave.selection &&
+        p.phase is .Access && p.specialization is .None &&
+        bp.phase is .Access && bp.specialization is .None &&
+        !wave.target_affected.contains(p) && !rp.tainted.contains(p) && !rp.deps.contains(p)
+}
+
+/// On a warm wave where an `Access` product was blocked by an already-settled callee loan without
+/// re-running `Check` lookahead hints, verify `bp` is its sole refused `ControlFlowLoan` read and
+/// every other read of its prior parent memo still holds (including its own `Check.TypedCore` and
+/// skipping `cache.library`, matching `enqueue_proof_reads`). Any second refused loan (such as an
+/// unhinted `provide` layer or trait default past a short-circuit), foreign library read, changed
+/// input, target-affected product, or unverified read returns `false` so attribution fails closed.
+priv fn verify_prior_access_refusal(
+    mut cache: Cache,
+    mut wave: Wave,
+    p: blood_core.Product,
+    bp: blood_core.Product,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if !prior_access_eligible(cache, wave, wave.refusal, p, bp) { return false }
+    let .Member(id) = p.subject else { return false }
+    let probe = blood_core.Probe { domain: wave.domains.access, product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return false }
+    if !memo_rememberable(wave, cache.rows[row].memos[slot], 1u64) { return false }
+    let reads = cache.rows[row].memos[slot].reads.clone()
+    let own_check = member_product(id, .Check)
+    let saw_own_check = false
+    let saw_bp = false
+    for word in reads {
+        if word != 0 && word == cache.library { continue }
+        match cache.ordinals.observation(word)? {
+            .Library(_) => return false
+            .Input(k) => if wave.changed.contains(k) { return false }
+            .Output { task, facet, seen: expected } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                if wave.target_affected.contains(dep) { return false }
+                if dep.subject is .Member(cid) && wave.removed.contains(cid) { return false }
+                if dep == own_check && facet is .TypedCore { saw_own_check = true }
+                let in_computed = false
+                let dep_refused = false
+                let actual_matches = false
+                if wave.computed.get_view(dep) is .Some(outputs) {
+                    in_computed = true
+                    dep_refused = wave_is_dirty(wave) && outputs_refused(outputs.view_of())
+                    if !dep_refused {
+                        actual_matches = settled_output_presence(wave, dep, outputs.view_of(), facet) == expected
+                    }
+                }
+                if in_computed {
+                    if dep_refused {
+                        if dep == bp && dep.phase is .Access && facet is .ControlFlowLoan {
+                            saw_bp = true
+                        } else {
+                            return false
+                        }
+                    } else if !actual_matches {
+                        return false
+                    }
+                    continue
+                }
+                let dprobe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+                let .Some((dat, di)) = read_memo_slot(mut cache, dprobe)? else { return false }
+                if memo_presence(cache.rows[dat].memos[di], facet) != expected { return false }
+                if !memo_slot_holds(mut cache, mut wave, dat, di)? { return false }
+            }
+        }
+    }
+    saw_own_check && saw_bp
+}
+
+/// Lazily verify and promote a deferred `pending_access` entry for `p` on first attribution
+/// query, popping it once so repeated queries never re-walk its prior memo. Any `CacheFault`
+/// fails closed to `false` (`.Incomplete`).
+priv fn resolve_prior_access_refusal(
+    mut cache: Cache,
+    mut wave: Wave,
+    p: blood_core.Product,
+) -> bool needs { std.sys.Fs } {
+    let .Some(bp) = wave.refusal.pending_access.remove(p) else { return false }
+    let ok = verify_prior_access_refusal(mut cache, mut wave, p, bp) ?? false
+    if ok {
+        refusal_add_dep(mut wave.refusal, p, bp)
+        let _ = wave.refusal.verified.insert(p)
+    }
+    ok
+}
+
+/// Mark `p` in `f.refusal.verified` when its recorded refused-dependency set covers the entire
+/// barrier containing `blocked` or `blocked` is `p`'s sole first-read own-member prerequisite.
+/// Eligible warm `Access` blocks are queued in `f.refusal.pending_access` and checked lazily by
+/// `resolve_prior_access_refusal` so callers that never ask for attribution skip the proof walk.
+/// Specialized products, `.Selection` waves, SCC rings, tainted releases, and short-circuited
+/// first passes stay unverified so callers fail closed to binary split.
+priv fn frontier_record_blocked(
+    mut f: ReadyFrontier,
+    cache: Cache,
+    wave: Wave,
+    p: blood_core.Product,
+    blocked: Option<blood_core.Product>,
+) {
+    if p.subject is .Group(_) || p.phase is .Link || p.specialization is .Some(_) || wave.selection || f.refusal.tainted.contains(p) {
+        return
+    }
+    let .Some(bp) = blocked else { return }
+    if bp.subject is .Group(_) || bp.specialization is .Some(_) || bp == p { return }
+    if f.refusal.has_dep(p, bp) {
+        let _ = f.refusal.verified.insert(p)
+        return
+    }
+    let own_prereq = p.subject == bp.subject && (
+        (p.phase is .Instance && bp.phase is .Access) ||
+        (p.phase is .Access && bp.phase is .Check) ||
+        (p.phase is .Test && bp.phase is .Link)
+    )
+    if own_prereq {
+        refusal_add_dep(mut f.refusal, p, bp)
+        let _ = f.refusal.verified.insert(p)
+        return
+    }
+    if prior_access_eligible(cache, wave, f.refusal, p, bp) {
+        f.refusal.pending_access.insert(p, bp)
+    }
+}
+
+/// Only the insertion-ordered index owns products. Edges and ready queues
+/// use dense indices; no second product table or hashed wait list per edge.
+fn ReadyFrontier.enqueue(mut f: ReadyFrontier, p: blood_core.Product, depth: u64) -> u64 {
+    f.enqueue_as(p, depth, false)
+}
+
+/// Whether claim `i` is in `wave.computed`. `wave.computed` is append-only inside a
+/// `ReadyFrontier`, and every caller of `enqueue_as` passes a product absent from `wave.computed`
+/// (except `frontier_enqueue_remat`, which marks `settled` immediately), so once `f.marked` reaches
+/// `wave.computed.len()` the cached bit is exact with no hash lookup.
+@inline
+priv fn frontier_claim_settled(f: ReadyFrontier, wave: Wave, i: u64) -> bool {
+    if f.todo[i].settled { return true }
+    if f.marked == wave.computed.len() { return false }
+    wave.computed.contains(f.index.keys_view()[i])
+}
+
+/// Record claim `i` (`p`) if `wave.computed` just appended it alone at `before`, keeping
+/// `f.marked` caught up across a packet of `frontier_ticket` admissions before `wake` runs.
+@inline
+priv fn frontier_note_settled(
+    mut f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product, before: u64,
+) -> bool {
+    let now = wave.computed.len()
+    if now == before + 1 && wave.computed.keys_view()[before] == p {
+        f.todo[i].settled = true
+        if f.marked == before { f.marked = now }
+        return true
+    }
+    if frontier_claim_settled(f, wave, i) {
+        f.todo[i].settled = true
+        return true
+    }
+    false
+}
+
+/// Insert a claim for `p`, which the caller has already verified is absent from `f.index` and
+/// `wave.computed` (or marks `settled` immediately after return).
+@inline
+priv fn ReadyFrontier.push_claim(
+    mut f: ReadyFrontier, p: blood_core.Product, depth: u64, kind: ClaimKind,
+) -> u64 {
+    let i = f.todo.len()
+    f.index.insert(p, i)
+    if p.phase is .Link | .Test { f.link_claims += 1 }
+    f.todo.push(PendingClaim { depth, kind })
+    f.bands[member_rank(p.phase)].push(i)
+    i
+}
+
+/// Callers must pass a `p` not yet in `wave.computed`, or set `f.todo[i].settled` immediately
+/// (as `frontier_enqueue_remat` does) so `frontier_claim_settled` stays exact.
+fn ReadyFrontier.enqueue_as(mut f: ReadyFrontier, p: blood_core.Product, depth: u64, speculative: bool) -> u64 {
+    if f.index.get_cloned(p) is .Some(i) {
+        if !speculative { f.promote(i) }
+        return i
+    }
+    let kind: ClaimKind = if speculative { .Speculative } else { .Demanded }
+    f.push_claim(p, depth, kind)
+}
+
+/// Promote a speculative or dropped claim to `Demanded`. Monotonic within a wave.
+priv fn ReadyFrontier.promote(mut f: ReadyFrontier, i: u64) {
+    match f.todo[i].kind {
+        .Demanded => ()
+        .Speculative | .Aborting => {
+            let in_progress = f.todo[i].started || !(f.todo[i].ahead is .Open) ||
+                f.todo[i].needs != 0 || f.todo[i].kind is .Aborting
+            f.todo[i].kind = .Demanded
+            if in_progress { let p = f.index.keys_view()[i]; refusal_taint(mut f.refusal, p) }
+        }
+        .Dropped => {
+            f.todo[i].kind = .Demanded
+            f.todo[i].started = false
+            f.todo[i].gap = .None
+            f.todo[i].ahead = .Open
+            f.todo[i].early.clear()
+            if i < f.first { f.first = i }
+            f.bands[member_rank(f.index.keys_view()[i].phase)].push(i)
+        }
+    }
+}
+
+/// Drop a speculative claim without recording issues, gaps, or faults. If it still waits on
+/// unsettled dependencies, mark it `Aborting` so it drops once those edges drain and never
+/// leaves a stale entry in any `readers` list.
+fn ReadyFrontier.drop_speculative(mut f: ReadyFrontier, wave: Wave, start: u64) fails { QueryFault } {
+    if !(f.todo[start].kind is .Speculative | .Aborting) { return }
+    if f.todo[start].needs != 0 {
+        f.todo[start].kind = .Aborting
+        return
+    }
+    let stack: Vec<u64> = [start]
+    loop {
+        let i = stack.pop() ?? break
+        if !(f.todo[i].kind is .Speculative | .Aborting) || f.todo[i].needs != 0 { continue }
+        f.todo[i].kind = .Dropped
+        f.todo[i].started = false
+        f.todo[i].gap = .None
+        f.todo[i].ahead = .Open
+        f.todo[i].early.clear()
+        if f.refusal.deps.len() != 0 || f.refusal.tainted.len() != 0 {
+            let p = f.index.keys_view()[i]
+            if !wave.computed.contains(p) {
+                let _ = f.refusal.deps.remove(p)
+                let _ = f.refusal.tainted.remove(p)
+            }
+        }
+        let readers = std.mem.replace(mut f.todo[i].readers, [])
+        for r in readers {
+            if f.todo[r].needs == 0 { fail QueryFault.Invalid }
+            f.todo[r].needs -= 1
+            match f.todo[r].kind {
+                .Speculative | .Aborting => {
+                    if f.todo[r].needs == 0 { stack.push(r) }
+                    else { f.todo[r].kind = .Aborting }
+                }
+                .Demanded => {
+                    let pr = f.index.keys_view()[r]
+                    if f.todo[r].needs == 0 && !wave.computed.contains(pr) {
+                        f.bands[member_rank(pr.phase)].push(r)
+                    }
+                }
+                .Dropped => fail QueryFault.Invalid
+            }
+        }
+    }
+}
+
+/// A stage that accepts the joint offer for an Access product delegates it to `body_attempt`
+/// (as `frontier_loans` relies on), whose first read is the member's own Check (`TypedCore`).
+/// The skipped pass would also ask for the member's own Contract row, which Check itself reads
+/// first (`qt_types_start`), so waiting on Check preserves the same demand dependencies without
+/// introducing a cycle or sink.
+priv fn ReadyFrontier.await_dep(mut f: ReadyFrontier, i: u64, dep: blood_core.Product) -> bool {
+    if f.todo[i].kind is .Aborting | .Dropped { return false }
+    let spec = !(f.todo[i].kind is .Demanded)
+    if spec && f.index.get_cloned(dep) is .Some(ex) && f.todo[ex].kind is .Dropped { return false }
+    let n = f.enqueue_as(dep, f.todo[i].depth + 1, spec)
+    f.todo[i].needs += 1
+    f.todo[n].readers.push(i)
+    true
+}
+
+priv fn frontier_await_check<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId, i: u64, p: blood_core.Product) -> bool {
+    let .Member(id) = p.subject else { return false }
+    if !(p.phase is .Access) || p.specialization is .Some(_) || wave.removed.contains(id) { return false }
+    let own = member_product(id, .Check)
+    if wave.computed.contains(own) || !joint_offers(stage, at, p) { return false }
+    f.await_dep(i, own)
+}
+
+/// A Check's first read is its own Contract signature (`qt_types_start` asks `SigsView.row` for
+/// it before the form), so a cold Check whose header has not settled would only run to wait on it.
+/// Wait here instead, as `frontier_wait` would after that doomed pass: the same edge, one pass
+/// fewer, and no cycle, since a Contract never reads a Check. The slot headers are not
+/// pre-enqueued: naming them means decoding the form on this thread. A stage joins only if it
+/// accepts the joint offer for both the waiting Check and its Contract (`QueryStage`), so a stage
+/// whose Check reads something else first keeps its own demand order.
+fn ReadyFrontier.await_contract<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId, i: u64, p: blood_core.Product) -> bool {
+    let .Member(id) = p.subject else { return false }
+    if !(p.phase is .Check) || p.specialization is .Some(_) || wave.removed.contains(id) { return false }
+    let own = member_product(id, .Contract)
+    if wave.computed.contains(own) || f.saved.contains(output_key(own, .Signature)) ||
+        !joint_offers(stage, at, p) || !joint_offers(stage, at, own) { return false }
+    f.await_dep(i, own)
+}
+
+/// An instance, plain or specialized, first reads its member's Contract `Signature` and, once that
+/// is ready, its member's own Access `CheckedUnit` before anything it could refuse on (`stage_inst`;
+/// the reads between are inputs and names, whose absence is inconsistent). Wait a cold one on
+/// that Contract, then on that Access, which itself waits on its Check, so a call graph's
+/// Instance -> Access -> Check chain is laid without a doomed worker pass per link. An Access never
+/// reads an Instance of its own member, so this adds no cycle. The waiting Instance must accept the
+/// joint offer itself, as must its Access: a stage that keeps its own Instance producer reads what
+/// it likes, so it takes no waits on the shared producers' first reads.
+priv fn frontier_contract_signed(f: ReadyFrontier, wave: Wave, contract: blood_core.Product, sig_key: blood_core.OutputKey) -> bool {
+    if wave.computed.contains(contract) { return frontier_signed(wave, contract) }
+    f.saved.get_view(sig_key) is .Some(.Some(.Ready(_)))
+}
+
+fn ReadyFrontier.await_access<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId, i: u64, p: blood_core.Product) -> bool {
+    let .Member(id) = p.subject else { return false }
+    if !(p.phase is .Instance) || wave.removed.contains(id) { return false }
+    let own = member_product(id, .Access)
+    if wave.computed.contains(own) || !joint_offers(stage, at, p) || !joint_offers(stage, at, own) { return false }
+    let contract = member_product(id, .Contract)
+    let sig_key = output_key(contract, .Signature)
+    let dep = if wave.computed.contains(contract) || f.saved.contains(sig_key) { own } else { contract }
+    if dep == own {
+        if !frontier_contract_signed(f, wave, contract, sig_key) || f.saved.contains(output_key(own, .CheckedUnit)) { return false }
+    }
+    f.await_dep(i, dep)
+}
+
+/// On a warm `.Selection` wave, when an unaffected `Access` memo's only dirty reads are
+/// `Access(callee).ControlFlowLoan` facets (and its own `Check` is unaffected), wait on
+/// those callees before marking `started = true` so an equal-loan cutoff replays at 0 passes.
+priv fn frontier_await_affected_loans<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, stage: S,
+    at: blood_core.SnapshotId, i: u64, p: blood_core.Product
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if !wave.selection || !wave.selection_from_parent || !(p.phase is .Access) || p.specialization is .Some(_) { return false }
+    if f.todo[i].kind is .Aborting | .Dropped { return false }
+    let .Member(id) = p.subject else { return false }
+    let own_check = member_product(id, .Check)
+    if wave.removed.contains(id) { return false }
+    if wave.affected.contains(own_check) && (!wave.computed.contains(own_check) || wave.produced.contains(own_check)) { return false }
+    if !joint_offers(stage, at, p) { return false }
+    let deps = f.prior_wait_deps(mut cache, wave, i, p, .AffectedLoans)?
+    if deps.len() == 0 { return false }
+    let spec = !(f.todo[i].kind is .Demanded)
+    frontier_await_hints_as(mut f, wave, i, deps.view_of(), spec)
+}
+
+@derive(Copy)
+priv enum PriorWaitMode { AffectedLoans, QueuedSuspects }
+
+priv fn ReadyFrontier.queued_suspect_dep(
+    f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product, p_rank: u64,
+    dep: blood_core.Product,
+) -> bool {
+    if dep == p || wave.computed.contains(dep) || member_rank(dep.phase) > p_rank { return false }
+    if wave.target_affected.contains(dep) { return false }
+    if dep.subject is .Member(cid) && wave.removed.contains(cid) { return false }
+    let .Some(n) = f.index.get_cloned(dep) else { return false }
+    if f.todo[n].kind is .Aborting | .Dropped { return false }
+    // Pre-filter skipped held edges so `await_hints_as` never taints `p` on a skip.
+    f.may_wait_held(wave, i, p, n, dep)
+}
+
+/// Shared prior-memo direct-read scan for `await_affected_loans` and `await_replay_suspect`.
+/// Skips `cache.library` and already-proven `wave.held` reads (matching `enqueue_proof_reads`),
+/// and returns empty on any foreign library read, changed input, or refused/changed settled output.
+priv fn ReadyFrontier.prior_wait_deps(
+    f: ReadyFrontier, mut cache: Cache, wave: Wave, i: u64, p: blood_core.Product,
+    mode: PriorWaitMode,
+) -> Vec<blood_core.Product> needs { std.sys.Fs } fails { CacheFault } {
+    let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return [] }
+    if !memo_rememberable(wave, cache.rows[row].memos[slot], 1u64) { return [] }
+    let p_rank = member_rank(p.phase)
+    let read_len = cache.rows[row].memos[slot].reads.len()
+    let deps: Vec<blood_core.Product> = []
+    let seen = Set.new<blood_core.Product>()
+    for j in 0..read_len {
+        let ref = cache.rows[row].memos[slot].reads[j]
+        if (ref != 0 && ref == cache.library) || wave.held.contains(ref) { continue }
+        match cache.ordinals.observation(ref)? {
+            .Library(_) => return []
+            .Input(k) => if wave.changed.contains(k) { return [] }
+            .Output { task, facet, seen: expected } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                if mode is .AffectedLoans && !wave.affected.contains(dep) {
+                    if wave.target_affected.contains(dep) { return [] }
+                    continue
+                }
+                if wave.computed.get_view(dep) is .Some(outputs) {
+                    if wave.produced.contains(dep) && outputs_refused(outputs.view_of()) {
+                        return []
+                    }
+                    if settled_output_presence(wave, dep, outputs.view_of(), facet) != expected {
+                        return []
+                    }
+                    continue
+                }
+                let keep = match mode {
+                    .AffectedLoans => {
+                        if !(dep.phase is .Access && facet is .ControlFlowLoan) { return [] }
+                        dep != p && !(dep.subject is .Member(cid) && wave.removed.contains(cid))
+                    }
+                    .QueuedSuspects => f.queued_suspect_dep(wave, i, p, p_rank, dep)
+                }
+                if keep && seen.insert(dep) { deps.push(dep) }
+            }
+        }
+    }
+    deps
+}
+
+/// When `replay_claim` stops at an unsettled direct `.Output` read (`Suspect`/`HintSuspect`), wait
+/// once (while `ahead is .Open`) on every unsettled direct `.Output` provider of `p`'s prior memo
+/// already queued in `f.index` at the same or earlier band. Never enqueues a new claim, keeping
+/// `.Roots` scope and `ClaimKind` intact. Marks `ahead = .Suspect` (without tainting `p`) so
+/// `ReadyFrontier.wake` omits partial suspect waits from `refusal.deps` and blocked warm `.Access`
+/// claims still route through `pending_access` / `verify_prior_access_refusal`.
+priv fn frontier_await_replay_suspect(
+    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, i: u64, p: blood_core.Product,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let suspect = match f.todo[i].replay {
+        .Suspect(s) | .HintSuspect(s) => s
+        _ => return false
+    }
+    // Keep `.Instance` out so `.Selection` `f.restore` still sees `ahead is .Open`.
+    let eligible = match p.phase {
+        .Contract | .Check | .Access => p.specialization is .None
+        .Unit | .CountedUnit => true
+        _ => false
+    }
+    if !eligible { return false }
+    if wave.selection && wave.selection_from_parent && p.phase is .Access { return false }
+    if f.todo[i].kind is .Aborting | .Dropped { return false }
+    let .Output { task: stask, .. } = cache.ordinals.observation(suspect)? else { return false }
+    let sdep = task_product(mut cache, stask.to_u64())?
+    if !f.queued_suspect_dep(wave, i, p, member_rank(p.phase), sdep) { return false }
+    let deps = f.prior_wait_deps(mut cache, wave, i, p, .QueuedSuspects)?
+    if deps.len() == 0 || !frontier_await_hints_as(mut f, wave, i, deps.view_of(), true) { return false }
+    f.todo[i].ahead = .Suspect
+    true
+}
+
+/// Whether a settled Contract published a ready `Signature`, the one fact an Instance reads first.
+priv fn frontier_signed(wave: Wave, contract: blood_core.Product) -> bool {
+    let signed = false
+    let _ = wave_computed_with(wave, contract, |rows: [blood_core.Output]| {
+        for out in rows {
+            if out.facet is .Signature { signed = out.answer is .Ready(_); break }
+        }
+    })
+    signed
+}
+
+/// A claim that has taken lookahead waits and is still blocked on them.
+fn ReadyFrontier.held(f: ReadyFrontier, i: u64) -> bool {
+    !f.todo[i].started && f.todo[i].ahead is .Waiting | .Suspect && f.todo[i].needs != 0
+}
+
+/// Whether `from` waits on `to` through lookahead waits alone. Only held claims carry such
+/// waits, so the walk stays inside the not yet settled part of one call cone. Every popped claim
+/// and every early edge counts against `FRONTIER_AHEAD_SCAN`, held or not, so a wide fan of
+/// unheld deps answers `Unknown` as soon as a deep chain would.
+fn ReadyFrontier.reach(f: ReadyFrontier, wave: Wave, from: u64, to: u64) -> EarlyReach {
+    // Every pop and every edge increments `scanned` up to `FRONTIER_AHEAD_SCAN` (64), so at most
+    // 63 edges can be pushed and at most 64 held claims recorded in `seen`.
+    let stack: [u64; 64] = [0u64; 64]
+    let seen: [u64; 64] = [0u64; 64]
+    stack[0] = from
+    let sp: u64 = 1
+    let seen_len: u64 = 0
+    let scanned: u64 = 0
+    while sp != 0 {
+        sp -= 1
+        let n = stack[sp]
+        if n == to { return .Found }
+        scanned += 1
+        if scanned > FRONTIER_AHEAD_SCAN { return .Unknown }
+        if !f.held(n) { continue }
+        let dup = false
+        for k in 0..seen_len { if seen[k] == n { dup = true; break } }
+        if dup { continue }
+        seen[seen_len] = n
+        seen_len += 1
+        for d in f.todo[n].early.view_of() {
+            scanned += 1
+            if scanned > FRONTIER_AHEAD_SCAN { return .Unknown }
+            if !frontier_claim_settled(f, wave, d) {
+                stack[sp] = d
+                sp += 1
+            }
+        }
+    }
+    .Clear
+}
+
+/// Whether unstarted `i` (`reader`) may add a lookahead wait on `n` (`dep`). Known cycles
+/// (`.Found`) are always skipped. On a warm wave (`!wave.reconcile`), `.Access`-on-`.Access`
+/// edges past `FRONTIER_AHEAD_SCAN` (`.Unknown`) are kept: `f.loops` tracks them and
+/// `frontier_release` detaches any cycle that closes in linear time, so wide cones neither drop
+/// a `prior_ring` peer's consumed hints nor start suspect callers before their callees.
+priv fn ReadyFrontier.may_wait_held(
+    f: ReadyFrontier, wave: Wave, i: u64, reader: blood_core.Product,
+    n: u64, dep: blood_core.Product,
+) -> bool {
+    if !f.held(n) { return true }
+    match f.reach(wave, n, i) {
+        .Clear => true
+        .Found => false
+        .Unknown => !wave.reconcile && reader.phase is .Access && dep.phase is .Access
+    }
+}
+
+/// Wait a claim that has never run on the products its producer reads on every full pass, as named
+/// by the worker that settled its prerequisite (`lookahead`). Each edge is one that pass would add
+/// through `frontier_wait`, so the claim runs once with its whole frontier settled. A dep is always
+/// enqueued, as the claim will demand it; a held dep skipped by `may_wait_held` gets no edge
+/// (cold waves and non-`.Access` pairs never close a ring through lookahead waits alone).
+fn ReadyFrontier.await_hints(mut f: ReadyFrontier, wave: Wave, i: u64, hints: [blood_core.Product]) -> bool {
+    frontier_await_hints_as(mut f, wave, i, hints, false)
+}
+
+priv fn frontier_await_hints_as(mut f: ReadyFrontier, wave: Wave, i: u64, hints: [blood_core.Product], spec: bool) -> bool {
+    if f.todo[i].kind is .Aborting | .Dropped { return false }
+    let depth = f.todo[i].depth + 1
+    let reader = f.index.keys_view()[i]
+    let access = reader.phase is .Access
+    let waited = false
+    let has_removed = wave.removed.len() != 0
+    for dep in hints {
+        let existing = f.index.get_cloned(dep)
+        let is_settled = match existing {
+            .Some(ex) => frontier_claim_settled(f, wave, ex)
+            .None => wave.computed.contains(dep)
+        }
+        if is_settled {
+            if !wave.selection && wave_product_is_refused(wave, dep) {
+                refusal_add_dep(mut f.refusal, reader, dep)
+            }
+            continue
+        }
+        if has_removed && dep.subject is .Member(id) && wave.removed.contains(id) { continue }
+        let n = match existing {
+            .Some(ex) => {
+                if spec && f.todo[ex].kind is .Dropped {
+                    refusal_taint(mut f.refusal, reader)
+                    continue
+                }
+                if !spec { f.promote(ex) }
+                ex
+            }
+            .None => {
+                let kind: ClaimKind = if spec { .Speculative } else { .Demanded }
+                f.push_claim(dep, depth, kind)
+            }
+        }
+        if n == i { continue }
+        if !f.may_wait_held(wave, i, reader, n, dep) {
+            refusal_taint(mut f.refusal, reader)
+            continue
+        }
+        f.todo[i].needs += 1
+        f.todo[n].readers.push(i)
+        f.todo[i].early.push(n)
+        if access && dep.phase is .Access { f.loops += 1 }
+        waited = true
+    }
+    if waited { f.todo[i].ahead = .Waiting }
+    waited
+}
+
+priv fn frontier_try_warm_facet(mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, key: blood_core.OutputKey, spec: bool) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if spec {
+        match (try frontier_facet(mut f, mut cache, mut wave, key)) {
+            .Ok { value } => value
+            .Err(QueryFault.MissingMemo) | .Err(QueryFault.MissingFacet) => false
+            .Err(fault) => fail fault
+        }
+    } else {
+        frontier_facet(mut f, mut cache, mut wave, key)?
+    }
+}
+
+priv fn frontier_filter_warm_hints(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
+    hints: [blood_core.Product], spec: bool
+) -> Vec<blood_core.Product> needs { std.sys.Fs } fails { QueryFault } {
+    let kept: Vec<blood_core.Product> = []
+    for dep in hints {
+        if wave.computed.contains(dep) {
+            if dep.phase is .Access && wave.lazy_facets.len() != 0 {
+                open_facet(mut cache, mut wave, output_key(dep, .ControlFlowLoan))?
+            }
+            continue
+        }
+        if dep.subject is .Member(id) && wave.removed.contains(id) { continue }
+        if dep.phase is .Contract | .Access {
+            let facet: blood_core.Facet = if dep.phase is .Contract { .Signature } else { .ControlFlowLoan }
+            if frontier_try_warm_facet(mut f, mut cache, mut wave, output_key(dep, facet), spec)? { continue }
+        }
+        kept.push(dep)
+    }
+    kept
+}
+
+priv fn frontier_record_warm_lookahead<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId,
+    front: [u8], p: blood_core.Product, move hints: Vec<blood_core.Product>
+) {
+    if hints.len() == 0 || p.specialization is .Some(_) || !(p.phase is .Contract | .Check) { return }
+    let .Member(id) = p.subject else { return }
+    let reader = if p.phase is .Contract { member_product(id, .Check) } else { member_product(id, .Access) }
+    if wave.computed.contains(reader) || wave.removed.contains(id) || !joint_offers(stage, at, reader) { return }
+    if f.index.get_cloned(reader) is .Some(i) {
+        if f.todo[i].started || !(f.todo[i].ahead is .Open) { return }
+    }
+    let kept = frontier_unsummarized(wave.front_raw, at, front, move hints)
+    if kept.len() != 0 { f.hints.insert(reader, move kept) }
+}
+
+/// A settled Contract names the slot headers its member's Check reads (`qt_types_start`), and a
+/// settled Check the callees whose loans its member's Access reads (`body_attempt`). The reader
+/// takes those waits now if it is blocked on this very product and has never run, or else when it
+/// is next popped. A reader no root asked for is never enqueued here, so `.Roots` stays exact. The
+/// gate is the reader's own joint offer: hints only bind a reader the shared producer runs. A hint
+/// the std summary answers (`frontier_unsummarized`) names nothing to wait on and is dropped.
+fn ReadyFrontier.lookahead<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, wave: Wave, stage: S, at: blood_core.SnapshotId, front: [u8], p: blood_core.Product, move hints: Vec<blood_core.Product>) {
+    if hints.len() == 0 || p.specialization is .Some(_) || !(p.phase is .Contract | .Check) { return }
+    let .Member(id) = p.subject else { return }
+    let reader = if p.phase is .Contract { member_product(id, .Check) } else { member_product(id, .Access) }
+    let existing = f.index.get_cloned(reader)
+    match existing {
+        .Some(i) => {
+            if frontier_claim_settled(f, wave, i) || f.todo[i].started ||
+                !(f.todo[i].ahead is .Open)
+            {
+                return
+            }
+        }
+        .None => if wave.computed.contains(reader) { return }
+    }
+    if (wave.removed.len() != 0 && wave.removed.contains(id)) || !joint_offers(stage, at, reader) {
+        return
+    }
+    let kept = frontier_unsummarized(wave.front_raw, at, front, move hints)
+    if kept.len() == 0 { return }
+    if existing is .Some(i) && f.todo[i].needs != 0 {
+        let _ = f.await_hints(wave, i, kept.view_of())
+        return
+    }
+    f.hints.insert(reader, move kept)
+}
+
+/// The hints the genesis std summary does not answer (`std_summary`). A library member's Contract
+/// `Signature` and Access `ControlFlowLoan` are read straight from that table on a seeded cold wave,
+/// never from a claim, so waiting on one would enqueue a product no reader demands.
+priv fn frontier_unsummarized(
+    front_raw: u64,
+    at: blood_core.SnapshotId,
+    front: [u8],
+    move hints: Vec<blood_core.Product>,
+) -> Vec<blood_core.Product> {
+    if front_raw == 0u64 && front.len < 8 { return move hints }
+    let kept: Vec<blood_core.Product> = []
+    for dep in hints.view_of() {
+        let facet: blood_core.Facet = if dep.phase is .Contract { .Signature } else { .ControlFlowLoan }
+        let served = dep.phase is .Contract | .Access &&
+            std_front_has(front_raw, front, at, output_key(dep, facet))
+        if !served { kept.push(dep) }
+    }
+    kept
+}
+
+/// Drop claim `i`'s waits on `deps` so it runs once on its own pass, which demands exactly what
+/// it still needs. A dep that settled before the next wake loses its pending decrement with the
+/// edge. The claim takes no further early waits.
+fn ReadyFrontier.detach_waits(mut f: ReadyFrontier, i: u64, deps: [u64]) -> u64 fails { QueryFault } {
+    let dropped: u64 = 0
+    for d in deps {
+        let n = f.todo[d].readers.len()
+        if n == 0 { continue }
+        let first = n
+        for k in 0..n {
+            if f.todo[d].readers[k] == i { first = k; break }
+        }
+        if first == n { continue }
+        let kept = first
+        dropped += 1
+        for k in (first + 1)..n {
+            let r = f.todo[d].readers[k]
+            if r == i {
+                dropped += 1
+            } else {
+                f.todo[d].readers[kept] = r
+                kept += 1
+            }
+        }
+        f.todo[d].readers.truncate(kept)
+    }
+    if dropped > f.todo[i].needs { fail QueryFault.Invalid }
+    f.todo[i].needs -= dropped
+    f.todo[i].ahead = .Released
+    if f.todo[i].early.len() != 0 { f.todo[i].early = [] }
+    dropped
+}
+
+fn ReadyFrontier.release(mut f: ReadyFrontier, i: u64, deps: [u64]) fails { QueryFault } {
+    let dropped = f.detach_waits(i, deps)?
+    if dropped != 0 {
+        let p = f.index.keys_view()[i]
+        refusal_taint(mut f.refusal, p)
+        if f.todo[i].needs == 0 { f.bands[member_rank(p.phase)].push(i) }
+    }
+}
+
+priv fn decode_unit_calls(bytes: [u8]) -> Option<Vec<UnitCall>> from {} { (try decode_answer<Vec<UnitCall>>(bytes)).ok() }
+
+/// Continue an explicit transitive Calls demand as each instance settles.
+/// Arguments are already admitted with the producer. Missing or malformed
+/// calls, identity collisions and refusals still go through link_reach on
+/// the next attempt. This queue never supplies an observation or chooses
+/// the counted mode of a unit; the producer walks the complete graph once.
+/// A warm wave can delete members: a deleted callee is left to link_reach,
+/// which refuses it as inconsistent instead of scheduling a dead product.
+fn ReadyFrontier.children(mut f: ReadyFrontier, wave: Wave, link: u64, dep: blood_core.Product) {
+    let budget = f.todo[link].follow_budget
+    if f.todo[link].followed >= budget { return }
+    let decoded: Option<Vec<UnitCall>> = .None
+    let _ = wave_computed_with(wave, dep, |rows: [blood_core.Output]| {
+        for out in rows {
+            if !(out.facet is .Calls) { continue }
+            if out.answer is .Ready(bytes) { decoded = decode_unit_calls(bytes.view_of()) }
+            break
+        }
+    })
+    let .Some(children) = move decoded else { return }
+    let parent = f.index.get_cloned(dep)
+    let depth = f.todo[link].depth + 1
+    let target_mask = f.todo[link].follow_target_mask
+    for call in children {
+        if !call_live_on(call.target_mask, target_mask) { continue }
+        if f.todo[link].followed >= budget { return }
+        let p = call.key.instance()
+        if wave.computed.contains(p) { continue }
+        if p.subject is .Member(id) && wave.removed.contains(id) { continue }
+        // A warm Link restored this callee's Calls; link_reach reads it
+        // without waiting, so replaying the instance would only add work.
+        if f.saved.contains(output_key(p, .Calls)) { continue }
+        if f.index.get_cloned(p) is .Some(existing) &&
+            f.following.contains(CallEdge { link, callee: existing }) { continue }
+        if parent is .Some(pi) && frontier_provider_grows(f, wave, link, pi, p) { continue }
+        let callee = f.enqueue(p, depth)
+        f.following.insert(CallEdge { link, callee }, parent)
+        f.todo[link].followed += 1
+        f.todo[link].needs += 1
+        f.todo[callee].readers.push(link)
+    }
+}
+
+/// Claims wake only when their entire demand batch has settled. A replay,
+/// a recursive solve and a worker proposal all append to the same log.
+fn ReadyFrontier.wake(mut f: ReadyFrontier, wave: Wave) fails { QueryFault } {
+    let end = wave.computed.len()
+    let clean = wave.issues.len() == 0
+    for k in f.settled..end {
+        let dep = wave.computed.keys_view()[k]
+        let .Some(n) = f.index.get_cloned(dep) else { continue }
+        f.todo[n].settled = true
+        if f.todo[n].readers.len() == 0 { continue }
+        let record_refusal = !wave.selection && wave_product_is_refused(wave, dep)
+        let follow_inst = clean && dep.phase is .Instance
+        let readers = std.mem.replace(mut f.todo[n].readers, [])
+        for i in readers {
+            if f.todo[i].needs == 0 { fail QueryFault.Invalid }
+            f.todo[i].needs -= 1
+            if f.todo[i].kind is .Aborting {
+                if f.todo[i].needs == 0 { f.drop_speculative(wave, i)? }
+                continue
+            }
+            if f.todo[i].kind is .Dropped { fail QueryFault.Invalid }
+            if record_refusal {
+                let suspect_wait = !f.todo[i].started && f.todo[i].ahead is .Suspect
+                if !suspect_wait { refusal_add_dep(mut f.refusal, f.index.keys_view()[i], dep) }
+            }
+            if follow_inst && f.todo[i].kind is .Demanded &&
+                f.index.keys_view()[i].phase is .Link &&
+                f.following.contains(CallEdge { link: i, callee: n })
+            {
+                f.children(wave, i, dep)
+            }
+            if f.todo[i].needs == 0 && !frontier_claim_settled(f, wave, i) {
+                f.bands[member_rank(f.index.keys_view()[i].phase)].push(i)
+            }
+        }
+    }
+    f.settled = end
+    if f.marked < end { f.marked = end }
+    if f.param_waits.len() != 0 {
+        let ready_keys: Vec<blood_core.InputKey> = [k for k in f.param_waits.keys_view() if wave.parameters.contains(k)]
+        for k in ready_keys {
+            if f.param_waits.remove(k) is .Some(waiters) {
+                frontier_release_param_waiters(mut f, wave, waiters, false)?
+            }
+        }
+    }
+    while f.first < f.todo.len() &&
+        (f.todo[f.first].kind is .Dropped || frontier_claim_settled(f, wave, f.first))
+    {
+        f.first += 1
+    }
+}
+
+priv fn frontier_release_param_waiters(mut f: ReadyFrontier, wave: Wave, waiters: Vec<u64>, drop_spec: bool) fails { QueryFault } {
+    for i in waiters {
+        if f.todo[i].needs == 0 { fail QueryFault.Invalid }
+        f.todo[i].needs -= 1
+        if f.todo[i].kind is .Dropped { fail QueryFault.Invalid }
+        if f.todo[i].kind is .Aborting || (drop_spec && f.todo[i].kind is .Speculative) {
+            if f.todo[i].needs == 0 { f.drop_speculative(wave, i)? }
+            else { f.todo[i].kind = .Aborting }
+            continue
+        }
+        if f.todo[i].needs == 0 && !frontier_claim_settled(f, wave, i) {
+            f.bands[member_rank(f.index.keys_view()[i].phase)].push(i)
+        }
+    }
+}
+
+priv fn frontier_drain_param_waits(mut f: ReadyFrontier, wave: Wave) fails { QueryFault } {
+    let held = std.mem.replace(mut f.param_waits, Map.new())
+    let keys: Vec<blood_core.InputKey> = [k for k in held.keys_view()]
+    for k in keys {
+        if held.remove(k) is .Some(waiters) {
+            frontier_release_param_waiters(mut f, wave, waiters, true)?
+        }
+    }
+}
+
+fn ReadyFrontier.arrive(mut f: ReadyFrontier, mut cache: Cache, wave: Wave) needs { std.sys.Fs } fails { QueryFault } {
+    loop {
+        let next = try { f.arrivals.next(mut cache, wave)? } catch { fault => fail QueryFault.Cache(fault) }
+        let .Some(p) = next else { break }
+        if p.subject is .Member(id) && wave.removed.contains(id) { continue }
+        if !wave.computed.contains(p) { let _ = f.enqueue(p, 1) }
+    }
+}
+
+/// Fallback state when nothing at or below `clean_prefix` is ready on a gated ranked wave.
+@derive(Copy)
+priv enum RankFallback {
+    Idle
+    /// Released one lowest held stratum while `clean_prefix` was this value.
+    Tried(u32)
+    /// `clean_prefix` stayed at or below this value after a fallback stratum drained,
+    /// leave the gate open until `clean_prefix` strictly advances past it.
+    Open(u32)
+}
+
+/// Lowest non-empty ready band, or `.None` when every band cursor has reached its end.
+priv fn ReadyFrontier.first_ready_band(f: ReadyFrontier) -> Option<u64> {
+    for band in 1..14 {
+        if f.at[band] < f.bands[band].len() || frontier_has_ready_ring(f, band) { return .Some(band) }
+    }
+    .None
+}
+
+/// Re-queue held claims whose prior rank is at most `cap`, skipping any already settled
+/// (such as by a joint ring solve) or dropped.
+priv fn ReadyFrontier.release_rank_wait(mut f: ReadyFrontier, wave: Wave, cap: u32) {
+    while f.rank_wait.heap.len() != 0 && f.rank_wait.heap[0].rank <= cap {
+        let .Some(i) = f.rank_wait.pop() else { break }
+        let p = f.index.keys_view()[i]
+        if !wave.computed.contains(p) && !(f.todo[i].kind is .Dropped) {
+            f.bands[member_rank(p.phase)].push(i)
+        }
+    }
+}
+
+/// Refresh `f.rank_cap`, release newly eligible `f.rank_wait` claims, and return the lowest
+/// ready band. Skips `clean_prefix` when no ready or held work exists (such as during
+/// `retire_deferred`) or once `wave.invalidated` exceeds `RANKED_LINK_DIRTY_MAX`. Keeps finite
+/// `f.rank_floor` (`< std.u32.MAX`) monotonic while any band is non-empty until a fallback anchor
+/// is passed, so released leftovers do not bounce and open states never latch the gate open.
+priv fn frontier_advance_rank_cap(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
+) -> Option<u64> needs { std.sys.Fs } fails { QueryFault } {
+    let next = f.first_ready_band()
+    if next is .None {
+        f.rank_floor = 0
+        if f.rank_wait.heap.len() == 0 {
+            f.rank_cap = std.u32.MAX
+            return .None
+        }
+    }
+    let gate = wave.ranked && !wave.selection &&
+        wave.invalidated.len() != 0 && wave.invalidated.len() <= RANKED_LINK_DIRTY_MAX
+    let cut: u32 = 0
+    let rank_cap = if !gate {
+        std.u32.MAX
+    } else {
+        cut = try { clean_prefix(mut cache, mut wave)? } catch {
+            fault => fail QueryFault.Cache(fault)
+        }
+        match f.rank_fallback {
+            .Tried(prev) | .Open(prev) => if cut > prev {
+                f.rank_fallback = .Idle
+                f.rank_floor = 0
+            }
+            .Idle => ()
+        }
+        if cut == 0 || f.rank_fallback is .Open(_) {
+            std.u32.MAX
+        } else if f.rank_floor > cut {
+            f.rank_floor
+        } else {
+            cut
+        }
+    }
+    if f.rank_wait.heap.len() != 0 {
+        f.release_rank_wait(wave, rank_cap)
+        next = f.first_ready_band()
+    }
+    if next is .None && f.rank_wait.heap.len() != 0 {
+        // Nothing at or below `cut` is ready (a rewind lowered `cut`, a deferred demand-only or
+        // omitted `.ReadOnly` product anchors it, or a rewritten low-rank claim waits on a
+        // higher-rank one). Try the lowest held stratum once; if `cut` still does not advance
+        // after it drains, open the gate until `cut` moves past the anchor.
+        if f.rank_fallback is .Tried(prev) {
+            f.rank_fallback = .Open(prev)
+            rank_cap = std.u32.MAX
+            f.release_rank_wait(wave, rank_cap)
+            next = f.first_ready_band()
+        } else {
+            while next is .None && f.rank_wait.heap.len() != 0 {
+                rank_cap = f.rank_wait.heap[0].rank
+                f.release_rank_wait(wave, rank_cap)
+                next = f.first_ready_band()
+            }
+            if next is .Some(_) {
+                f.rank_fallback = if rank_cap == std.u32.MAX { .Open(cut) } else { .Tried(cut) }
+            }
+        }
+    }
+    if next is .Some(_) && rank_cap < std.u32.MAX && rank_cap > f.rank_floor {
+        f.rank_floor = rank_cap
+    }
+    f.rank_cap = rank_cap
+    next
+}
+
+priv fn saved_operand_mode(
+    f: ReadyFrontier, wave: Wave, p: blood_core.Product,
+) -> SavedOperands {
+    if wave.selection && p.phase is .Link && !f.saved.is_empty() && f.link_claims <= 1 {
+        .Take
+    } else {
+        .Borrow
+    }
+}
+
+/// On a warm selection Link can retain the exact observed calls of
+/// unaffected instances. Restore only authenticated operands and always
+/// re-observe them on the new walk, just as in a serial ring attempt.
+fn ReadyFrontier.restore(mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, p: blood_core.Product) needs { std.sys.Fs } fails { CacheFault } {
+    let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return }
+    let prior = cache.rows[row].memos[slot]
+    if prior.operands.len() == 0 { return }
+    restore_operands(mut cache, mut wave, mut f.saved, prior)?
+}
+
+priv fn frontier_has_ready_ring(f: ReadyFrontier, band: u64) -> bool {
+    band < f.ring_ready.len() && f.ring_ready_at[band] < f.ring_ready[band].len()
+}
+
+priv fn frontier_push_ready_ring(mut f: ReadyFrontier, band: u64, i: u64) {
+    if f.ring_ready.len() == 0 {
+        f.ring_ready = [[] for _ in 0..14]; f.ring_ready_at = Vec.filled(14, 0u64)
+    }
+    f.ring_ready[band].push(i)
+}
+
+priv fn frontier_pop_ready_ring(mut f: ReadyFrontier, band: u64) -> Option<u64> {
+    if !frontier_has_ready_ring(f, band) { return .None }
+    let at = f.ring_ready_at[band]
+    let i = f.ring_ready[band][at]
+    f.ring_ready_at[band] = at + 1
+    if at + 1 == f.ring_ready[band].len() { f.ring_ready_at[band] = 0; f.ring_ready[band].clear() }
+    .Some(i)
+}
+
+priv fn frontier_claim_ring(mut f: ReadyFrontier, ring: [blood_core.Product], rep: u64) {
+    for m in ring { f.ring_owner.insert(m, rep) }
+}
+
+/// Park `i` (`p`) on the active `ring_owner` of `key` with one `await_dep` edge (bypassing
+/// `FRONTIER_AHEAD_SCAN` so wide rings stay linear; `frontier_release` detaches cycles linearly).
+/// When `key != p` (an already-open `GroupLink` chain), record `p -> i` so earlier chain members
+/// link linearly onto `i` instead of re-parking quadratically after `rep` settles.
+priv fn frontier_await_ring_owner(
+    mut f: ReadyFrontier, wave: Wave, i: u64, p: blood_core.Product, key: blood_core.Product,
+) -> bool {
+    if f.todo[i].started { return false }
+    let .Some(rep) = f.ring_owner.get_cloned(key) else { return false }
+    if rep == i { return false }
+    let rep_p = f.index.keys_view()[rep]
+    if wave.computed.contains(rep_p) || f.todo[rep].started || !(f.todo[rep].kind is .Demanded) {
+        let _ = f.ring_owner.remove(key)
+        return false
+    }
+    // A released peer may only re-park on a released claim with `needs == 0`; parking sets
+    // `i.needs = 1`, so edges among released claims stay strictly acyclic.
+    if f.todo[i].ahead is .Released && !(f.todo[rep].ahead is .Released && f.todo[rep].needs == 0) {
+        return false
+    }
+    if f.todo[i].ahead is .Waiting | .Suspect { f.todo[i].early.clear() }
+    if f.await_dep(i, rep_p) {
+        if key != p { f.ring_owner.insert(p, i) }
+        refusal_taint(mut f.refusal, p)
+        if p.phase is .Access && rep_p.phase is .Access { f.loops += 1 }
+        return true
+    }
+    false
+}
+
+/// Before sending a warm `.Access` `prior_ring` into serial `frontier_solve`, settle every peer's
+/// own `.Check` (via `await_dep`, matching `await_check`) and external `.Access` callees on the
+/// parallel frontier (from fresh `Check` lookahead hints, a held peer's own `early` waits, or, for
+/// a replayed `.Check`, the peer's prior `ControlFlowLoan` reads enqueued speculatively). Called
+/// only for the ring's single leader (`ring_owner`), so work and wait edges stay `O(R + E_ring)`.
+/// Exact hints take precedence over prior-memo reads, and `ahead` moves to `.Released` once all
+/// peer `.Check`s are settled and no external wait remains so the ring is never re-scanned.
+priv fn frontier_await_prior_ring_deps<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, stage: S,
+    at: blood_core.SnapshotId, i: u64, ring: [blood_core.Product],
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if f.todo[i].ahead is .Released || !access_ring_members(ring) { return false }
+    if f.ring_scanned.contains(i) { f.todo[i].ahead = .Released; return false }
+    let waited_check = false
+    for m in ring {
+        let .Member(id) = m.subject else { continue }
+        if m.specialization is .Some || wave.removed.contains(id) { continue }
+        let own = member_product(id, .Check)
+        if !wave.computed.contains(own) && joint_offers(stage, at, m) && f.await_dep(i, own) {
+            waited_check = true
+        }
+    }
+    if waited_check { return true }
+    let _ = f.ring_scanned.insert(i)
+    // Seed `seen_exact` with `ring` so internal edges are skipped and exact hints beat prior reads.
+    let seen_exact = Set.new<blood_core.Product>()
+    for m in ring { let _ = seen_exact.insert(m) }
+    let seen_prior = Set.new<blood_core.Product>()
+    let exact: Vec<blood_core.Product> = []
+    let prior_raw: Vec<blood_core.Product> = []
+    for m in ring {
+        let .Member(id) = m.subject else { continue }
+        if m.specialization is .Some || wave.removed.contains(id) { continue }
+        if !joint_offers(stage, at, m) { continue }
+        let own = member_product(id, .Check)
+        if wave_product_is_refused(wave, own) { continue }
+        if f.hints.get_view(m) is .Some(hs) {
+            for dep in hs.view_of() {
+                if !wave.computed.contains(dep) && seen_exact.insert(dep) { exact.push(dep) }
+            }
+        } else if f.index.get_cloned(m) is .Some(mi) && mi != i && f.held(mi) &&
+            f.todo[mi].ahead is .Waiting && f.todo[mi].early.len() != 0
+        {
+            for d in f.todo[mi].early {
+                if f.todo[d].kind is .Aborting | .Dropped { continue }
+                let dep = f.index.keys_view()[d]
+                if wave.computed.contains(dep) { continue }
+                if f.todo[d].kind is .Demanded {
+                    if seen_exact.insert(dep) { exact.push(dep) }
+                } else if !seen_exact.contains(dep) && seen_prior.insert(dep) {
+                    prior_raw.push(dep)
+                }
+            }
+        } else if wave.computed.contains(own) && !wave.produced.contains(own) {
+            let probe = blood_core.Probe { domain: wave.domains.access, product: m }
+            let slot = try { read_memo_slot(mut cache, probe)? }
+                catch { fault => fail QueryFault.Cache(fault) }
+            let .Some((row, si)) = slot else { continue }
+            if !memo_rememberable(wave, cache.rows[row].memos[si], ring.len()) { continue }
+            for j in 0..cache.rows[row].memos[si].reads.len() {
+                let ref = cache.rows[row].memos[si].reads[j]
+                let obs = try { cache.ordinals.observation(ref)? }
+                    catch { fault => fail QueryFault.Cache(fault) }
+                if obs is .Output { task, facet, .. } && facet is .ControlFlowLoan {
+                    let dep = try { task_product(mut cache, task.to_u64())? }
+                        catch { fault => fail QueryFault.Cache(fault) }
+                    if dep.phase is .Access && !wave.computed.contains(dep) &&
+                        !seen_exact.contains(dep) && seen_prior.insert(dep)
+                    {
+                        prior_raw.push(dep)
+                    }
+                }
+            }
+        }
+    }
+    let waited = false
+    if exact.len() != 0 {
+        let kept = frontier_filter_warm_hints(mut f, mut cache, mut wave, exact.view_of(), false)?
+        if frontier_await_hints_as(mut f, wave, i, kept.view_of(), false) { waited = true }
+    }
+    let prior: Vec<blood_core.Product> = [d for d in prior_raw if !seen_exact.contains(d)]
+    if prior.len() != 0 {
+        let kept = frontier_filter_warm_hints(mut f, mut cache, mut wave, prior.view_of(), true)?
+        if frontier_await_hints_as(mut f, wave, i, kept.view_of(), true) { waited = true }
+    }
+    if !waited { f.todo[i].ahead = .Released }
+    waited
+}

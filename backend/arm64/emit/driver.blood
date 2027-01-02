@@ -1,0 +1,1559 @@
+namespace backend.arm64
+
+// AArch64 emission state, top-level MInst dispatcher, and function emission
+// driver (block layout, trampolines, shared trap island, and jump tables).
+
+priv struct EmittedFunc {
+    priv enc: Enc,
+    priv cfi: Vec<backend.obj.CfiOp>,
+    priv lines: Vec<backend.obj.LineRow>,
+    priv has_frame_base: bool = false,
+    priv slot_cfa_offs: Vec<Option<i64>> = [],
+}
+
+priv const A64_MAX_SHARED_TAIL_EPIS: u64 = 32
+
+/// Lazily bound shared `epilogue; b sym` target for framed tail calls at minsize.
+@derive(Copy, Eq)
+priv struct A64TailEpilogue {
+    priv sym: u32,
+    priv lbl: Label,
+}
+
+/// Shared epilogue and trap-island state for a function being emitted.
+@derive(Copy)
+priv struct A64ExitState {
+    priv epilogue_lbl: Option<Label>,
+    priv epi_blk: u32,
+    priv epilogue_emitted: bool,
+    priv omitted_trap_pos: u64,
+    priv trap_lbl: Option<Label>,
+    priv allow_shared_trap: bool,
+}
+
+/// Entry-block shrink-wrap plan and deferred prologue/fast-path items.
+priv struct A64ShrinkWrapState {
+    priv pro_lbl: Option<Label>,
+    priv fast_blk: u64,
+    priv fast_si: u64,
+    priv slow_si: u64,
+    priv defer: Vec<A64SwDefer>,
+    priv fast_defer: Vec<u64>,
+    priv save_gprs: Vec<u8>,
+    priv save_fprs: Vec<u8>,
+    priv skip_blk: Option<u64>,
+}
+
+/// Conservative branch-range byte estimates and optimistic `TBZ14` retry state.
+priv struct A64BranchRange {
+    priv blk_est_bytes: Vec<u64>,
+    priv fn_code_max_bytes: u64,
+    priv jt_bytes_so_far: u64,
+    priv tbz_optimistic: bool = false,
+    priv tbz_relaxed: Vec<u64> = [],
+    priv tbz_probes: Vec<A64TbzProbe> = [],
+}
+
+priv struct A64EmitState {
+    priv tramps: Vec<EdgeTramp>,
+    priv first_tramp_for_blk: Vec<u32>,
+    priv jts: Vec<PendingJt>,
+    priv triv_blk: Vec<A64TrivBlk>,
+    priv exits: A64ExitState,
+    priv tail_epilogues: Vec<A64TailEpilogue> = [],
+    priv bit0_imm13: u32,
+    priv mask7_imm13: u32,
+    priv mask15_imm13: u32,
+    priv sw: A64ShrinkWrapState,
+    priv cold_wrap: Vec<bool>,
+    priv cur_frameless: bool,
+    priv prev_fell_through: bool,
+    priv cfi: A64CfiState,
+    priv lines: Vec<backend.obj.LineRow>,
+    priv track_lines: bool,
+    priv br_range: A64BranchRange,
+    priv has_lse: bool,
+    priv opt_size: bool = false,
+    priv min_size: bool = false,
+    priv spill8_4b_units: u32 = 0,
+    priv nzcv_clobbered: bool = false,
+}
+
+@derive(Copy)
+priv struct A64TbzProbe { priv off: u32, priv lbl: Label, priv blk: u32 }
+
+priv const A64_TBZ_OPT_TRIES: u64 = 3
+
+priv fn a64_record_line(mut lines: Vec<backend.obj.LineRow>, addr: u64, loc: backend.ir.SrcLoc) {
+    if !loc.is_set() { return }
+    let col = loc.col.to_u32()
+    let n = lines.len()
+    if n > 0 {
+        let last = lines[n - 1]
+        if last.file == loc.file && last.line == loc.line && last.col == col {
+            return
+        }
+        if last.addr == addr {
+            if n >= 2 {
+                let prev = lines[n - 2]
+                if prev.file == loc.file && prev.line == loc.line && prev.col == col {
+                    lines.truncate(n - 1)
+                    return
+                }
+            }
+            lines[n - 1] = backend.obj.LineRow {
+                addr,
+                file: loc.file,
+                line: loc.line,
+                col,
+                is_stmt: true,
+            }
+            return
+        }
+    }
+    lines.push(backend.obj.LineRow {
+        addr,
+        file: loc.file,
+        line: loc.line,
+        col,
+        is_stmt: true,
+    })
+}
+
+priv fn a64_em_flush_and_line(
+    mut e: Enc,
+    mut st: A64EmitState,
+    mut pending: Vec<backend.codegen.Edit>,
+    lf: LoweredFunc,
+    fl: FrameLayout,
+    ii: u64,
+) fails { backend.codegen.Error } {
+    let _ = a64_em_flush_edits(mut e, mut pending, lf, fl)?
+    if st.track_lines {
+        a64_record_line(mut st.lines, e.pos(), lf.minst_loc[ii])
+    }
+}
+
+@derive(Copy)
+priv struct A64EmitPos {
+    priv b: u64,
+    priv next_blk: u64,
+    priv ii: u64,
+    priv os: u64,
+}
+
+/// Per-block peephole state for `emit_func` (all fields inline; zero heap allocations).
+/// `live_cmp` carries only across a sole-predecessor fallthrough edge.
+priv struct A64BlockPeep {
+    priv fused_br_cc: Option<Cond>,
+    priv flag_fuse_idx: u64,
+    priv flag_fuse_cc: Cond,
+    priv flag_fuse_cinc_rn: u8,
+    priv skip_bits: u64,
+    priv wb_adjs: A64WbAdjs,
+    priv sink_idx: u64,
+    priv sink_orig: u64,
+    priv sink_pair: Option<LdStPair>,
+    priv ip1_page: Option<(u32, i64)>,
+    priv live_cmp: Option<A64LeadCmp>,
+}
+
+priv fn a64_em_peep_reset(iend: u64, live_cmp: Option<A64LeadCmp>) -> A64BlockPeep {
+    A64BlockPeep {
+        fused_br_cc: .None,
+        flag_fuse_idx: iend,
+        flag_fuse_cc: .Eq,
+        flag_fuse_cinc_rn: SP,
+        skip_bits: 0,
+        wb_adjs: a64_em_wb_adjs_empty(),
+        sink_idx: iend,
+        sink_orig: iend,
+        sink_pair: .None,
+        ip1_page: .None,
+        live_cmp,
+    }
+}
+
+/// Per-block mutable cursor shared by `emit_func` and `a64_em_emit_peep_inst`.
+priv struct A64BlockCursor {
+    priv bp: A64BlockPeep,
+    priv sc: backend.codegen.SpillCache,
+    priv pending: Vec<backend.codegen.Edit>,
+    priv zx: A64ZextState,
+    priv b: u64,
+    priv next_blk: u64,
+    priv iend: u64,
+    priv allow_gap: bool,
+    priv allow_fp_rebase: bool,
+    priv sw_skip_framed: bool,
+    priv defer_trap: bool,
+    priv block_framed: bool,
+    priv prev_jump_edge: bool,
+    priv narrow_stores: A64NarrowStores,
+}
+
+/// Record a folded writeback `add/sub` in spill-cache, zero-extend, and block-peep state.
+priv fn a64_em_commit_wb(
+    mut cur: A64BlockCursor,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    rn: u8,
+    wb: A64WbAdd,
+    ii: u64,
+) {
+    let jj = wb.idx.to_u64()
+    a64_em_sc_inst(mut cur.sc, lf, res, jj)
+    a64_em_zx_kill(mut cur.zx, rn)
+    cur.bp.skip_bits = a64_em_set_skip_bit(cur.bp.skip_bits, jj - ii)
+    if wb.needs_adj { a64_em_wb_adj_push(mut cur.bp.wb_adjs, rn, wb.delta, jj, ii) }
+}
+
+/// Return `(sym_id, addend)` when `mi` leaves `IP1` holding `Page(sym + addend)`.
+priv fn a64_em_ip1_page_of(mi: MInst) -> Option<(u32, i64)> {
+    match mi {
+        .VConstLoad { sym } => .Some((sym.id, 0)),
+        .Load { ty: _, addr, notrap: _, vol: _ } => {
+            if addr is .Sym { sym, off } { .Some((sym.id, off.to_i64())) } else { .None }
+        }
+        .LoadSExt { src_sz: _, dst_sf: _, addr, notrap: _ } => {
+            if addr is .Sym { sym, off } { .Some((sym.id, off.to_i64())) } else { .None }
+        }
+        .Store { ty: _, addr, vol: _ } | .StoreZero { sz: _, addr, vol: _ } |
+        .StoreFpSat { kind: _, is_f64: _, in_range: _, addr } => {
+            if addr is .Sym { sym, off } { .Some((sym.id, off.to_i64())) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Emit `mi` skipping `adrp` when `IP1` already holds the exact same `(sym, addend)` page.
+priv fn a64_em_reuse_ip1_page(
+    mut e: Enc,
+    res: backend.codegen.RaResult,
+    os: u64,
+    mi: MInst,
+    cur_sym: u32,
+    cur_off: i64,
+) -> bool fails { backend.codegen.Error } {
+    match mi {
+        .VConstLoad { sym } => {
+            if sym.id != cur_sym || cur_off != 0 { return false }
+            let dst = a64_em_op_reg(res, os, 0)?
+            e.fldr_lo12_sym(4, dst, IP1, sym.id, 0)
+            true
+        }
+        .SymAddr { sym, off, got } => {
+            let o64 = off.to_i64()
+            if got || sym.id != cur_sym || o64 != cur_off || o64 < -0x80_0000 || o64 > 0x7F_FFFF {
+                return false
+            }
+            let dst = a64_em_op_reg(res, os, 0)?
+            e.add_lo12_sym(dst, IP1, sym.id, o64)
+            true
+        }
+        .Load { ty, addr, notrap: _, vol: _ } => {
+            let .Sym { sym, off } = addr else { return false }
+            let o64 = off.to_i64()
+            if sym.id != cur_sym || o64 != cur_off { return false }
+            let dst = a64_em_op_reg(res, os, 0)?
+            let sz = ty_ldst_sz(ty)
+            if ty.is_float() || ty.is_vec() {
+                e.fldr_lo12_sym(sz, dst, IP1, sym.id, o64)
+            } else {
+                e.ldr_lo12_sym(sz, dst, IP1, sym.id, o64)
+            }
+            true
+        }
+        .LoadSExt { src_sz, dst_sf, addr, notrap: _ } => {
+            let .Sym { sym, off } = addr else { return false }
+            let o64 = off.to_i64()
+            if sym.id != cur_sym || o64 != cur_off { return false }
+            let dst = a64_em_op_reg(res, os, 0)?
+            let dw: IntWidth = if dst_sf { .W64 } else { .W32 }
+            e.ldrs_lo12_sym(src_sz, dw, dst, IP1, sym.id, o64)
+            true
+        }
+        .Store { ty, addr, vol: _ } => {
+            let .Sym { sym, off } = addr else { return false }
+            let o64 = off.to_i64()
+            if sym.id != cur_sym || o64 != cur_off { return false }
+            let src = a64_em_op_reg(res, os, 0)?
+            let sz = ty_ldst_sz(ty)
+            if ty.is_float() || ty.is_vec() {
+                e.fstr_lo12_sym(sz, src, IP1, sym.id, o64)
+            } else {
+                e.str_lo12_sym(sz, src, IP1, sym.id, o64)
+            }
+            true
+        }
+        .StoreZero { sz, addr, vol: _ } => {
+            let .Sym { sym, off } = addr else { return false }
+            let o64 = off.to_i64()
+            if sym.id != cur_sym || o64 != cur_off { return false }
+            e.str_lo12_sym(sz, XZR, IP1, sym.id, o64)
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn a64_em_inst(
+    mut e: Enc,
+    mut st: A64EmitState,
+    blk_labels: [Label],
+    lf: LoweredFunc,
+    fl: FrameLayout,
+    res: backend.codegen.RaResult,
+    pos: A64EmitPos,
+    zx: A64ZextState,
+    wb_adjs: A64WbAdjs,
+) fails { backend.codegen.Error } {
+    let ii = pos.ii
+    let os = pos.os
+    let mi = lf.minsts[ii]
+    match mi {
+        .ArgReg |
+        .ArgStack |
+        .ArgByValAddr |
+        .VaStart |
+        .DynAlloca |
+        .StoreOutArg |
+        .OutArgAddr |
+        .CopyByValOut |
+        .Copy |
+        .Barrier |
+        .Iconst |
+        .Fconst |
+        .VZero |
+        .VConstLoad |
+        .StackAddr |
+        .SymAddr |
+        .JumpTableAddr |
+        .TlsAddr |
+        .TlsAddrIe |
+        .TlsAddrDesc |
+        .TlsAddrDarwin |
+        .FrameAddr => {
+            a64_em_inst_frame(mut e, fl, res, os, mi)?
+        }
+        .AddSubImm |
+        .AluSr |
+        .AddSubExt |
+        .Bfm |
+        .BfmIns |
+        .LogImm |
+        .Neg |
+        .Mvn |
+        .Mul |
+        .MAddSub |
+        .MulLong |
+        .MAddLong |
+        .MSubLong |
+        .MulHi => {
+            a64_em_inst_alu(mut e, res, os, mi)?
+        }
+        .IntOvfImm |
+        .IntOvf |
+        .IntSat |
+        .DivRem => {
+            a64_em_inst_ovf_sat_div(mut e, mut st, res, os, mi)?
+        }
+        .ShiftImm |
+        .ShiftReg |
+        .RotLReg |
+        .RotNarrow |
+        .Clz |
+        .Ctz |
+        .Popcnt |
+        .Bswap |
+        .Bitrev |
+        .Crc32 |
+        .IntMinMax |
+        .IAbs |
+        .Ext => {
+            a64_em_inst_bits(mut e, st, res, os, mi)?
+        }
+        .ICmpRr |
+        .ICmpRi |
+        .ICmpTstImm |
+        .SetICmp2 |
+        .FCmpRr |
+        .SelectCond |
+        .SelectICmpRr |
+        .SelectICmpRi |
+        .SelectTstImm |
+        .SelICmp2 |
+        .SelectFCmp |
+        .CSelICmpRr |
+        .CSelICmpRi |
+        .CSelTstImm |
+        .CSelFCmp |
+        .VSelectScalar => {
+            a64_em_inst_cmp_select(mut e, st, res, os, mi)?
+        }
+        .FpBin |
+        .FpUn |
+        .FpFma |
+        .FpCvt |
+        .IntToFp |
+        .FpToIntSat |
+        .FMovGpr => {
+            a64_em_inst_fp(mut e, res, os, mi)?
+        }
+        .Load |
+        .LoadSExt |
+        .Store |
+        .StoreZero |
+        .StoreFpSat |
+        .InlineMemcpy |
+        .InlineMemset => {
+            a64_em_inst_mem(mut e, fl, res, os, mi, wb_adjs, ii)?
+        }
+        .AtomicLoad |
+        .AtomicStore |
+        .AtomicRmw |
+        .AtomicCas |
+        .Fence |
+        .Pause |
+        .Isb |
+        .TrapIf |
+        .TrapIfICmpRr |
+        .TrapIfICmpRi => {
+            a64_em_inst_atomic_trap(mut e, mut st, res, os, mi, zx)?
+        }
+        .VMoviB |
+        .VMoviH |
+        .VMoviS |
+        .VMoviD |
+        .VFmovImm |
+        .VMoviHalf |
+        .VZeroUpper |
+        .VDupD1 |
+        .VDupElem |
+        .VSplat |
+        .VExtract |
+        .VInsert |
+        .VBin |
+        .VUn |
+        .VFma |
+        .VMla => {
+            a64_em_inst_vec_move(mut e, res, os, mi)?
+        }
+        .VShiftImm |
+        .VSriImm |
+        .VShiftReg |
+        .VICmp |
+        .VFCmp |
+        .VBsl |
+        .VBlendNz => {
+            a64_em_inst_vec_shift_cmp(mut e, res, os, mi)?
+        }
+        .VPshufb |
+        .VTbl1 |
+        .VExt |
+        .VInsElem |
+        .VPerm |
+        .VPerm64 |
+        .VSqdmulh |
+        .VWiden |
+        .VWidenArith |
+        .VMull |
+        .VMlal |
+        .VMlsl |
+        .VNarrow |
+        .VNarrowLo |
+        .VNarrowHi |
+        .VNarrowShr |
+        .VAddSubHnLo |
+        .VAddSubHnHi |
+        .VBitmask => {
+            a64_em_inst_vec_perm_mul(mut e, res, os, mi)?
+        }
+        .VReduceInt |
+        .VReduceFAddD2 => {
+            a64_em_inst_vec_reduce(mut e, res, os, mi)?
+        }
+        .VCrypto { op } => {
+            a64_em_inst_vec_crypto(mut e, res, os, op)?
+        }
+        .Call |
+        .CallIndirect |
+        .TailCall => {
+            a64_em_inst_call(mut e, mut st, fl, res, os, mi)?
+        }
+        .Jump |
+        .BrCond |
+        .BrCbz |
+        .BrTbz |
+        .BrICmpRr |
+        .BrICmpRi |
+        .BrICmp2 |
+        .BrTstImm |
+        .BrFCmp |
+        .Switch |
+        .Ret |
+        .Trap => {
+            a64_em_inst_br(mut e, mut st, blk_labels, lf, fl, res, pos, mi, zx)?
+        }
+    }
+}
+
+/// Queue RA edits for the current instruction, skipping edits that target
+/// callee-saved regs or spill slots in a shrink-wrapped entry block (replayed
+/// in `a64_em_sw_emit_entry_tail` immediately after the deferred prologue).
+priv fn a64_em_sw_queue_edits(
+    mut pending_edits: Vec<backend.codegen.Edit>,
+    mut sc: backend.codegen.SpillCache,
+    mut zx: A64ZextState,
+    lf: LoweredFunc,
+    edits: [backend.codegen.Edit],
+    skip_framed: bool,
+) {
+    if !skip_framed {
+        a64_em_queue_edits(mut pending_edits, mut sc, edits)
+        a64_em_zx_edits(mut zx, lf, edits)
+        return
+    }
+    for i in 0..edits.len() {
+        if !a64_em_edit_frameless_ok(lf, edits[i], true) {
+            sc.clear()
+            continue
+        }
+        let j = i + 1
+        let one = edits[i..j]
+        a64_em_queue_edits(mut pending_edits, mut sc, one)
+        a64_em_zx_edits(mut zx, lf, one)
+    }
+}
+
+/// Emit pending edge-edit trampolines originating from framed `cold_wrap`
+/// blocks under a single `RememberState` / post-prologue CFI / `RestoreState`
+/// span so EOF stays at the CIE-default frameless row.
+priv fn a64_em_emit_framed_tramps(
+    mut e: Enc,
+    mut st: A64EmitState,
+    lf: LoweredFunc,
+    fl: FrameLayout,
+    res: backend.codegen.RaResult,
+) fails { backend.codegen.Error } {
+    let opened = false
+    for ti in 0..st.tramps.len() {
+        let t = st.tramps[ti]
+        if t.emitted || t.frameless { continue }
+        if !opened {
+            a64_em_framed_cfi(mut st.cfi, fl, e.pos(), true)
+            opened = true
+        }
+        st.tramps[ti].emitted = true
+        let tb = t.blk.to_u64()
+        let tsi = t.succ_idx.to_u64()
+        e.bind(t.label)
+        a64_em_edits_from(mut e, lf, fl, res.edge_edits_at(tb, tsi), t.skip.to_u64())?
+        e.b(t.target)
+    }
+    if opened {
+        a64_cfi_push(mut st.cfi, e.pos(), .RestoreState)
+    }
+}
+
+/// Emit one function-local PIC inline `i32` jump table (all target labels
+/// already bound; zero relocs), binding `label` at the table start.
+priv fn a64_em_emit_i32_jt(
+    mut e: Enc,
+    label: Label,
+    entries: [Label],
+    item: str,
+) fails { backend.codegen.Error } {
+    let jt_off = e.pos()
+    e.bind(label)
+    for ei in 0..entries.len() {
+        let .Some(target_off) = e.label_offset(entries[ei]) else {
+            fail .Internal { item: item.clone(), what: "unbound jump table target label" }
+        }
+        let delta: i64 = target_off.to_i64() - jt_off.to_i64()
+        if delta < -2147483648 || delta > 2147483647 {
+            fail .Internal { item: item.clone(), what: "jump table offset out of i32 range" }
+        }
+        e.emit32(delta.to_i32().to_u32())
+    }
+}
+
+/// Emit function-local PIC jump tables (all target labels already bound; zero
+/// relocs) and bind any unused pre-allocated labels whose hoisted switch fell
+/// back to binary search.
+priv fn a64_em_emit_jump_tables(
+    mut e: Enc,
+    jts: [PendingJt],
+    jt_labels: [Option<Label>],
+) fails { backend.codegen.Error } {
+    for ji in 0..jts.len() {
+        if !jts[ji].compact {
+            a64_em_emit_i32_jt(mut e, jts[ji].label, jts[ji].entries.view_of(), "arm64 emit")?
+            continue
+        }
+        let jt_off = e.pos()
+        e.bind(jts[ji].label)
+        let nent = jts[ji].entries.len()
+        for ei in 0..nent {
+            let .Some(target_off) = e.label_offset(jts[ji].entries[ei]) else {
+                fail .Internal { item: "arm64 emit", what: "unbound jump table target label" }
+            }
+            let toff = target_off.to_u64()
+            if toff > jt_off || ((jt_off - toff) & 3) != 0 {
+                fail .Internal {
+                    item: "arm64 emit",
+                    what: "compact jump table target out of order or misaligned",
+                }
+            }
+            let q = (jt_off - toff) >> 2
+            if q > 65535 {
+                fail .Internal {
+                    item: "arm64 emit",
+                    what: "compact jump table offset out of u16 range",
+                }
+            }
+            e.emit16(q.to_u16())
+        }
+        if (nent & 1) != 0 { e.emit16(0) }
+    }
+    // Total size here is <= A64_BR19_FN_LIMIT + 16384 < 1 MiB, so ADR21 fits.
+    for jlo in jt_labels {
+        if jlo is .Some(lbl) {
+            if e.label_offset(lbl) is .None { e.bind(lbl) }
+        }
+    }
+}
+
+/// Cached-fact update returned by every exit of `a64_em_dispatch_peep_inst` so
+/// no peephole branch can leave `sc`, `zx`, `ip1_page`, or `live_cmp` stale.
+@derive(Copy)
+priv enum A64PeepCommit {
+    /// Leave `sc` and `zx` untouched; install `page` and `cmp`.
+    Keep { page: Option<(u32, i64)>, cmp: Option<A64LeadCmp> },
+    /// Clear `sc` and `zx`; drop `ip1_page` and `live_cmp`.
+    ClearAll,
+    /// Commit `sc` for `ii` only; leave `zx` untouched; drop `ip1_page` and `live_cmp`.
+    ScOnly,
+    /// Commit `sc` and `zx` for `ii`; drop `ip1_page` and `live_cmp`.
+    Inst,
+    /// Commit `sc` and `zx` for `ii`; install `page` and `cmp`.
+    InstFacts { page: Option<(u32, i64)>, cmp: Option<A64LeadCmp> },
+    /// Commit `sc` for `first` (if set) then `second`, fold `wb` (if set), and commit `zx` for `pair` (if set).
+    Pair { first: Option<u32>, second: u32, pair: Option<LdStPair>, wb: Option<A64WbAdd> },
+    /// Commit `sc` for `ii`, fold `wb`, then commit `zx` for `pi`.
+    PostIdx { pi: A64PostIdx, wb: A64WbAdd },
+    /// Commit `sc` and `zx` for `ii`, then fold `src_wb` and `dst_wb`.
+    MemcpyWb(A64MemcpyWb),
+}
+
+/// Apply the spill-cache, zero-extension, `ip1_page`, and `live_cmp` update for `ii`.
+@inline(always)
+priv fn a64_em_commit_peep(
+    mut cur: A64BlockCursor,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    ii: u64,
+    commit: A64PeepCommit,
+) {
+    cur.bp.ip1_page = .None
+    cur.bp.live_cmp = .None
+    match commit {
+        .Keep { page, cmp } => {
+            cur.bp.ip1_page = page
+            cur.bp.live_cmp = cmp
+        }
+        .ClearAll => {
+            cur.sc.clear()
+            cur.zx = a64_em_zx_empty()
+        }
+        .ScOnly => {
+            a64_em_sc_inst(mut cur.sc, lf, res, ii)
+        }
+        .Inst => {
+            a64_em_sc_inst(mut cur.sc, lf, res, ii)
+            a64_em_zx_inst(mut cur.zx, lf, res, ii)
+        }
+        .InstFacts { page, cmp } => {
+            cur.bp.ip1_page = page
+            cur.bp.live_cmp = cmp
+            a64_em_sc_inst(mut cur.sc, lf, res, ii)
+            a64_em_zx_inst(mut cur.zx, lf, res, ii)
+        }
+        .Pair { first, second, pair, wb } => {
+            if first is .Some(fi) { a64_em_sc_inst(mut cur.sc, lf, res, fi.to_u64()) }
+            a64_em_sc_inst(mut cur.sc, lf, res, second.to_u64())
+            if pair is .Some(lp) {
+                if wb is .Some(pw) { a64_em_commit_wb(mut cur, lf, res, lp.base, pw, ii) }
+                a64_em_zx_pair(mut cur.zx, lp)
+            }
+        }
+        .PostIdx { pi, wb } => {
+            a64_em_sc_inst(mut cur.sc, lf, res, ii)
+            a64_em_commit_wb(mut cur, lf, res, pi.rn, wb, ii)
+            a64_em_zx_post_idx(mut cur.zx, pi)
+        }
+        .MemcpyWb(mw) => {
+            a64_em_sc_inst(mut cur.sc, lf, res, ii)
+            a64_em_zx_inst(mut cur.zx, lf, res, ii)
+            if mw.src_wb is .Some(sw) { a64_em_commit_wb(mut cur, lf, res, mw.src, sw, ii) }
+            if mw.dst_wb is .Some(dw) { a64_em_commit_wb(mut cur, lf, res, mw.dst, dw, ii) }
+        }
+    }
+}
+
+/// Dispatch one non-skipped instruction `ii` through the block peepholes and
+/// commit its cached `sc`, `zx`, `ip1_page`, and `live_cmp` updates.
+@inline(always)
+priv fn a64_em_emit_peep_inst(
+    mut e: Enc,
+    mut st: A64EmitState,
+    mut cur: A64BlockCursor,
+    blk_labels: [Label],
+    lf: LoweredFunc,
+    fl: FrameLayout,
+    res: backend.codegen.RaResult,
+    ii: u64,
+) fails { backend.codegen.Error } {
+    let commit = a64_em_dispatch_peep_inst(mut e, mut st, mut cur, blk_labels, lf, fl, res, ii)?
+    a64_em_commit_peep(mut cur, lf, res, ii, commit)
+}
+
+@inline(always)
+priv fn a64_em_dispatch_peep_inst(
+    mut e: Enc,
+    mut st: A64EmitState,
+    mut cur: A64BlockCursor,
+    blk_labels: [Label],
+    lf: LoweredFunc,
+    fl: FrameLayout,
+    res: backend.codegen.RaResult,
+    ii: u64,
+) -> A64PeepCommit fails { backend.codegen.Error } {
+    let prev_page = cur.bp.ip1_page
+    let prev_cmp = cur.bp.live_cmp
+    cur.bp.ip1_page = .None
+    cur.bp.live_cmp = .None
+    let b = cur.b
+    let next_blk = cur.next_blk
+    let iend = cur.iend
+    if ii == cur.bp.sink_idx {
+        a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        cur.bp.sink_idx = iend
+        let sp_pair = cur.bp.sink_pair
+        cur.bp.sink_pair = .None
+        let sp_wb: Option<A64WbAdd> = .None
+        if sp_pair is .Some(sp_lp) {
+            let sp_mode: A64WbScan = if cur.allow_gap { .WindowAdj } else { .Adjacent }
+            let sp_scan = a64_em_wb_scan(cur.bp.wb_adjs, sp_lp.base, ii, sp_mode)
+            if a64_em_match_pair_wb(lf, res, ii, sp_lp, cur.bp.flag_fuse_idx, cur.bp.skip_bits, sp_scan) is .Some(pw) {
+                let (pmode, pw_add) = pw
+                a64_em_emit_ldst_pair_mode(mut e, sp_lp, pmode, pw_add.delta)
+                sp_wb = .Some(pw_add)
+            } else {
+                a64_em_emit_ldst_pair(mut e, sp_lp)
+            }
+        }
+        let first: Option<u32> = if cur.bp.sink_orig < iend { .Some(cur.bp.sink_orig.to_u32()) } else { .None }
+        cur.bp.sink_orig = iend
+        return .Pair { first, second: ii.to_u32(), pair: sp_pair, wb: sp_wb }
+    }
+    if ii == cur.bp.flag_fuse_idx {
+        a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        cur.bp.flag_fuse_idx = iend
+        let os = lf.ra.insts[ii].op_start.to_u64()
+        let cinc_rn = cur.bp.flag_fuse_cinc_rn
+        if cinc_rn < SP {
+            cur.bp.flag_fuse_cinc_rn = SP
+            let .AluSr { sf, op: _, sh: _, amt: _ } = lf.minsts[ii] else {
+                fail .Internal { item: "arm64 emit", what: "expected AluSr for ovf cinc fusion" }
+            }
+            e.cinc(ae_int_width(sf), a64_em_op_reg(res, os, 0)?, cinc_rn, cur.bp.flag_fuse_cc)
+        } else {
+            let pos = A64EmitPos { b, next_blk, ii, os }
+            a64_em_inst_with_flags(mut e, mut st, blk_labels, lf, fl, res, pos, lf.minsts[ii], cur.bp.flag_fuse_cc)?
+        }
+        return .Inst
+    }
+    if cur.bp.fused_br_cc is .Some(fcc) {
+        a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        cur.bp.fused_br_cc = .None
+        a64_em_cond_br(mut e, mut st, blk_labels, lf, fl, res, b, next_blk, fcc)?
+        return .ScOnly
+    }
+    if res.dead_insts[ii] {
+        return .Keep { page: prev_page, cmp: prev_cmp }
+    }
+    if cur.sw_skip_framed && a64_em_sw_has_defer_inst(st.sw.defer.view_of(), ii) {
+        return .ClearAll
+    }
+    if a64_em_is_noop_inst(lf, res, ii) || (lf.minsts[ii] is .ArgReg) {
+        return .InstFacts { page: prev_page, cmp: prev_cmp }
+    }
+    let can_single = cur.bp.skip_bits == 0 && cur.bp.sink_idx == iend && cur.bp.flag_fuse_idx == iend
+    let can_defer_edit = cur.allow_gap && cur.bp.flag_fuse_idx == iend && !st.cur_frameless
+    match lf.minsts[ii] {
+        .IntOvf { ty: _, op: _, ovf_sink } |
+        .IntOvfImm { sf: _, op: _, imm12: _, sh12: _, ovf_sink } => {
+            if ovf_sink != .Plain && can_single && cur.allow_gap {
+                if a64_em_match_ovf_sink(lf, res, ii, iend) is .Some(fp) {
+                    let (ff, cinc_rn) = fp
+                    a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+                    a64_em_ovf_addsub_only(mut e, lf, res, ii)?
+                    if cinc_rn == SP && ff.target == ii + 1 {
+                        cur.bp.fused_br_cc = .Some(ff.cond)
+                    } else {
+                        cur.bp.flag_fuse_idx = ff.target
+                        cur.bp.flag_fuse_cc = ff.cond
+                        cur.bp.flag_fuse_cinc_rn = cinc_rn
+                    }
+                    return .Inst
+                }
+            } else if ovf_sink == .Br {
+                if a64_em_ovf_fuse_cond(lf, res, ii, iend) is .Some(fcc) {
+                    a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+                    a64_em_ovf_addsub_only(mut e, lf, res, ii)?
+                    cur.bp.fused_br_cc = .Some(fcc)
+                    return .Inst
+                }
+            }
+        }
+        _ => {
+            if can_single && cur.allow_gap {
+                if a64_em_match_flag_fuse(lf, res, ii, iend) is .Some(ff) {
+                    a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+                    a64_em_alu_set_flags(mut e, lf, res, ii)?
+                    cur.bp.flag_fuse_idx = ff.target
+                    cur.bp.flag_fuse_cc = ff.cond
+                    return .Inst
+                }
+            }
+        }
+    }
+    let pair_end = if cur.bp.sink_idx < cur.bp.flag_fuse_idx { cur.bp.sink_idx } else { cur.bp.flag_fuse_idx }
+    let wb_mode: A64WbScan = if !cur.allow_gap { .Adjacent } else if cur.bp.sink_idx == iend { .WindowAdj } else { .Window }
+    let win = A64PairWindow {
+        iend: pair_end,
+        skip_bits: cur.bp.skip_bits,
+        allow_gap: cur.allow_gap,
+        allow_sink: cur.bp.sink_idx == iend,
+        allow_fp_rebase: cur.allow_fp_rebase,
+        wb_adjs: cur.bp.wb_adjs,
+    }
+    let pair_opt: Option<A64LdStMatch> = match a64_em_match_ldst_pair(lf, res, fl, ii, win) {
+        .Some(lm) => {
+            if !st.opt_size && a64_em_ldpw_stlf_hazard(mut cur.narrow_stores, lf, res, fl, b, ii, lm.pair, win) {
+                .None
+            } else {
+                .Some(lm)
+            }
+        }
+        .None => .None,
+    }
+    if pair_opt is .Some(lm) {
+        if lm.sink {
+            cur.bp.sink_idx = lm.other
+            cur.bp.sink_orig = ii
+            cur.bp.sink_pair = .Some(lm.pair)
+            return .Keep { page: prev_page, cmp: .None }
+        }
+        let pair_skip = a64_em_set_skip_bit(cur.bp.skip_bits, lm.other - ii)
+        let pscan = a64_em_wb_scan(cur.bp.wb_adjs, lm.pair.base, ii, wb_mode)
+        let pwb = a64_em_match_pair_wb(lf, res, ii, lm.pair, pair_end, pair_skip, pscan)
+        if !cur.pending.is_empty() {
+            let pfm: Option<A64EditFlush> = if can_defer_edit && pwb.is_none() {
+                if a64_em_edit_safe_inst_rw(lf, res, fl, ii) is .Some(rw1) {
+                    if a64_em_edit_safe_inst_rw(lf, res, fl, lm.other) is .Some(rw2) {
+                        let dwr: u64 = if rw1.defer_ok && rw2.defer_ok { rw1.wr | rw2.wr } else { 0xFFFF_FFFF_FFFF_FFFF }
+                        let hend = if can_single { iend } else { ii }
+                        .Some(A64EditFlush { ii, hoist_end: hend, defer_wr: dwr, init_rw: rw2.rd | rw2.wr })
+                    } else { .None }
+                } else { .None }
+            } else { .None }
+            if pfm is .Some(fm) {
+                let _ = a64_em_flush_edits_for_inst(mut e, mut cur.pending, mut cur.sc, mut cur.zx, lf, res, fl, fm)?
+            } else {
+                let _ = a64_em_flush_edits(mut e, mut cur.pending, lf, fl)?
+            }
+        }
+        if st.track_lines {
+            let loc = if lf.minst_loc[ii].is_set() { lf.minst_loc[ii] } else { lf.minst_loc[lm.other] }
+            a64_record_line(mut st.lines, e.pos(), loc)
+        }
+        cur.bp.skip_bits = pair_skip
+        let wb: Option<A64WbAdd> = if pwb is .Some(pw) {
+            let (pmode, pw_add) = pw
+            a64_em_emit_ldst_pair_mode(mut e, lm.pair, pmode, pw_add.delta)
+            .Some(pw_add)
+        } else {
+            a64_em_emit_ldst_pair(mut e, lm.pair)
+            .None
+        }
+        return .Pair { first: .Some(ii.to_u32()), second: lm.other.to_u32(), pair: .Some(lm.pair), wb }
+    }
+    if a64_em_match_post_idx(lf, res, fl, ii, pair_end, cur.bp.skip_bits, cur.bp.wb_adjs, wb_mode) is .Some(pm) {
+        a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        let (pi, jj) = pm
+        if lf.minsts[ii] is .StoreFpSat { kind, is_f64, in_range, addr: _ } {
+            let os = lf.ra.insts[ii].op_start.to_u64()
+            let src = a64_em_op_reg(res, os, 0)?
+            a64_em_fp_sat_to_v30(mut e, kind, ae_fp_width(is_f64), in_range, src)
+        }
+        a64_em_emit_post_idx(mut e, pi)
+        let wb = A64WbAdd { delta: pi.imm9, idx: jj.to_u32(), needs_adj: pi.needs_adj }
+        return .PostIdx { pi, wb }
+    }
+    if a64_em_match_memcpy_wb(lf, res, ii, pair_end, cur.bp.skip_bits, cur.bp.wb_adjs, wb_mode) is .Some(mw) {
+        a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        a64_em_emit_memcpy_wb(mut e, mw)
+        return .MemcpyWb(mw)
+    }
+    if lf.minsts[ii] is .Jump {
+        let e0 = res.edge_edits_at(b, 0)
+        let sk0 = a64_em_skip_noop_edits(e0, 0)
+        let jump_clean = cur.pending.is_empty() && sk0 >= e0.len()
+        if st.track_lines && lf.minst_loc[ii].is_set() {
+            a64_em_flush_and_line(mut e, mut st, mut cur.pending, lf, fl, ii)?
+        }
+        let was_empty = cur.pending.is_empty()
+        if sk0 < e0.len() {
+            a64_em_queue_edits(mut cur.pending, mut cur.sc, e0[sk0..e0.len()])
+            cur.prev_jump_edge = true
+        }
+        let s0 = lf.ra.blocks[b].succs[0].to_u64()
+        if was_empty && sk0 < e0.len() && backend.codegen.edits_eq(lf.ra, cur.pending.view_of(), 0, e0, sk0) {
+            let d0 = a64_em_follow_jumps(st, s0)
+            if a64_em_bind_or_record_tramp(mut e, mut st, blk_labels, lf, fl, res, A64TrampEdge { b, next_blk, si: 0, dst: d0, sk: sk0 }) is .Some(reuse) {
+                cur.pending.clear()
+                e.b(reuse)
+                return .InstFacts { page: .None, cmp: .None }
+            }
+        }
+        let _ = a64_em_flush_edits(mut e, mut cur.pending, lf, fl)?
+        a64_em_emit_uncond_to(mut e, mut st, blk_labels, lf, fl, b, s0, next_blk)
+        let next_cmp: Option<A64LeadCmp> = if jump_clean { prev_cmp } else { .None }
+        return .InstFacts { page: .None, cmp: next_cmp }
+    }
+    if !cur.pending.is_empty() {
+        prev_cmp = .None
+        let defer_opt: Option<A64EditInstRw> = if can_defer_edit {
+            a64_em_edit_safe_inst_rw(lf, res, fl, ii)
+        } else { .None }
+        let did_emit = if defer_opt is .Some(rw) {
+            let dwr: u64 = if rw.defer_ok { rw.wr } else { 0xFFFF_FFFF_FFFF_FFFF }
+            let hend = if can_single { iend } else { ii }
+            let fm = A64EditFlush { ii, hoist_end: hend, defer_wr: dwr, init_rw: 0 }
+            a64_em_flush_edits_for_inst(mut e, mut cur.pending, mut cur.sc, mut cur.zx, lf, res, fl, fm)?
+        } else {
+            a64_em_flush_edits(mut e, mut cur.pending, lf, fl)?
+        }
+        if did_emit { prev_page = .None }
+    }
+    let mi = lf.minsts[ii]
+    let os = lf.ra.insts[ii].op_start.to_u64()
+    let pos = A64EmitPos { b, next_blk, ii, os }
+    if st.track_lines {
+        if !((mi is .Trap) && a64_em_omit_trap(st, lf, res, pos)) {
+            a64_record_line(mut st.lines, e.pos(), lf.minst_loc[ii])
+        }
+    }
+    let next_page: Option<(u32, i64)> = .None
+    let handled = a64_em_emit_redundant_zext(mut e, cur.zx, res, os, mi)?
+    if handled {
+        next_page = prev_page
+    } else if prev_page is .Some(cp) {
+        let (cs, co) = cp
+        if a64_em_reuse_ip1_page(mut e, res, os, mi, cs, co)? {
+            handled = true
+            next_page = prev_page
+        }
+    }
+    if !handled && cur.bp.flag_fuse_idx == iend && cur.pending.is_empty() {
+        if a64_em_live_cmp_match(prev_cmp, lf, res, ii) is .Some(cc) {
+            a64_em_inst_with_flags(mut e, mut st, blk_labels, lf, fl, res, pos, mi, cc)?
+            handled = true
+        }
+    }
+    st.nzcv_clobbered = false
+    if !handled {
+        if cur.defer_trap && !cur.block_framed && ((mi is .Call) || (mi is .CallIndirect)) {
+            cur.block_framed = true
+            st.cold_wrap[b] = true
+            if st.cfi.enabled { st.exits.allow_shared_trap = false }
+            a64_cfi_push(mut st.cfi, e.pos(), .RememberState)
+            a64_em_push_fp_lr(mut e, mut st.cfi)
+        }
+        a64_em_inst(mut e, mut st, blk_labels, lf, fl, res, pos, cur.zx, cur.bp.wb_adjs)?
+        next_page = a64_em_ip1_page_of(mi)
+    }
+    let next_cmp: Option<A64LeadCmp> = if cur.pending.is_empty() && !st.nzcv_clobbered {
+        a64_em_live_cmp_step(prev_cmp, lf, res, ii)
+    } else {
+        .None
+    }
+    .InstFacts { page: next_page, cmp: next_cmp }
+}
+
+priv fn a64_em_mark_tbz_overflows(e: Enc, probes: [A64TbzProbe], nb: u64, mut relaxed: Vec<u64>) -> bool {
+    let any_ovf = false
+    let one: u64 = 1
+    for p in probes {
+        let .Some(loff) = e.label_offset(p.lbl) else { continue }
+        if ae_fixup_in_range(.Tbz14, loff.to_i64() - p.off.to_i64()) { continue }
+        if relaxed.is_empty() { for _ in 0..((nb + 63) >> 6) { relaxed.push(0) } }
+        let b = p.blk.to_u64()
+        relaxed[b >> 6] = relaxed[b >> 6] | (one << (b & 63))
+        any_ovf = true
+    }
+    any_ovf
+}
+
+/// Emit AArch64 machine code for a lowered and register-allocated function.
+/// Retries optimistic forward `TBZ14` sites that overflow, then falls back to `blk_est_bytes`.
+priv fn emit_func(lf: LoweredFunc, res: backend.codegen.RaResult, spec: backend.codegen.TargetSpec) -> EmittedFunc fails { backend.codegen.Error } {
+    let relaxed: Vec<u64> = []
+    for _ in 0..A64_TBZ_OPT_TRIES {
+        let out = a64_em_func_once(lf, res, spec, true, mut relaxed)?
+        if out is .Some(ef) { return ef }
+    }
+    let .Some(ef) = a64_em_func_once(lf, res, spec, false, mut relaxed)? else {
+        fail .Internal { item: "arm64 emit", what: "conservative TBZ14 pass requested retry" }
+    }
+    ef
+}
+
+/// Immutable per-function frame layout, block labels, and layout flags
+/// produced by `a64_em_plan_func` and shared by body and tail emission.
+priv struct A64EmitPlan {
+    priv fl: FrameLayout,
+    priv blk_labels: Vec<Label>,
+    priv slot_cfa_offs: Vec<Option<i64>>,
+    priv cold_body: Vec<bool>,
+    priv cold_start: u64,
+    priv defer_trap: bool,
+    priv emit_cfi: bool,
+    priv has_cold_wrap: bool,
+    priv has_frame_base: bool,
+    priv base_shared_trap: bool,
+}
+
+priv fn a64_em_func_once(
+    lf: LoweredFunc, res: backend.codegen.RaResult, spec: backend.codegen.TargetSpec,
+    tbz_optimistic: bool, mut relaxed: Vec<u64>,
+) -> Option<EmittedFunc> fails { backend.codegen.Error } {
+    let (e, st, plan) = a64_em_plan_func(lf, res, spec, tbz_optimistic, mut relaxed)?
+    a64_em_emit_body(mut e, mut st, plan, lf, res, spec)?
+    a64_em_emit_tail(move e, move st, move plan, lf.ra.blocks.len(), mut relaxed)?
+}
+
+priv fn a64_em_plan_func(
+    lf: LoweredFunc, res: backend.codegen.RaResult, spec: backend.codegen.TargetSpec,
+    tbz_optimistic: bool, mut relaxed: Vec<u64>,
+) -> (Enc, A64EmitState, A64EmitPlan) fails { backend.codegen.Error } {
+    let fl = a64_em_build_frame(lf, res, spec)?
+    let nb = lf.ra.blocks.len()
+    let defer_trap = a64_em_can_defer_trap_frame(lf, res, fl, spec)
+    if defer_trap { fl.save_fp_lr = false }
+    let est_insns = lf.minsts.len() + res.num_spills.to_u64() + res.num_reloads.to_u64() +
+        res.num_moves.to_u64() + res.num_remats.to_u64() + 16
+    let e = Enc.with_capacity(est_insns * 4, nb + 4, nb + 4)
+    let emit_cfi = spec.wants_eh_frame(0)
+    let cfi = a64_cfi_new(emit_cfi)
+    let sw_pro_lbl: Option<Label> = .None
+    let sw_fast_blk: u64 = 0
+    let sw_fast_si: u64 = 0
+    let sw_slow_si: u64 = 0
+    let sw_defer: Vec<A64SwDefer> = []
+    let sw_fast_defer: Vec<u64> = []
+    let sw_save_gprs: Vec<u8> = []
+    let sw_save_fprs: Vec<u8> = []
+    let sw_skip_blk: Option<u64> = .None
+    let cold_wrap: Vec<bool> = []
+    if defer_trap {
+        cold_wrap = Vec.filled<bool>(nb, false)
+    } else {
+        if nb > 3 {
+            cold_wrap = a64_em_plan_cold_wrap(lf, res, fl, spec)
+        }
+        let sw: Option<SwPlan> = if cold_wrap.is_empty() {
+            a64_em_plan_shrink_wrap(lf, res, fl, spec)
+        } else {
+            .None
+        }
+        if sw is .Some(sp) {
+            sw_pro_lbl = .Some(e.new_label())
+            sw_fast_blk = sp.fast_blk
+            sw_fast_si = sp.fast_si
+            sw_slow_si = 1 - sp.fast_si
+            sw_defer = move sp.defer
+            sw_fast_defer = move sp.fast_defer
+            sw_save_gprs = move sp.save_gprs
+            sw_save_fprs = move sp.save_fprs
+            sw_skip_blk = sp.skip_blk
+        } else {
+            if cold_wrap.is_empty() && nb <= 3 {
+                cold_wrap = a64_em_plan_cold_wrap(lf, res, fl, spec)
+            }
+            if cold_wrap.is_empty() {
+                a64_em_prologue(mut e, mut cfi, fl)
+            }
+        }
+    }
+    let has_cold_wrap = !cold_wrap.is_empty()
+    let has_frame_base = spec.emit_debug_line && emit_cfi && a64_em_has_frame(fl) && fl.dyn_align <= 16 &&
+                         !fl.has_dyn_alloca && !defer_trap && sw_pro_lbl is .None && !has_cold_wrap
+    let slot_cfa_offs: Vec<Option<i64>> = if has_frame_base && lf.has_debug_vars && !lf.slots.is_empty() {
+        let nslots = lf.slots.len()
+        let has_lay = lf.slot_layout.offsets.len() == nslots
+        let offs: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(nslots)
+        let cfa_below = if fl.save_fp_lr { fl.total_below_fp.to_i64() + 16 } else { fl.total_below_fp.to_i64() }
+        for si in 0..nslots {
+            let s = lf.slots[si]
+            let sz = s.size.to_u64()
+            let excl = if has_lay {
+                si < lf.slot_layout.exclusive.len() && lf.slot_layout.exclusive[si]
+            } else {
+                true
+            }
+            if s.dead || sz == 0 || !excl || si >= fl.slot_sp_off.len() {
+                offs.push(.None)
+            } else {
+                let soff = fl.slot_sp_off[si]
+                if soff <= fl.total_below_fp && sz <= fl.total_below_fp - soff {
+                    // Framed prologues set CFA = FP + 16 = SP + total_below_fp + 16;
+                    // frameless leaf prologues set CFA = SP + total_below_fp.
+                    offs.push(.Some(soff.to_i64() - cfa_below))
+                } else {
+                    offs.push(.None)
+                }
+            }
+        }
+        move offs
+    } else {
+        []
+    }
+
+    let blk_labels: Vec<Label> = Vec.with_capacity<Label>(nb)
+    for _ in 0..nb { blk_labels.push(e.new_label()) }
+
+    let minsts = lf.minsts.view_of()
+    let dead_insts = res.dead_insts.view_of()
+    let epi_lim = a64_em_inline_epilogue_limit(lf)
+    let epilogue_lbl: Option<Label> = if !has_cold_wrap && a64_em_epilogue_insn_count(fl) > epi_lim {
+        let need_rets: u64 = if sw_skip_blk is .Some(_) { 3 } else { 2 }
+        let ret_count: u64 = 0
+        let has_shared = for ii in 0..minsts.len() {
+            if !dead_insts[ii] && (minsts[ii] is .Ret) {
+                ret_count += 1
+                if ret_count >= need_rets { break true }
+            }
+        } else { false }
+        if has_shared { .Some(e.new_label()) } else { .None }
+    } else {
+        .None
+    }
+    let triv_blk = a64_em_classify_triv_blks(lf, res)
+    // Alias framed ret-only blocks to `epilogue_lbl` so branches skip `b epilogue`
+    // stubs and edge trampolines targeting distinct ret-only blocks share one bucket.
+    let epi_blk: u32 = 0xFFFF_FFFF
+    if epilogue_lbl is .Some(el) {
+        let bls: [Label] = blk_labels.slice_mut(0, nb)
+        let tbv = triv_blk.view_of()
+        for bi in 1..nb {
+            if sw_skip_blk == .Some(bi) { continue }
+            if tbv[bi] is .Ret {
+                bls[bi] = el
+                if epi_blk == 0xFFFF_FFFF { epi_blk = bi.to_u32() }
+            }
+        }
+    }
+
+    let first_tramp_for_blk: Vec<u32> = Vec.filled<u32>(nb, 0xFFFF_FFFF)
+
+    let track_lines = spec.emit_debug_line && !lf.minst_loc.is_empty()
+    let bit0_imm13 = encode_bitmask_imm_checked(.W32, 1)?
+    let mask7_imm13 = encode_bitmask_imm_checked(.W32, 7)?
+    let mask15_imm13 = encode_bitmask_imm_checked(.W32, 15)?
+    let tbz_relaxed = std.mem.replace(mut relaxed, [])
+    let st = A64EmitState {
+        tramps: [],
+        first_tramp_for_blk: move first_tramp_for_blk,
+        jts: [],
+        triv_blk: move triv_blk,
+        exits: A64ExitState {
+            epilogue_lbl,
+            epi_blk,
+            epilogue_emitted: false,
+            omitted_trap_pos: 0xFFFF_FFFF_FFFF_FFFF,
+            trap_lbl: .None,
+            allow_shared_trap: false,
+        },
+        bit0_imm13,
+        mask7_imm13,
+        mask15_imm13,
+        sw: A64ShrinkWrapState {
+            pro_lbl: sw_pro_lbl,
+            fast_blk: sw_fast_blk,
+            fast_si: sw_fast_si,
+            slow_si: sw_slow_si,
+            defer: move sw_defer,
+            fast_defer: move sw_fast_defer,
+            save_gprs: move sw_save_gprs,
+            save_fprs: move sw_save_fprs,
+            skip_blk: sw_skip_blk,
+        },
+        cold_wrap: move cold_wrap,
+        cur_frameless: has_cold_wrap,
+        prev_fell_through: false,
+        cfi: move cfi,
+        lines: [],
+        track_lines,
+        br_range: A64BranchRange {
+            blk_est_bytes: [],
+            fn_code_max_bytes: 0,
+            jt_bytes_so_far: 0,
+            tbz_optimistic,
+            tbz_relaxed: move tbz_relaxed,
+        },
+        has_lse: spec.os == .Darwin,
+        opt_size: lf.opt_size || spec.size_goal != .Speed,
+        min_size: lf.min_size || spec.size_goal == .MinSize,
+        spill8_4b_units: if !fl.has_dyn_alloca && (fl.spill_sp_off & 7) == 0 && fl.total_below_fp <= 32_760 { res.spill_units } else { 0 },
+    }
+    let (blk_est, fn_max) = a64_em_build_blk_est(st, lf, res)
+    st.br_range.blk_est_bytes = move blk_est
+    st.br_range.fn_code_max_bytes = fn_max
+    let base_shared_trap = lf.minsts.len() < 60000 && fn_max <= A64_BR19_FN_LIMIT
+    st.exits.allow_shared_trap = base_shared_trap
+    if !lf.switches.is_empty() {
+        let nsw = lf.switches.len()
+        fl.jt_labels.reserve(nsw)
+        for _ in 0..nsw {
+            if base_shared_trap { fl.jt_labels.push(.Some(e.new_label())) } else { fl.jt_labels.push(.None) }
+        }
+    }
+    let cold_start = a64_em_cold_suffix_start(st, lf)
+    let cold_body: Vec<bool> = if has_cold_wrap && !defer_trap { a64_em_cw_body_flags(lf, st.cold_wrap.view_of()) } else { [] }
+    let plan = A64EmitPlan {
+        fl: move fl,
+        blk_labels: move blk_labels,
+        slot_cfa_offs: move slot_cfa_offs,
+        cold_body: move cold_body,
+        cold_start,
+        defer_trap,
+        emit_cfi,
+        has_cold_wrap,
+        has_frame_base,
+        base_shared_trap,
+    }
+    (move e, move st, move plan)
+}
+
+priv fn a64_em_emit_body(
+    mut e: Enc,
+    mut st: A64EmitState,
+    plan: A64EmitPlan,
+    lf: LoweredFunc,
+    res: backend.codegen.RaResult,
+    spec: backend.codegen.TargetSpec,
+) fails { backend.codegen.Error } {
+    let nb = lf.ra.blocks.len()
+    let ra_blocks = lf.ra.blocks.view_of()
+    let dead_insts = res.dead_insts.view_of()
+    let before_edits = res.before_edits.view_of()
+    let after_edits = res.after_edits.view_of()
+    let edge_edits = res.edge_edits.view_of()
+    let blk_labels = plan.blk_labels.view_of()
+    let sw_pro_lbl = st.sw.pro_lbl
+    let sw_skip_blk = st.sw.skip_blk
+    let epilogue_lbl = st.exits.epilogue_lbl
+    let has_cold_wrap = plan.has_cold_wrap
+    let defer_trap = plan.defer_trap
+    let emit_cfi = plan.emit_cfi
+    let base_shared_trap = plan.base_shared_trap
+    let cold_start = plan.cold_start
+    let no_back = BackEdge { blk: 0xFFFF_FFFF, succ_idx: 0, skip: 0 }
+    let cur = A64BlockCursor {
+        bp: a64_em_peep_reset(0, .None),
+        sc: backend.codegen.SpillCache.new(res.spill_units > 0 && !lf.has_returns_twice),
+        pending: [],
+        zx: a64_em_zx_empty(),
+        b: 0,
+        next_blk: 0,
+        iend: 0,
+        allow_gap: false,
+        allow_fp_rebase: false,
+        sw_skip_framed: false,
+        defer_trap,
+        block_framed: false,
+        prev_jump_edge: false,
+        narrow_stores: A64NarrowStores { built: false, bits: [] },
+    }
+
+    let pred_cnt_v: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let sole_pred_v: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let sole_si_v: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let blk_in_zx_v: Vec<A64ZextState> = Vec.filled<A64ZextState>(nb, a64_em_zx_empty())
+    let blk_in_seen_v: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let blk_in_bad_v: Vec<bool> = Vec.filled<bool>(nb, false)
+    let pred_cnt: [u32] = pred_cnt_v.slice_mut(0, nb)
+    let sole_pred: [u32] = sole_pred_v.slice_mut(0, nb)
+    let sole_si: [u32] = sole_si_v.slice_mut(0, nb)
+    let blk_in_zx: [A64ZextState] = blk_in_zx_v.slice_mut(0, nb)
+    let blk_in_seen: [u32] = blk_in_seen_v.slice_mut(0, nb)
+    let blk_in_bad: [bool] = blk_in_bad_v.slice_mut(0, nb)
+    let has_back_cand = false
+    for pb in 0..nb {
+        let succs = ra_blocks[pb].succs.view_of()
+        let ns = succs.len()
+        let check_ee = !defer_trap && !has_back_cand && pb >= 2 && ns >= 2 && !edge_edits[pb].is_empty()
+        for si in 0..ns {
+            let s = succs[si].to_u64()
+            if s < nb {
+                let pc = pred_cnt[s]
+                if pc == 0 {
+                    sole_pred[s] = pb.to_u32()
+                    sole_si[s] = si.to_u32()
+                }
+                pred_cnt[s] = pc + 1
+            }
+            if check_ee && !edge_edits[pb][si].is_empty() {
+                has_back_cand = true
+                check_ee = false
+            }
+        }
+    }
+    let back_edges: Vec<BackEdge> = []
+    if has_back_cand {
+        back_edges = a64_em_scan_back_edges(st, blk_labels, lf, res)
+    }
+
+    let ej_keep: Vec<bool> = []
+    let prev_b: Option<u64> = .None
+    for b in 0..nb {
+        if sw_skip_blk is .Some(sb) {
+            if sb == b { continue }
+        }
+        let is_sw_slow = a64_em_is_sw_slow(st, lf, b)
+        let is_epi_alias = if epilogue_lbl is .Some(el) { blk_labels[b].id == el.id } else { false }
+        if b == cold_start && !st.prev_fell_through && (prev_b is .Some(_)) {
+            st.cur_frameless = has_cold_wrap
+            a64_em_emit_pending_tramps(mut e, mut st, lf, plan.fl, res, true)?
+            cur.sc.clear()
+            cur.prev_jump_edge = false
+            cur.bp.live_cmp = .None
+        }
+        if b > 0 && !has_cold_wrap && !st.prev_fell_through {
+            let skip_blk = is_epi_alias && st.exits.epilogue_emitted
+            if !skip_blk && !is_sw_slow && st.first_tramp_for_blk[b] == 0xFFFF_FFFF {
+                if st.triv_blk[b] is .Jump(ej_u) {
+                    let ej_tgt = ej_u.to_u64()
+                    if ej_tgt != 0 && ej_tgt != b && sw_skip_blk != .Some(ej_tgt) {
+                        if ej_keep.is_empty() { ej_keep = a64_em_compute_ej_keep(st) }
+                        skip_blk = !ej_keep[b]
+                    }
+                }
+            }
+            if skip_blk {
+                cur.sc.clear()
+                cur.prev_jump_edge = false
+                cur.bp.live_cmp = .None
+                continue
+            }
+        }
+        // Place the hottest pending forward or backward edge-edit trampoline directly
+        // before a non-fallthrough target block (and before executable loop-header
+        // `nop` padding) so it falls straight in with no trailing `b`.
+        if b > 0 && !is_sw_slow && !st.prev_fell_through && (prev_b is .Some(_)) {
+            let back = if b < back_edges.len() { back_edges[b] } else { no_back }
+            if a64_em_emit_prefix_tramp(mut e, mut st, blk_labels, lf, plan.fl, res, b, back)? {
+                cur.sc.clear()
+                cur.prev_jump_edge = false
+                cur.bp.live_cmp = .None
+            }
+        }
+        let is_cold_framed = has_cold_wrap && st.cold_wrap[b]
+        let is_cold_body = is_cold_framed && !plan.cold_body.is_empty() && plan.cold_body[b]
+        if is_cold_body {
+            // Cover any loop-align NOPs before a framed interior block `b`.
+            a64_em_framed_cfi(mut st.cfi, plan.fl, e.pos(), true)
+        }
+        if b > 0 && lf.is_loop_header[b] && lf.ra.blocks[b].loop_depth > 0 &&
+           !lf.ra.blocks[b].cold && spec.loop_align >= 8 {
+            let align = spec.loop_align.to_u64()
+            if (align & 3) == 0 {
+                let rem = e.pos() % align
+                if rem != 0 {
+                    let pad = align - rem
+                    let nops = pad / 4
+                    if nops <= 3 && lf.ra.blocks[b - 1].loop_depth == 0 {
+                        for _ in 0..nops { e.nop() }
+                    }
+                }
+            }
+        }
+        let prev_ft = st.prev_fell_through
+        st.prev_fell_through = false
+        st.cur_frameless = has_cold_wrap && !is_cold_framed
+        // Keep traps inline when a block's frame state differs from the EOF shared
+        // trap island (unwrapped shrink-wrap entry, or framed cold-wrap block).
+        st.exits.allow_shared_trap = if emit_cfi && ((b == 0 && (sw_pro_lbl is .Some(_))) || is_cold_framed) {
+            false
+        } else {
+            base_shared_trap
+        }
+        if !is_epi_alias { e.bind(blk_labels[b]) }
+        cur.block_framed = is_cold_framed
+        if cur.block_framed && !is_cold_body {
+            a64_cfi_push(mut st.cfi, e.pos(), .RememberState)
+            a64_em_prologue(mut e, mut st.cfi, plan.fl)
+        }
+        let keep_sc = false
+        let keep_cmp = false
+        let entry_jump_edge = cur.prev_jump_edge
+        cur.prev_jump_edge = false
+        if b > 0 && !lf.has_returns_twice && !is_cold_framed && !is_epi_alias && pred_cnt[b] == 1 {
+            let sp = sole_pred[b].to_u64()
+            let ssi = sole_si[b].to_u64()
+            let sw_edge = (sp == 0 && (sw_pro_lbl is .Some(_))) || sw_skip_blk == .Some(sp)
+            if !sw_edge {
+                let ee = res.edge_edits_at(sp, ssi)
+                if prev_b == .Some(sp) {
+                    let sp_start = ra_blocks[sp].inst_start.to_u64()
+                    let sp_end = ra_blocks[sp].inst_end.to_u64()
+                    let no_term_ae = sp_end <= sp_start || after_edits[sp_end - 1].is_empty()
+                    if ee.is_empty() {
+                        keep_sc = true
+                        keep_cmp = true
+                    } else if !st.cur_frameless && no_term_ae {
+                        if !entry_jump_edge {
+                            a64_em_sc_replay_edits(mut cur.sc, ee)
+                        }
+                        keep_sc = true
+                    }
+                }
+                if !keep_sc && !st.cur_frameless && !ee.is_empty() {
+                    cur.sc.clear()
+                    a64_em_sc_replay_edits(mut cur.sc, ee)
+                    keep_sc = true
+                }
+            }
+        }
+        if !keep_sc { cur.sc.clear() }
+        let next_blk = if sw_skip_blk is .Some(sb) {
+            if sb == b + 1 { b + 2 } else { b + 1 }
+        } else {
+            b + 1
+        }
+        let istart = ra_blocks[b].inst_start.to_u64()
+        let iend = ra_blocks[b].inst_end.to_u64()
+        let allow_gap = !(b == 0 && (sw_pro_lbl is .Some(_)))
+        let carry_cmp: Option<A64LeadCmp> = if keep_cmp && prev_ft { cur.bp.live_cmp } else { .None }
+        let sw_skip_framed = b == 0 && (sw_pro_lbl is .Some(_)) && !st.sw.defer.is_empty()
+        cur.bp = a64_em_peep_reset(iend, carry_cmp)
+        cur.zx = if b > 0 && !lf.has_returns_twice && !is_cold_framed &&
+                    !blk_in_bad[b] && pred_cnt[b] > 0 && blk_in_seen[b] == pred_cnt[b] {
+            blk_in_zx[b]
+        } else {
+            a64_em_zx_empty()
+        }
+        cur.b = b
+        cur.next_blk = next_blk
+        cur.iend = iend
+        cur.allow_gap = allow_gap
+        cur.allow_fp_rebase = allow_gap && !st.cur_frameless && plan.fl.save_fp_lr &&
+            !plan.fl.has_dyn_alloca && plan.fl.dyn_align <= 16
+        cur.sw_skip_framed = sw_skip_framed
+        for ii in istart..iend {
+            let be = before_edits[ii].view_of()
+            if !be.is_empty() {
+                a64_em_sw_queue_edits(mut cur.pending, mut cur.sc, mut cur.zx, lf, be, sw_skip_framed)
+                cur.bp.live_cmp = .None
+            }
+            if (cur.bp.skip_bits & 1) == 0 {
+                a64_em_emit_peep_inst(mut e, mut st, mut cur, blk_labels, lf, plan.fl, res, ii)?
+            }
+            let ae = after_edits[ii].view_of()
+            if !ae.is_empty() {
+                a64_em_sw_queue_edits(mut cur.pending, mut cur.sc, mut cur.zx, lf, ae, sw_skip_framed)
+                cur.bp.live_cmp = .None
+            }
+            cur.bp.skip_bits = cur.bp.skip_bits >> 1
+        }
+        if iend <= istart || dead_insts[iend - 1] {
+            st.prev_fell_through = true
+            cur.bp.live_cmp = .None
+        }
+        if !cur.pending.is_empty() { cur.bp.live_cmp = .None }
+        let _ = a64_em_flush_edits(mut e, mut cur.pending, lf, plan.fl)?
+        if !lf.has_returns_twice {
+            let sw_out = b == 0 && (sw_pro_lbl is .Some(_))
+            let succs = ra_blocks[b].succs.view_of()
+            let ns = succs.len()
+            for si in 0..ns {
+                let s = succs[si].to_u64()
+                if s > b && s < nb && !blk_in_bad[s] {
+                    if sw_out {
+                        blk_in_bad[s] = true
+                    } else {
+                        let ezx = cur.zx
+                        if !edge_edits[b].is_empty() {
+                            let ee = edge_edits[b][si].view_of()
+                            if !ee.is_empty() { a64_em_zx_edits(mut ezx, lf, ee) }
+                        }
+                        let seen = blk_in_seen[s]
+                        if seen == 0 {
+                            blk_in_zx[s] = ezx
+                        } else {
+                            blk_in_zx[s] = a64_em_zx_meet(blk_in_zx[s], ezx)
+                        }
+                        blk_in_seen[s] = seen + 1
+                    }
+                }
+            }
+        }
+        if cur.block_framed {
+            a64_cfi_push(mut st.cfi, e.pos(), .RestoreState)
+        }
+        prev_b = .Some(b)
+    }
+
+    // Emit remaining edge-edit trampolines (EOF is frameless under cold-wrap/defer-trap).
+    if has_cold_wrap && !defer_trap {
+        a64_em_emit_framed_tramps(mut e, mut st, lf, plan.fl, res)?
+    }
+    st.cur_frameless = has_cold_wrap
+    a64_em_emit_pending_tramps(mut e, mut st, lf, plan.fl, res, false)?
+}
+
+priv fn a64_em_emit_tail(
+    move e: Enc,
+    move st: A64EmitState,
+    move plan: A64EmitPlan,
+    nb: u64,
+    mut relaxed: Vec<u64>,
+) -> Option<EmittedFunc> fails { backend.codegen.Error } {
+    // Emit shared trap island if referenced.
+    if st.exits.trap_lbl is .Some(tl) {
+        e.bind(tl)
+        e.brk(1)
+    }
+    // Keep a trailing noreturn call's return address inside the function if later blocks were skipped.
+    if st.exits.omitted_trap_pos == e.pos() { e.brk(1) }
+
+    a64_em_emit_jump_tables(mut e, st.jts.view_of(), plan.fl.jt_labels.view_of())?
+
+    if st.br_range.tbz_optimistic && !st.br_range.tbz_probes.is_empty() && (e.err is .None) {
+        let rel = std.mem.replace(mut st.br_range.tbz_relaxed, [])
+        if a64_em_mark_tbz_overflows(e, st.br_range.tbz_probes.view_of(), nb, mut rel) {
+            let _ = std.mem.replace(mut relaxed, move rel)
+            return .None
+        }
+    }
+    e.finish()?
+    let cfi_st = move st.cfi
+    let cfi_ops = move cfi_st.ops
+    let lines_out = move st.lines
+    let has_frame_base = plan.has_frame_base
+    let slot_cfa_offs = move plan.slot_cfa_offs
+    .Some(EmittedFunc { enc: move e, cfi: move cfi_ops, lines: move lines_out, has_frame_base, slot_cfa_offs: move slot_cfa_offs })
+}

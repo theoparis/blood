@@ -1,0 +1,825 @@
+/// AWS-LC DTLS 1.2 client and server providers (`Live`, `Store`, `WithStore`) for `dtls.Dtls`.
+/// Tests: awslc_tests.blood.
+namespace dtls.awslc
+
+priv const INITIAL_CERT_BUF: u64 = 1024
+priv const INITIAL_TX_BUF: u64 = 2048
+priv const MAX_STEP_EVENTS: u64 = 64
+
+@derive(Copy)
+priv enum ConnSlot {
+    Handshaking { handle: ConnHandle },
+    Connected { handle: ConnHandle, info: dtls.SessionInfo, peer_closed: bool },
+    Leased,
+    Closing,
+    Failed,
+}
+
+@derive(Copy)
+priv enum ClaimStatus {
+    Taken,
+    Busy,
+    Failed,
+    Missing,
+}
+
+priv fn decode_error(raw: RawError) -> dtls.Error {
+    if raw.code == ERR_INVALID_CONFIG { return .InvalidConfig }
+    if raw.code == ERR_INVALID_KEY { return .InvalidKey }
+    if raw.code == ERR_INVALID_CERT { return .InvalidCert }
+    if raw.code == ERR_WRONG_STATE { return .WrongState }
+    if raw.code == ERR_DATAGRAM_TOO_LARGE { return .DatagramTooLarge }
+    if raw.code == ERR_FINGERPRINT_MISMATCH { return .FingerprintMismatch }
+    if raw.code == ERR_MISSING_PEER_CERT { return .MissingPeerCert }
+    if raw.code == ERR_MISSING_EMS { return .MissingEms }
+    if raw.code == ERR_HANDSHAKE_FAILED { return .HandshakeFailed }
+    if raw.code == ERR_ALERT && raw.alert <= 255 { return .Alert { code: raw.alert.to_u8() } }
+    if raw.code == ERR_TIMEOUT { return .Timeout }
+    if raw.code == ERR_CLOSED { return .Closed }
+    if raw.code == ERR_UNSUPPORTED { return .Unsupported }
+    .Backend
+}
+
+priv fn decode_session_info(out: RawStepOut) -> dtls.SessionInfo fails { dtls.Error } {
+    let .Some(cipher_suite) = dtls.CipherSuite.from_code(out.suite_code) else { fail .Backend }
+    let .Some(group) = dtls.Group.from_code(out.group_code) else { fail .Backend }
+    let srtp_profile: Option<dtls.SrtpProfile> = if out.srtp_code == 0 {
+        .None
+    } else {
+        dtls.SrtpProfile.from_code(out.srtp_code)
+    }
+    let peer_fingerprint: Option<[u8; 32]> = if out.has_peer_fp != 0 { .Some(out.peer_fp) } else { .None }
+    dtls.SessionInfo {
+        peer_fingerprint,
+        cipher_suite,
+        group,
+        extended_master_secret: out.ems != 0,
+        srtp_profile,
+    }
+}
+
+/// Externally owned, thread-safe connection table for `dtls.awslc`.
+///
+/// Holds one `dtls.Conn.Issuer` and a mutex-guarded `std.SlotMap` of native AWS-LC DTLS sessions.
+/// Use `Live` when a single `provide` scope encloses the whole connection lifetime. Use `Store` +
+/// `WithStore(store)` when `dtls.Conn` handles must survive across separate `provide` scopes (for
+/// example, a `cdylib` C FFI host storing one `Store` per engine in `std.hot` and entering
+/// `provide { dtls.awslc.Sys, dtls.awslc.WithStore(store) }` on each exported call).
+///
+/// Call `Store.close` to wipe and free any remaining native connections.
+pub struct Store {
+    priv issuer: dtls.Conn.Issuer,
+    priv slots: std.sync.Shared<std.sync.Mutex<std.SlotMap<ConnSlot>>>,
+}
+
+/// Allocates an empty `Store` with a fresh non-zero `dtls.Conn.Issuer`.
+pub fn Store.new() -> Store {
+    Store {
+        issuer: dtls.Conn.Issuer.next(),
+        slots: std.sync.Shared.new_mutex<std.SlotMap<ConnSlot>>(std.SlotMap.new<ConnSlot>()),
+    }
+}
+
+/// Consumes `store`, wiping and freeing every remaining native DTLS connection.
+pub fn Store.close(move store: Store) needs { Sys } {
+    let Store { issuer: _, slots } = move store
+    let drained = std.sync.Shared.with_mutex<std.SlotMap<ConnSlot>, std.SlotMap<ConnSlot>>(slots) { mut map =>
+        std.mem.replace<std.SlotMap<ConnSlot>>(mut map, std.SlotMap.new<ConnSlot>())
+    }
+    std.sync.Shared.release_mutex<std.SlotMap<ConnSlot>>(move slots)
+    for slot in move drained.into_values() {
+        dispose_slot(move slot)
+    }
+}
+
+@inline
+priv fn mint_conn(issuer: dtls.Conn.Issuer, key: std.SlotMap.Key<ConnSlot>) -> dtls.Conn {
+    let raw = key.raw()
+    dtls.Conn.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+}
+
+@inline
+priv fn slot_key(slot: u32, gen: u32) -> Option<std.SlotMap.Key<ConnSlot>> {
+    std.SlotMap.Key.from_raw<ConnSlot>((gen.to_u64() << 32) | slot.to_u64())
+}
+
+priv fn dispose_slot(move slot: ConnSlot) needs { Sys } {
+    match move slot {
+        .Handshaking { handle } => Sys.conn_free(handle),
+        .Connected { handle, .. } => Sys.conn_free(handle),
+        .Leased | .Closing | .Failed => (),
+    }
+}
+
+/// Checks out a live slot so the mutex is never held across `Sys` calls.
+priv fn claim_slot(
+    store: Store,
+    c: dtls.Conn,
+) -> (std.SlotMap.Key<ConnSlot>, ConnSlot) needs { Sys } fails { dtls.Error } {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { fail .InvalidHandle }
+    let .Some(key) = slot_key(slot, gen) else { fail .InvalidHandle }
+    let (status, taken) = std.sync.Shared.with_mutex<
+        std.SlotMap<ConnSlot>,
+        (ClaimStatus, ConnSlot),
+    >(store.slots) { mut map =>
+        let out: ConnSlot = .Leased
+        let st: ClaimStatus = .Missing
+        match (try map.update(key) { mut entry =>
+            if entry is .Handshaking { .. } | .Connected { .. } {
+                std.mem.swap<ConnSlot>(mut entry, mut out)
+                st = .Taken
+            } else if entry is .Leased {
+                st = .Busy
+            } else if entry is .Failed {
+                st = .Failed
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        (st, move out)
+    }
+    match status {
+        .Taken => (key, move taken),
+        .Busy => {
+            dispose_slot(move taken)
+            fail .Busy
+        }
+        .Failed => {
+            dispose_slot(move taken)
+            fail .Closed
+        }
+        .Missing => {
+            dispose_slot(move taken)
+            fail .InvalidHandle
+        }
+    }
+}
+
+/// Restores `next` into a leased slot, or removes and frees it outside the mutex if `close`
+/// arrived while it was leased.
+priv fn finish_slot(
+    store: Store,
+    key: std.SlotMap.Key<ConnSlot>,
+    move next: ConnSlot,
+) needs { Sys } {
+    let (leftover, removed) = std.sync.Shared.with_mutex<
+        std.SlotMap<ConnSlot>,
+        (ConnSlot, Option<ConnSlot>),
+    >(store.slots) { mut map =>
+        let incoming: ConnSlot = move next
+        let remove_now = false
+        match (try map.update(key) { mut slot =>
+            if slot is .Leased {
+                std.mem.swap<ConnSlot>(mut slot, mut incoming)
+            } else if slot is .Closing {
+                remove_now = true
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        let gone: Option<ConnSlot> = if remove_now { map.remove(key) } else { .None }
+        (move incoming, move gone)
+    }
+    dispose_slot(move leftover)
+    if move removed is .Some(old) { dispose_slot(move old) }
+}
+
+priv fn retire_slot(
+    store: Store,
+    key: std.SlotMap.Key<ConnSlot>,
+    handle: ConnHandle,
+) needs { Sys } {
+    Sys.conn_free(handle)
+    finish_slot(store, key, .Failed)
+}
+
+priv fn take_for_close(
+    store: Store,
+    key: std.SlotMap.Key<ConnSlot>,
+) -> Option<ConnSlot> needs { Sys } {
+    let (removed, displaced) = std.sync.Shared.with_mutex<
+        std.SlotMap<ConnSlot>,
+        (Option<ConnSlot>, ConnSlot),
+    >(store.slots) { mut map =>
+        let keep = false
+        let marker: ConnSlot = .Closing
+        let found = try map.update(key) { mut slot =>
+            if slot is .Leased {
+                std.mem.swap<ConnSlot>(mut slot, mut marker)
+                keep = true
+            } else if slot is .Closing {
+                keep = true
+            }
+        }
+        let gone: Option<ConnSlot> = match found {
+            .Ok(()) => if keep { .None } else { map.remove(key) },
+            .Err(NotFound {}) => .None,
+        }
+        (move gone, move marker)
+    }
+    dispose_slot(move displaced)
+    removed
+}
+
+priv fn pop_one_tx(handle: ConnHandle) -> Option<Vec<u8>> needs { Sys } fails { dtls.Error } {
+    let buf = Vec.filled(INITIAL_TX_BUF, 0u8)
+    let out_len: u64 = 0
+    let rc = Sys.conn_pop_tx(handle, mut buf, mut out_len)
+    if rc == STATUS_NEED_MORE { return .None }
+    if rc == STATUS_ERR_BUF_TOO_SMALL {
+        if out_len > dtls.MAX_DATAGRAM { fail .Backend }
+        let big = Vec.filled(out_len, 0u8)
+        let got: u64 = 0
+        let rc2 = Sys.conn_pop_tx(handle, mut big, mut got)
+        if rc2 != STATUS_OK || got > big.len() { fail .Backend }
+        big.truncate(got)
+        return .Some(move big)
+    }
+    if rc != STATUS_OK || out_len > buf.len() { fail .Backend }
+    buf.truncate(out_len)
+    .Some(move buf)
+}
+
+priv fn gen_cert_impl(
+    key: dtls.SecretKey,
+    params: dtls.CertParams,
+) -> (Vec<u8>, [u8; 32]) needs { Sys } fails { dtls.Error } {
+    params.validate()?
+    let cn_bytes = std.bytes.of_str(params.common_name)
+    let der = Vec.filled(INITIAL_CERT_BUF, 0u8)
+    let der_len: u64 = 0
+    let fp = [0u8; 32]
+    let err = empty_error()
+    let rc = Sys.generate_cert(
+        key.expose_bytes(),
+        cn_bytes,
+        params.serial,
+        params.not_before_secs,
+        params.not_after_secs,
+        mut der,
+        mut der_len,
+        mut fp,
+        mut err,
+    )
+    if rc == STATUS_ERR_BUF_TOO_SMALL {
+        if der_len == 0 || der_len > 65536 { fail .Backend }
+        let big = Vec.filled(der_len, 0u8)
+        let got: u64 = 0
+        let rc2 = Sys.generate_cert(
+            key.expose_bytes(),
+            cn_bytes,
+            params.serial,
+            params.not_before_secs,
+            params.not_after_secs,
+            mut big,
+            mut got,
+            mut fp,
+            mut err,
+        )
+        if rc2 != STATUS_OK || got > big.len() { fail decode_error(err) }
+        big.truncate(got)
+        return (move big, fp)
+    }
+    if rc != STATUS_OK || der_len > der.len() { fail decode_error(err) }
+    der.truncate(der_len)
+    (move der, fp)
+}
+
+priv fn gen_identity_impl(params: dtls.CertParams) -> dtls.Identity needs { Sys } fails { dtls.Error } {
+    params.validate()?
+    let raw = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut raw)
+    let err = empty_error()
+    if Sys.generate_key(mut raw, mut err) != STATUS_OK {
+        fail decode_error(err)
+    }
+    let key = dtls.SecretKey.from_mut(mut raw)?
+    let (cert_der, fingerprint) = gen_cert_impl(key, params) catch {
+        e => {
+            key.wipe()
+            fail e
+        }
+    }
+    dtls.Identity.new(move cert_der, fingerprint, move key)
+}
+
+priv fn open_impl(
+    store: Store,
+    config: dtls.Config,
+    cert_der: [u8],
+    key: dtls.SecretKey,
+    now_ns: u64,
+) -> dtls.Conn needs { Sys } fails { dtls.Error } {
+    config.validate()?
+    let role_code = match config.role {
+        .Client => ROLE_CLIENT,
+        .Server => ROLE_SERVER,
+    }
+    let (auth_code, expected_fp) = match config.peer_auth {
+        .Fingerprint { sha256 } => (AUTH_FINGERPRINT, sha256),
+        .DeferredFingerprint => (AUTH_DEFERRED_FP, [0u8; 32]),
+        .NoClientCert => (AUTH_NO_CLIENT_CERT, [0u8; 32]),
+    }
+    let suites: Vec<u16> = []
+    for s in config.cipher_suites { suites.push(s.code()) }
+    let groups: Vec<u16> = []
+    for g in config.groups { groups.push(g.code()) }
+    let srtps: Vec<u16> = []
+    for p in config.srtp_profiles { srtps.push(p.code()) }
+
+    let err = empty_error()
+    let .Some(handle) = Sys.conn_new(
+        role_code,
+        auth_code,
+        expected_fp,
+        config.mtu,
+        config.initial_timeout_ms,
+        if config.require_ems { 1u32 } else { 0u32 },
+        suites,
+        groups,
+        srtps,
+        cert_der,
+        key.expose_bytes(),
+        now_ns,
+        mut err,
+    ) else {
+        fail decode_error(err)
+    }
+
+    if config.role is .Client {
+        let scratch = [0u8; 1]
+        let out = empty_step_out()
+        let rc = Sys.conn_step(handle, now_ns, mut scratch, mut out, mut err)
+        if rc != STATUS_NEED_MORE {
+            Sys.conn_free(handle)
+            fail decode_error(err)
+        }
+    }
+
+    let cslot = ConnSlot.Handshaking { handle }
+    let inserted = std.sync.Shared.with_mutex<
+        std.SlotMap<ConnSlot>,
+        Result<std.SlotMap.Key<ConnSlot>, ConnSlot>,
+    >(store.slots) { mut map =>
+        if map.len() >= std.u32.MAX.to_u64() {
+            .Err(move cslot)
+        } else {
+            .Ok(map.insert(move cslot))
+        }
+    }
+    match move inserted {
+        .Ok(k) => mint_conn(store.issuer, k),
+        .Err(back) => {
+            dispose_slot(move back)
+            fail .Backend
+        }
+    }
+}
+
+priv fn set_expected_fp_impl(
+    store: Store,
+    c: dtls.Conn,
+    sha256: [u8; 32],
+    now_ns: u64,
+) -> Option<dtls.SessionInfo> needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    let handle = match move entry {
+        .Handshaking { handle } => handle,
+        other => {
+            finish_slot(store, key, move other)
+            fail .WrongState
+        }
+    }
+    let err = empty_error()
+    if Sys.conn_set_expected_fp(handle, sha256, mut err) != STATUS_OK {
+        finish_slot(store, key, .Handshaking { handle })
+        fail decode_error(err)
+    }
+    let scratch = [0u8; 1]
+    let out = empty_step_out()
+    let rc = Sys.conn_step(handle, now_ns, mut scratch, mut out, mut err)
+    if rc == STATUS_NEED_MORE {
+        finish_slot(store, key, .Handshaking { handle })
+        return .None
+    }
+    if rc == STATUS_CONNECTED {
+        let info = decode_session_info(out) catch {
+            e => {
+                retire_slot(store, key, handle)
+                fail e
+            }
+        }
+        finish_slot(store, key, .Connected { handle, info, peer_closed: false })
+        return .Some(info)
+    }
+    retire_slot(store, key, handle)
+    fail decode_error(err)
+}
+
+priv fn handle_datagram_impl(
+    store: Store,
+    c: dtls.Conn,
+    datagram: [u8],
+    now_ns: u64,
+) -> Vec<dtls.Event> needs { Sys } fails { dtls.Error } {
+    if datagram.len() > dtls.MAX_DATAGRAM { fail .DatagramTooLarge }
+    let (key, entry) = claim_slot(store, c)?
+    let (handle, cur_info, peer_closed) = match move entry {
+        .Handshaking { handle } => (handle, Option.None<dtls.SessionInfo>, false),
+        .Connected { handle, info, peer_closed } => (handle, Option.Some(info), peer_closed),
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+    let err = empty_error()
+    if Sys.conn_feed(handle, datagram, now_ns, mut err) != STATUS_OK {
+        let restore = match cur_info {
+            .Some(info) => ConnSlot.Connected { handle, info, peer_closed },
+            .None => ConnSlot.Handshaking { handle },
+        }
+        finish_slot(store, key, move restore)
+        fail decode_error(err)
+    }
+
+    let events: Vec<dtls.Event> = []
+    let plain = Vec.filled(dtls.MAX_PLAINTEXT, 0u8)
+    let info_opt: Option<dtls.SessionInfo> = cur_info
+    let closed_flag = peer_closed
+    for _ in 0u64..MAX_STEP_EVENTS {
+        let out = empty_step_out()
+        let rc = Sys.conn_step(handle, now_ns, mut plain, mut out, mut err)
+        if rc == STATUS_NEED_MORE {
+            break
+        } else if rc == STATUS_CONNECTED {
+            let info = decode_session_info(out) catch {
+                e => {
+                    std.mem.volatile_zero(mut plain)
+                    retire_slot(store, key, handle)
+                    fail e
+                }
+            }
+            info_opt = .Some(info)
+            events.push(.Connected { info })
+        } else if rc == STATUS_APP_DATA {
+            let n = out.plain_len
+            if n > plain.len() {
+                std.mem.volatile_zero(mut plain)
+                retire_slot(store, key, handle)
+                fail .Backend
+            }
+            let pkt = Vec.filled(n, 0u8)
+            let _ = std.slice.copy_bytes(mut pkt, plain[0..n])
+            std.mem.volatile_zero(mut plain[0..n])
+            events.push(.AppData { bytes: move pkt })
+        } else if rc == STATUS_PEER_CLOSED {
+            closed_flag = true
+            events.push(.PeerClosed)
+            break
+        } else {
+            std.mem.volatile_zero(mut plain)
+            retire_slot(store, key, handle)
+            fail decode_error(err)
+        }
+    }
+    let next = match info_opt {
+        .Some(info) => ConnSlot.Connected { handle, info, peer_closed: closed_flag },
+        .None => ConnSlot.Handshaking { handle },
+    }
+    finish_slot(store, key, move next)
+    events
+}
+
+priv fn send_impl(
+    store: Store,
+    c: dtls.Conn,
+    plaintext: [u8],
+    now_ns: u64,
+) needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    let (handle, info, peer_closed) = match move entry {
+        .Connected { handle, info, peer_closed } => (handle, info, peer_closed),
+        .Handshaking { handle } => {
+            finish_slot(store, key, .Handshaking { handle })
+            fail .WrongState
+        }
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+    let err = empty_error()
+    let rc = Sys.conn_send(handle, plaintext, now_ns, mut err)
+    finish_slot(store, key, .Connected { handle, info, peer_closed })
+    if rc != STATUS_OK { fail decode_error(err) }
+}
+
+priv fn poll_datagram_impl(
+    store: Store,
+    c: dtls.Conn,
+) -> Option<Vec<u8>> needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    match move entry {
+        .Handshaking { handle } => {
+            let res = try pop_one_tx(handle)
+            finish_slot(store, key, .Handshaking { handle })
+            match move res {
+                .Ok(pkt) => pkt,
+                .Err(e) => fail e,
+            }
+        }
+        .Connected { handle, info, peer_closed } => {
+            let res = try pop_one_tx(handle)
+            finish_slot(store, key, .Connected { handle, info, peer_closed })
+            match move res {
+                .Ok(pkt) => pkt,
+                .Err(e) => fail e,
+            }
+        }
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+}
+
+priv fn next_timeout_impl(store: Store, c: dtls.Conn) -> Option<u64> needs { Sys } {
+    let .Ok((key, entry)) = (try claim_slot(store, c)) else { return .None }
+    let deadline: u64 = 0
+    let armed = match move entry {
+        .Handshaking { handle } => {
+            let r = Sys.conn_next_timeout(handle, mut deadline)
+            finish_slot(store, key, .Handshaking { handle })
+            r == 1
+        }
+        .Connected { handle, info, peer_closed } => {
+            let r = Sys.conn_next_timeout(handle, mut deadline)
+            finish_slot(store, key, .Connected { handle, info, peer_closed })
+            r == 1
+        }
+        .Leased | .Closing | .Failed => false,
+    }
+    if armed { .Some(deadline) } else { .None }
+}
+
+priv fn handle_timeout_impl(
+    store: Store,
+    c: dtls.Conn,
+    now_ns: u64,
+) -> bool needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    let (handle, info_opt, peer_closed) = match move entry {
+        .Handshaking { handle } => (handle, Option.None<dtls.SessionInfo>, false),
+        .Connected { handle, info, peer_closed } => (handle, Option.Some(info), peer_closed),
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+    let err = empty_error()
+    let rc = Sys.conn_handle_timeout(handle, now_ns, mut err)
+    if rc < 0 {
+        let e = decode_error(err)
+        if e is .Timeout {
+            retire_slot(store, key, handle)
+        } else {
+            let restore = match info_opt {
+                .Some(info) => ConnSlot.Connected { handle, info, peer_closed },
+                .None => ConnSlot.Handshaking { handle },
+            }
+            finish_slot(store, key, move restore)
+        }
+        fail e
+    }
+    let next = match info_opt {
+        .Some(info) => ConnSlot.Connected { handle, info, peer_closed },
+        .None => ConnSlot.Handshaking { handle },
+    }
+    finish_slot(store, key, move next)
+    rc > 0
+}
+
+priv fn state_impl(store: Store, c: dtls.Conn) -> dtls.State {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { return .Closed }
+    let .Some(key) = slot_key(slot, gen) else { return .Closed }
+    std.sync.Shared.with_mutex<std.SlotMap<ConnSlot>, dtls.State>(store.slots) { map =>
+        let .Some(entry) = map.get_view(key) else { return .Closed }
+        match entry {
+            .Handshaking { .. } => .Handshaking,
+            .Connected { .. } => .Connected,
+            .Failed => .Failed,
+            .Leased | .Closing => .Closed,
+        }
+    }
+}
+
+priv fn session_info_impl(
+    store: Store,
+    c: dtls.Conn,
+) -> dtls.SessionInfo needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    match move entry {
+        .Connected { handle, info, peer_closed } => {
+            finish_slot(store, key, .Connected { handle, info, peer_closed })
+            info
+        }
+        .Handshaking { handle } => {
+            finish_slot(store, key, .Handshaking { handle })
+            fail .WrongState
+        }
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+}
+
+priv fn export_keying_material_impl(
+    store: Store,
+    c: dtls.Conn,
+    label: str,
+    context: [u8],
+    use_context: bool,
+    mut out: [u8],
+) needs { Sys } fails { dtls.Error } {
+    let (key, entry) = claim_slot(store, c)?
+    let (handle, info, peer_closed) = match move entry {
+        .Connected { handle, info, peer_closed } => (handle, info, peer_closed),
+        .Handshaking { handle } => {
+            finish_slot(store, key, .Handshaking { handle })
+            fail .WrongState
+        }
+        .Leased | .Closing | .Failed => fail .InvalidHandle,
+    }
+    let label_bytes = std.bytes.of_str(label)
+    let err = empty_error()
+    let rc = Sys.conn_export_keying_material(
+        handle,
+        label_bytes,
+        context,
+        if use_context { 1u32 } else { 0u32 },
+        mut out,
+        mut err,
+    )
+    finish_slot(store, key, .Connected { handle, info, peer_closed })
+    if rc != STATUS_OK { fail decode_error(err) }
+}
+
+priv fn close_notify_impl(
+    store: Store,
+    move c: dtls.Conn,
+    now_ns: u64,
+) -> Vec<Vec<u8>> needs { Sys } {
+    let (slot, gen) = match c.into_parts(store.issuer) {
+        .Ok(parts) => parts,
+        .Err(foreign) => {
+            dtls.Conn.abandon(move foreign)
+            return []
+        }
+    }
+    let .Some(key) = slot_key(slot, gen) else { return [] }
+    let .Some(entry) = take_for_close(store, key) else { return [] }
+    match move entry {
+        .Connected { handle, .. } => {
+            let _ = Sys.conn_shutdown(handle, now_ns)
+            let pkts: Vec<Vec<u8>> = []
+            while (pop_one_tx(handle) ?? .None) is .Some(pkt) {
+                pkts.push(move pkt)
+            }
+            Sys.conn_free(handle)
+            pkts
+        }
+        other => {
+            dispose_slot(move other)
+            []
+        }
+    }
+}
+
+priv fn close_impl(store: Store, move c: dtls.Conn) needs { Sys } {
+    let (slot, gen) = match c.into_parts(store.issuer) {
+        .Ok(parts) => parts,
+        .Err(foreign) => {
+            dtls.Conn.abandon(move foreign)
+            return
+        }
+    }
+    let .Some(key) = slot_key(slot, gen) else { return }
+    if take_for_close(store, key) is .Some(entry) {
+        dispose_slot(move entry)
+    }
+}
+
+/// Scoped AWS-LC DTLS 1.2 `dtls.Dtls` layer backed by `Sys` (`dtls_shim.c`).
+///
+/// Each `provide` scope binds a fresh `Store` (fresh `dtls.Conn.Issuer` and mutex-guarded
+/// `std.SlotMap`) and frees every remaining connection on scope exit. For handles that must live
+/// across separate `provide` scopes (such as a `cdylib` C FFI), use `Store` + `WithStore(store)`.
+pub layer Live: dtls.Dtls needs { Sys } {
+    let store: Store = Store.new()
+    defer Store.close(move store)
+
+    fn generate_cert(key: dtls.SecretKey, params: dtls.CertParams) -> (Vec<u8>, [u8; 32]) fails { dtls.Error } {
+        gen_cert_impl(key, params)?
+    }
+
+    fn generate_identity(params: dtls.CertParams) -> dtls.Identity fails { dtls.Error } {
+        gen_identity_impl(params)?
+    }
+
+    fn open(config: dtls.Config, cert_der: [u8], key: dtls.SecretKey, now_ns: u64) -> dtls.Conn fails { dtls.Error } {
+        open_impl(store, config, cert_der, key, now_ns)?
+    }
+
+    fn set_expected_fingerprint(c: dtls.Conn, sha256: [u8; 32], now_ns: u64) -> Option<dtls.SessionInfo> fails { dtls.Error } {
+        set_expected_fp_impl(store, c, sha256, now_ns)?
+    }
+
+    fn handle_datagram(c: dtls.Conn, datagram: [u8], now_ns: u64) -> Vec<dtls.Event> fails { dtls.Error } {
+        handle_datagram_impl(store, c, datagram, now_ns)?
+    }
+
+    fn send(c: dtls.Conn, plaintext: [u8], now_ns: u64) fails { dtls.Error } {
+        send_impl(store, c, plaintext, now_ns)?
+    }
+
+    fn poll_datagram(c: dtls.Conn) -> Option<Vec<u8>> fails { dtls.Error } {
+        poll_datagram_impl(store, c)?
+    }
+
+    fn next_timeout_ns(c: dtls.Conn) -> Option<u64> {
+        next_timeout_impl(store, c)
+    }
+
+    fn handle_timeout(c: dtls.Conn, now_ns: u64) -> bool fails { dtls.Error } {
+        handle_timeout_impl(store, c, now_ns)?
+    }
+
+    fn state(c: dtls.Conn) -> dtls.State {
+        state_impl(store, c)
+    }
+
+    fn session_info(c: dtls.Conn) -> dtls.SessionInfo fails { dtls.Error } {
+        session_info_impl(store, c)?
+    }
+
+    fn export_keying_material(c: dtls.Conn, label: str, context: [u8], use_context: bool, mut out: [u8]) fails { dtls.Error } {
+        export_keying_material_impl(store, c, label, context, use_context, mut out)?
+    }
+
+    fn close_notify(move c: dtls.Conn, now_ns: u64) -> Vec<Vec<u8>> {
+        close_notify_impl(store, move c, now_ns)
+    }
+
+    fn close(move c: dtls.Conn) {
+        close_impl(store, move c)
+    }
+}
+
+/// Borrows an externally owned `Store` as `dtls.Dtls` without closing it on `provide` exit.
+///
+/// Connections opened in one `provide { dtls.awslc.Sys, dtls.awslc.WithStore(store) }` scope stay
+/// valid in later scopes borrowing the same `store` until closed via `Dtls.close` /
+/// `Dtls.close_notify` or `Store.close`.
+pub layer WithStore(store: Store): dtls.Dtls needs { Sys } {
+    fn generate_cert(key: dtls.SecretKey, params: dtls.CertParams) -> (Vec<u8>, [u8; 32]) fails { dtls.Error } {
+        gen_cert_impl(key, params)?
+    }
+
+    fn generate_identity(params: dtls.CertParams) -> dtls.Identity fails { dtls.Error } {
+        gen_identity_impl(params)?
+    }
+
+    fn open(config: dtls.Config, cert_der: [u8], key: dtls.SecretKey, now_ns: u64) -> dtls.Conn fails { dtls.Error } {
+        open_impl(store, config, cert_der, key, now_ns)?
+    }
+
+    fn set_expected_fingerprint(c: dtls.Conn, sha256: [u8; 32], now_ns: u64) -> Option<dtls.SessionInfo> fails { dtls.Error } {
+        set_expected_fp_impl(store, c, sha256, now_ns)?
+    }
+
+    fn handle_datagram(c: dtls.Conn, datagram: [u8], now_ns: u64) -> Vec<dtls.Event> fails { dtls.Error } {
+        handle_datagram_impl(store, c, datagram, now_ns)?
+    }
+
+    fn send(c: dtls.Conn, plaintext: [u8], now_ns: u64) fails { dtls.Error } {
+        send_impl(store, c, plaintext, now_ns)?
+    }
+
+    fn poll_datagram(c: dtls.Conn) -> Option<Vec<u8>> fails { dtls.Error } {
+        poll_datagram_impl(store, c)?
+    }
+
+    fn next_timeout_ns(c: dtls.Conn) -> Option<u64> {
+        next_timeout_impl(store, c)
+    }
+
+    fn handle_timeout(c: dtls.Conn, now_ns: u64) -> bool fails { dtls.Error } {
+        handle_timeout_impl(store, c, now_ns)?
+    }
+
+    fn state(c: dtls.Conn) -> dtls.State {
+        state_impl(store, c)
+    }
+
+    fn session_info(c: dtls.Conn) -> dtls.SessionInfo fails { dtls.Error } {
+        session_info_impl(store, c)?
+    }
+
+    fn export_keying_material(c: dtls.Conn, label: str, context: [u8], use_context: bool, mut out: [u8]) fails { dtls.Error } {
+        export_keying_material_impl(store, c, label, context, use_context, mut out)?
+    }
+
+    fn close_notify(move c: dtls.Conn, now_ns: u64) -> Vec<Vec<u8>> {
+        close_notify_impl(store, move c, now_ns)
+    }
+
+    fn close(move c: dtls.Conn) {
+        close_impl(store, move c)
+    }
+}

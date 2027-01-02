@@ -93,7 +93,7 @@ blood-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
 - **`--dev-stats`**: sets `BLOOD_DEV_STATS` on untimed `--self-profile-json` test probes only, including
   untimed `--self-profile-json` probes on Blood rival rows (never on timed Blood runs, `--warm-home`
   priming, `self-edit-build`, or external non-Blood rival runs, because `BLOOD_DEV_STATS` bypasses the
-  build-product cache). When an untimed probe passes parity and writes a non-empty
+  build-product cache on direct dev-image builds). When an untimed probe passes parity and writes a non-empty
   `.declines` sidecar or `BLOOD_DEV_STATS` file, the row includes
   `dev_declines: { count, lines, complete, source }` (total lines and deduplicated lines; omitted
   otherwise), preferring a non-blank `.declines` sidecar (`source: "declines_sidecar"`,
@@ -103,6 +103,26 @@ blood-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
   (`fsync` on Linux, `fcntl(F_FULLFSYNC)` on macOS) and attaches
   `host.fsync_probe: { samples: 50, median_ms, p95_ms }` (`null` if unavailable or failed; omitted
   unless `--fsync-probe` is passed).
+- **`--hw`**: Linux opt-in (matching `bbench --hw`) that records inherited user-space hardware PMU
+  counters on timed Blood, `self-edit-build`, and rival runs via
+  `std.perf.HwCounters.open_profile_core()` (`instructions:u`, `cycles:u`, `branch-misses:u`, with
+  `time_enabled`/`time_running` scaling; capped at 3 descriptors, kernel and hypervisor excluded).
+  Counter open, snapshot reads, and close bracket each timed run outside `iu_run_watched_timed`'s
+  monotonic wall-clock interval, and untimed priming/profile runs do not inherit descriptors;
+  because `open_profile_core()` attaches to the runner thread with `inherit=1`, `scope` is
+  `"inherited_user"` and includes the runner's small spawn/wait user-space overhead. Attaches
+  `host.hw: { available, scope, events }` (where `events` lists the requested 3-event bank; any
+  individually unavailable counter stays `null`) and per-row
+  `hw: { scope, instructions_median, cycles_median, branch_misses_median, ipc, mux_status, mux_min_pct, samples }`
+  (`null` when unavailable or when a row has no timed samples; both keys are omitted unless `--hw`
+  is passed). `ipc` is `instructions_median / cycles_median` rounded to 3 decimal places (`null`
+  when either median is `null` or `cycles_median == 0`), computed from the independent counter
+  medians. `mux_status` is `"resident"` only when every sample had full residency, `"scaled"`
+  when any sample had `time_running < time_enabled` or `time_enabled == 0` (taking precedence over
+  `"unavailable"`), and `"unavailable"` when any sample was `null` or lacked either residency
+  field; `mux_min_pct` is `null` if any sample lacks a computable residency percentage. On
+  non-Linux hosts or when `perf_event_open` is refused, `--hw` logs one note to stderr and sets
+  `host.hw.available: false`.
 
 Set `BENCH_BLOOD_TEST_PROFILE` (`quick`/`default`/`full`), `BENCH_BLOOD_TEST_CASES`,
 `BENCH_BLOOD_TEST_RIVALS` (`0`/`1`), or `BENCH_BLOOD_TEST_WARM_HOME` (`0`/`1`) when invoking

@@ -1,0 +1,693 @@
+/// Listener binding, `SO_REUSEPORT` sharding, signal-driven drain cycles, and raw-handler serving
+/// loops for `http.server`.
+namespace http.server
+
+/// Reads monotonic milliseconds (`Clock.now`) and the 1 Hz cached wall-clock `Date` line
+/// (`Clock.wall`).
+pub fn date_now(mut cache: http.DateCache) -> http.Now needs { std.sys.Clock } {
+    http.Now {
+        ms: std.sys.Clock.now() / 1_000_000,
+        date: cache.header(std.sys.Clock.wall()),
+    }
+}
+
+/// Serve a raw handler over a borrowed listener, including a listener from
+/// `listen_reuseport`. Runs until the task scope around it is cancelled. Every exit releases all accepted
+/// sockets and the poller.
+pub fn serve_handler<H: http.Handler + ?Discard>(listener: std.os.Fd, mut handler: H, config: http.Config, max_conns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lfd = listener.borrow()
+    let raw = lfd.raw_fd()
+    let sockets = SocketTransport { listener: lfd }
+    let reactor = Reactor.open(config, raw, max_conns)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while !std.tasks.scope_cancelled() {
+        reactor.wait(ms)?
+        let now = date_now(mut date)
+        reactor.dispatch_with_sockets(sockets, mut handler, now)?
+        ms = now.ms
+    }
+}
+
+/// Listens on `127.0.0.1:port` (`0` takes a free port; `std.sys.Net.local_port` reads back
+/// which). `listen_on` takes another address, `ANY_ADDR` for every interface.
+pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_on(http.LOOPBACK, port)?
+}
+
+/// Listens on `addr:port`, `addr` an IPv4 address in host byte order: `ANY_ADDR` takes every
+/// interface, so a server behind a proxy or in a container is reachable from outside this machine.
+pub fn listen_on(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port),
+        std.sys.ListenOptions { backlog: SHARD_BACKLOG },
+    )?
+}
+
+/// The most connections `ServeOptions` holds open by default; one accepted past it is closed at once.
+priv const MAX_CONNS: u64 = 10000
+
+/// Backlog used by `listen`, `listen_on`, `listen_reuseport`, `listen_shards`,
+/// and `BoundServer.bind_unix`.
+priv const SHARD_BACKLOG: i32 = 1024
+
+/// Opens a `SO_REUSEPORT` TCP listener on `127.0.0.1:port`.
+pub fn listen_reuseport(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_reuseport_on(http.LOOPBACK, port)?
+}
+
+/// Opens a `SO_REUSEPORT` TCP listener on `addr:port` (`ANY_ADDR` for every interface).
+pub fn listen_reuseport_on(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), std.sys.ListenOptions { reuse_port: true, backlog: SHARD_BACKLOG })?
+}
+
+/// A group of `>= 1` non-blocking TCP listeners bound to one `addr:port` (an ordinary
+/// `std.sys.Net.listen` listener without `SO_REUSEPORT` for a single shard, or `SO_REUSEPORT`
+/// listeners when `> 1` shards share the port; full Windows listener exclusivity relies on the
+/// Winsock2 PAL's `SO_EXCLUSIVEADDRUSE`).
+/// `linear`, so every underlying socket descriptor is closed explicitly via [[ListenerShards.close]].
+pub linear struct ListenerShards {
+    priv fds: Vec<std.os.Fd>,
+    pub port: u16,
+}
+
+/// Number of shard listeners in `s`.
+pub fn ListenerShards.len(s: ListenerShards) -> u64 {
+    s.fds.len_linear()
+}
+
+/// The local TCP port every listener in `s` is bound to.
+pub fn ListenerShards.port(s: ListenerShards) -> u16 {
+    s.port
+}
+
+/// Non-owning `Copy + Shareable` borrowed descriptors for passing into [[serve_sharded_until]]
+/// while `s` remains open.
+pub fn ListenerShards.borrowed(s: ListenerShards) -> Vec<std.os.BorrowedFd> {
+    let ls: [std.os.Fd] = s.fds.view_linear()
+    let out: Vec<std.os.BorrowedFd> = Vec.with_capacity(ls.len)
+    for i in 0..ls.len {
+        out.push(ls[i].borrow())
+    }
+    out
+}
+
+/// Closes every listener descriptor owned by `s`.
+pub fn ListenerShards.close(move s: ListenerShards) needs { std.sys.Net } {
+    let ListenerShards { fds, port: _ } = move s
+    for fd in move fds {
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+priv fn close_fd_vec(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move fds {
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+/// Opens `shards` (`>= 1`) non-blocking listeners bound to the same `addr:port` (resolving an
+/// ephemeral `port == 0` on shard 0 first so every shard binds that exact port). Uses ordinary
+/// `std.sys.Net.listen` (without requesting `SO_REUSEPORT`; full Windows listener exclusivity
+/// relies on the Winsock2 PAL's `SO_EXCLUSIVEADDRUSE`) when `shards <= 1`, and `SO_REUSEPORT`
+/// only when `shards > 1`. Closes any already-opened descriptors if a later shard fails to bind.
+pub fn listen_shards(addr: u32, port: u16, shards: u64) -> ListenerShards needs { std.sys.Net } fails { std.sys.IoError } {
+    let count: u64 = if shards == 0 { 1 } else { shards }
+    let l0: std.os.Fd = if count == 1 {
+        listen_on(addr, port)?
+    } else {
+        listen_reuseport_on(addr, port)?
+    }
+    let prep0: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(l0, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if prep0 is .Some(err) {
+        std.sys.Net.close(move l0) ?? ()
+        fail err
+    }
+    let bound_port: u16 = if port == 0 {
+        match (try std.sys.Net.local_port(l0)) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close(move l0) ?? ()
+                fail err
+            }
+        }
+    } else {
+        port
+    }
+    let out: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    out.push_linear(move l0)
+    for _i in 1..count {
+        let li: std.os.Fd = match (try listen_reuseport_on(addr, bound_port)) {
+            .Ok(fd) => fd,
+            .Err(err) => {
+                close_fd_vec(move out)
+                fail err
+            }
+        }
+        let prepi: Option<std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(li, true)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if prepi is .Some(err) {
+            std.sys.Net.close(move li) ?? ()
+            close_fd_vec(move out)
+            fail err
+        }
+        out.push_linear(move li)
+    }
+    ListenerShards { fds: move out, port: bound_port }
+}
+
+/// Fallback wait cap (ms) used by `serve_on_signals` when the signal watcher has no pollable
+/// descriptor (`poll_fd == None`, e.g. `Signals.Test` or Windows), bounding every wait to at most
+/// `NO_FD_SIGNAL_POLL_MS` so shutdown checks cannot block forever or wait for a long `tick_ms`.
+priv const NO_FD_SIGNAL_POLL_MS: u64 = 50
+
+/// Settings for `serve_with`, `serve_on`, `serve_on_signals`, and `serve_on_signals_handler*`:
+/// the bind address (`addr`, IPv4 host byte order, default [[LOOPBACK]]; use [[ANY_ADDR]] for every
+/// interface; ignored by `serve_on*`), the connection limits (`config`), how many connections are
+/// held open (`max_conns`, `0` for [[MAX_CONNS]]), how often `on_tick` runs (`tick_ms`: `None` or
+/// `Some(0)` disables periodic idle wakeups and runs `on_tick` once per reactor wakeup), and how
+/// long a drain may take. When the task scope around a server is cancelled, it ends without a drain.
+@derive(Copy)
+pub struct ServeOptions {
+    pub addr: u32 = http.LOOPBACK,
+    pub config: http.Config = http.Config {},
+    pub max_conns: u64 = MAX_CONNS,
+    pub tick_ms: Option<u64> = Option.None,
+    pub drain_ms: u64 = 5000,
+}
+
+/// What a server answers on its periodic turn: `TickAction.Continue` keeps serving,
+/// `TickAction.Stop` starts a drain. A hook is a type rather than the `on_tick` closure of
+/// [[serve_on_signals]], so it carries its own state, holds linear handles inside itself
+/// (`?Discard`) and declares the capabilities its body needs. [[serve_on_signals_handler]] runs
+/// one beside a [[Handler]].
+pub trait TickHook {
+    /// Runs once per `ServeOptions.tick_ms` (once per reactor turn when it is `None`), with the
+    /// monotonic clock in milliseconds.
+    fn on_tick(mut h: Self, now_ms: u64) -> TickAction
+}
+
+/// A tick that never asks to stop: the hook of a server that runs until a signal arrives.
+@derive(Copy)
+pub struct NoTick {}
+
+impl TickHook for NoTick {
+    fn on_tick(mut h: Self, now_ms: u64) -> TickAction { TickAction.Continue }
+}
+
+/// The connections a reactor holds open under `n`: `0` asks for [[MAX_CONNS]].
+priv fn effective_max_conns(n: u64) -> u64 { if n == 0 { MAX_CONNS } else { n } }
+
+/// Normalizes `tick_ms`: `Some(0)` means no periodic idle tick (`None`) rather than a 0 ms busy-spin.
+priv fn normalize_tick_ms(tick_ms: Option<u64>) -> Option<u64> {
+    match tick_ms {
+        .Some(0) => Option.None,
+        other => other,
+    }
+}
+
+/// How long the next wait may last: nothing while draining (the drain deadline already ends it),
+/// else the time left before the next tick, or nothing when no periodic tick is configured.
+priv fn next_wait_cap(draining: bool, tick_ms: Option<u64>, now_ms: u64, next_tick_ms: u64) -> Option<u64> {
+    if draining { return .None }
+    match tick_ms {
+        .Some(_) => Option.Some { value: if now_ms >= next_tick_ms { 0 } else { next_tick_ms - now_ms } },
+        .None => Option.None,
+    }
+}
+
+/// Bounds an optional wait duration by at most `cap_ms`: `None` becomes `Some(cap_ms)`, and
+/// `Some(ms)` becomes `Some(min(ms, cap_ms))`.
+priv fn cap_wait_ms(wait: Option<u64>, cap_ms: u64) -> Option<u64> {
+    match wait {
+        .Some(ms) => Option.Some { value: if ms < cap_ms { ms } else { cap_ms } },
+        .None => Option.Some(cap_ms),
+    }
+}
+
+/// Coordinates startup, first-error recording, scope cancellation, sibling [[Reactor.waker]]
+/// wakeups, and waker teardown across the shards of one [[serve_sharded_until]] run.
+priv struct ShardSupervisor {
+    priv wakes: std.sync.Channel<std.sys.Waker>,
+    priv first_err: std.sync.Channel<std.sys.IoError>,
+}
+
+priv fn shard_stopped(stop: std.sync.Atomic<bool>, tok: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) || std.tasks.CancelToken.is_cancelled(tok)
+}
+
+priv fn shard_supervisor_new(shards: u64) -> ShardSupervisor {
+    ShardSupervisor {
+        wakes: std.sync.Channel.new<std.sys.Waker>(shards),
+        first_err: std.sync.Channel.new<std.sys.IoError>(1),
+    }
+}
+
+/// Registers a shard's reactor waker so a sibling failure wakes it out of `Poll.wait`. Returns
+/// `false` (releasing `wake`) when shutdown has already started so the shard exits without
+/// parking.
+priv fn shard_supervisor_register(
+    sup: ShardSupervisor,
+    stop: std.sync.Atomic<bool>,
+    tok: std.tasks.CancelToken,
+    move wake: std.sys.Waker,
+) -> bool needs { std.tasks.Tasks } {
+    if shard_stopped(stop, tok) {
+        wake.release()
+        return false
+    }
+    match sup.wakes.try_send(move wake) {
+        .Ok(_) => true,
+        .Err(error) => {
+            match move error {
+                .Full { item } => item.release(),
+                .Closed { item } => item.release(),
+            }
+            false
+        }
+    }
+}
+
+/// Records the first shard failure, sets `stop`, cancels `tok`, and wakes every registered sibling.
+priv fn shard_supervisor_trip(
+    sup: ShardSupervisor,
+    stop: std.sync.Atomic<bool>,
+    tok: std.tasks.CancelToken,
+    move err: std.sys.IoError,
+) needs { std.tasks.Tasks } {
+    let _ = sup.first_err.try_send(move err)
+    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+    std.tasks.CancelToken.cancel(tok)
+    shard_supervisor_wake_all(sup)
+}
+
+/// Closes waker registration so no later shard parks after shutdown begins, then wakes and
+/// releases every registered waker.
+priv fn shard_supervisor_wake_all(sup: ShardSupervisor) {
+    sup.wakes.close()
+    let handles: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let _ = sup.wakes.drain(mut handles)
+    for handle in move handles {
+        handle.wake()
+        handle.release()
+    }
+}
+
+/// Releases any remaining wakers and returns the first recorded shard error, if any.
+priv fn shard_supervisor_close(move sup: ShardSupervisor) -> Option<std.sys.IoError> {
+    let ShardSupervisor { wakes, first_err } = move sup
+    wakes.close_drain(|move w: std.sys.Waker| { w.release() })
+    let first: Option<std.sys.IoError> = if first_err.try_recv() is .Ok(err) { .Some(err) } else { .None }
+    std.sync.Channel.release(move first_err)
+    first
+}
+
+priv struct PreparedShard {
+    priv shard_id: u64,
+    priv reactor: Reactor,
+}
+
+priv fn close_prepared_shard(move shard: PreparedShard) needs { std.sys.Net, std.sys.Poll } {
+    let PreparedShard { shard_id: _, reactor } = move shard
+    reactor_close_sockets_no_listener(mut reactor)
+}
+
+priv fn drain_prepared_shards(move ch: std.sync.Channel<PreparedShard>) needs { std.sys.Net, std.sys.Poll } {
+    let leftover: Vec<PreparedShard> = std.sync.Channel.into_vec<PreparedShard>(move ch)
+    for shard in move leftover {
+        close_prepared_shard(move shard)
+    }
+}
+
+priv fn push_prepared_shard(
+    ch: std.sync.Channel<PreparedShard>,
+    move shard: PreparedShard,
+    sup: ShardSupervisor,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match ch.try_send(move shard) {
+        .Ok(_) => true,
+        .Err(error) => {
+            match move error {
+                .Full { item } => close_prepared_shard(move item),
+                .Closed { item } => close_prepared_shard(move item),
+            }
+            shard_supervisor_wake_all(sup)
+            false
+        }
+    }
+}
+
+/// Opens a `Reactor` and registers its [[std.sys.Waker]] for every listener before any shard enters
+/// its serving loop, so startup failures cannot stall behind already-parked siblings when `Tasks`
+/// has fewer concurrent workers than `listeners.len() - 1`. On success, shard 0 sits in `primary`
+/// and shards `1..listeners.len()` sit in `workers` in FIFO order; on failure or shutdown, `sup` is
+/// tripped or woken and `false` is returned so the caller drains and closes any queued reactors.
+priv fn prepare_shards(
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    sup: ShardSupervisor,
+    tok: std.tasks.CancelToken,
+    primary: std.sync.Channel<PreparedShard>,
+    workers: std.sync.Channel<PreparedShard>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let count: u64 = listeners.len()
+    for i in 0..count {
+        if shard_stopped(stop, tok) {
+            shard_supervisor_wake_all(sup)
+            return false
+        }
+        let lraw: i32 = listeners[i].raw_fd()
+        let r: Reactor = try {
+            Reactor.open(http.Config {}, lraw, MAX_CONNS)?
+        } catch {
+            err => {
+                shard_supervisor_trip(sup, stop, tok, move err)
+                return false
+            }
+        }
+        let wake: std.sys.Waker = try {
+            r.waker()?
+        } catch {
+            err => {
+                close_prepared_shard(PreparedShard { shard_id: i, reactor: move r })
+                shard_supervisor_trip(sup, stop, tok, move err)
+                return false
+            }
+        }
+        if !shard_supervisor_register(sup, stop, tok, move wake) {
+            close_prepared_shard(PreparedShard { shard_id: i, reactor: move r })
+            shard_supervisor_wake_all(sup)
+            return false
+        }
+        let prepared: PreparedShard = PreparedShard { shard_id: i, reactor: move r }
+        let pushed: bool = if i == 0 {
+            push_prepared_shard(primary, move prepared, sup)
+        } else {
+            push_prepared_shard(workers, move prepared, sup)
+        }
+        if !pushed { return false }
+    }
+    true
+}
+
+priv fn run_prepared_shard<H: http.Handler + std.Storable + ?Discard>(
+    move shard: PreparedShard,
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    sup: ShardSupervisor,
+    tok: std.tasks.CancelToken,
+    make_handler: |u64| -> H from {},
+    close_handler: |move H| -> () from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let PreparedShard { shard_id, reactor } = move shard
+    let t: SocketTransport = SocketTransport { listener: listeners[shard_id] }
+    defer reactor.close_sockets(t)
+    if shard_stopped(stop, tok) { return }
+    let handler: H = make_handler(shard_id)
+    defer close_handler(move handler)
+    let date_cache: http.DateCache = http.DateCache.new()
+    let wait_ms: u64 = std.sys.Clock.now() / 1_000_000
+    while !shard_stopped(stop, tok) {
+        try {
+            reactor.wait_capped(wait_ms, idle_poll_ms)?
+        } catch {
+            err => {
+                shard_supervisor_trip(sup, stop, tok, move err)
+                return
+            }
+        }
+        if shard_stopped(stop, tok) { break }
+        let turn_now: http.Now = date_now(mut date_cache)
+        try {
+            reactor.dispatch_with_sockets(t, mut handler, turn_now)?
+        } catch {
+            err => {
+                shard_supervisor_trip(sup, stop, tok, move err)
+                return
+            }
+        }
+        wait_ms = turn_now.ms
+    }
+}
+
+priv fn run_queued_shard<H: http.Handler + std.Storable + ?Discard>(
+    ready: std.sync.Channel<PreparedShard>,
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    sup: ShardSupervisor,
+    tok: std.tasks.CancelToken,
+    make_handler: |u64| -> H from {},
+    close_handler: |move H| -> () from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if ready.try_recv() is .Ok(shard) {
+        run_prepared_shard<H>(
+            move shard, listeners, stop, idle_poll_ms, sup, tok, make_handler, close_handler,
+        )
+    }
+}
+
+priv fn run_shards_supervised<H: http.Handler + std.Storable + ?Discard>(
+    remaining: u64,
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    sup: ShardSupervisor,
+    tok: std.tasks.CancelToken,
+    primary: std.sync.Channel<PreparedShard>,
+    workers: std.sync.Channel<PreparedShard>,
+    make_handler: |u64| -> H from {},
+    close_handler: |move H| -> () from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if remaining == 0 {
+        if !shard_stopped(stop, tok) {
+            run_queued_shard<H>(
+                primary, listeners, stop, idle_poll_ms, sup, tok, make_handler, close_handler,
+            )
+        }
+        shard_supervisor_wake_all(sup)
+        return
+    }
+    if shard_stopped(stop, tok) {
+        shard_supervisor_wake_all(sup)
+        return
+    }
+    scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_queued_shard<H>(
+                workers, listeners, stop, idle_poll_ms, sup, tok, make_handler, close_handler,
+            )
+        }
+        run_shards_supervised<H>(
+            remaining - 1, listeners, stop, idle_poll_ms, sup, tok, primary, workers,
+            make_handler, close_handler,
+        )
+        shard_supervisor_wake_all(sup)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move job)
+    }
+}
+
+/// Runs one independent `Reactor` shard per pre-bound non-blocking listener in `listeners` across
+/// `scope { fork }` supervised by a single [[ShardSupervisor]] and shared outer cancellation scope.
+/// Every listener's `Reactor` and [[Reactor.waker]] are opened and registered up front before any
+/// shard enters its serving loop, so startup completes or fails deterministically even when `Tasks`
+/// has fewer concurrent workers than `listeners.len() - 1`. Stopping happens when `stop` becomes
+/// `true` (checked at least every `idle_poll_ms` when `idle_poll_ms > 0`), when the enclosing task
+/// scope is cancelled, or when any shard fails during startup or serving — on failure the
+/// supervisor records the first error, sets `stop`, cancels the scope, and wakes every registered
+/// sibling immediately via [[Reactor.waker]] (even when `idle_poll_ms == 0`). Supports `?Discard`
+/// linear per-shard [[Handler]] state constructed on its own shard thread via
+/// `make_handler(shard_id)` and consumed via `close_handler` exactly once per constructed instance.
+pub fn serve_sharded_until<H: http.Handler + std.Storable + ?Discard>(
+    listeners: [std.os.BorrowedFd],
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    make_handler: |u64| -> H from {},
+    close_handler: |move H| -> () from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count: u64 = listeners.len()
+    if count == 0 { return }
+    let sup: ShardSupervisor = shard_supervisor_new(count)
+    let primary: std.sync.Channel<PreparedShard> = std.sync.Channel.new<PreparedShard>(1)
+    let workers: std.sync.Channel<PreparedShard> = std.sync.Channel.new<PreparedShard>(count)
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        if prepare_shards(listeners, stop, sup, tok, primary, workers) {
+            run_shards_supervised<H>(
+                count - 1, listeners, stop, idle_poll_ms, sup, tok, primary, workers,
+                make_handler, close_handler,
+            )
+        }
+    }
+    let first_err: Option<std.sys.IoError> = shard_supervisor_close(move sup)
+    drain_prepared_shards(move primary)
+    drain_prepared_shards(move workers)
+    if first_err is .Some(err) { fail err }
+}
+
+/// When one turn's clock asks a server's hook to run, with the millisecond to hand it: the due
+/// tick, or every turn when `tick_ms` is `None`. The rule a server obeys is stated here once.
+priv fn tick_due(tick_ms: Option<u64>, cur_ms: u64, next_tick_ms: u64) -> Option<u64> {
+    match tick_ms {
+        .Some(_) => if cur_ms >= next_tick_ms { Option.Some(cur_ms) } else { Option.None },
+        .None => Option.Some(cur_ms),
+    }
+}
+
+/// The next tick deadline after a `Continue` at `cur_ms`: one interval on from a tick that was
+/// due, unchanged otherwise (and under no tick at all).
+priv fn next_tick_after(tick_ms: Option<u64>, cur_ms: u64, next_tick_ms: u64) -> u64 {
+    match tick_ms {
+        .Some(iv) => if cur_ms >= next_tick_ms { sat_add_ms(cur_ms, iv) } else { next_tick_ms },
+        .None => next_tick_ms,
+    }
+}
+
+/// A signals-driven server's turn cycle, stated once: the watcher's descriptor that ends a wait,
+/// when the next tick is due, and the drain a stop begins. [[serve_on_signals]] (a closure)
+/// and [[serve_on_signals_handler]] (a [[Handler]]) both step it, so a
+/// signal, a tick and a drain behave identically whichever server they run.
+@derive(Copy)
+pub struct SignalCycle {
+    /// The watcher's pollable descriptor, when it has one (`Signals.Test` has none).
+    pub sig_fd: Option<std.os.BorrowedFd>,
+    /// The tick interval, when the server ticks at all.
+    pub eff_tick: Option<u64>,
+    /// When the next tick is due.
+    pub next_tick_ms: u64,
+    /// How long a stop keeps serving the connections it holds.
+    pub drain_ms: u64,
+    /// The `Date` line's cache, read once per turn.
+    pub date: http.DateCache,
+}
+
+/// Opens the server `options` describes on `listener` (switched to non-blocking; it stays the
+/// caller's and is never closed here), watches `signals` under the reactor's signal token when the
+/// watcher has a descriptor, starts the tick clock, and drains at once for a signal that arrived
+/// before serving began.
+pub fn SignalCycle.open(
+    listener: view std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    options: ServeOptions,
+) -> (SignalCycle, Reactor, SocketTransport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lfd: std.os.BorrowedFd = listener.borrow()
+    let lraw: i32 = lfd.raw_fd()
+    let t: SocketTransport = SocketTransport { listener: lfd }
+    let r: Reactor = Reactor.open(options.config, lraw, effective_max_conns(options.max_conns))?
+    let sig_fd: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(signals)
+    let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+    let next_tick_ms: u64 = match eff_tick {
+        .Some(iv) => sat_add_ms(std.sys.Clock.now() / 1_000_000, iv),
+        .None => 0,
+    }
+    let cycle: SignalCycle = SignalCycle { sig_fd, eff_tick, next_tick_ms, drain_ms: options.drain_ms, date: http.DateCache.new() }
+    // A refused watch or drain closes what this call opened before it propagates: the descriptor
+    // stops being watched (when it was watched) and the reactor and transport go with it, so a
+    // server that never served leaves no descriptor, no connection and no watcher behind.
+    try {
+        if sig_fd is .Some(sfd) { r.watch_signal_fd(sfd)? }
+        drain_if_signal(mut r, t, signals, sig_fd, options.drain_ms)?
+    } catch { err => {
+        if sig_fd is .Some(sfd) { r.unwatch_signal_fd(sfd) }
+        r.close_sockets(t)
+        fail err
+    } }
+    (cycle, r, t)
+}
+
+/// Stops watching the signal descriptor (a descriptor already dropped from the queue is not a
+/// failure), so nothing outlives the server that opened it.
+pub fn SignalCycle.close(c: SignalCycle, mut r: Reactor) needs { std.sys.Poll } {
+    if c.sig_fd is .Some(sfd) { r.unwatch_signal_fd(sfd) }
+}
+
+/// Waits out one turn and answers its clock: bounded by the next tick and, with no pollable
+/// descriptor, by `NO_FD_SIGNAL_POLL_MS` so a signal is checked even while a long tick is pending.
+/// A signal that arrived drains before the caller answers anything.
+pub fn SignalCycle.begin(mut c: SignalCycle, mut r: Reactor, mut t: SocketTransport, signals: std.sys.SignalWatcher) -> http.Now needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let before_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let base_cap: Option<u64> = next_wait_cap(r.is_draining(), c.eff_tick, before_ms, c.next_tick_ms)
+    let wait_cap: Option<u64> = if !r.is_draining() && c.sig_fd is .None {
+        cap_wait_ms(base_cap, NO_FD_SIGNAL_POLL_MS)
+    } else {
+        base_cap
+    }
+    r.wait_until(before_ms, wait_cap)?
+    drain_if_signal(mut r, t, signals, c.sig_fd, c.drain_ms)?
+    date_now(mut c.date)
+}
+
+/// When this turn's clock asks the hook to run, and the millisecond to hand it. A turn that is
+/// draining asks nothing: a connection already in flight finishes without a tick reaching it.
+pub fn SignalCycle.due(c: SignalCycle, r: Reactor, now_ms: u64) -> Option<u64> {
+    if r.is_draining() { return .None }
+    tick_due(c.eff_tick, now_ms, c.next_tick_ms)
+}
+
+/// Applies the tick's answer: a `Stop` starts the drain (and stops the signal descriptor from
+/// ending a wait the drain deadline now ends), a `Continue` waits for the next tick. A turn that
+/// is already draining applies nothing: the drain the first `Stop` began is the only one, so no
+/// later turn unwatches the descriptor again or restarts the deadline it set.
+pub fn SignalCycle.end(mut c: SignalCycle, mut r: Reactor, mut t: SocketTransport, now: http.Now, action: TickAction) needs { std.sys.Net, std.sys.Poll } {
+    if r.is_draining() { return }
+    if action is TickAction.Stop {
+        if c.sig_fd is .Some(sfd) { r.unwatch_signal_fd(sfd) }
+        r.begin_drain_sockets(t, now.ms, c.drain_ms)
+    } else {
+        c.next_tick_ms = next_tick_after(c.eff_tick, now.ms, c.next_tick_ms)
+    }
+}
+
+/// Serves `handler` on `listener` until `tick` asks to stop or `signals` reports one, draining
+/// for `options.drain_ms` so in-flight requests finish. The [[Handler]] twin of
+/// [[serve_on_signals]]: a handler writes every response, refusals included, straight into `tx`, so
+/// a custom catch-all, a `405` or a streamed body is its own rather than a route table's, and it
+/// sees each request head before the body is buffered. `handler` and `tick` are writable borrows
+/// for the whole loop and stay the caller's afterwards, so either may hold linear state.
+pub fn serve_on_signals_handler<H: http.Handler + ?Discard, T: TickHook + ?Discard>(listener: std.os.Fd, mut handler: H, signals: std.sys.SignalWatcher, options: ServeOptions, mut tick: T) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let (cycle, reactor, transport) = SignalCycle.open(listener, signals, options)?
+    defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+    while keeps_serving(reactor) {
+        let now: http.Now = cycle.begin(mut reactor, mut transport, signals)?
+        Reactor.dispatch_with_sockets(mut reactor, transport, mut handler, now)?
+        let action: TickAction = match cycle.due(reactor, now.ms) {
+            .Some(ms) => TickHook.on_tick(mut tick, ms),
+            .None => TickAction.Continue,
+        }
+        cycle.end(mut reactor, mut transport, now, action)
+    }
+}
+
+/// Serves `handler` until `signals` reports one, with no periodic tick: the [[NoTick]] shorthand
+/// for [[serve_on_signals_handler]].
+pub fn serve_on_signals_handler_plain<H: http.Handler + ?Discard>(listener: std.os.Fd, mut handler: H, signals: std.sys.SignalWatcher, options: ServeOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let no_tick: NoTick = NoTick {}
+    serve_on_signals_handler<H, NoTick>(listener, mut handler, signals, options, mut no_tick)?
+}
+
+/// Drains when `signals` holds one and the reactor still serves: its descriptor stops ending the
+/// wait (the drain deadline ends it now) and every connection gets `drain_ms` to finish. One that
+/// arrived before the loop started is served the same way.
+priv fn drain_if_signal(mut r: Reactor, t: SocketTransport, signals: std.sys.SignalWatcher, sig_fd: Option<std.os.BorrowedFd>, drain_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    if r.is_draining() { return }
+    let pending: bool = std.sys.Signals.try_recv(signals)? is .Some(_)
+    if !pending { return }
+    if sig_fd is .Some(sfd) { r.unwatch_signal_fd(sfd) }
+    r.begin_drain_sockets(t, std.sys.Clock.now() / 1_000_000, drain_ms)
+}

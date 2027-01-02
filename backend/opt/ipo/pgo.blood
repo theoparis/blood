@@ -1,0 +1,2706 @@
+namespace backend.opt
+
+// Lightweight, zero-runtime-dependency, pure-Blood PGO instrumentation and
+// profile application.
+//
+// Binary format ("BBPG", little-endian, one or more appended chunks):
+//
+//   v2 (emitted by `pgo_instrument`):
+//     Chunk header (24 bytes):
+//       0..4    magic         "BBPG"
+//       4..8    version       u32 = 2
+//       8       mode          u8  (0 = Full, 1 = WarmColdOnly)
+//       9       counter_kind  u8  (0 = BlockPlusBrIfEdge)
+//       10..12  flags         u16 (bit 0 = atomic, bit 1 = has_names)
+//       12..16  nfuncs        u32
+//       16..24  payload_len   u64 (exact byte length of the `nfuncs` records)
+//     Per-function record (repeated `nfuncs` times):
+//       content_hash  [u8; 32] (BLAKE3 of canonical lowered IR, excluding name)
+//       cfg_hash      u64      (structural CFG hash, excluding name)
+//       nblocks       u32      (reachable blocks in FlowGraph RPO order)
+//       nedges        u32      (ambiguous BrIf then-edge counters in RPO order)
+//       [name_len u32, name [u8; name_len] (UTF-8)]  (only when has_names is set)
+//       counts        [u64; nblocks + nedges]
+//
+//   v1 (read-only backward compatibility):
+//     Chunk header (12 bytes):
+//       0..4    magic     "BBPG"
+//       4..8    version   u32 = 1
+//       8..12   nfuncs    u32
+//     Per-function record (repeated `nfuncs` times):
+//       name_len  u32
+//       name      [u8; name_len] (UTF-8)
+//       cfg_hash  u64
+//       nblocks   u32 (reachable blocks in deterministic FlowGraph RPO order)
+//       counts    [u64; nblocks]
+//
+// Multiple runs appended via `fopen(path, "ab")` are concatenated chunks;
+// `pgo_parse` sums counts with saturating u64 arithmetic across matching keys.
+
+priv const PGO_MAGIC: [u8; 4] = [0x42, 0x42, 0x50, 0x47] // "BBPG"
+priv const PGO_VERSION_V1: u32 = 1
+priv const PGO_VERSION_V2: u32 = 2
+priv const PGO_V1_HEADER_LEN: u64 = 12
+priv const PGO_V2_HEADER_LEN: u64 = 24
+priv const PGO_V1_MIN_REC_LEN: u64 = 16
+priv const PGO_V2_MIN_REC_LEN: u64 = 48
+priv const PGO_V2_COUNTER_BLOCK_PLUS_BRIF: u8 = 0
+priv const PGO_FLAG_ATOMIC: u16 = 1
+priv const PGO_FLAG_HAS_NAMES: u16 = 2
+priv const PGO_FLAG_KNOWN: u16 = 3
+priv const PGO_HASH_LEN: u64 = 32
+priv const PGO_DESC_STRIDE: u64 = 32
+priv const PGO_MAX_U32: u64 = 0xFFFF_FFFF
+priv const PGO_MAX_I32: u64 = 0x7FFF_FFFF
+priv const PGO_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const PGO_HOT_ENTRY_MIN: u64 = 100
+priv const PGO_HOT_LOOP_MIN: u64 = 1000
+priv const PGO_HOT_PCT_PPM: u64 = 990_000
+priv const PGO_PPM_DENOM: u64 = 1_000_000
+priv const PGO_COLD_PROF_MIN: u64 = 1000
+priv const PGO_INGEST_BATCH: u64 = 4096
+priv const PGO_INGEST_BYTES: u64 = 524_288
+priv const PGO_REC_EST_BYTES: u64 = 96
+priv const PGO_CNTS_NAME: str = "__bb_pgo_cnts"
+priv const PGO_DTOR_NAME: str = "__bb_pgo_write"
+priv const PGO_CTOR_NAME: str = "__bb_pgo_init"
+
+/// Profile fidelity mode carried by `BBPG` v2 chunk headers.
+@derive(Copy, Eq)
+priv enum PgoMode {
+    Full,
+    WarmColdOnly,
+}
+
+/// Pipeline stage at which PGO instrumentation and profile application run.
+@derive(Copy, Eq)
+pub enum PgoStage {
+    PreEarly,
+    PostEarly,
+}
+
+/// Aggregated execution counts for one parsed `BBPG` v1 or v2 record.
+/// `counts` holds `nblocks` block counts followed by `nedges` ambiguous `BrIf`
+/// then-edge counts in deterministic `FlowGraph` RPO order (`nedges == 0` for v1).
+priv struct PgoRecord {
+    priv name: str,
+    priv has_name: bool,
+    priv version: u32,
+    priv mode: PgoMode,
+    priv content_hash: [u8; 32],
+    priv cfg_hash: u64,
+    priv nblocks: u32,
+    priv nedges: u32,
+    priv counts: Vec<u64>,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct PgoDigestKey {
+    priv w0: u64,
+    priv w1: u64,
+    priv w2: u64,
+    priv w3: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct PgoV2BodyKey {
+    priv digest: PgoDigestKey,
+    priv cfg_hash: u64,
+    priv nblocks: u32,
+    priv nedges: u32,
+    priv mode: u8,
+}
+
+@derive(Copy, Eq)
+priv struct PgoTagIdx {
+    priv tag: u64,
+    priv idx: u32,
+}
+
+@derive(Copy, Eq)
+priv enum PgoIndexKind {
+    V1,
+    V2,
+    Name,
+}
+
+@derive(Copy, Eq)
+priv enum PgoNameKind {
+    Nameless,
+    Named,
+}
+
+/// Flat sorted lookup tables indexing `PgoProfile.records` without cloning names.
+/// `by_v1` is ordered by `(cfg_hash, nblocks, name, idx)` with `tag = cfg_hash`.
+/// `by_v2` is ordered by `(w0, w1, w2, w3, cfg_hash, nblocks, nedges, mode, has_name, name, idx)`
+/// with `tag = w0`, keeping equal v2 body keys contiguous for unique-body fallback.
+/// `by_name` is ordered by `(pgo_name_tag(name), name, idx)` for all named records.
+priv struct PgoIndex {
+    priv by_v1: Vec<PgoTagIdx>,
+    priv by_v2: Vec<PgoTagIdx>,
+    priv by_name: Vec<PgoTagIdx>,
+}
+
+priv fn pgo_index_empty() -> PgoIndex {
+    PgoIndex { by_v1: [], by_v2: [], by_name: [] }
+}
+
+/// Tracks the compacted prefix `records[0..merged_len]` and unmerged tail
+/// during `pgo_parse` so duplicate records merge with bounded live memory.
+@derive(Copy)
+priv struct PgoIngest {
+    priv merged_len: u64,
+    priv pending_bytes: u64,
+}
+
+priv fn pgo_ingest_empty() -> PgoIngest {
+    PgoIngest { merged_len: 0, pending_bytes: 0 }
+}
+
+/// Parsed PGO profile containing merged records from one or more appended runs.
+/// `records` is private so `index` stays synchronized with it after `pgo_parse`.
+pub struct PgoProfile {
+    priv records: Vec<PgoRecord>,
+    priv hot_cutoff: u64,
+    priv index: PgoIndex,
+    priv total_count: u64,
+    priv wc_total_count: u64,
+}
+
+/// Match and staleness summary produced by `pgo_apply_stats`.
+@derive(Copy, Eq)
+pub struct PgoStats {
+    pub eligible: u64,
+    pub matched: u64,
+    pub stale_hash: u64,
+    pub missing: u64,
+    pub hot_funcs: u64,
+    pub zero_funcs: u64,
+    pub hot_cutoff: u64,
+    pub edge_probs: u64,
+}
+
+pub fn PgoStats.zero() -> PgoStats {
+    PgoStats {
+        eligible: 0,
+        matched: 0,
+        stale_hash: 0,
+        missing: 0,
+        hot_funcs: 0,
+        zero_funcs: 0,
+        hot_cutoff: 0,
+        edge_probs: 0,
+    }
+}
+
+pub fn PgoStats.add(a: PgoStats, b: PgoStats) -> PgoStats {
+    PgoStats {
+        eligible: a.eligible + b.eligible,
+        matched: a.matched + b.matched,
+        stale_hash: a.stale_hash + b.stale_hash,
+        missing: a.missing + b.missing,
+        hot_funcs: a.hot_funcs + b.hot_funcs,
+        zero_funcs: a.zero_funcs + b.zero_funcs,
+        hot_cutoff: if a.hot_cutoff >= b.hot_cutoff { a.hot_cutoff } else { b.hot_cutoff },
+        edge_probs: a.edge_probs + b.edge_probs,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PgoLookup {
+    Matched(u64),
+    Stale,
+    Missing,
+}
+
+@derive(Copy, Eq)
+priv enum PgoFuncHeat {
+    Zero,
+    Warm,
+    Hot,
+}
+
+@derive(Copy, Eq)
+priv struct PgoApplyMode {
+    priv prof_active: bool,
+    priv mark_zero_blocks: bool,
+    priv can_warm_cold: bool,
+    priv profile_mode: PgoMode,
+}
+
+@derive(Copy)
+priv struct PgoFuncPlan {
+    priv func_idx: u32,
+    priv nblocks: u32,
+    priv nedges: u32,
+    priv cfg_hash: u64,
+    priv cnt_start: u64,
+    priv content_hash: [u8; 32],
+}
+
+@derive(Copy)
+priv struct PgoKey {
+    priv cfg_hash_v1: u64,
+    priv cfg_hash_v2: u64,
+    priv nblocks: u64,
+    priv nedges: u64,
+    priv content_hash: [u8; 32],
+}
+
+@derive(Copy)
+priv struct PgoDtorGlobals {
+    priv cnts: backend.ir.GlobalId,
+    priv meta: backend.ir.GlobalId,
+    priv desc: backend.ir.GlobalId,
+    priv env_name: backend.ir.GlobalId,
+    priv mode: backend.ir.GlobalId,
+    priv default_path: backend.ir.GlobalId,
+}
+
+@derive(Copy)
+priv struct PgoLibc {
+    priv getenv_fn: backend.ir.FuncId,
+    priv fopen_fn: backend.ir.FuncId,
+    priv fwrite_fn: backend.ir.FuncId,
+    priv fclose_fn: backend.ir.FuncId,
+}
+
+priv fn pgo_mix_edge(h: u64, f: backend.ir.Func, fg: backend.ir.FlowGraph, eid_raw: u32) -> u64 {
+    let ei = eid_raw.to_u64()
+    if eid_raw == backend.ir.NONE || ei >= f.edges.len() {
+        return lto_mix(h, backend.ir.NONE.to_u64())
+    }
+    let tgt = f.edges[ei].target
+    if tgt.is_none() || tgt.idx() >= fg.rpo_pos.len() {
+        return lto_mix(h, backend.ir.NONE.to_u64())
+    }
+    lto_mix(h, fg.rpo_pos[tgt.idx()].to_u64())
+}
+
+priv fn pgo_zero_hash() -> [u8; 32] {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+priv fn pgo_digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pgo_digest_key(d: [u8; 32]) -> PgoDigestKey {
+    PgoDigestKey {
+        w0: std.bytes.load_u64_le(d[0..32], 0),
+        w1: std.bytes.load_u64_le(d[0..32], 8),
+        w2: std.bytes.load_u64_le(d[0..32], 16),
+        w3: std.bytes.load_u64_le(d[0..32], 24),
+    }
+}
+
+priv fn pgo_mode_tag(mode: PgoMode) -> u8 {
+    match mode {
+        .Full => 0,
+        .WarmColdOnly => 1,
+    }
+}
+
+@overflow(wrap)
+priv fn pgo_cfg_hash_body(seed: u64, f: backend.ir.Func, fg: backend.ir.FlowGraph) -> u64 {
+    let h = seed
+    let nblocks = fg.rpo.len()
+    let nedges: u64 = 0
+    h = lto_mix(h, nblocks)
+    for ri in 0..nblocks {
+        let blk = fg.rpo[ri]
+        if f.block_term(blk) is .Some(tid) {
+            let ti = f.insts[tid.idx()]
+            h = lto_mix(h, ti.op.tag().to_u64())
+            match ti.op {
+                .Jump => {
+                    h = pgo_mix_edge(h, f, fg, ti.a)
+                    nedges += 1
+                }
+                .BrIf => {
+                    h = pgo_mix_edge(h, f, fg, ti.b)
+                    h = pgo_mix_edge(h, f, fg, ti.c)
+                    nedges += 2
+                }
+                .Switch => {
+                    let swi = ti.b.to_u64()
+                    if swi < f.switches.len() {
+                        let nc = f.switches[swi].cases.len()
+                        h = lto_mix(h, nc)
+                        for ci in 0..nc {
+                            h = lto_mix(h, f.switches[swi].cases[ci].val)
+                            h = pgo_mix_edge(h, f, fg, f.switches[swi].cases[ci].edge.id)
+                        }
+                        h = pgo_mix_edge(h, f, fg, f.switches[swi].default_edge.id)
+                        nedges += nc + 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lto_mix(h, nedges)
+}
+
+/// Stable `BBPG` v1 structural CFG hash over function name, reachable block
+/// count, terminator shapes, successor RPO positions, and outgoing edge count.
+/// Invariant to SSA value IDs and counter-increment insertion.
+@overflow(wrap)
+priv fn pgo_cfg_hash(name: str, f: backend.ir.Func, fg: backend.ir.FlowGraph) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let nlen = name.len()
+    for i in 0..nlen {
+        h = lto_mix(h, name.byte(i).to_u64())
+    }
+    h = lto_mix(h, nlen)
+    pgo_cfg_hash_body(h, f, fg)
+}
+
+/// Stable `BBPG` v2 structural CFG hash (excluding function name), mixing
+/// reachable blocks, terminator shapes, switch case values, successor RPO
+/// positions, outgoing edge count, and ambiguous `BrIf` edge-counter count.
+priv fn pgo_cfg_hash_v2(f: backend.ir.Func, fg: backend.ir.FlowGraph, edge_cnts: u64) -> u64 {
+    let h = pgo_cfg_hash_body(0xcbf2_9ce4_8422_2325, f, fg)
+    lto_mix(h, edge_cnts)
+}
+
+priv fn pgo_hash_str(mut out: Vec<u8>, s: str) {
+    out.push_u64_le(s.len())
+    if s.len() > 0 { out.push_str(s) }
+}
+
+priv fn pgo_hash_sig(mut out: Vec<u8>, m: backend.ir.Module, sid_raw: u32) {
+    let si = sid_raw.to_u64()
+    if sid_raw == backend.ir.NONE || si >= m.sigs.len() {
+        out.push(0)
+        out.push_u32_le(sid_raw)
+        return
+    }
+    out.push(1)
+    m.sigs[si].write_key(mut out)
+}
+
+priv fn pgo_hash_const(mut out: Vec<u8>, f: backend.ir.Func, cid: u32) {
+    if cid != backend.ir.NONE && cid.to_u64() < f.consts.len() {
+        out.push(1)
+        let bs = f.consts[cid.to_u64()].bytes.view_of()
+        out.push_u64_le(bs.len())
+        if !bs.is_empty() { out.push_bytes(bs) }
+    } else {
+        out.push(0)
+        out.push_u32_le(cid)
+    }
+}
+
+priv fn pgo_hash_raw_c(mut out: Vec<u8>, f: backend.ir.Func, id_shape: backend.ir.OpIdShape, c: u32) {
+    match id_shape {
+        .ConstC => pgo_hash_const(mut out, f, c),
+        .Plain | .ConstA | .SlotA | .GlobalA | .FuncA | .SigPoolB => out.push_u32_le(c),
+    }
+}
+
+priv fn pgo_hash_func_ref(mut out: Vec<u8>, m: backend.ir.Module, self_fi: u32, fid_raw: u32) {
+    if fid_raw == self_fi {
+        out.push(2)
+        return
+    }
+    let fi = fid_raw.to_u64()
+    if fid_raw != backend.ir.NONE && fi < m.funcs.len() {
+        out.push(1)
+        pgo_hash_str(mut out, m.funcs[fi].name)
+    } else {
+        out.push(0)
+        out.push_u32_le(fid_raw)
+    }
+}
+
+/// Memo table for canonical digests of local non-TLS readonly globals keyed by
+/// `(gid << 3) | eff_depth` (`depth <= 4`). Globals whose traversed reloc
+/// subgraph contains no `.Func` reference are independent of `self_fi` and live
+/// in `shared` for the whole module; globals that transitively reference any
+/// `.Func` live in `per_fn` (reset when `self_fi` changes) so self-recursion
+/// tags stay exact without allowing `64^4` DAG fanout.
+priv struct PgoGlobalCache {
+    priv shared: Map<u64, u32>,
+    priv shared_digests: Vec<[u8; 32]>,
+    priv per_fn: Map<u64, u32>,
+    priv per_fn_digests: Vec<[u8; 32]>,
+    priv cur_self: u32,
+}
+
+priv fn pgo_global_cache_new() -> PgoGlobalCache {
+    PgoGlobalCache {
+        shared: Map.new(),
+        shared_digests: [],
+        per_fn: Map.new(),
+        per_fn_digests: [],
+        cur_self: backend.ir.NONE,
+    }
+}
+
+priv fn pgo_hash_local_ro_global(
+    mut cache: PgoGlobalCache,
+    m: backend.ir.Module,
+    self_fi: u32,
+    gid_raw: u32,
+    depth: u32,
+) -> ([u8; 32], bool) {
+    let gi = gid_raw.to_u64()
+    let nr = m.globals[gi].relocs.len()
+    let eff_depth: u32 = if nr == 0 { 0 } else { depth }
+    let key: u64 = (gid_raw.to_u64() << 3) | eff_depth.to_u64()
+    let s_hit = cache.shared.lookup(key)
+    if s_hit is .Some(idx) {
+        return (cache.shared_digests[idx.to_u64()], false)
+    }
+    if cache.cur_self != self_fi {
+        if cache.per_fn.len() > 0 { cache.per_fn.clear() }
+        cache.per_fn_digests.clear()
+        cache.cur_self = self_fi
+    }
+    let p_hit = cache.per_fn.lookup(key)
+    if p_hit is .Some(idx) {
+        return (cache.per_fn_digests[idx.to_u64()], true)
+    }
+
+    let buf = Vec.with_capacity<u8>(32 + nr * 48)
+    buf.push_u32_le(m.globals[gi].align)
+    match m.globals[gi].init {
+        .Extern => buf.push(0),
+        .Zero(n) => {
+            buf.push(1)
+            buf.push_u64_le(n)
+        }
+        .Bytes(bs) => {
+            buf.push(2)
+            let blen = bs.len()
+            buf.push_u64_le(blen)
+            if blen <= 256 {
+                if blen > 0 { buf.push_bytes(bs.view_of()) }
+            } else {
+                let bdg = std.hash.blake3(bs.view_of())
+                for di in 0..32 { buf.push(bdg[di]) }
+            }
+        }
+    }
+    buf.push_u64_le(nr)
+    let child_depth: u32 = if eff_depth > 0 && nr <= 64 { eff_depth - 1 } else { 0 }
+    let has_func_ref = false
+    for ri in 0..nr {
+        let rel = m.globals[gi].relocs[ri]
+        buf.push_u32_le(rel.offset)
+        let rk: u8 = match rel.kind {
+            .Abs64 => 0,
+            .Rel32 => 1,
+        }
+        buf.push(rk)
+        buf.push_u64_le(rel.addend.to_u64())
+        match rel.target {
+            .Func(fid) => {
+                has_func_ref = true
+                buf.push(0)
+                pgo_hash_func_ref(mut buf, m, self_fi, fid.id)
+            }
+            .Global(rgid) => {
+                if rgid.id == gid_raw {
+                    buf.push(1)
+                } else if eff_depth > 0 {
+                    buf.push(2)
+                    if pgo_hash_global(mut buf, mut cache, m, self_fi, rgid.id, child_depth) {
+                        has_func_ref = true
+                    }
+                } else {
+                    buf.push(3)
+                    let rgi = rgid.idx()
+                    let rsz: u64 = if rgi < m.globals.len() { m.globals[rgi].byte_size() } else { 0 }
+                    buf.push_u64_le(rsz)
+                }
+            }
+        }
+    }
+    let dg = std.hash.blake3(buf.view_of())
+    if !has_func_ref {
+        if cache.shared_digests.len() < PGO_MAX_U32 {
+            let idx = cache.shared_digests.len().to_u32()
+            cache.shared_digests.push(dg)
+            cache.shared.insert(key, idx)
+        }
+    } else if cache.per_fn_digests.len() < PGO_MAX_U32 {
+        let idx = cache.per_fn_digests.len().to_u32()
+        cache.per_fn_digests.push(dg)
+        cache.per_fn.insert(key, idx)
+    }
+    (dg, has_func_ref)
+}
+
+/// Returns true when the hashed global subgraph transitively referenced any
+/// `.Func` relocation (meaning its digest may depend on `self_fi`).
+priv fn pgo_hash_global(
+    mut out: Vec<u8>,
+    mut cache: PgoGlobalCache,
+    m: backend.ir.Module,
+    self_fi: u32,
+    gid_raw: u32,
+    depth: u32,
+) -> bool {
+    let gi = gid_raw.to_u64()
+    if gid_raw == backend.ir.NONE || gi >= m.globals.len() {
+        out.push(0)
+        out.push_u32_le(gid_raw)
+        return false
+    }
+    if m.globals[gi].linkage.is_local() && m.globals[gi].readonly && !m.globals[gi].tls {
+        // Hash local readonly globals (e.g. shard-numbered `.str.N` and const
+        // tables) by canonical content instead of symbol name so identical
+        // linkonce_odr/weak_odr/available_externally copies across shards share
+        // one content_hash and merge counts in pgo_ingest_record.
+        out.push(2)
+        let (dg, has_func_ref) = pgo_hash_local_ro_global(mut cache, m, self_fi, gid_raw, depth)
+        for di in 0..32 { out.push(dg[di]) }
+        return has_func_ref
+    }
+    out.push(1)
+    pgo_hash_str(mut out, m.globals[gi].name)
+    false
+}
+
+priv fn pgo_assign_val(mut val_map: Vec<u32>, mut next_id: u32, raw: u32) {
+    if raw == backend.ir.NONE { return }
+    let ri = raw.to_u64()
+    if ri < val_map.len() && val_map[ri] == backend.ir.NONE {
+        val_map[ri] = next_id
+        next_id += 1
+    }
+}
+
+priv fn pgo_hash_val(mut out: Vec<u8>, f: backend.ir.Func, val_map: [u32], raw: u32) {
+    if raw == backend.ir.NONE {
+        out.push_u32_le(backend.ir.NONE)
+        return
+    }
+    let ri = f.resolve(backend.ir.Val { id: raw }).idx()
+    if ri < val_map.len() {
+        out.push_u32_le(val_map[ri])
+    } else {
+        out.push_u32_le(backend.ir.NONE)
+    }
+}
+
+priv fn pgo_hash_edge(mut out: Vec<u8>, f: backend.ir.Func, fg: backend.ir.FlowGraph, val_map: [u32], eid_raw: u32) {
+    let ei = eid_raw.to_u64()
+    if eid_raw != backend.ir.NONE && ei < f.edges.len() {
+        let e = f.edges[ei]
+        out.push(1)
+        let rpo_t: u32 = if e.target.is_some() && e.target.idx() < fg.rpo_pos.len() {
+            fg.rpo_pos[e.target.idx()]
+        } else {
+            backend.ir.NONE
+        }
+        out.push_u32_le(rpo_t)
+        out.push_u32_le(e.args_len)
+        let s = e.args_start.to_u64()
+        let n = e.args_len.to_u64()
+        for k in 0..n {
+            pgo_hash_val(mut out, f, val_map, f.pool[s + k])
+        }
+    } else {
+        out.push(0)
+        out.push_u32_le(eid_raw)
+    }
+}
+
+priv fn pgo_hash_inst(
+    mut out: Vec<u8>,
+    mut gcache: PgoGlobalCache,
+    m: backend.ir.Module,
+    self_fi: u32,
+    f: backend.ir.Func,
+    fg: backend.ir.FlowGraph,
+    val_map: [u32],
+    inst: backend.ir.Inst,
+) {
+    out.push(inst.op.tag())
+    out.push(inst.ty.tag())
+    // Exclude poison-derived proof flags (nuw/nsw/exact/inbounds): ll/import
+    // strips them module-wide when an unrelated function in the shard has an
+    // escaped `freeze` (lli_strip_module_poison_proofs), and they are
+    // assertions rather than runtime semantics (like ValFact/TBAA). Keep
+    // FLAG_DIV_SAFE and all non-proof flags (predicates, MEM_*, CALL_*,
+    // atomic orderings, trap kinds, VWIDEN_SIGNED).
+    let stripped = inst.op.strip_proof_flags(inst.flags)
+    let hflags: u8 = if stripped == inst.flags {
+        inst.flags
+    } else {
+        stripped | (inst.flags & backend.ir.FLAG_DIV_SAFE)
+    }
+    out.push(hflags)
+    // Exclude BrIf.extra so applied branch probabilities do not alter the key.
+    out.push(if inst.op == .BrIf { 0 } else { inst.extra })
+    if inst.has_multi_res() {
+        out.push(1)
+        out.push_u32_le(inst.res2)
+        let rs = inst.res.to_u64()
+        let rn = inst.res2.to_u64()
+        for k in 0..rn {
+            pgo_hash_val(mut out, f, val_map, f.pool[rs + k])
+        }
+    } else {
+        out.push(0)
+        pgo_hash_val(mut out, f, val_map, inst.res)
+        pgo_hash_val(mut out, f, val_map, inst.res2)
+    }
+    match inst.op.use_shape() {
+        .Nullary => {
+            let id_shape = inst.op.id_shape()
+            match id_shape {
+                .ConstA => pgo_hash_const(mut out, f, inst.a),
+                .GlobalA => {
+                    let _ = pgo_hash_global(mut out, mut gcache, m, self_fi, inst.a, 4)
+                }
+                .FuncA => pgo_hash_func_ref(mut out, m, self_fi, inst.a),
+                .Plain | .ConstC | .SlotA | .SigPoolB => out.push_u32_le(inst.a),
+            }
+            out.push_u32_le(inst.b)
+            pgo_hash_raw_c(mut out, f, id_shape, inst.c)
+        }
+        .Unary => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            out.push_u32_le(inst.b)
+            pgo_hash_raw_c(mut out, f, inst.op.id_shape(), inst.c)
+        }
+        .PtrAdd | .Binary => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            pgo_hash_val(mut out, f, val_map, inst.b)
+            pgo_hash_raw_c(mut out, f, inst.op.id_shape(), inst.c)
+        }
+        .Ternary => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            pgo_hash_val(mut out, f, val_map, inst.b)
+            pgo_hash_val(mut out, f, val_map, inst.c)
+        }
+        .Call => {
+            pgo_hash_func_ref(mut out, m, self_fi, inst.a)
+            out.push_u32_le(inst.c)
+            let s = inst.b.to_u64()
+            let n = inst.c.to_u64()
+            for k in 0..n {
+                pgo_hash_val(mut out, f, val_map, f.pool[s + k])
+            }
+        }
+        .CallIndirect => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            let s = inst.b.to_u64()
+            pgo_hash_sig(mut out, m, f.pool[s])
+            out.push_u32_le(inst.c)
+            let n = inst.c.to_u64()
+            for k in 0..n {
+                pgo_hash_val(mut out, f, val_map, f.pool[s + 1 + k])
+            }
+        }
+        .Ret => {
+            out.push_u32_le(inst.b)
+            let s = inst.a.to_u64()
+            let n = inst.b.to_u64()
+            for k in 0..n {
+                pgo_hash_val(mut out, f, val_map, f.pool[s + k])
+            }
+        }
+        .Jump => {
+            pgo_hash_edge(mut out, f, fg, val_map, inst.a)
+        }
+        .BrIf => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            pgo_hash_edge(mut out, f, fg, val_map, inst.b)
+            pgo_hash_edge(mut out, f, fg, val_map, inst.c)
+        }
+        .Switch => {
+            pgo_hash_val(mut out, f, val_map, inst.a)
+            let swi = inst.b.to_u64()
+            pgo_hash_edge(mut out, f, fg, val_map, f.switches[swi].default_edge.id)
+            out.push(if f.switches[swi].exhaustive { 1 } else { 0 })
+            let nc = f.switches[swi].cases.len()
+            out.push_u64_le(nc)
+            for ci in 0..nc {
+                let sc = f.switches[swi].cases[ci]
+                out.push_u64_le(sc.val)
+                pgo_hash_edge(mut out, f, fg, val_map, sc.edge.id)
+            }
+        }
+    }
+}
+
+/// Canonical BLAKE3 digest of `f` at the PGO seam. Excludes `Func.name`,
+/// `SrcLoc`, `debug_vars`, `Block.weight`, `Block.cold`, `BrIf.extra`,
+/// `ValFact`, TBAA, `sep_storage`, poison-derived proof flags
+/// (`FLAG_NUW`/`FLAG_NSW`/`FLAG_EXACT`/`FLAG_INBOUNDS`), `FATTR_PGO_*`,
+/// `FATTR_DSO_LOCAL`, `FATTR_HIDDEN`, and symbol names of local
+/// (`Internal`/`Private`) non-TLS readonly globals (hashed by memoized content
+/// and bounded relocs instead); includes `Sig`, masked `attrs`, stack slots,
+/// reachable blocks in RPO order, opcodes, types, remaining flags, `OpIdShape`
+/// constants/globals/callee names (with a self-tag for recursion), switch
+/// cases, and RPO-renumbered SSA values.
+priv fn pgo_content_hash(
+    m: backend.ir.Module,
+    self_fi: u32,
+    f: backend.ir.Func,
+    fg: backend.ir.FlowGraph,
+    eff_attrs: u64,
+    mut gcache: PgoGlobalCache,
+) -> [u8; 32] {
+    let nb = fg.rpo.len()
+    let nvt = f.val_ty.len()
+    let ninsts = f.insts.len()
+    let val_map: Vec<u32> = Vec.filled<u32>(nvt, backend.ir.NONE)
+    let next_vid: u32 = 0
+    for ri in 0..nb {
+        let bi = fg.rpo[ri].idx()
+        let np = f.blocks[bi].params.len()
+        for pi in 0..np {
+            pgo_assign_val(mut val_map, mut next_vid, f.blocks[bi].params[pi].id)
+        }
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iidx = f.blocks[bi].insts[ii].idx()
+            if iidx >= ninsts { continue }
+            let inst = f.insts[iidx]
+            if inst.op == .Nop { continue }
+            if inst.has_multi_res() {
+                let rs = inst.res.to_u64()
+                let rn = inst.res2.to_u64()
+                for k in 0..rn {
+                    pgo_assign_val(mut val_map, mut next_vid, f.pool[rs + k])
+                }
+            } else {
+                pgo_assign_val(mut val_map, mut next_vid, inst.res)
+                pgo_assign_val(mut val_map, mut next_vid, inst.res2)
+            }
+        }
+    }
+
+    let est: u64 = 64 + f.slots.len() * 6 + nb * 16 + ninsts * 24
+    let out = Vec.with_capacity<u8>(est)
+    pgo_hash_str(mut out, "bbpg.v2.fn")
+    pgo_hash_sig(mut out, m, f.sig.id)
+    let pgo_mask: u64 = backend.ir.FATTR_PGO_SYNTH | backend.ir.FATTR_PGO_ZERO | backend.ir.FATTR_PGO_HOT | backend.ir.FATTR_PGO_REAL |
+        backend.ir.FATTR_DSO_LOCAL | backend.ir.FATTR_HIDDEN
+    let clean = backend.ir.fattr_clear(eff_attrs, pgo_mask)
+    backend.ir.push_fattr_and_rt(mut out, clean, f.has_returns_twice)
+
+    out.push_u64_le(f.slots.len())
+    for si in 0..f.slots.len() {
+        let sl = f.slots[si]
+        out.push_u32_le(sl.size)
+        out.push(sl.align_log2)
+        out.push(if sl.dead { 1 } else { 0 })
+    }
+
+    let vm = val_map.view_of()
+    out.push_u64_le(nb)
+    for ri in 0..nb {
+        let bi = fg.rpo[ri].idx()
+        let np = f.blocks[bi].params.len()
+        out.push_u64_le(np)
+        for pi in 0..np {
+            let pv = f.blocks[bi].params[pi]
+            let ttag: u8 = if pv.idx() < nvt { f.val_ty[pv.idx()].tag() } else { 0xFF }
+            out.push(ttag)
+        }
+        let ni = f.blocks[bi].insts.len()
+        let live_ni: u64 = 0
+        for ii in 0..ni {
+            let iidx = f.blocks[bi].insts[ii].idx()
+            if iidx < ninsts && f.insts[iidx].op != .Nop {
+                live_ni += 1
+            }
+        }
+        out.push_u64_le(live_ni)
+        for ii in 0..ni {
+            let iidx = f.blocks[bi].insts[ii].idx()
+            if iidx < ninsts && f.insts[iidx].op != .Nop {
+                pgo_hash_inst(mut out, mut gcache, m, self_fi, f, fg, vm, f.insts[iidx])
+            }
+        }
+    }
+
+    std.hash.blake3(out.view_of())
+}
+
+priv fn pgo_is_eligible(m: backend.ir.Module, fi: u64) -> bool {
+    if m.funcs[fi].body is .None { return false }
+    if !m.funcs[fi].linkage.is_emitted() { return false }
+    if (m.funcs[fi].attrs & (backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_PGO_SYNTH)) != 0 { return false }
+    if m.funcs[fi].name.starts_with("llvm.") { return false }
+    true
+}
+
+priv fn pgo_fresh_name(m: backend.ir.Module, base: str) -> str {
+    if (m.find_func(base) is .None) && (m.find_global(base) is .None) { return base.clone() }
+    let k: u64 = 1
+    let cand = "${base}.${k}"
+    while (m.find_func(cand) is .Some(_)) || (m.find_global(cand) is .Some(_)) {
+        k += 1
+        cand = "${base}.${k}"
+    }
+    cand
+}
+
+priv fn pgo_cstr_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() + 1)
+    if s.len() > 0 { out.push_str(s) }
+    out.push(0)
+    out
+}
+
+priv fn pgo_add_ro_global(mut m: backend.ir.Module, base: str, align: u32, move bytes: Vec<u8>) -> backend.ir.GlobalId {
+    let nm = pgo_fresh_name(m, base)
+    let g = backend.ir.Global.new(nm, .Internal, align, true, .Bytes(move bytes))
+    g.dso_local = true
+    m.add_global(move g)
+}
+
+priv struct PgoLibcSpec {
+    name: str,
+    params: Vec<backend.ir.Ty>,
+    rets: Vec<backend.ir.Ty>,
+}
+
+priv fn pgo_libc_specs() -> Vec<PgoLibcSpec> {
+    [
+        PgoLibcSpec { name: "getenv", params: [.Ptr], rets: [.Ptr] },
+        PgoLibcSpec { name: "fopen", params: [.Ptr, .Ptr], rets: [.Ptr] },
+        PgoLibcSpec { name: "fwrite", params: [.Ptr, .I64, .I64, .Ptr], rets: [.I64] },
+        PgoLibcSpec { name: "fclose", params: [.Ptr], rets: [.I32] },
+        PgoLibcSpec { name: "atexit", params: [.Ptr], rets: [.I32] },
+    ]
+}
+
+priv fn pgo_check_libc(m: backend.ir.Module, name: str, params: [backend.ir.Ty], rets: [backend.ir.Ty]) fails { Error } {
+    if m.find_global(name) is .Some(_) {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol collides with global data symbol" }
+    }
+    let .Some(existing) = m.find_func(name) else { return }
+    let fi = existing.idx()
+    if m.funcs[fi].linkage.is_local() {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has local linkage" }
+    }
+    if (m.funcs[fi].attrs & backend.ir.FATTR_RETURNS_TWICE) != 0 {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has returns_twice attribute" }
+    }
+    if m.funcs[fi].body is .Some(fb) {
+        if (fb.attrs & backend.ir.FATTR_RETURNS_TWICE) != 0 {
+            fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has returns_twice attribute" }
+        }
+    }
+    let si = m.funcs[fi].sig.idx()
+    if si >= m.sigs.len() {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has invalid signature" }
+    }
+    if m.sigs[si].cc != .C || m.sigs[si].variadic {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has incompatible calling convention or variadic signature" }
+    }
+    if m.sigs[si].params.len() != params.len() || m.sigs[si].rets.len() != rets.len() {
+        fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has incompatible signature arity" }
+    }
+    for i in 0..params.len() {
+        let p = m.sigs[si].params[i]
+        if p.ty != params[i] || (p.attrs & backend.ir.PATTR_ABI_MASK) != 0 || p.byval_size != 0 || p.align_log2 != 0 {
+            fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has incompatible parameter type or ABI attributes" }
+        }
+    }
+    for i in 0..rets.len() {
+        if m.sigs[si].rets[i] != rets[i] {
+            fail Error { pass: "pgo", func: name.clone(), msg: "existing libc symbol has incompatible return type" }
+        }
+    }
+}
+
+priv fn pgo_ensure_libc(mut m: backend.ir.Module, name: str, params: [backend.ir.Ty], rets: [backend.ir.Ty]) -> backend.ir.FuncId fails { Error } {
+    pgo_check_libc(m, name, params, rets)?
+    if m.find_func(name) is .Some(existing) {
+        return existing
+    }
+    let sig = m.add_sig(backend.ir.Sig.simple(.C, params, rets))
+    m.declare_func(name, sig, .Import, 0)
+}
+
+priv fn pgo_sig_rets(m: backend.ir.Module, fid: backend.ir.FuncId) -> Vec<backend.ir.Ty> {
+    let sid = m.funcs[fid.idx()].sig.idx()
+    let n = m.sigs[sid].rets.len()
+    let out = Vec.with_capacity<backend.ir.Ty>(n)
+    for i in 0..n {
+        out.push(m.sigs[sid].rets[i])
+    }
+    out
+}
+
+/// Append instructions for a wrapping `cnt += inc` into `out`, where `inc` is
+/// `zext(cond, i64)` when `cond_opt` is `.Some(cond)` and `1` otherwise.
+/// Emits relaxed `AtomicRmw` `.Add` when `atomic` is true, else non-atomic
+/// `Load` + `IAdd` + `Store`.
+priv fn pgo_emit_counter_add(
+    mut f: backend.ir.Func,
+    mut out: Vec<backend.ir.InstId>,
+    cnts_gid: backend.ir.GlobalId,
+    byte_off: u64,
+    cond_opt: Option<backend.ir.Val>,
+    atomic: bool,
+) {
+    let addr_v: backend.ir.Val = if byte_off <= PGO_MAX_I32 {
+        let (aid, av) = backend.ir.make1(mut f, .GlobalAddr, .Ptr, 0, 0, cnts_gid.id, byte_off.to_u32(), 0)
+        out.push(aid)
+        av
+    } else {
+        let (bid, bv) = backend.ir.make1(mut f, .GlobalAddr, .Ptr, 0, 0, cnts_gid.id, 0, 0)
+        let (oid, ov) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0, backend.ir.u64_lo(byte_off), backend.ir.u64_hi(byte_off), 0)
+        let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, bv.id, ov.id, 0)
+        out.push(bid)
+        out.push(oid)
+        out.push(pid)
+        pv
+    }
+    let inc_v: backend.ir.Val = if cond_opt is .Some(cond_v) {
+        // ir/verify.blood requires BrIf conditions to be I1.
+        let (zid, zv) = backend.ir.make1(mut f, .ZExt, .I64, 0, 0, cond_v.id, backend.ir.NONE, backend.ir.NONE)
+        out.push(zid)
+        zv
+    } else {
+        let (cid, one_v) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0, 1, 0, 0)
+        out.push(cid)
+        one_v
+    }
+    if atomic {
+        // AtomicRmw encodes ordering in `flags` and RmwOp in `extra` (no align
+        // field); `__bb_pgo_cnts` is 8-byte aligned and `byte_off` is 8-byte scaled.
+        let (rid, _old_v) = backend.ir.make1(
+            mut f,
+            .AtomicRmw,
+            .I64,
+            backend.ir.AtomicOrd.Relaxed.to_u8(),
+            backend.ir.RmwOp.Add.to_u8(),
+            addr_v.id,
+            inc_v.id,
+            backend.ir.NONE,
+        )
+        out.push(rid)
+    } else {
+        // Always-valid in-bounds global slot: MEM_NOTRAP, never MEM_DROPPABLE.
+        let (lid, cur_v) = backend.ir.make1(mut f, .Load, .I64, backend.ir.MEM_NOTRAP, 3, addr_v.id, 0, backend.ir.NONE)
+        let (add_id, next_v) = backend.ir.make1(mut f, .IAdd, .I64, 0, 0, cur_v.id, inc_v.id, backend.ir.NONE)
+        let sid = f.alloc_inst(backend.ir.Inst {
+            op: .Store,
+            ty: .I64,
+            flags: backend.ir.MEM_NOTRAP,
+            extra: 3,
+            a: addr_v.id,
+            b: next_v.id,
+            c: 0,
+            res: backend.ir.NONE,
+            res2: backend.ir.NONE,
+        })
+        out.push(lid)
+        out.push(add_id)
+        out.push(sid)
+    }
+}
+
+/// Prepend a block counter increment at the start of `blk` (avoiding splitting
+/// `CALL_MUSTTAIL` from `Ret` and still counting blocks that trap or call a
+/// non-returning function). When `edge_off` is `.Some`, also insert a
+/// branchless `cnt += zext(cond, i64)` immediately before the `BrIf` terminator
+/// with zero CFG splitting.
+priv fn pgo_instrument_block(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    cnts_gid: backend.ir.GlobalId,
+    blk_off: u64,
+    edge_off: Option<u64>,
+    atomic: bool,
+) {
+    let prefix = Vec.with_capacity<backend.ir.InstId>(7)
+    pgo_emit_counter_add(mut f, mut prefix, cnts_gid, blk_off, .None, atomic)
+
+    let bi = blk.idx()
+    let old_len = f.blocks[bi].insts.len()
+    if edge_off is .Some(eoff) {
+        if f.block_term(blk) is .Some(tid) {
+            let cond_v = f.resolve(backend.ir.Val { id: f.insts[tid.idx()].a })
+            let suffix = Vec.with_capacity<backend.ir.InstId>(7)
+            pgo_emit_counter_add(mut f, mut suffix, cnts_gid, eoff, .Some(cond_v), atomic)
+            let term_pos = old_len
+            let k = old_len
+            while k > 0 {
+                k -= 1
+                if f.blocks[bi].insts[k].id == tid.id {
+                    term_pos = k
+                    break
+                }
+            }
+            let merged = Vec.with_capacity<backend.ir.InstId>(prefix.len() + old_len + suffix.len())
+            for pi in 0..prefix.len() { merged.push(prefix[pi]) }
+            for oi in 0..term_pos { merged.push(f.blocks[bi].insts[oi]) }
+            for si in 0..suffix.len() { merged.push(suffix[si]) }
+            for oi in term_pos..old_len { merged.push(f.blocks[bi].insts[oi]) }
+            f.blocks[bi].insts = move merged
+            return
+        }
+    }
+
+    let merged = Vec.with_capacity<backend.ir.InstId>(prefix.len() + old_len)
+    for pi in 0..prefix.len() { merged.push(prefix[pi]) }
+    for oi in 0..old_len { merged.push(f.blocks[bi].insts[oi]) }
+    f.blocks[bi].insts = move merged
+}
+
+priv fn pgo_build_meta_and_desc(m: backend.ir.Module, plans: [PgoFuncPlan], atomic: bool) -> (Vec<u8>, Vec<u8>) {
+    let np = plans.len()
+    let meta_cap: u64 = PGO_V2_HEADER_LEN
+    let payload_len: u64 = 0
+    for pi in 0..np {
+        let fi = plans[pi].func_idx.to_u64()
+        let rec_hdr = PGO_V2_MIN_REC_LEN + 4 + m.funcs[fi].name.len()
+        let ncnts = plans[pi].nblocks.to_u64() + plans[pi].nedges.to_u64()
+        meta_cap += rec_hdr
+        payload_len += rec_hdr + ncnts * 8
+    }
+    let flags: u16 = if atomic { PGO_FLAG_HAS_NAMES | PGO_FLAG_ATOMIC } else { PGO_FLAG_HAS_NAMES }
+    let meta = Vec.with_capacity<u8>(meta_cap)
+    meta.push(PGO_MAGIC[0])
+    meta.push(PGO_MAGIC[1])
+    meta.push(PGO_MAGIC[2])
+    meta.push(PGO_MAGIC[3])
+    meta.push_u32_le(PGO_VERSION_V2)
+    meta.push(0) // PgoMode.Full
+    meta.push(PGO_V2_COUNTER_BLOCK_PLUS_BRIF)
+    meta.push_u16_le(flags)
+    meta.push_u32_le(np.to_u32())
+    meta.push_u64_le(payload_len)
+
+    let desc = Vec.with_capacity<u8>(np * PGO_DESC_STRIDE)
+    for pi in 0..np {
+        let fi = plans[pi].func_idx.to_u64()
+        let nb = plans[pi].nblocks
+        let ne = plans[pi].nedges
+        let hdr_off = meta.len()
+        for hi in 0..32 {
+            meta.push(plans[pi].content_hash[hi])
+        }
+        meta.push_u64_le(plans[pi].cfg_hash)
+        meta.push_u32_le(nb)
+        meta.push_u32_le(ne)
+        let nlen = m.funcs[fi].name.len()
+        meta.push_u32_le(nlen.to_u32())
+        if nlen > 0 { meta.push_str(m.funcs[fi].name) }
+        let hdr_len = meta.len() - hdr_off
+        let ncnts = nb.to_u64() + ne.to_u64()
+
+        desc.push_u64_le(hdr_off)
+        desc.push_u64_le(hdr_len)
+        desc.push_u64_le(plans[pi].cnt_start * 8)
+        desc.push_u64_le(ncnts * 8)
+    }
+    (move meta, move desc)
+}
+
+/// Emit the O(1)-size `.Internal` destructor that appends one BBPG v2 chunk to
+/// `$BB_PROFILE_FILE` (falling back to `default_path` when unset or empty).
+priv fn pgo_emit_dtor(mut m: backend.ir.Module, globs: PgoDtorGlobals, libc: PgoLibc, nfuncs: u64) -> backend.ir.FuncId {
+    let dtor_sig = m.add_sig(backend.ir.Sig.simple(.C, [], []))
+    let dtor_attrs: u64 = backend.ir.FATTR_NOINLINE | backend.ir.FATTR_COLD | backend.ir.FATTR_PGO_SYNTH
+    let dtor_name = pgo_fresh_name(m, PGO_DTOR_NAME)
+    let dtor_id = m.declare_func(dtor_name, dtor_sig, .Internal, dtor_attrs)
+    let fwrite_rets = pgo_sig_rets(m, libc.fwrite_fn)
+    let fclose_rets = pgo_sig_rets(m, libc.fclose_fn)
+
+    let f = backend.ir.Func.new(dtor_name, dtor_sig)
+    f.attrs = dtor_attrs
+
+    let b_entry = f.add_block()
+    let b_chk = f.add_block()
+    let b_open = f.add_block()
+    let b_hdr = f.add_block()
+    let b_loop = f.add_block()
+    let b_body = f.add_block()
+    let b_close = f.add_block()
+    let b_done = f.add_block()
+
+    let no_args: Vec<backend.ir.Val> = []
+    let ptr_ret: Vec<backend.ir.Ty> = [.Ptr]
+
+    // b_entry: env = getenv("BB_PROFILE_FILE")
+    let env_name_p = f.global_addr(b_entry, globs.env_name, 0)
+    let def_path_p = f.global_addr(b_entry, globs.default_path, 0)
+    let null_p = f.iconst(b_entry, .Ptr, 0)
+    let ge_args: Vec<backend.ir.Val> = [env_name_p]
+    let ge_res = f.call(b_entry, libc.getenv_fn, ge_args.view_of(), ptr_ret.view_of(), 0)
+    let env_val = ge_res[0]
+    let is_null = f.icmp(b_entry, .Eq, env_val, null_p)
+    let def_args: Vec<backend.ir.Val> = [def_path_p]
+    let _ = f.br_if(b_entry, is_null, b_open, def_args.view_of(), b_chk, no_args.view_of())
+
+    // b_chk: treat empty BB_PROFILE_FILE="" as unset.
+    let ch = f.load(b_chk, .I8, env_val, 0, 0, 0)
+    let z8 = f.iconst(b_chk, .I8, 0)
+    let is_empty = f.icmp(b_chk, .Eq, ch, z8)
+    let chosen = f.select(b_chk, is_empty, def_path_p, env_val)
+    let chosen_args: Vec<backend.ir.Val> = [chosen]
+    let _ = f.jump(b_chk, b_open, chosen_args.view_of())
+
+    // b_open(path): fp = fopen(path, "ab")
+    let path_v = f.add_param(b_open, .Ptr)
+    let mode_p = f.global_addr(b_open, globs.mode, 0)
+    let fo_args: Vec<backend.ir.Val> = [path_v, mode_p]
+    let fo_res = f.call(b_open, libc.fopen_fn, fo_args.view_of(), ptr_ret.view_of(), 0)
+    let fp = fo_res[0]
+    let fp_null = f.icmp(b_open, .Eq, fp, null_p)
+    let _ = f.br_if(b_open, fp_null, b_done, no_args.view_of(), b_hdr, no_args.view_of())
+
+    // b_hdr: write the 24-byte BBPG v2 chunk header.
+    let one = f.iconst(b_hdr, .I64, 1)
+    let zero = f.iconst(b_hdr, .I64, 0)
+    let hdr_sz = f.iconst(b_hdr, .I64, PGO_V2_HEADER_LEN)
+    let n_recs = f.iconst(b_hdr, .I64, nfuncs)
+    let meta_base = f.global_addr(b_hdr, globs.meta, 0)
+    let desc_base = f.global_addr(b_hdr, globs.desc, 0)
+    let cnt_base = f.global_addr(b_hdr, globs.cnts, 0)
+    let fw_hdr: Vec<backend.ir.Val> = [meta_base, one, hdr_sz, fp]
+    let _ = f.call(b_hdr, libc.fwrite_fn, fw_hdr.view_of(), fwrite_rets.view_of(), 0)
+    let init_i: Vec<backend.ir.Val> = [zero]
+    let _ = f.jump(b_hdr, b_loop, init_i.view_of())
+
+    // b_loop(i): while i < nfuncs
+    let iv = f.add_param(b_loop, .I64)
+    let more = f.icmp(b_loop, .Ult, iv, n_recs)
+    let _ = f.br_if(b_loop, more, b_body, no_args.view_of(), b_close, no_args.view_of())
+
+    // b_body: write record header from meta and live counters from cnts.
+    let stride = f.iconst(b_body, .I64, PGO_DESC_STRIDE)
+    let doff = f.bin(b_body, .IMul, .I64, iv, stride)
+    let dp = f.ptr_add(b_body, desc_base, doff, 0)
+    let hoff = f.load(b_body, .I64, dp, 0, backend.ir.MEM_READONLY, 3)
+    let hlen = f.load(b_body, .I64, dp, 8, backend.ir.MEM_READONLY, 3)
+    let coff = f.load(b_body, .I64, dp, 16, backend.ir.MEM_READONLY, 3)
+    let clen = f.load(b_body, .I64, dp, 24, backend.ir.MEM_READONLY, 3)
+    let hp = f.ptr_add(b_body, meta_base, hoff, 0)
+    let fw_meta: Vec<backend.ir.Val> = [hp, one, hlen, fp]
+    let _ = f.call(b_body, libc.fwrite_fn, fw_meta.view_of(), fwrite_rets.view_of(), 0)
+    let cp = f.ptr_add(b_body, cnt_base, coff, 0)
+    let fw_cnt: Vec<backend.ir.Val> = [cp, one, clen, fp]
+    let _ = f.call(b_body, libc.fwrite_fn, fw_cnt.view_of(), fwrite_rets.view_of(), 0)
+    let next_i = f.bin(b_body, .IAdd, .I64, iv, one)
+    let next_args: Vec<backend.ir.Val> = [next_i]
+    let _ = f.jump(b_body, b_loop, next_args.view_of())
+
+    // b_close: fclose(fp)
+    let fc_args: Vec<backend.ir.Val> = [fp]
+    let _ = f.call(b_close, libc.fclose_fn, fc_args.view_of(), fclose_rets.view_of(), 0)
+    let _ = f.jump(b_close, b_done, no_args.view_of())
+
+    // b_done: ret
+    let _ = f.ret_void(b_done)
+
+    m.define_func(dtor_id, move f)
+    dtor_id
+}
+
+/// Emit the `.Internal` constructor that registers `dtor_id` via `atexit`.
+/// Registering from `.init_array.00099` runs on both Linux and macOS ARM64
+/// (where dyld ignores `__mod_term_func`) and flushes in LIFO order before
+/// stdio teardown. Traps explicitly if `atexit` returns nonzero.
+priv fn pgo_emit_ctor(mut m: backend.ir.Module, dtor_id: backend.ir.FuncId, atexit_fn: backend.ir.FuncId) -> backend.ir.FuncId {
+    let ctor_sig = m.add_sig(backend.ir.Sig.simple(.C, [], []))
+    let ctor_attrs: u64 = backend.ir.FATTR_NOINLINE | backend.ir.FATTR_COLD | backend.ir.FATTR_PGO_SYNTH
+    let ctor_name = pgo_fresh_name(m, PGO_CTOR_NAME)
+    let ctor_id = m.declare_func(ctor_name, ctor_sig, .Internal, ctor_attrs)
+    let atexit_rets = pgo_sig_rets(m, atexit_fn)
+
+    let f = backend.ir.Func.new(ctor_name, ctor_sig)
+    f.attrs = ctor_attrs
+
+    let b_entry = f.add_block()
+    let dtor_p = f.func_addr(b_entry, dtor_id)
+    let atx_args: Vec<backend.ir.Val> = [dtor_p]
+    let atx_res = f.call(b_entry, atexit_fn, atx_args.view_of(), atexit_rets.view_of(), 0)
+    if atexit_rets.len() == 1 && atexit_rets[0].is_int64_or_less() {
+        let zero = f.iconst(b_entry, atexit_rets[0], 0)
+        let failed = f.icmp(b_entry, .Ne, atx_res[0], zero)
+        let _ = f.trap_if(b_entry, failed, .Explicit)
+    }
+    let _ = f.ret_void(b_entry)
+
+    m.define_func(ctor_id, move f)
+    ctor_id
+}
+
+/// Demote remaining `.AvailableExternally` function bodies to `.Import`
+/// declarations (for `pgo-gen` only, after `alwaysinline` pre-inlining) so
+/// calls resolve to the instrumented home definition instead of dropping
+/// counts inside un-instrumented copies.
+///
+/// Bodyless `.AvailableExternally` tombstones left by `prune_dead_funcs`,
+/// synthetic intrinsics, and `llvm.*` declarations are left untouched.
+/// Returns the number of demoted functions.
+pub fn pgo_demote_avail_extern(mut m: backend.ir.Module) -> u64 {
+    let clear_mask = pgo_attr_clear_mask(true)
+    let demoted: u64 = 0
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].linkage != .AvailableExternally { continue }
+        if m.funcs[fi].body is .None { continue }
+        if (m.funcs[fi].attrs & (backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_PGO_SYNTH)) != 0 { continue }
+        if m.funcs[fi].name.starts_with("llvm.") { continue }
+        m.funcs[fi].body = .None
+        m.funcs[fi].linkage = .Import
+        m.funcs[fi].section = .None
+        m.funcs[fi].comdat = .None
+        m.funcs[fi].attrs = backend.ir.fattr_clear(m.funcs[fi].attrs, clear_mask)
+        demoted += 1
+    }
+    demoted
+}
+
+// Function memory/purity attributes invalidated by PGO counter writes; also
+// clears `FATTR_NOSYNC` for atomic counters or demoted `.AvailableExternally`
+// copies whose home definition may use atomic increments.
+priv fn pgo_attr_clear_mask(clear_nosync: bool) -> u64 {
+    let mask: u64 = backend.ir.FATTR_READNONE | backend.ir.FATTR_READONLY | backend.ir.FATTR_ARGMEM_ONLY |
+        backend.ir.FATTR_PURE_EXCEPT_TRAPS | backend.ir.FATTR_NOWRITE_ON_RET
+    if clear_nosync { mask | backend.ir.FATTR_NOSYNC } else { mask }
+}
+
+/// Instrument every defined, emitted, non-intrinsic function in `m` with one
+/// wrapping `u64` counter (non-atomic by default) per reachable block plus one counter per
+/// ambiguous `BrIf` then-edge (in RPO order, zero CFG splitting) and register
+/// an `.init_array.00099` constructor that calls `atexit` on the writer to
+/// append a `BBPG` v2 chunk to `$BB_PROFILE_FILE` (or `default_path`).
+///
+/// Uses implementation-reserved priority `.init_array.00099` (`< 101`) so ELF
+/// `SORT_BY_INIT_PRIORITY` runs it before user constructors (registering the
+/// `atexit` handler first so it flushes last in LIFO order); ELF emits
+/// `SHT_INIT_ARRAY`, Mach-O lowers it to `__DATA,__mod_init_func`, and LTO
+/// global DCE preserves it as a root.
+///
+/// Returns the number of instrumented functions (`0` if none are eligible or
+/// if `m` is already instrumented).
+///
+/// When `atomic` is true, emits relaxed `AtomicRmw` `.Add` counter increments
+/// so multi-threaded programs do not lose counts to data races. Fails with
+/// `Error` if an existing libc symbol name collides with a global data symbol
+/// or a local or ABI-incompatible function.
+pub fn pgo_instrument(mut m: backend.ir.Module, default_path: str, atomic: bool = false) -> u64 fails { Error } {
+    if m.find_global(PGO_CNTS_NAME) is .Some(_) {
+        return 0
+    }
+
+    let nf = m.funcs.len()
+    let fg = backend.ir.FlowGraph.new()
+    let gcache = pgo_global_cache_new()
+    let plans: Vec<PgoFuncPlan> = []
+    let total_cnts: u64 = 0
+    let total_payload: u64 = 0
+    for fi in 0..nf {
+        if !pgo_is_eligible(m, fi) { continue }
+        let nlen = m.funcs[fi].name.len()
+        if nlen > PGO_MAX_U32 { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        if f.blocks.is_empty() || f.entry.is_none() { continue }
+        fg.compute_into(f)
+        let nb = fg.rpo.len()
+        if nb == 0 || nb > PGO_MAX_U32 { continue }
+        let ne = pgo_count_edge_counters(fg, f)
+        if ne > PGO_MAX_U32 { continue }
+        let ncnts = nb + ne
+        if total_cnts > (PGO_U64_MAX / 8) - ncnts { break }
+        let rec_bytes = PGO_V2_MIN_REC_LEN + 4 + nlen + ncnts * 8
+        if total_payload > PGO_U64_MAX - rec_bytes { break }
+        let eff_attrs = m.funcs[fi].attrs | f.attrs
+        let h = pgo_cfg_hash_v2(f, fg, ne)
+        let ch = pgo_content_hash(m, fi.to_u32(), f, fg, eff_attrs, mut gcache)
+        plans.push(PgoFuncPlan {
+            func_idx: fi.to_u32(),
+            nblocks: nb.to_u32(),
+            nedges: ne.to_u32(),
+            cfg_hash: h,
+            cnt_start: total_cnts,
+            content_hash: ch,
+        })
+        total_cnts += ncnts
+        total_payload += rec_bytes
+        if plans.len() >= PGO_MAX_U32 { break }
+    }
+    if plans.is_empty() { return 0 }
+
+    // Validate any existing libc symbols (functions and globals) before mutating the module.
+    let libc_specs = pgo_libc_specs()
+    for i in 0..libc_specs.len() {
+        pgo_check_libc(m, libc_specs[i].name, libc_specs[i].params.view_of(), libc_specs[i].rets.view_of())?
+    }
+
+    let cnts_g = backend.ir.Global.new(PGO_CNTS_NAME, .Internal, 8, false, .Zero(total_cnts * 8))
+    cnts_g.dso_local = true
+    let cnts_gid = m.add_global(move cnts_g)
+
+    let clear_mask = pgo_attr_clear_mask(atomic)
+    for pi in 0..plans.len() {
+        let fi = plans[pi].func_idx.to_u64()
+        let cnt_start = plans[pi].cnt_start
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        fg.compute_into(f)
+        let nb = fg.rpo.len()
+        let edge_idx: u64 = 0
+        for ri in 0..nb {
+            let blk = fg.rpo[ri]
+            let blk_off = (cnt_start + ri) * 8
+            let edge_off: Option<u64> = if pgo_brif_needs_edge_counter(fg, f, blk) {
+                let eo = (cnt_start + nb + edge_idx) * 8
+                edge_idx += 1
+                .Some(eo)
+            } else {
+                .None
+            }
+            pgo_instrument_block(mut f, blk, cnts_gid, blk_off, edge_off, atomic)
+        }
+        let new_attrs = backend.ir.fattr_clear(m.funcs[fi].attrs, clear_mask)
+        m.funcs[fi].attrs = new_attrs
+        f.attrs = new_attrs
+        f.bump()
+        m.funcs[fi].body = .Some(move f)
+    }
+
+    let (meta_bs, desc_bs) = pgo_build_meta_and_desc(m, plans.view_of(), atomic)
+    let env_bs = pgo_cstr_bytes("BB_PROFILE_FILE")
+    let mode_bs = pgo_cstr_bytes("ab")
+    let path_bs = pgo_cstr_bytes(default_path)
+    let meta_gid = pgo_add_ro_global(mut m, "__bb_pgo_meta", 1, move meta_bs)
+    let desc_gid = pgo_add_ro_global(mut m, "__bb_pgo_desc", 8, move desc_bs)
+    let env_gid = pgo_add_ro_global(mut m, "__bb_pgo_env", 1, move env_bs)
+    let mode_gid = pgo_add_ro_global(mut m, "__bb_pgo_mode", 1, move mode_bs)
+    let path_gid = pgo_add_ro_global(mut m, "__bb_pgo_path", 1, move path_bs)
+    let globs = PgoDtorGlobals {
+        cnts: cnts_gid,
+        meta: meta_gid,
+        desc: desc_gid,
+        env_name: env_gid,
+        mode: mode_gid,
+        default_path: path_gid,
+    }
+
+    let libc_ids: Vec<backend.ir.FuncId> = Vec.with_capacity<backend.ir.FuncId>(libc_specs.len())
+    for i in 0..libc_specs.len() {
+        libc_ids.push(pgo_ensure_libc(mut m, libc_specs[i].name, libc_specs[i].params.view_of(), libc_specs[i].rets.view_of())?)
+    }
+    let libc = PgoLibc {
+        getenv_fn: libc_ids[0],
+        fopen_fn: libc_ids[1],
+        fwrite_fn: libc_ids[2],
+        fclose_fn: libc_ids[3],
+    }
+    let atexit_fn = libc_ids[4]
+
+    let dtor_id = pgo_emit_dtor(mut m, globs, libc, plans.len())
+    let ctor_id = pgo_emit_ctor(mut m, dtor_id, atexit_fn)
+
+    let ctor_bs: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ctor_relocs: Vec<backend.ir.GlobalReloc> = [backend.ir.GlobalReloc {
+        offset: 0,
+        kind: .Abs64,
+        target: .Func(ctor_id),
+        addend: 0,
+    }]
+    let ctor_name = pgo_fresh_name(m, "__bb_pgo_ctor")
+    let ctor_g = backend.ir.Global.new(ctor_name, .Internal, 8, false, .Bytes(move ctor_bs))
+    ctor_g.dso_local = true
+    ctor_g.retained = true
+    ctor_g.section = .Some(".init_array.00099")
+    ctor_g.relocs = move ctor_relocs
+    let _ = m.add_global(move ctor_g)
+
+    plans.len()
+}
+
+priv fn pgo_eof(offset: u64) -> backend.ir.DecodeError {
+    backend.ir.DecodeError { offset, msg: "unexpected end of BBPG profile" }
+}
+
+priv fn pgo_read_u8(mut r: std.bytes.Reader) -> u8 fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let .Some(v) = r.u8() else { fail pgo_eof(off) }
+    v
+}
+
+priv fn pgo_read_u16(mut r: std.bytes.Reader) -> u16 fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let .Some(v) = r.u16_le() else { fail pgo_eof(off) }
+    v
+}
+
+priv fn pgo_read_u32(mut r: std.bytes.Reader) -> u32 fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let .Some(v) = r.u32_le() else { fail pgo_eof(off) }
+    v
+}
+
+priv fn pgo_read_u64(mut r: std.bytes.Reader) -> u64 fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let .Some(v) = r.u64_le() else { fail pgo_eof(off) }
+    v
+}
+
+priv fn pgo_read_hash(mut r: std.bytes.Reader) -> [u8; 32] fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let .Some(slice) = r.take(PGO_HASH_LEN) else { fail pgo_eof(off) }
+    let out = pgo_zero_hash()
+    for i in 0..32 {
+        out[i] = slice[i]
+    }
+    out
+}
+
+priv fn pgo_read_str(mut r: std.bytes.Reader) -> str fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let n = pgo_read_u32(mut r)?.to_u64()
+    if n > r.remaining() {
+        fail backend.ir.DecodeError { offset: off, msg: "truncated or oversized BBPG function name" }
+    }
+    if n == 0 { return "" }
+    let start = r.pos()
+    let .Some(slice) = r.take(n) else { fail pgo_eof(start) }
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { at, .. } => fail backend.ir.DecodeError { offset: start + at, msg: "invalid UTF-8 in BBPG function name" }
+    }
+}
+
+@inline
+priv fn pgo_v2_tag(d: [u8; 32]) -> u64 {
+    std.bytes.load_u64_le(d[0..32], 0)
+}
+
+/// Compact O(1) sort tag for a function name: low byte of length, up to 3
+/// leading bytes, and (when `len >= 4`) the 4 trailing bytes in big-endian
+/// order so distinct prefixes and numbered suffixes separate without scanning
+/// the whole string. Equal-tag runs are sorted strictly by `(name, idx)`.
+@overflow(wrap)
+priv fn pgo_name_tag(s: str) -> u64 {
+    let n = s.len()
+    if n == 0 { return 0 }
+    let head = (n & 0xFF) << 56
+    if n >= 4 {
+        let hi = (s.byte(0).to_u64() << 48) | (s.byte(1).to_u64() << 40) |
+            (s.byte(2).to_u64() << 32)
+        let lo = (s.byte(n - 4).to_u64() << 24) | (s.byte(n - 3).to_u64() << 16) |
+            (s.byte(n - 2).to_u64() << 8) | s.byte(n - 1).to_u64()
+        return head | hi | lo
+    }
+    let acc = head | (s.byte(0).to_u64() << 48)
+    if n >= 2 { acc = acc | (s.byte(1).to_u64() << 40) }
+    if n == 3 { acc = acc | (s.byte(2).to_u64() << 32) }
+    acc
+}
+
+priv fn pgo_cmp_v1_probe(rec: PgoRecord, cfg_hash: u64, nblocks: u32, name: str) -> std.Ordering {
+    if rec.cfg_hash != cfg_hash { return if rec.cfg_hash < cfg_hash { .Less } else { .Greater } }
+    if rec.nblocks != nblocks { return if rec.nblocks < nblocks { .Less } else { .Greater } }
+    std.text.cmp(rec.name, name)
+}
+
+priv fn pgo_cmp_v1_key(a: PgoRecord, b: PgoRecord) -> std.Ordering {
+    pgo_cmp_v1_probe(a, b.cfg_hash, b.nblocks, b.name)
+}
+
+priv fn pgo_cmp_v1_entry(records: [PgoRecord], a: PgoTagIdx, b: PgoTagIdx) -> std.Ordering {
+    let ord = pgo_cmp_v1_key(records[a.idx.to_u64()], records[b.idx.to_u64()])
+    if !(ord is .Equal) { return ord }
+    std.Ord.cmp(a.idx, b.idx)
+}
+
+priv fn pgo_v2_rec_body(rec: PgoRecord) -> PgoV2BodyKey {
+    PgoV2BodyKey {
+        digest: pgo_digest_key(rec.content_hash),
+        cfg_hash: rec.cfg_hash,
+        nblocks: rec.nblocks,
+        nedges: rec.nedges,
+        mode: pgo_mode_tag(rec.mode),
+    }
+}
+
+priv fn pgo_cmp_v2_probe(
+    rec: PgoRecord,
+    body: PgoV2BodyKey,
+    kind: PgoNameKind,
+    name: str,
+) -> std.Ordering {
+    let bo = std.Ord.cmp(pgo_v2_rec_body(rec), body)
+    if !(bo is .Equal) { return bo }
+    let want_name = kind is .Named
+    if rec.has_name != want_name { return if !rec.has_name { .Less } else { .Greater } }
+    // Treat nameless records as having an empty key name even if `rec.name` is non-empty.
+    if !want_name { return .Equal }
+    std.text.cmp(rec.name, name)
+}
+
+priv fn pgo_cmp_v2_key(a: PgoRecord, b: PgoRecord) -> std.Ordering {
+    let kind: PgoNameKind = if b.has_name { .Named } else { .Nameless }
+    let body = pgo_v2_rec_body(b)
+    pgo_cmp_v2_probe(a, body, kind, b.name)
+}
+
+priv fn pgo_cmp_v2_entry(records: [PgoRecord], a: PgoTagIdx, b: PgoTagIdx) -> std.Ordering {
+    let ord = pgo_cmp_v2_key(records[a.idx.to_u64()], records[b.idx.to_u64()])
+    if !(ord is .Equal) { return ord }
+    std.Ord.cmp(a.idx, b.idx)
+}
+
+priv fn pgo_cmp_name_entry(records: [PgoRecord], a: PgoTagIdx, b: PgoTagIdx) -> std.Ordering {
+    let ord = std.text.cmp(records[a.idx.to_u64()].name, records[b.idx.to_u64()].name)
+    if !(ord is .Equal) { return ord }
+    std.Ord.cmp(a.idx, b.idx)
+}
+
+/// Sort `entries` by `tag` via `Vec.sort_by_key` (adaptive radix sort on `u64`,
+/// or worst-case `O(N log N)` introsort under step counting), then sort each
+/// equal-tag run with `std.slice.sort_by` (stable mergesort, worst-case
+/// `O(k log k)` comparisons for `k <= u32.MAX`).
+priv fn pgo_sort_tagged(mut entries: Vec<PgoTagIdx>, records: [PgoRecord], kind: PgoIndexKind) {
+    let n = entries.len()
+    if n < 2 { return }
+    entries.sort_by_key(|e: PgoTagIdx| -> u64 { e.tag })
+    let lo: u64 = 0
+    while lo < n {
+        let tag = entries[lo].tag
+        let hi = lo + 1
+        while hi < n && entries[hi].tag == tag {
+            hi += 1
+        }
+        if hi - lo > 1 {
+            let run: [PgoTagIdx] = entries.slice_mut(lo, hi)
+            match kind {
+                .V1 => { run.sort_by { a, b => pgo_cmp_v1_entry(records, a, b) } }
+                .V2 => { run.sort_by { a, b => pgo_cmp_v2_entry(records, a, b) } }
+                .Name => { run.sort_by { a, b => pgo_cmp_name_entry(records, a, b) } }
+            }
+        }
+        lo = hi
+    }
+}
+
+priv fn pgo_count_kinds(records: [PgoRecord], start: u64, end: u64) -> (u64, u64, u64) {
+    let nv1: u64 = 0
+    let nv2: u64 = 0
+    let nnamed: u64 = 0
+    for i in start..end {
+        let ver = records[i].version
+        let hn = records[i].has_name
+        if ver == PGO_VERSION_V1 && hn {
+            nv1 += 1
+        } else if ver == PGO_VERSION_V2 {
+            nv2 += 1
+        }
+        if hn { nnamed += 1 }
+    }
+    (nv1, nv2, nnamed)
+}
+
+priv fn pgo_build_name_index(records: [PgoRecord], n: u64, nnamed: u64) -> Vec<PgoTagIdx> {
+    if nnamed == 0 { return [] }
+    let by_name = Vec.with_capacity<PgoTagIdx>(nnamed)
+    for i in 0..n {
+        if records[i].has_name {
+            by_name.push(PgoTagIdx { tag: pgo_name_tag(records[i].name), idx: i.to_u32() })
+        }
+    }
+    pgo_sort_tagged(mut by_name, records, .Name)
+    by_name
+}
+
+priv fn pgo_build_v1_v2(
+    records: [PgoRecord],
+    start: u64,
+    end: u64,
+    nv1: u64,
+    nv2: u64,
+) -> (Vec<PgoTagIdx>, Vec<PgoTagIdx>) {
+    let by_v1: Vec<PgoTagIdx> = if nv1 > 0 { Vec.with_capacity<PgoTagIdx>(nv1) } else { [] }
+    let by_v2: Vec<PgoTagIdx> = if nv2 > 0 { Vec.with_capacity<PgoTagIdx>(nv2) } else { [] }
+    for i in start..end {
+        let ver = records[i].version
+        if ver == PGO_VERSION_V1 && records[i].has_name {
+            by_v1.push(PgoTagIdx { tag: records[i].cfg_hash, idx: i.to_u32() })
+        } else if ver == PGO_VERSION_V2 {
+            by_v2.push(PgoTagIdx { tag: pgo_v2_tag(records[i].content_hash), idx: i.to_u32() })
+        }
+    }
+    pgo_sort_tagged(mut by_v1, records, .V1)
+    pgo_sort_tagged(mut by_v2, records, .V2)
+    (by_v1, by_v2)
+}
+
+priv fn pgo_merge_sorted(
+    mut records: Vec<PgoRecord>,
+    entries: [PgoTagIdx],
+    kind: PgoIndexKind,
+    base: u64,
+    mut remap: Vec<u32>,
+) -> u64 {
+    let ne = entries.len()
+    if ne < 2 { return 0 }
+    let merged: u64 = 0
+    let keep_pos: u64 = 0
+    for i in 1..ne {
+        let ke = entries[keep_pos]
+        let ce = entries[i]
+        let same = if ce.tag != ke.tag {
+            false
+        } else {
+            let rv = records.view_of()
+            let ki = ke.idx.to_u64()
+            let ci = ce.idx.to_u64()
+            match kind {
+                .V1 => pgo_cmp_v1_key(rv[ki], rv[ci]) is .Equal,
+                .V2 => pgo_cmp_v2_key(rv[ki], rv[ci]) is .Equal,
+                .Name => false,
+            }
+        }
+        if same {
+            let dst = ke.idx.to_u64()
+            let src = ce.idx.to_u64()
+            let ncnts = records[dst].counts.len()
+            for k in 0..ncnts {
+                let prev = records[dst].counts[k]
+                let add = records[src].counts[k]
+                records[dst].counts[k] = opt_sat_add_u64(prev, add)
+            }
+            if remap.is_empty() {
+                let tail_len = records.len() - base
+                remap.reserve(tail_len)
+                for _ in 0..tail_len { remap.push(0) }
+            }
+            remap[src - base] = backend.ir.NONE
+            merged += 1
+        } else {
+            keep_pos = i
+        }
+    }
+    merged
+}
+
+priv fn pgo_remap_entries(mut entries: Vec<PgoTagIdx>, base: u64, remap: [u32]) {
+    let n = entries.len()
+    let dst: u64 = 0
+    for i in 0..n {
+        let e = entries[i]
+        let ni = remap[e.idx.to_u64() - base]
+        if ni == backend.ir.NONE { continue }
+        entries[dst] = PgoTagIdx { tag: e.tag, idx: ni }
+        dst += 1
+    }
+    entries.truncate(dst)
+}
+
+priv fn pgo_entry_less(
+    records: [PgoRecord],
+    a: PgoTagIdx,
+    b: PgoTagIdx,
+    kind: PgoIndexKind,
+) -> bool {
+    if a.tag != b.tag { return a.tag < b.tag }
+    match kind {
+        .V1 => pgo_cmp_v1_entry(records, a, b) is .Less,
+        .V2 => pgo_cmp_v2_entry(records, a, b) is .Less,
+        .Name => pgo_cmp_name_entry(records, a, b) is .Less,
+    }
+}
+
+/// Splice sorted `added` entries into sorted `old` entries using a monotonic
+/// cursor and `partition_point`, avoiding any old-vs-old key comparisons.
+priv fn pgo_splice_sorted(
+    move old: Vec<PgoTagIdx>,
+    move added: Vec<PgoTagIdx>,
+    records: [PgoRecord],
+    kind: PgoIndexKind,
+) -> Vec<PgoTagIdx> {
+    if old.is_empty() { return added }
+    let m = old.len()
+    let k = added.len()
+    let out = Vec.with_capacity<PgoTagIdx>(m + k)
+    let ov = old.view_of()
+    let cur: u64 = 0
+    for j in 0..k {
+        let ae = added[j]
+        if cur < m {
+            let tail = ov[cur..m]
+            let ins = cur + std.slice.partition_point(tail, { e =>
+                pgo_entry_less(records, e, ae, kind)
+            })
+            for i in cur..ins { out.push(ov[i]) }
+            cur = ins
+        }
+        out.push(ae)
+    }
+    for i in cur..m { out.push(ov[i]) }
+    out
+}
+
+priv fn pgo_record_bytes(rec: PgoRecord) -> u64 {
+    let ncnts = rec.counts.len()
+    let cbytes = if ncnts > PGO_U64_MAX / 8 { PGO_U64_MAX } else { ncnts * 8 }
+    opt_sat_add_u64(PGO_REC_EST_BYTES, opt_sat_add_u64(rec.name.len(), cbytes))
+}
+
+priv fn pgo_reserve_batch(mut records: Vec<PgoRecord>, nfuncs: u64) {
+    let target = if nfuncs < PGO_INGEST_BATCH { nfuncs } else { PGO_INGEST_BATCH }
+    let len = records.len()
+    if len < target {
+        records.reserve(target - len)
+    }
+}
+
+priv fn pgo_same_key(a: PgoRecord, b: PgoRecord) -> bool {
+    if a.version != b.version { return false }
+    if a.version == PGO_VERSION_V1 {
+        return pgo_cmp_v1_key(a, b) is .Equal
+    }
+    if a.version == PGO_VERSION_V2 {
+        return pgo_cmp_v2_key(a, b) is .Equal
+    }
+    false
+}
+
+priv fn pgo_add_record_counts(mut records: Vec<PgoRecord>, dst: u64, src: [u64]) {
+    let ncnts = records[dst].counts.len()
+    for k in 0..ncnts {
+        let prev = records[dst].counts[k]
+        records[dst].counts[k] = opt_sat_add_u64(prev, src[k])
+    }
+}
+
+priv fn pgo_find_merged(records: [PgoRecord], index: PgoIndex, rec: PgoRecord) -> Option<u64> {
+    if rec.version == PGO_VERSION_V1 {
+        if !rec.has_name || index.by_v1.is_empty() { return .None }
+        return pgo_find_v1(records, index.by_v1.view_of(), rec.cfg_hash, rec.nblocks, rec.name)
+    }
+    if rec.version != PGO_VERSION_V2 || index.by_v2.is_empty() { return .None }
+    let kind: PgoNameKind = if rec.has_name { .Named } else { .Nameless }
+    let body = pgo_v2_rec_body(rec)
+    pgo_find_v2(records, index.by_v2.view_of(), body, kind, rec.name)
+}
+
+/// Sort and deduplicate only the pending tail `records[merged_len..n]` (already
+/// disjoint from `0..merged_len`), compact it in first-seen order, and splice
+/// the newly retained entries into `by_v1`/`by_v2` without re-sorting the prefix.
+priv fn pgo_ingest_flush(mut prof: PgoProfile, mut ing: PgoIngest) {
+    let base = ing.merged_len
+    let n = prof.records.len()
+    if n == base { return }
+    let (nv1, nv2, _) = pgo_count_kinds(prof.records.view_of(), base, n)
+    let (new_v1, new_v2) = pgo_build_v1_v2(prof.records.view_of(), base, n, nv1, nv2)
+    let remap: Vec<u32> = []
+    let m1 = pgo_merge_sorted(mut prof.records, new_v1.view_of(), .V1, base, mut remap)
+    let m2 = pgo_merge_sorted(mut prof.records, new_v2.view_of(), .V2, base, mut remap)
+    if m1 + m2 > 0 {
+        let dst = base
+        for i in base..n {
+            if remap[i - base] == backend.ir.NONE { continue }
+            remap[i - base] = dst.to_u32()
+            if dst != i { prof.records.swap(dst, i) }
+            dst += 1
+        }
+        prof.records.truncate(dst)
+        let rv = remap.view_of()
+        if !new_v1.is_empty() { pgo_remap_entries(mut new_v1, base, rv) }
+        if !new_v2.is_empty() { pgo_remap_entries(mut new_v2, base, rv) }
+    }
+    if !new_v1.is_empty() {
+        let old_v1: Vec<PgoTagIdx> = std.mem.replace(mut prof.index.by_v1, [])
+        let v1 = pgo_splice_sorted(move old_v1, move new_v1, prof.records.view_of(), .V1)
+        prof.index.by_v1 = move v1
+    }
+    if !new_v2.is_empty() {
+        let old_v2: Vec<PgoTagIdx> = std.mem.replace(mut prof.index.by_v2, [])
+        let v2 = pgo_splice_sorted(move old_v2, move new_v2, prof.records.view_of(), .V2)
+        prof.index.by_v2 = move v2
+    }
+    ing.merged_len = prof.records.len()
+    ing.pending_bytes = 0
+}
+
+/// Merge `rec` into the previous record or the already-compacted prefix when
+/// present; otherwise append it and compact whenever the pending tail reaches
+/// the doubling record or byte threshold so live storage stays `O(distinct)`.
+priv fn pgo_ingest_record(
+    mut prof: PgoProfile,
+    mut ing: PgoIngest,
+    move rec: PgoRecord,
+    rec_off: u64,
+) fails { backend.ir.DecodeError } {
+    let len = prof.records.len()
+    if len > 0 && pgo_same_key(prof.records[len - 1], rec) {
+        pgo_add_record_counts(mut prof.records, len - 1, rec.counts.view_of())
+        return
+    }
+    if ing.merged_len > 0 {
+        let hit = pgo_find_merged(prof.records.view_of(), prof.index, rec)
+        if hit is .Some(di) {
+            pgo_add_record_counts(mut prof.records, di, rec.counts.view_of())
+            return
+        }
+    }
+    if len >= PGO_MAX_U32 {
+        if len > ing.merged_len {
+            pgo_ingest_flush(mut prof, mut ing)
+            let hit = pgo_find_merged(prof.records.view_of(), prof.index, rec)
+            if hit is .Some(di) {
+                pgo_add_record_counts(mut prof.records, di, rec.counts.view_of())
+                return
+            }
+        }
+        if prof.records.len() >= PGO_MAX_U32 {
+            fail backend.ir.DecodeError {
+                offset: rec_off,
+                msg: "too many distinct BBPG records",
+            }
+        }
+    }
+    let rb = pgo_record_bytes(rec)
+    prof.records.push(move rec)
+    let prev_pb = ing.pending_bytes
+    ing.pending_bytes = opt_sat_add_u64(prev_pb, rb)
+    let pending_len = prof.records.len() - ing.merged_len
+    let rec_lim = if ing.merged_len > PGO_INGEST_BATCH { ing.merged_len } else { PGO_INGEST_BATCH }
+    let est_bytes = std.u64.saturating_mul(ing.merged_len, PGO_REC_EST_BYTES)
+    let byte_lim = if est_bytes > PGO_INGEST_BYTES { est_bytes } else { PGO_INGEST_BYTES }
+    if pending_len >= rec_lim || ing.pending_bytes >= byte_lim {
+        pgo_ingest_flush(mut prof, mut ing)
+    }
+}
+
+/// Flush any remaining pending records and build the immutable `by_name` index once.
+priv fn pgo_finalize_parse(mut prof: PgoProfile, mut ing: PgoIngest) {
+    pgo_ingest_flush(mut prof, mut ing)
+    let n = prof.records.len()
+    if n == 0 { return }
+    let (_, _, nnamed) = pgo_count_kinds(prof.records.view_of(), 0, n)
+    let by_name = pgo_build_name_index(prof.records.view_of(), n, nnamed)
+    prof.index.by_name = move by_name
+}
+
+priv fn pgo_parse_v1_chunk(
+    mut r: std.bytes.Reader,
+    mut prof: PgoProfile,
+    mut ing: PgoIngest,
+) fails { backend.ir.DecodeError } {
+    let nf_off = r.pos()
+    let nfuncs = pgo_read_u32(mut r)?.to_u64()
+    if nfuncs > r.remaining() / PGO_V1_MIN_REC_LEN {
+        fail backend.ir.DecodeError { offset: nf_off, msg: "truncated or oversized BBPG function count" }
+    }
+    pgo_reserve_batch(mut prof.records, nfuncs)
+    for _ in 0..nfuncs {
+        let rec_off = r.pos()
+        let name = pgo_read_str(mut r)?
+        let cfg_hash = pgo_read_u64(mut r)?
+        let nb_off = r.pos()
+        let nblocks = pgo_read_u32(mut r)?.to_u64()
+        if nblocks > r.remaining() / 8 {
+            fail backend.ir.DecodeError { offset: nb_off, msg: "truncated or oversized BBPG block count" }
+        }
+        let counts = Vec.with_capacity<u64>(nblocks)
+        for _ in 0..nblocks {
+            let c = pgo_read_u64(mut r)?
+            let prev_tot = prof.total_count
+            prof.total_count = opt_sat_add_u64(prev_tot, c)
+            counts.push(c)
+        }
+        let rec = PgoRecord {
+            name: move name,
+            has_name: true,
+            version: PGO_VERSION_V1,
+            mode: .Full,
+            content_hash: pgo_zero_hash(),
+            cfg_hash,
+            nblocks: nblocks.to_u32(),
+            nedges: 0,
+            counts: move counts,
+        }
+        pgo_ingest_record(mut prof, mut ing, move rec, rec_off)?
+    }
+}
+
+priv fn pgo_parse_v2_payload(
+    payload: [u8],
+    mode: PgoMode,
+    has_names: bool,
+    nfuncs: u64,
+    mut prof: PgoProfile,
+    mut ing: PgoIngest,
+) fails { backend.ir.DecodeError } {
+    let pr = std.bytes.Reader.new(payload)
+    pgo_reserve_batch(mut prof.records, nfuncs)
+    for _ in 0..nfuncs {
+        let rec_off = pr.pos()
+        let content_hash = pgo_read_hash(mut pr)?
+        let cfg_hash = pgo_read_u64(mut pr)?
+        let nb_off = pr.pos()
+        let nblocks_u32 = pgo_read_u32(mut pr)?
+        let nedges_u32 = pgo_read_u32(mut pr)?
+        let name: str = if has_names { pgo_read_str(mut pr)? } else { "" }
+        let nblocks = nblocks_u32.to_u64()
+        let ncnts = nblocks + nedges_u32.to_u64()
+        if ncnts > pr.remaining() / 8 {
+            fail backend.ir.DecodeError { offset: nb_off, msg: "truncated or oversized BBPG counter count" }
+        }
+        let counts = Vec.with_capacity<u64>(ncnts)
+        for k in 0..ncnts {
+            let c = pgo_read_u64(mut pr)?
+            if k < nblocks {
+                if mode == .Full {
+                    let prev_tot = prof.total_count
+                    prof.total_count = opt_sat_add_u64(prev_tot, c)
+                } else {
+                    let prev_wc = prof.wc_total_count
+                    prof.wc_total_count = opt_sat_add_u64(prev_wc, c)
+                }
+            }
+            counts.push(c)
+        }
+        let rec = PgoRecord {
+            name: move name,
+            has_name: has_names,
+            version: PGO_VERSION_V2,
+            mode,
+            content_hash,
+            cfg_hash,
+            nblocks: nblocks_u32,
+            nedges: nedges_u32,
+            counts: move counts,
+        }
+        pgo_ingest_record(mut prof, mut ing, move rec, rec_off)?
+    }
+    if !pr.is_empty() {
+        fail backend.ir.DecodeError { offset: pr.pos(), msg: "BBPG v2 payload_len mismatch" }
+    }
+}
+
+priv fn pgo_parse_v2_chunk(
+    mut r: std.bytes.Reader,
+    mut prof: PgoProfile,
+    mut ing: PgoIngest,
+    hdr_off: u64,
+) fails { backend.ir.DecodeError } {
+    if r.remaining() < PGO_V2_HEADER_LEN - 8 {
+        fail backend.ir.DecodeError { offset: hdr_off, msg: "truncated BBPG header" }
+    }
+    let mode_off = r.pos()
+    let mode_b = pgo_read_u8(mut r)?
+    let mode: PgoMode = match mode_b {
+        0 => .Full,
+        1 => .WarmColdOnly,
+        _ => fail backend.ir.DecodeError { offset: mode_off, msg: "unsupported BBPG mode $mode_b" },
+    }
+    let ck_off = r.pos()
+    let ck_b = pgo_read_u8(mut r)?
+    if ck_b != PGO_V2_COUNTER_BLOCK_PLUS_BRIF {
+        fail backend.ir.DecodeError { offset: ck_off, msg: "unsupported BBPG counter kind $ck_b" }
+    }
+    let fl_off = r.pos()
+    let flags = pgo_read_u16(mut r)?
+    let all_u16: u16 = 0xFFFF
+    if (flags & (all_u16 ^ PGO_FLAG_KNOWN)) != 0 {
+        fail backend.ir.DecodeError { offset: fl_off, msg: "unsupported BBPG flags $flags" }
+    }
+    let has_names = (flags & PGO_FLAG_HAS_NAMES) != 0
+    let nf_off = r.pos()
+    let nfuncs = pgo_read_u32(mut r)?.to_u64()
+    let pl_off = r.pos()
+    let payload_len = pgo_read_u64(mut r)?
+    if payload_len > r.remaining() {
+        fail backend.ir.DecodeError { offset: pl_off, msg: "truncated BBPG v2 payload" }
+    }
+    let min_rec: u64 = if has_names { PGO_V2_MIN_REC_LEN + 4 } else { PGO_V2_MIN_REC_LEN }
+    if nfuncs > payload_len / min_rec {
+        fail backend.ir.DecodeError { offset: nf_off, msg: "truncated or oversized BBPG function count" }
+    }
+    if payload_len == 0 { return }
+    let payload_start = r.pos()
+    let .Some(payload) = r.take(payload_len) else { fail pgo_eof(payload_start) }
+    let pres = try pgo_parse_v2_payload(payload, mode, has_names, nfuncs, mut prof, mut ing)
+    if pres is .Err(e) {
+        fail backend.ir.DecodeError { offset: payload_start + e.offset, msg: e.msg.clone() }
+    }
+}
+
+/// Fail-closed parser for one or more concatenated `BBPG` v1 or v2 profile
+/// chunks. Merges duplicate records during ingestion (saturating `u64`) with
+/// bounded-batch compaction so live decoded storage scales with distinct
+/// records, then finishes flat sorted indexes with `O(log N)` index comparisons
+/// per lookup (name comparisons scale with name length and counter merges with
+/// counter count).
+pub fn pgo_parse(bytes: [u8]) -> PgoProfile fails { backend.ir.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    let prof = PgoProfile {
+        records: [],
+        hot_cutoff: PGO_HOT_LOOP_MIN,
+        index: pgo_index_empty(),
+        total_count: 0,
+        wc_total_count: 0,
+    }
+    let ing = pgo_ingest_empty()
+    while !r.is_empty() {
+        let hdr_off = r.pos()
+        if r.remaining() < PGO_V1_HEADER_LEN {
+            fail backend.ir.DecodeError { offset: hdr_off, msg: "truncated BBPG header" }
+        }
+        let .Some(m0) = r.u8() else { fail pgo_eof(hdr_off) }
+        let .Some(m1) = r.u8() else { fail pgo_eof(hdr_off + 1) }
+        let .Some(m2) = r.u8() else { fail pgo_eof(hdr_off + 2) }
+        let .Some(m3) = r.u8() else { fail pgo_eof(hdr_off + 3) }
+        if m0 != PGO_MAGIC[0] || m1 != PGO_MAGIC[1] || m2 != PGO_MAGIC[2] || m3 != PGO_MAGIC[3] {
+            fail backend.ir.DecodeError { offset: hdr_off, msg: "bad BBPG magic" }
+        }
+        let ver_off = r.pos()
+        let ver = pgo_read_u32(mut r)?
+        if ver == PGO_VERSION_V1 {
+            pgo_parse_v1_chunk(mut r, mut prof, mut ing)?
+        } else if ver == PGO_VERSION_V2 {
+            pgo_parse_v2_chunk(mut r, mut prof, mut ing, hdr_off)?
+        } else {
+            fail backend.ir.DecodeError { offset: ver_off, msg: "unsupported BBPG version $ver" }
+        }
+    }
+    pgo_finalize_parse(mut prof, mut ing)
+    let hc = pgo_compute_hot_cutoff(prof.records.view_of())
+    prof.hot_cutoff = hc
+    prof
+}
+
+/// Compute the profile-summary hot block-count cutoff in O(N) using a
+/// 64-bucket `log2` histogram over merged non-zero block counts.
+/// Walks from bucket 63 down to 0 until cumulative count reaches
+/// `PGO_HOT_PCT_PPM / 1_000_000` of the total, floored at `PGO_HOT_LOOP_MIN`.
+priv fn pgo_compute_hot_cutoff(records: [PgoRecord]) -> u64 {
+    if PGO_HOT_PCT_PPM >= PGO_PPM_DENOM {
+        return PGO_HOT_LOOP_MIN
+    }
+    let buckets = Vec.with_capacity<u64>(64)
+    for _ in 0..64 {
+        buckets.push(0)
+    }
+    let total: u64 = 0
+    let shift: u64 = 0
+    for ri in 0..records.len() {
+        if records[ri].mode == .WarmColdOnly { continue }
+        let nb = records[ri].nblocks.to_u64()
+        let clen = records[ri].counts.len()
+        let nc = if nb < clen { nb } else { clen }
+        for ci in 0..nc {
+            let c = records[ri].counts[ci]
+            if c == 0 { continue }
+            let b = 63 - std.u64.leading_zeros(c)
+            let sc: u64 = if shift >= 64 { 0 } else { c >> shift }
+            while sc > PGO_U64_MAX - total {
+                shift += 1
+                let new_total: u64 = 0
+                for k in 0..64 {
+                    let hv = buckets[k] >> 1
+                    buckets[k] = hv
+                    new_total += hv
+                }
+                total = new_total
+                sc = if shift >= 64 { 0 } else { c >> shift }
+            }
+            let prev = buckets[b]
+            buckets[b] = prev + sc
+            total += sc
+        }
+    }
+    if total == 0 {
+        return PGO_HOT_LOOP_MIN
+    }
+    let target = (total / PGO_PPM_DENOM) * PGO_HOT_PCT_PPM +
+        ((total % PGO_PPM_DENOM) * PGO_HOT_PCT_PPM + (PGO_PPM_DENOM - 1)) / PGO_PPM_DENOM
+    let acc: u64 = 0
+    let one: u64 = 1
+    let bi: u64 = 64
+    while bi > 0 {
+        bi -= 1
+        let bs = buckets[bi]
+        if bs == 0 { continue }
+        acc += bs
+        if acc >= target {
+            let cut = one << bi
+            return if cut > PGO_HOT_LOOP_MIN { cut } else { PGO_HOT_LOOP_MIN }
+        }
+    }
+    PGO_HOT_LOOP_MIN
+}
+
+priv fn pgo_v2_lower(
+    records: [PgoRecord],
+    v2: [PgoTagIdx],
+    body: PgoV2BodyKey,
+    kind: PgoNameKind,
+    name: str,
+) -> u64 {
+    let tag = body.digest.w0
+    std.slice.partition_point(v2, { e =>
+        if e.tag != tag {
+            e.tag < tag
+        } else {
+            pgo_cmp_v2_probe(records[e.idx.to_u64()], body, kind, name) is .Less
+        }
+    })
+}
+
+@inline
+priv fn pgo_v2_entry_has_body(records: [PgoRecord], e: PgoTagIdx, body: PgoV2BodyKey) -> bool {
+    e.tag == body.digest.w0 && pgo_v2_rec_body(records[e.idx.to_u64()]) == body
+}
+
+priv fn pgo_find_v2(
+    records: [PgoRecord],
+    v2: [PgoTagIdx],
+    body: PgoV2BodyKey,
+    kind: PgoNameKind,
+    name: str,
+) -> Option<u64> {
+    let off = pgo_v2_lower(records, v2, body, kind, name)
+    if off < v2.len() {
+        let e = v2[off]
+        if e.tag == body.digest.w0 &&
+            pgo_cmp_v2_probe(records[e.idx.to_u64()], body, kind, name) is .Equal {
+            return .Some(e.idx.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn pgo_find_v1(
+    records: [PgoRecord],
+    v1: [PgoTagIdx],
+    cfg_hash: u64,
+    nblocks: u32,
+    name: str,
+) -> Option<u64> {
+    let lo = std.slice.partition_point(v1, { e =>
+        if e.tag != cfg_hash {
+            e.tag < cfg_hash
+        } else {
+            pgo_cmp_v1_probe(records[e.idx.to_u64()], cfg_hash, nblocks, name) is .Less
+        }
+    })
+    if lo < v1.len() {
+        let e = v1[lo]
+        if e.tag == cfg_hash &&
+            pgo_cmp_v1_probe(records[e.idx.to_u64()], cfg_hash, nblocks, name) is .Equal {
+            return .Some(e.idx.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn pgo_has_name(records: [PgoRecord], by_name: [PgoTagIdx], name: str) -> bool {
+    if by_name.is_empty() { return false }
+    let tag = pgo_name_tag(name)
+    let lo = std.slice.partition_point(by_name, { e =>
+        if e.tag != tag {
+            e.tag < tag
+        } else {
+            std.text.cmp(records[e.idx.to_u64()].name, name) is .Less
+        }
+    })
+    if lo < by_name.len() {
+        let e = by_name[lo]
+        return e.tag == tag && std.text.cmp(records[e.idx.to_u64()].name, name) is .Equal
+    }
+    false
+}
+
+/// Look up a matching record for `name` and `key` using `prof.index`.
+/// For v2, prefers an exact `(name, content_hash, cfg_hash, nblocks, nedges)`
+/// match (so identical-body wrappers keep separate counts when `has_names` is
+/// set), then falls back to a unique `(content_hash, cfg_hash, nblocks, nedges)`
+/// match (for rename-resilient and nameless profiles), preferring `.Full` over
+/// `.WarmColdOnly`. Falls back to v1 `(name, cfg_hash, nblocks)` when present.
+/// Performs `O(log N)` index comparisons (each name comparison scales with name
+/// length) and probes `by_name` only on a miss to distinguish `.Stale` from
+/// `.Missing`.
+priv fn pgo_lookup_record(prof: PgoProfile, name: str, key: PgoKey) -> PgoLookup {
+    let records = prof.records.view_of()
+    if !prof.index.by_v2.is_empty() && key.nblocks <= PGO_MAX_U32 && key.nedges <= PGO_MAX_U32 {
+        let full_body = PgoV2BodyKey {
+            digest: pgo_digest_key(key.content_hash),
+            cfg_hash: key.cfg_hash_v2,
+            nblocks: key.nblocks.to_u32(),
+            nedges: key.nedges.to_u32(),
+            mode: pgo_mode_tag(.Full),
+        }
+        let wc_body = full_body
+        wc_body.mode = pgo_mode_tag(.WarmColdOnly)
+        let v2 = prof.index.by_v2.view_of()
+        let v2_len = v2.len()
+        // `mode` is 0 (.Full) or 1 (.WarmColdOnly), so `wc_body` immediately
+        // follows `full_body` in `by_v2` with no key strictly between them.
+        let pos = pgo_v2_lower(records, v2, full_body, .Nameless, "")
+        if pos < v2_len && v2[pos].tag == full_body.digest.w0 {
+            if pgo_v2_entry_has_body(records, v2[pos], full_body) {
+                let first_i = v2[pos].idx.to_u64()
+                if pos + 1 == v2_len || !pgo_v2_entry_has_body(records, v2[pos + 1], full_body) {
+                    // Unique .Full body: exact name wins immediately; otherwise
+                    // an exact-name .WarmColdOnly record still beats fallback.
+                    if pgo_cmp_v2_probe(records[first_i], full_body, .Named, name) is .Equal {
+                        return .Matched(first_i)
+                    }
+                    let next = pos + 1
+                    if next < v2_len && pgo_v2_entry_has_body(records, v2[next], wc_body) {
+                        let wt = v2[next..v2_len]
+                        if pgo_find_v2(records, wt, wc_body, .Named, name) is .Some(wi) {
+                            return .Matched(wi)
+                        }
+                    }
+                    return .Matched(first_i)
+                }
+                // Two or more .Full records share this body: only exact named
+                // matches succeed (do not fall back to .WarmColdOnly).
+                if pgo_find_v2(records, v2[pos..v2_len], full_body, .Named, name) is .Some(fi) {
+                    return .Matched(fi)
+                }
+                if pgo_find_v2(records, v2[pos..v2_len], wc_body, .Named, name) is .Some(wi) {
+                    return .Matched(wi)
+                }
+            } else if pgo_v2_entry_has_body(records, v2[pos], wc_body) {
+                // Zero .Full records and at least one .WarmColdOnly record.
+                if pos + 1 == v2_len || !pgo_v2_entry_has_body(records, v2[pos + 1], wc_body) {
+                    return .Matched(v2[pos].idx.to_u64())
+                }
+                if pgo_find_v2(records, v2[pos..v2_len], wc_body, .Named, name) is .Some(wi) {
+                    return .Matched(wi)
+                }
+            }
+        }
+    }
+
+    if !prof.index.by_v1.is_empty() && key.nblocks <= PGO_MAX_U32 {
+        let v1 = prof.index.by_v1.view_of()
+        if pgo_find_v1(records, v1, key.cfg_hash_v1, key.nblocks.to_u32(), name) is .Some(ri) {
+            return .Matched(ri)
+        }
+    }
+
+    if pgo_has_name(records, prof.index.by_name.view_of(), name) { .Stale } else { .Missing }
+}
+
+/// Encode `then_cnt / (then_cnt + else_cnt)` as `layout.blood`'s `BrIf.extra`
+/// probability (`1..=255` out of `256`, or `0` when both counts are zero).
+priv fn pgo_then_prob(then_cnt: u64, else_cnt: u64) -> u8 {
+    if then_cnt == 0 && else_cnt == 0 { return 0 }
+    let t = then_cnt
+    let e = else_cnt
+    let limit = PGO_U64_MAX >> 9
+    while t > limit || e > limit {
+        t = t >> 1
+        e = e >> 1
+    }
+    let total = t + e
+    if total == 0 { return 0 }
+    let p = (t * 256 + total / 2) / total
+    let clamped = if p < 1 { 1 } else if p > 255 { 255 } else { p }
+    clamped.to_u8()
+}
+
+priv fn pgo_is_single_pred(f: backend.ir.Func, fg: backend.ir.FlowGraph, b: backend.ir.BlockId) -> bool {
+    b.id != f.entry.id && fg.preds(b).len() == 1
+}
+
+/// True when `blk` ends in a `BrIf` to two distinct reachable successors whose
+/// then-edge count cannot be deduced uniquely from block counts alone (neither
+/// successor is a non-entry single-predecessor block). Shared by instrumentation
+/// and profile application so edge-counter indices cannot drift.
+priv fn pgo_brif_needs_edge_counter(fg: backend.ir.FlowGraph, f: backend.ir.Func, blk: backend.ir.BlockId) -> bool {
+    let .Some(tid) = f.block_term(blk) else { return false }
+    let term = f.insts[tid.idx()]
+    if term.op != .BrIf { return false }
+    let ne = f.edges.len()
+    if term.b.to_u64() >= ne || term.c.to_u64() >= ne { return false }
+    let tb = f.edges[term.b.to_u64()].target
+    let eb = f.edges[term.c.to_u64()].target
+    if tb.id == eb.id { return false }
+    if !fg.is_reachable(tb) || !fg.is_reachable(eb) { return false }
+    !pgo_is_single_pred(f, fg, tb) && !pgo_is_single_pred(f, fg, eb)
+}
+
+priv fn pgo_count_edge_counters(fg: backend.ir.FlowGraph, f: backend.ir.Func) -> u64 {
+    let n: u64 = 0
+    for ri in 0..fg.rpo.len() {
+        if pgo_brif_needs_edge_counter(fg, f, fg.rpo[ri]) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn pgo_can_warm_cold(eff_attrs: u64) -> bool {
+    (eff_attrs & (backend.ir.FATTR_PGO_SYNTH | backend.ir.FATTR_NORETURN)) == 0
+}
+
+/// Return true when `blk` traps, is unreachable, contains a `CALL_NORETURN`
+/// call, or reaches such a block via up to 4 unconditional `.Jump` hops.
+priv fn pgo_is_terminal_block(f: backend.ir.Func, blk: backend.ir.BlockId) -> bool {
+    let nblocks = f.blocks.len()
+    let ninsts = f.insts.len()
+    let nedges = f.edges.len()
+    let cur = blk
+    for _ in 0..5 {
+        if cur.is_none() { return false }
+        let bi = cur.idx()
+        if bi >= nblocks { return false }
+        if f.block_ends_trap(cur) { return true }
+        let binsts = f.blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let idx = binsts[ii].idx()
+            if idx >= ninsts { continue }
+            let inst = f.insts[idx]
+            if (inst.op == .Call || inst.op == .CallIndirect) &&
+                (inst.flags & backend.ir.CALL_NORETURN) != 0 {
+                return true
+            }
+        }
+        let .Some(tid) = f.block_term(cur) else { return false }
+        let term = f.insts[tid.idx()]
+        if term.op == .Trap || term.op == .Unreachable { return true }
+        if term.op != .Jump { return false }
+        let ei = term.a.to_u64()
+        if term.a == backend.ir.NONE || ei >= nedges { return false }
+        let next = f.edges[ei].target
+        if next.id == cur.id { return false }
+        cur = next
+    }
+    false
+}
+
+priv fn pgo_apply_func(
+    mut f: backend.ir.Func,
+    fg: backend.ir.FlowGraph,
+    counts: [u64],
+    edge_counts: [u64],
+    mode: PgoApplyMode,
+    hot_cutoff: u64,
+) -> (PgoFuncHeat, u64) {
+    let nb = fg.rpo.len()
+    if nb == 0 || counts.len() != nb { return (.Zero, 0) }
+
+    let max_cnt: u64 = 0
+    for ri in 0..nb {
+        if counts[ri] > max_cnt { max_cnt = counts[ri] }
+    }
+    if max_cnt == 0 {
+        // In a non-trivial profile, lower unexecuted functions to weight 1 so
+        // ThinLTO skips non-tiny imports into them without setting FATTR_COLD
+        // or Block.cold (which would discount their body cost in the inliner).
+        if !mode.prof_active || !mode.mark_zero_blocks { return (.Zero, 0) }
+        let changed = false
+        let zero_w = backend.ir.Freq.from_u32(backend.ir.PGO_WEIGHT_ZERO)
+        for ri in 0..nb {
+            let bi = fg.rpo[ri].idx()
+            if f.blocks[bi].weight != zero_w {
+                f.blocks[bi].weight = zero_w
+                changed = true
+            }
+        }
+        if changed { f.bump() }
+        return (.Zero, 0)
+    }
+
+    if mode.profile_mode == .WarmColdOnly {
+        // WarmColdOnly (e.g. test runs): record only zero/cold vs warm blocks;
+        // leave executed blocks' weights unset so static loop-depth heuristics
+        // stay intact, and never stamp FATTR_PGO_REAL, FATTR_PGO_HOT, or
+        // BrIf.extra branch skew.
+        let changed = false
+        let zero_w = backend.ir.Freq.from_u32(backend.ir.PGO_WEIGHT_ZERO)
+        let unset_w = backend.ir.Freq.unset()
+        for ri in 0..nb {
+            let blk = fg.rpo[ri]
+            let bi = blk.idx()
+            let c = counts[ri]
+            if c == 0 {
+                if !mode.mark_zero_blocks { continue }
+                if f.blocks[bi].weight != zero_w {
+                    f.blocks[bi].weight = zero_w
+                    changed = true
+                }
+                if mode.prof_active && !f.blocks[bi].cold {
+                    f.blocks[bi].cold = true
+                    changed = true
+                }
+            } else {
+                if f.blocks[bi].weight != unset_w {
+                    f.blocks[bi].weight = unset_w
+                    changed = true
+                }
+                if mode.can_warm_cold && f.blocks[bi].cold && !pgo_is_terminal_block(f, blk) {
+                    f.blocks[bi].cold = false
+                    changed = true
+                }
+            }
+        }
+        if changed { f.bump() }
+        return (.Warm, 0)
+    }
+
+    let entry_ri = fg.rpo_pos[f.entry.idx()].to_u64()
+    let entry_cnt: u64 = if entry_ri < nb { counts[entry_ri] } else { 0 }
+    let is_hot = max_cnt >= hot_cutoff || (hot_cutoff == PGO_HOT_LOOP_MIN && entry_cnt >= PGO_HOT_ENTRY_MIN)
+
+    let changed = false
+    for ri in 0..nb {
+        let blk = fg.rpo[ri]
+        let bi = blk.idx()
+        let c = counts[ri]
+        if !mode.mark_zero_blocks && c == 0 { continue }
+        let nw = backend.ir.pgo_scale_count(c, hot_cutoff)
+        if f.blocks[bi].weight != nw {
+            f.blocks[bi].weight = nw
+            changed = true
+        }
+        if c == 0 && is_hot && !f.blocks[bi].cold {
+            f.blocks[bi].cold = true
+            changed = true
+        } else if mode.can_warm_cold && f.blocks[bi].cold && c > 0 &&
+            (c >= hot_cutoff || c > entry_cnt / 64) && !pgo_is_terminal_block(f, blk) {
+            f.blocks[bi].cold = false
+            changed = true
+        }
+    }
+
+    let has_edge_cnts = !edge_counts.is_empty()
+    let edge_idx: u64 = 0
+    let edge_probs: u64 = 0
+    let ne = f.edges.len()
+    for ri in 0..nb {
+        let blk = fg.rpo[ri]
+        let needs_edge = pgo_brif_needs_edge_counter(fg, f, blk)
+        let cur_edge_idx = edge_idx
+        if needs_edge { edge_idx += 1 }
+        let bc = counts[ri]
+        if !mode.mark_zero_blocks && bc == 0 { continue }
+        let .Some(tid) = f.block_term(blk) else { continue }
+        let term = f.insts[tid.idx()]
+        if term.op != .BrIf { continue }
+        if term.b.to_u64() >= ne || term.c.to_u64() >= ne { continue }
+        let tb = f.edges[term.b.to_u64()].target
+        let eb = f.edges[term.c.to_u64()].target
+        if tb.id == eb.id { continue }
+        if !fg.is_reachable(tb) || !fg.is_reachable(eb) { continue }
+
+        let t_single = pgo_is_single_pred(f, fg, tb)
+        let e_single = pgo_is_single_pred(f, fg, eb)
+        let t_ri = fg.rpo_pos[tb.idx()].to_u64()
+        let e_ri = fg.rpo_pos[eb.idx()].to_u64()
+        if t_ri >= nb || e_ri >= nb { continue }
+
+        let tc = counts[t_ri]
+        let ec = counts[e_ri]
+        let prob: u8 = if needs_edge && has_edge_cnts && cur_edge_idx < edge_counts.len() {
+            // Clamp against non-atomic counter races or u64 saturation.
+            let raw_tc = edge_counts[cur_edge_idx]
+            let etc = if raw_tc > bc { bc } else { raw_tc }
+            let ep = pgo_then_prob(etc, bc - etc)
+            if ep != 0 { edge_probs += 1 }
+            ep
+        } else if t_single && e_single {
+            pgo_then_prob(tc, ec)
+        } else if t_single {
+            // Clamp against non-atomic counter races or u64 saturation.
+            let ctc = if tc > bc { bc } else { tc }
+            pgo_then_prob(ctc, bc - ctc)
+        } else if e_single {
+            let cec = if ec > bc { bc } else { ec }
+            pgo_then_prob(bc - cec, cec)
+        } else if bc > 0 && tc <= bc / 512 && ec >= bc - tc {
+            // Even when both successors are join targets, edge(blk -> tb) <= tc
+            // <= bc / 512, so the rounded then-probability out of 256 is 1.
+            1
+        } else if bc > 0 && ec <= bc / 512 && tc >= bc - ec {
+            // Symmetrically, edge(blk -> eb) <= ec <= bc / 512 gives 255.
+            255
+        } else {
+            // Both successors are join targets (or counts are inconsistent): clear stale hint if executed.
+            0
+        }
+        if (prob != 0 || bc > 0) && f.insts[tid.idx()].extra != prob {
+            f.insts[tid.idx()].extra = prob
+            changed = true
+        }
+    }
+
+    if changed { f.bump() }
+    let heat: PgoFuncHeat = if is_hot { .Hot } else { .Warm }
+    (heat, edge_probs)
+}
+
+/// Count functions in `m` eligible for PGO instrumentation and matching.
+priv fn pgo_eligible_count(m: backend.ir.Module) -> u64 {
+    let total: u64 = 0
+    for fi in 0..m.funcs.len() {
+        if !pgo_is_eligible(m, fi) { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        if !f.blocks.is_empty() && !f.entry.is_none() {
+            total += 1
+        }
+    }
+    total
+}
+
+/// Apply parsed PGO counts to matching functions in `m` and return match and
+/// staleness counts. Records whose `cfg_hash` or `nblocks` do not match are
+/// ignored and counted under `stale_hash` when `name` is present in `prof`.
+pub fn pgo_apply_stats(mut m: backend.ir.Module, prof: PgoProfile) -> PgoStats {
+    let all_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let keep_mask: u64 = all_u64 ^ (backend.ir.FATTR_PGO_ZERO | backend.ir.FATTR_PGO_HOT | backend.ir.FATTR_PGO_REAL)
+    if prof.records.is_empty() {
+        let elig = pgo_eligible_count(m)
+        if elig > 0 {
+            for fi in 0..m.funcs.len() {
+                if !pgo_is_eligible(m, fi) { continue }
+                let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+                let .Some(f) = bopt else { continue }
+                if !f.blocks.is_empty() && !f.entry.is_none() {
+                    m.funcs[fi].attrs = m.funcs[fi].attrs & keep_mask
+                    f.attrs = f.attrs & keep_mask
+                }
+                m.funcs[fi].body = .Some(move f)
+            }
+        }
+        return PgoStats {
+            eligible: elig,
+            matched: 0,
+            stale_hash: 0,
+            missing: elig,
+            hot_funcs: 0,
+            zero_funcs: 0,
+            hot_cutoff: 0,
+            edge_probs: 0,
+        }
+    }
+    let has_v1 = !prof.index.by_v1.is_empty()
+    let has_v2 = !prof.index.by_v2.is_empty()
+    let nf = m.funcs.len()
+    let fg = backend.ir.FlowGraph.new()
+    let gcache = pgo_global_cache_new()
+    let full_active = prof.total_count > PGO_COLD_PROF_MIN
+    let wc_active = prof.wc_total_count > PGO_COLD_PROF_MIN
+    let hot_cutoff = prof.hot_cutoff
+    let stats = PgoStats.zero()
+    stats.hot_cutoff = hot_cutoff
+    for fi in 0..nf {
+        let elig = pgo_is_eligible(m, fi)
+        let is_ae = !elig && m.funcs[fi].linkage == .AvailableExternally &&
+            (m.funcs[fi].attrs & (backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_PGO_SYNTH)) == 0 &&
+            !m.funcs[fi].name.starts_with("llvm.")
+        if !elig && !is_ae { continue }
+        let fname = m.funcs[fi].name.clone()
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        if !f.blocks.is_empty() && !f.entry.is_none() && (elig || (f.attrs & backend.ir.FATTR_PGO_SYNTH) == 0) {
+            if elig { stats.eligible += 1 }
+            fg.compute_into(f)
+            let nb = fg.rpo.len()
+            let pre_attrs = m.funcs[fi].attrs | f.attrs
+            let h_v1: u64 = if has_v1 { pgo_cfg_hash(fname, f, fg) } else { 0 }
+            let ne_cnt: u64 = if has_v2 { pgo_count_edge_counters(fg, f) } else { 0 }
+            let h_v2: u64 = if has_v2 { pgo_cfg_hash_v2(f, fg, ne_cnt) } else { 0 }
+            let ch: [u8; 32] = if has_v2 {
+                pgo_content_hash(m, fi.to_u32(), f, fg, pre_attrs, mut gcache)
+            } else {
+                pgo_zero_hash()
+            }
+            let key = PgoKey {
+                cfg_hash_v1: h_v1,
+                cfg_hash_v2: h_v2,
+                nblocks: nb,
+                nedges: ne_cnt,
+                content_hash: ch,
+            }
+            if elig {
+                m.funcs[fi].attrs = m.funcs[fi].attrs & keep_mask
+                f.attrs = f.attrs & keep_mask
+            }
+            match pgo_lookup_record(prof, fname, key) {
+                .Matched(rec_i) => {
+                    let all_counts = prof.records[rec_i].counts.view_of()
+                    let rec_nb = prof.records[rec_i].nblocks.to_u64()
+                    let rec_ne: u64 = if prof.records[rec_i].version == PGO_VERSION_V2 {
+                        prof.records[rec_i].nedges.to_u64()
+                    } else {
+                        0
+                    }
+                    let blk_counts = all_counts[0..rec_nb]
+                    let edge_counts = all_counts[rec_nb..rec_nb + rec_ne]
+                    let eff_attrs = m.funcs[fi].attrs | f.attrs
+                    let rec_mode = prof.records[rec_i].mode
+                    let rec_active = if rec_mode == .WarmColdOnly { wc_active } else { full_active }
+                    let mode = PgoApplyMode {
+                        prof_active: rec_active,
+                        mark_zero_blocks: elig,
+                        can_warm_cold: pgo_can_warm_cold(eff_attrs),
+                        profile_mode: rec_mode,
+                    }
+                    let (heat, ep) = pgo_apply_func(mut f, fg, blk_counts, edge_counts, mode, hot_cutoff)
+                    if elig || heat != .Zero {
+                        if elig {
+                            stats.matched += 1
+                            stats.edge_probs += ep
+                        } else {
+                            m.funcs[fi].attrs = m.funcs[fi].attrs & keep_mask
+                            f.attrs = f.attrs & keep_mask
+                        }
+                        if rec_mode == .Full && (eff_attrs & backend.ir.FATTR_PGO_SYNTH) == 0 {
+                            m.funcs[fi].attrs = m.funcs[fi].attrs | backend.ir.FATTR_PGO_REAL
+                            f.attrs = f.attrs | backend.ir.FATTR_PGO_REAL
+                        }
+                        match heat {
+                            .Hot => {
+                                if elig { stats.hot_funcs += 1 }
+                                if (eff_attrs & backend.ir.FATTR_NORETURN) == 0 {
+                                    m.funcs[fi].attrs = m.funcs[fi].attrs | backend.ir.FATTR_PGO_HOT
+                                    f.attrs = f.attrs | backend.ir.FATTR_PGO_HOT
+                                }
+                            }
+                            .Zero => {
+                                stats.zero_funcs += 1
+                                if rec_active && nb > 0 && blk_counts.len() == nb {
+                                    m.funcs[fi].attrs = m.funcs[fi].attrs | backend.ir.FATTR_PGO_ZERO
+                                    f.attrs = f.attrs | backend.ir.FATTR_PGO_ZERO
+                                }
+                            }
+                            .Warm => {}
+                        }
+                    }
+                }
+                .Stale => { if elig { stats.stale_hash += 1 } }
+                .Missing => { if elig { stats.missing += 1 } }
+            }
+        }
+        m.funcs[fi].body = .Some(move f)
+    }
+    stats
+}
+
+/// Apply parsed PGO counts to matching functions in `m`.
+/// Records whose `cfg_hash` or `nblocks` do not match are ignored.
+/// Returns the number of matched functions.
+priv fn pgo_apply(mut m: backend.ir.Module, prof: PgoProfile) -> u64 {
+    pgo_apply_stats(mut m, prof).matched
+}
+
+/// True when `bw` is `PGO_WEIGHT_ZERO` (1) and counts as cold for `entry_w`.
+@inline(always)
+priv fn pgo_zero_weight_is_cold(bw: u32, entry_w: u64, real_pgo: bool) -> bool {
+    bw == backend.ir.PGO_WEIGHT_ZERO && (real_pgo || entry_w == 1 || entry_w >= 64)
+}

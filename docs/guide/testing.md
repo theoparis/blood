@@ -24,6 +24,11 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
   `t.path()`, `t.join(rel)`, `close(move t)`, `keep(move t) -> str`.
 - `provide { std.sys.MemFs }`: in-memory `std.sys.Fs`; owned `std.r#test.MemFs.new()` has `write`,
   `read_text`, `list`, `remove_tree`.
+- Crash sweeps: `provide { std.sim.SimDisk, std.sys.SimFs, Target }` (`std.sim.CutSweepTarget`
+  layer: `setup`, `run`, `verify`, `needs { std.sys.Fs }`), call `std.sim.sim_fs_cut_sweep()?`.
+  Replays power loss after `run` and before/after each mutating `Fs` edge (cuts fail with
+  `IoError`). `CutSweep`: `baseline()`, `passed()`, `edges()`, `checks()`, `first_bad()`
+  (`(0, true)` = post-`run`). See `blood show --docs std.sim.sim_fs_cut_sweep`.
 - Fresh per `provide`: `std.sys.Clock.Test`, `Env.Test`, `Stdio.Capture`, via
   `Clock.TestControl`, `Env.TestControl`, `Stdio.CaptureControl`. Stateless: `Clock.Fixed`,
   `Stdio.{Null,BrokenPipe,Full}`, `Random.Fixed`, `Fs.Empty`.

@@ -4,8 +4,8 @@ The recursive filesystem watcher behind a live file index, in pure Blood with **
 every OS**. Linux uses `inotify` + `epoll`, FreeBSD uses native `inotify` + `poll`, Windows uses `ReadDirectoryChangesExW` (with
 automatic per-root fallback to `ReadDirectoryChangesW`) + a private IOCP, and macOS uses
 `FSEvents` on a serial `dispatch` queue, all routed through `std/sys/pal/watch.blood` and
-`std/sys/pal/watch/{linux,linux_guard,freebsd,windows,darwin}.blood` under
-`std.sys.Fs`.
+`std/sys/pal/watch/{linux,linux_guard,freebsd,windows,darwin}.blood` under `std.sys.Fs` (plus
+`std.os.Libc` for the Linux raw-descriptor helpers and `Watch`/`LinuxWatch` I/O operations).
 
 ## Architecture
 
@@ -49,8 +49,10 @@ automatic per-root fallback to `ReadDirectoryChangesW`) + a private IOCP, and ma
   lone-surrogate replacement (`U+FFFD`), ancestor-prefix `walk.Ignore` pruning, parent-directory
   `MODIFIED` suppression, `:stream` ADS filtering, `STATUS_NOTIFY_ENUM_DIR` overflow recovery,
   root delete / silent root-rename handling, and zero-UAF `CancelIoEx` + IOCP drain teardown.
-- **`pkg/watch/cabi/ffi.blood`** (nested `watch.cabi` package): OS-agnostic C11 `@export` wire ABI (`blood_watch_*`), providing `std.os.Libc`, `std.sys.SystemFs`, and `std.sys.Clock.Live` (with `std.os.Libc` used by
-  `blood_watch_next` / `next_into`).
+- **`pkg/watch/cabi/ffi.blood`** (nested `watch.cabi` package): OS-agnostic C11 `@export` wire ABI
+  (`blood_watch_*`), providing `std.os.Libc`, `std.sys.SystemFs`, and `std.sys.Clock.Live` across
+  `blood_watch_open`, `blood_watch_next`, `blood_watch_count` (handle release), and
+  `blood_watch_close`.
 
 ## API
 
@@ -71,7 +73,9 @@ while true {
 }
 ```
 
-- `Watch` is `linear` and must be consumed on every path via `watch.Watch.close(move w)` (`needs { std.sys.Fs }`), so register `defer watch.Watch.close(move w)` immediately after `Watch.open`.
+- `Watch` is `linear` and must be consumed on every path via `watch.Watch.close(move w)`
+  (`needs { std.os.Libc, std.sys.Fs }`), so register `defer watch.Watch.close(move w)` immediately
+  after `Watch.open`.
 - `Watch.count()` reports live kernel watches (`DirSlab.count()` on Linux; live attached root
   handles on Windows; live `FSEvents` streams on macOS).
 - `Watch.next_batch` enforces the caller deadline before spinning on pending coalesced events
@@ -88,7 +92,8 @@ blood-dev ci refusals --suite watch --blood path/to/blood  # each fixture must b
 
 `refusals/` holds code `blood check` must refuse (unloaded here): reaching the PAL's private
 `dlsym` wrapper or `DarwinWatchHandles` fields, forging or passing a raw `u64` for a
-`DarwinWatchCtx` or `WinWatchCell`, and stopping or freeing a stream or cell without `std.sys.Fs`.
+`DarwinWatchCtx` or `WinWatchCell`, stopping or freeing a stream or cell without `std.sys.Fs`,
+and calling Linux descriptor helpers without `std.os.Libc`.
 
 ## C11 ABI
 

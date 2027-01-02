@@ -1,0 +1,722 @@
+namespace blood.query;
+
+// Canonical ordinal renumbering and cold-rank SCC ordering for cold installs.
+/// Whether a cold install renumbers its ordinals canonically (`canonical_install`): a cold
+/// reconcile wave (unseeded or seeded from a mounted `std.proof` sysroot, selection or not),
+/// except a library proof, which keeps its pinned member prefix on the barrier loop and calls
+/// `canonicalize_cache` directly before building proof hints, and a foreign borrow, whose ordinals
+/// continue a borrowed base. On a seeded wave (`cache.seed is .Some`), ordinals up to
+/// `max(seed_base, prefix)` stay pinned so the immutable `std.proof` image and `prefix_mask` never
+/// shift. Only a wave this admits may settle in completion order (`run_frontier_dag`), so every DAG
+/// wave that installs a seal is canonicalized.
+priv fn canonical_cold(cache: Cache, wave: Wave) -> bool {
+    wave.reconcile && cache.parent is .None && !cache.certifying && !cache.foreign
+}
+
+/// Chunk size capped to at most `workers` chunks so `par_for_chunks_mut` honors the caller's
+/// worker budget, or `0` when the work stays serial (`workers < 2` or `n < min_n`).
+priv fn canonical_chunk(n: u64, min_n: u64, workers: u64) -> u64 {
+    if workers < 2 || n < min_n { return 0 }
+    (n + workers - 1) / workers
+}
+
+/// Renumber a cold install's ordinals canonically before anything is written
+/// (`OrdinalInterner.canonicalize`), so a wave that settled its products in any order, at any
+/// pool width, seals the same rows, reads, answer blocks and interner. What was interned before
+/// the wave ran (`OrdinalInterner.seed_base`: the pinned prefix, then the roots it pinned)
+/// keeps its numbers, and so does every row of it. Even when no new ordinals were interned
+/// (`remap` is empty), each row's memos, reads, group links, and resident rings are still sorted
+/// and closed canonically so completion order never leaks into serialized pages. With `workers`
+/// above one on a native pool, the interner's keys and hashes and the rows' memos and links are
+/// worked out across it.
+priv fn canonical_install(mut cache: Cache, wave: Wave, workers: u64) {
+    if !canonical_cold(cache, wave) { return }
+    canonicalize_cache(mut cache, wave, workers)
+}
+
+/// Renumber ordinals above `max(cache.ordinals.seed_base, cache.ordinals.prefix)`, remap cache
+/// rows and dirty pages, sort each row's memos, reads, and group links, close resident rings, and
+/// recompute cold ranks when `wave.defer_cold_ranks` is set.
+priv fn canonicalize_cache(mut cache: Cache, wave: Wave, workers: u64) {
+    let budget = std.num.min(workers, dag_pool_width())
+    let (base, remap) = if cache.certifying {
+        cache.ordinals.canonicalize(budget)
+    } else {
+        intern_canonicalize_with_rows(mut cache.ordinals, budget, cache.rows.view_of())
+    }
+    let map = remap.view_of()
+    let seeded = cache.seed is .Some(_)
+    let prefix = cache.ordinals.prefix
+    let boundary_dirty = cache.seed_boundary_dirty
+    cache.seed_boundary_dirty = false
+    let check_boundary = seeded && prefix != 0u32
+    let boundary_page = if check_boundary { pg_page_of(prefix) } else { 0u32 }
+    if remap.len() != 0 {
+        let dirty = Set.with_capacity<u32>(cache.dirty.len())
+        cache.index = Map.with_capacity<u32, u64>(cache.rows.len())
+        for i in 0..cache.rows.len() {
+            let old = cache.rows[i].ordinal
+            let ordinal = remap_ordinal(old, base, map)
+            let old_page = pg_page_of(old)
+            if cache.dirty.contains(old_page) {
+                // Compare against `prefix` (not `base`, which may advance via `seed_base` for rows
+                // created before `run_frontier`): every non-vacant row above `prefix` is new, while
+                // a `<= prefix` row on `boundary_page` stays dirty only if `pg_mark` hit it.
+                let keep = if old <= prefix {
+                    !check_boundary || old_page != boundary_page || boundary_dirty
+                } else {
+                    !seeded || !pg_vacant(cache.rows[i])
+                }
+                if keep { let _ = dirty.insert(pg_page_of(ordinal)) }
+            }
+            cache.rows[i].ordinal = ordinal
+            cache.index.insert(ordinal, i)
+        }
+        cache.dirty = move dirty
+        cache.library = remap_ordinal(cache.library, base, map)
+    }
+    canonical_rows(mut cache.rows, base, map, budget)
+    let _ = canonical_rings(mut cache)
+    if wave.defer_cold_ranks {
+        canonical_ranks(mut cache, wave.produced, wave.prefix_obs_deps, budget)
+    }
+}
+
+/// Before `retire_target_readers` inspects `cache.dirty` on a seeded canonical cold wave, load and
+/// mark the shared `pg_page_of(prefix)` boundary page whenever `prefix` does not end on a page
+/// boundary, `prefix_mask` names a task on that page, and at least one non-vacant row was created
+/// above `prefix`. That keeps `retire_seeded_target_readers`'s `any_clean` decision independent of
+/// which ordinal was assigned `prefix + 1` before `canonicalize_cache`, and ensures any stripped
+/// prefix row on that page stays dirty after remapping.
+priv fn prepare_seeded_boundary_page(
+    mut cache: Cache,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if !(cache.seed is .Some(_)) { return }
+    let prefix = cache.ordinals.prefix
+    if prefix == 0u32 || prefix % PG_ROWS == 0u32 { return }
+    let boundary_page = pg_page_of(prefix)
+    let has_masked = match cache.prefix_mask {
+        .Seeded { words } => for w in words.view_of() {
+            if pg_page_of(w >> 4u32) == boundary_page { break true }
+        } else { false }
+        _ => false
+    }
+    if !has_masked { return }
+    let has_new = for i in 0..cache.rows.len() {
+        if cache.rows[i].ordinal > prefix && !pg_vacant(cache.rows[i]) { break true }
+    } else { false }
+    if !has_new { return }
+    pg_load_leaf(mut cache, boundary_page)?
+    pg_mark(mut cache, prefix)
+}
+
+/// Whether `memo` on a row at `ord` participates in `canonical_ranks`. On a seeded wave
+/// (`seeded_prefix` is `.Some(prefix)`), clean `std.proof` rows faulted in by `replay_std` or
+/// `read_memo` keep their certified `rank == 0` and stay out of `memo_count` so ranks never depend
+/// on which base pages were loaded.
+@inline
+priv fn cold_rank_includes(
+    seeded_prefix: Option<u64>, ord: u64, produced: Set<blood_core.Product>, memo: Memo,
+) -> bool {
+    match seeded_prefix {
+        .Some(prefix) => ord > prefix || produced.contains(memo.probe.product)
+        .None => true
+    }
+}
+
+/// Resolve distinct prefix observation ordinals (`r <= prefix`) read by produced memos when a
+/// seeded `defer_cold_ranks` wave produced at least one memo at `ordinal <= prefix` (for example
+/// under `seed_target_dirty`). Neither `r` nor `task` is remapped by `canonicalize_cache`, so
+/// `canonical_ranks` can stay pure and `Fs`-free while keeping edges into recomputed `std` memos.
+priv fn collect_seeded_prefix_obs_deps(
+    mut cache: Cache, mut wave: Wave,
+) needs { std.sys.Fs } fails { CacheFault } {
+    wave.prefix_obs_deps.clear()
+    if !wave.defer_cold_ranks || !(cache.seed is .Some(_)) || cache.read_only { return }
+    let prefix = cache.ordinals.prefix
+    if prefix == 0u32 { return }
+    let produced_prefix: Set<u32> = Set.new()
+    for i in 0..cache.rows.len() {
+        let ord = cache.rows[i].ordinal
+        if ord == 0u32 || ord > prefix { continue }
+        for j in 0..cache.rows[i].memos.len() {
+            let p = cache.rows[i].memos[j].probe.product
+            if wave.produced.contains(p) {
+                let task = ((ord.to_u64() << 4) | phase_code(p.phase)).to_u32()
+                let _ = produced_prefix.insert(task)
+            }
+        }
+    }
+    if produced_prefix.len() == 0u64 { return }
+    let seeded_prefix: Option<u64> = .Some(prefix.to_u64())
+    let lib = cache.library
+    let seen: Set<u32> = Set.new()
+    let to_resolve: Vec<u32> = []
+    for i in 0..cache.rows.len() {
+        let ord = cache.rows[i].ordinal.to_u64()
+        for j in 0..cache.rows[i].memos.len() {
+            if !cold_rank_includes(seeded_prefix, ord, wave.produced, cache.rows[i].memos[j]) {
+                continue
+            }
+            for r in cache.rows[i].memos[j].reads.view_of() {
+                if r != 0u32 && r <= prefix && r != lib && seen.insert(r) {
+                    to_resolve.push(r)
+                }
+            }
+        }
+    }
+    for r in to_resolve.view_of() {
+        if cache.ordinals.observation(r)? is .Output { task, .. } &&
+            produced_prefix.contains(task)
+        {
+            wave.prefix_obs_deps.insert(r, task)
+        }
+    }
+}
+
+/// Maximum row ordinal kept in the dense `ord_to_base` lookup table (`8M * 4 B = 32 MiB`);
+/// genuinely sparse huge ordinals fall back to `Map<u64, u32>`.
+priv const COLD_RANK_DENSE_ORD_MAX: u64 = 8_388_608u64
+
+/// Fewest interned subjects worth forking for when building `obs_dep_memo`.
+priv const COLD_RANK_OBS_PAR_MIN: u64 = 4_096u64
+
+/// Fewest memos worth forking for when building deduplicated CSR dependency chunks.
+priv const COLD_RANK_MEMO_PAR_MIN: u64 = 512u64
+
+/// Degree (`reads.len() + peers.len()`) above which a chunk uses its lazy stamp buffer instead of
+/// a linear duplicate scan over the memo's own emitted edges.
+priv const COLD_RANK_STAMP_MIN: u64 = 16u64
+
+/// One contiguous memo slice's deduplicated upstream dependencies packed back to back: `edges`
+/// holds 0-based upstream memo indices (self-loops excluded), `lens` holds each memo's count, and
+/// `unk` marks memos with at least one output or peer task missing a memo.
+priv struct RankDepChunk {
+    priv edges: Vec<u64>
+    priv lens: Vec<u32>
+    priv unk: Vec<bool>
+}
+
+/// Shared read-only task-to-memo lookup tables for `canonical_ranks`.
+priv struct ColdRankLookup {
+    priv prefix: u64
+    priv seeded: bool
+    priv max_ord: u64
+    priv dense: bool
+    priv ord_to_base: Vec<u32>
+    priv row_memos: Vec<u32>
+    priv sparse: Map<u64, u32>
+    /// Prefix observation ordinal (`<= prefix`) -> 1-based memo id for recomputed prefix memos.
+    priv prefix_obs: Map<u32, u32>
+}
+
+/// Resolve a task word to its 1-based memo index (`0` when no ranked memo exists for the task).
+@inline
+priv fn cold_rank_lookup(task: u32, idx: ColdRankLookup) -> u32 {
+    if task == 0u32 { return 0u32 }
+    let t = task.to_u64()
+    if !idx.dense { return idx.sparse.get_cloned(t) ?? 0u32 }
+    let ord = t >> 4
+    let pc = t & 15u64
+    if ord == 0u64 || ord > idx.max_ord || pc == 0u64 || pc > TASK_PHASES.len { return 0u32 }
+    let slot = idx.ord_to_base[ord - 1u64]
+    if slot == 0u32 { return 0u32 }
+    idx.row_memos[(slot - 1u32).to_u64() * TASK_PHASES.len + (pc - 1u64)]
+}
+
+/// Resolve a dependency task word to `0` (zero task or clean rank-0 seeded `std.proof` task), its
+/// 1-based upstream memo id (`1..=memo_count`), or `std.u32.MAX` when the task has no memo.
+@inline
+priv fn cold_rank_task_hit(task: u32, idx: ColdRankLookup) -> u32 {
+    if task == 0u32 { return 0u32 }
+    let hit = cold_rank_lookup(task, idx)
+    if hit != 0u32 { return hit }
+    if idx.seeded && (task.to_u64() >> 4) <= idx.prefix { 0u32 } else { std.u32.MAX }
+}
+
+/// Resolve one read observation ordinal using `obs_dep_memo` above `prefix` and `idx.prefix_obs`
+/// (only populated when a seeded wave recomputed a prefix memo) at or below `prefix`.
+@inline
+priv fn cold_rank_read_hit(r: u32, obs_dep_memo: [u32], idx: ColdRankLookup) -> u32 {
+    let ru = r.to_u64()
+    if ru <= idx.prefix {
+        if idx.prefix_obs.len() != 0u64 { idx.prefix_obs.get_cloned(r) ?? 0u32 } else { 0u32 }
+    } else if ru - idx.prefix <= obs_dep_memo.len() {
+        obs_dep_memo[ru - idx.prefix - 1u64]
+    } else {
+        0u32
+    }
+}
+
+/// Resolve one interned subject to `0` (non-output, zero task, or clean seeded `std.proof` task),
+/// its 1-based upstream memo id (`1..=memo_count`), or `std.u32.MAX` when missing.
+@inline
+priv fn cold_rank_subject_memo(subject: InternSubject, idx: ColdRankLookup) -> u32 {
+    let dep: u32 = match subject {
+        .Observation { node: .Output { task, .. }, .. } => task
+        _ => 0u32
+    }
+    cold_rank_task_hit(dep, idx)
+}
+
+/// Map each entry of `from_ord` directly to its upstream memo encoding (`cold_rank_subject_memo`),
+/// across at most `workers` pool chunks once `from_ord` reaches `COLD_RANK_OBS_PAR_MIN`.
+priv fn cold_rank_obs_memo(
+    from_ord: [InternSubject], idx: ColdRankLookup, workers: u64,
+) -> Vec<u32> {
+    let from_len = from_ord.len()
+    if from_len == 0u64 { return Vec.new<u32>() }
+    let chunk = canonical_chunk(from_len, COLD_RANK_OBS_PAR_MIN, workers)
+    if chunk == 0u64 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(from_len)
+        for i in 0..from_len {
+            out.push(cold_rank_subject_memo(from_ord[i], idx))
+        }
+        return out
+    }
+    let out: Vec<u32> = Vec.filled<u32>(from_len, 0u32)
+    let all: [u32] = out.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        std.tasks.par_for_chunks_mut<u32>(mut all, chunk, |c: u64, mut part: [u32]| -> () {
+            let lo = c * chunk
+            for j in 0..part.len() {
+                let entry = cold_rank_subject_memo(from_ord[lo + j], idx)
+                if entry != 0u32 { part[j] = entry }
+            }
+        })
+    }
+    out
+}
+
+/// Partition `0..memo_deg.len()` into at most `workers` non-empty contiguous slices balanced by
+/// each memo's weight (`1 + reads.len() + peers.len()`).
+priv fn cold_rank_slices(memo_deg: [u64], total_deg: u64, workers: u64) -> Vec<WorkSlice> {
+    let n = memo_deg.len()
+    if n == 0u64 { return Vec.new<WorkSlice>() }
+    let k = if workers < 1u64 { 1u64 } else if workers > n { n } else { workers }
+    let out: Vec<WorkSlice> = Vec.with_capacity<WorkSlice>(k)
+    let lo = 0u64
+    let acc = 0u64
+    let q = total_deg / k
+    let rem = total_deg % k
+    for s in 0..k {
+        let hi = if s + 1u64 == k {
+            n
+        } else {
+            let step = s + 1u64
+            let target = q * step + (rem * step) / k
+            let cur = lo
+            while cur < n && acc < target {
+                acc += memo_deg[cur]
+                cur += 1u64
+            }
+            cur
+        }
+        if hi > lo { out.push(WorkSlice { lo, hi }) }
+        lo = hi
+    }
+    out
+}
+
+/// Append `w` to `edges` if it is neither `v` (self-loop) nor already present in `edges[start..]`.
+@inline
+priv fn cold_rank_push_small(v: u64, w: u64, start: u64, mut edges: Vec<u64>) {
+    if w == v { return }
+    for k in start..edges.len() {
+        if edges[k] == w { return }
+    }
+    edges.push(w)
+}
+
+/// Collect deduplicated 0-based upstream memo indices (excluding self-loops) and unknown-dep flags
+/// for memos `slice.lo..slice.hi`. Uses a linear scan for low-degree memos and allocates a
+/// reusable per-chunk `seen` stamp buffer lazily on the first memo above `COLD_RANK_STAMP_MIN`.
+priv fn cold_rank_dep_chunk(
+    rows: [Row],
+    memo_row: [u32],
+    memo_slot: [u32],
+    memo_count: u64,
+    obs_dep_memo: [u32],
+    idx: ColdRankLookup,
+    slice: WorkSlice,
+) -> RankDepChunk {
+    let count = slice.hi - slice.lo
+    let missing = std.u32.MAX
+    let edges: Vec<u64> = Vec.with_capacity<u64>(count * 4u64)
+    let lens: Vec<u32> = Vec.with_capacity<u32>(count)
+    let unk: Vec<bool> = Vec.with_capacity<bool>(count)
+    let seen: Vec<u32> = Vec.new<u32>()
+    let stamp: u32 = 0u32
+    for v in slice.lo..slice.hi {
+        let vu = v.to_u32()
+        let r_idx = memo_row[v].to_u64()
+        let s_idx = memo_slot[v].to_u64()
+        let reads: [u32] = rows[r_idx].memos[s_idx].reads.view_of()
+        let peers: [Peer] = rows[r_idx].memos[s_idx].peers.view_of()
+        let rlen = reads.len()
+        let plen = peers.len()
+        let start = edges.len()
+        let is_unk = false
+        // Seed `last_hit` with `vu + 1` (self) so consecutive self-reads and repeated reads of the
+        // same upstream task (e.g. adjacent facets in canonical order) skip dedup lookups.
+        let last_hit = vu + 1u32
+        if rlen + plen > COLD_RANK_STAMP_MIN {
+            if seen.len() == 0u64 { seen = Vec.filled<u32>(memo_count, 0u32) }
+            // `count <= memo_count <= std.u32.MAX - 1`, so `stamp` never wraps back to `0`.
+            stamp += 1u32
+            seen[v] = stamp
+            for c in 0..rlen {
+                let hit = cold_rank_read_hit(reads[c], obs_dep_memo, idx)
+                if hit == 0u32 || hit == last_hit { continue }
+                if hit == missing { is_unk = true; continue }
+                last_hit = hit
+                let w = (hit - 1u32).to_u64()
+                if seen[w] != stamp {
+                    seen[w] = stamp
+                    edges.push(w)
+                }
+            }
+            for c in 0..plen {
+                let hit = cold_rank_task_hit(peers[c].task, idx)
+                if hit == 0u32 || hit == last_hit { continue }
+                if hit == missing { is_unk = true; continue }
+                last_hit = hit
+                let w = (hit - 1u32).to_u64()
+                if seen[w] != stamp {
+                    seen[w] = stamp
+                    edges.push(w)
+                }
+            }
+        } else {
+            for c in 0..rlen {
+                let hit = cold_rank_read_hit(reads[c], obs_dep_memo, idx)
+                if hit == 0u32 || hit == last_hit { continue }
+                if hit == missing { is_unk = true; continue }
+                last_hit = hit
+                cold_rank_push_small(v, (hit - 1u32).to_u64(), start, mut edges)
+            }
+            for c in 0..plen {
+                let hit = cold_rank_task_hit(peers[c].task, idx)
+                if hit == 0u32 || hit == last_hit { continue }
+                if hit == missing { is_unk = true; continue }
+                last_hit = hit
+                cold_rank_push_small(v, (hit - 1u32).to_u64(), start, mut edges)
+            }
+        }
+        lens.push((edges.len() - start).to_u32())
+        unk.push(is_unk)
+    }
+    RankDepChunk { edges: move edges, lens: move lens, unk: move unk }
+}
+
+/// Build per-slice deduplicated dependency chunks, in parallel across `Tasks.Live` when `memo_deg`
+/// is populated and splits into more than one slice, else via one call to `cold_rank_dep_chunk`.
+priv fn cold_rank_dep_chunks(
+    rows: [Row],
+    memo_row: [u32],
+    memo_slot: [u32],
+    memo_count: u64,
+    obs_dep_memo: [u32],
+    idx: ColdRankLookup,
+    memo_deg: [u64],
+    total_deg: u64,
+    workers: u64,
+) -> Vec<RankDepChunk> {
+    if memo_deg.len() != 0u64 {
+        let slices = cold_rank_slices(memo_deg, total_deg, workers)
+        if slices.len() > 1u64 {
+            let parts: Vec<RankDepChunk> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+                std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> RankDepChunk {
+                    cold_rank_dep_chunk(rows, memo_row, memo_slot, memo_count, obs_dep_memo, idx, s)
+                })
+            }
+            return parts
+        }
+    }
+    let single: Vec<RankDepChunk> = [cold_rank_dep_chunk(
+        rows, memo_row, memo_slot, memo_count, obs_dep_memo, idx,
+        WorkSlice { lo: 0u64, hi: memo_count },
+    )]
+    single
+}
+
+/// SCC condensation (via `compiler.csr_sccs`) and longest-path DP (`1 + max(dep)`) over a
+/// deduplicated, self-loop-free CSR graph. Missing output or peer dependencies (`memo_unk[v]`)
+/// contribute `memo_count` as a floor.
+priv fn cold_rank_tarjan(
+    memo_count: u64, csr_off: [u64], csr_edges: [u64], memo_unk: [bool],
+) -> Vec<u32> {
+    let n_u32 = memo_count.to_u32()
+    let rank: Vec<u32> = Vec.filled<u32>(memo_count, 0u32)
+    let sccs = compiler.csr_sccs(csr_off, csr_edges)
+    let count = sccs.at.len() - 1u64
+    // `csr_sccs` emits components sinks-first: current members still hold `rank == 0`, while
+    // every strictly downstream component already holds its final rank >= 1.
+    for c in 0..count {
+        let lo = sccs.at[c]
+        let hi = sccs.at[c + 1u64]
+        let best: u32 = 0u32
+        for k in lo..hi {
+            let m = sccs.members[k]
+            if memo_unk[m] && n_u32 > best { best = n_u32 }
+            for ci in csr_off[m]..csr_off[m + 1u64] {
+                let dr = rank[csr_edges[ci]]
+                if dr > best { best = dr }
+            }
+        }
+        let scc_rank: u32 = if best == std.u32.MAX { std.u32.MAX } else { best + 1u32 }
+        for k in lo..hi { rank[sccs.members[k]] = scc_rank }
+    }
+    rank
+}
+
+/// Compute topological ranks for a deferred canonical cold install via iterative Tarjan SCC
+/// condensation and longest-path DP (`1 + max(dep)` across `reads` and `peers`). Missing output
+/// or peer dependencies contribute `memo_count`, matching `store_ticket`'s upper bound without
+/// depending on settlement order.
+priv fn canonical_ranks(
+    mut cache: Cache,
+    produced: Set<blood_core.Product>,
+    prefix_obs_deps: Map<u32, u32>,
+    workers: u64,
+) {
+    let n_phases = TASK_PHASES.len
+    let seeded = cache.seed is .Some(_)
+    let prefix = cache.ordinals.prefix.to_u64()
+    let seeded_prefix: Option<u64> = if seeded { .Some(prefix) } else { .None }
+    let from_len = cache.ordinals.from_ord.len()
+    let ord_limit = prefix + from_len
+    let max_memos = std.u32.MAX.to_u64() - 1u64
+    let row_count = cache.rows.len()
+    if row_count == 0u64 || row_count >= std.u32.MAX.to_u64() { return }
+    let max_ord: u64 = 0u64
+    let memo_count: u64 = 0u64
+    let non_empty_rows: u64 = 0u64
+    let dense = true
+    for i in 0..row_count {
+        let mlen = cache.rows[i].memos.len()
+        if mlen == 0u64 { continue }
+        let o = cache.rows[i].ordinal.to_u64()
+        let inc = if !seeded || o > prefix {
+            mlen
+        } else {
+            let n = 0u64
+            for j in 0..mlen {
+                if produced.contains(cache.rows[i].memos[j].probe.product) { n += 1u64 }
+            }
+            n
+        }
+        if inc == 0u64 { continue }
+        non_empty_rows += 1u64
+        if o == 0u64 || o > ord_limit {
+            dense = false
+        } else if o > max_ord {
+            max_ord = o
+        }
+        if inc > max_memos - memo_count { return }
+        memo_count += inc
+    }
+    if memo_count == 0u64 { return }
+    if max_ord == 0u64 || max_ord > COLD_RANK_DENSE_ORD_MAX {
+        dense = false
+    }
+    let memo_row: Vec<u32> = Vec.with_capacity<u32>(memo_count)
+    let memo_slot: Vec<u32> = Vec.with_capacity<u32>(memo_count)
+    let parts: Vec<RankDepChunk> = {
+        let ord_to_base: Vec<u32> = if dense { Vec.filled<u32>(max_ord, 0u32) } else { Vec.new<u32>() }
+        let row_memos: Vec<u32> = if dense { Vec.filled<u32>(non_empty_rows * n_phases, 0u32) } else { Vec.new<u32>() }
+        let sparse: Map<u64, u32> = if dense { Map.new<u64, u32>() } else { Map.with_capacity<u64, u32>(memo_count) }
+        let par_deps = workers > 1u64 && memo_count > COLD_RANK_MEMO_PAR_MIN
+        let memo_deg: Vec<u64> = if par_deps { Vec.with_capacity<u64>(memo_count) } else { Vec.new<u64>() }
+        let total_deg = 0u64
+        let next_slot: u32 = 0u32
+        for i in 0..row_count {
+            let mlen = cache.rows[i].memos.len()
+            if mlen == 0u64 { continue }
+            let ord = cache.rows[i].ordinal.to_u64()
+            let row_base = 0u64
+            let have_slot = false
+            for j in 0..mlen {
+                if !cold_rank_includes(seeded_prefix, ord, produced, cache.rows[i].memos[j]) {
+                    continue
+                }
+                if dense && !have_slot {
+                    let slot = ord_to_base[ord - 1u64]
+                    if slot == 0u32 {
+                        next_slot += 1u32
+                        ord_to_base[ord - 1u64] = next_slot
+                        slot = next_slot
+                    }
+                    row_base = (slot - 1u32).to_u64() * n_phases
+                    have_slot = true
+                }
+                let id = (memo_row.len() + 1u64).to_u32()
+                memo_row.push(i.to_u32())
+                memo_slot.push(j.to_u32())
+                let pc = phase_code(cache.rows[i].memos[j].probe.product.phase)
+                if dense {
+                    row_memos[row_base + (pc - 1u64)] = id
+                } else if ord != 0u64 {
+                    sparse.insert((ord << 4) | pc, id)
+                }
+                if par_deps {
+                    let deg = 1u64 + cache.rows[i].memos[j].reads.len() + cache.rows[i].memos[j].peers.len()
+                    memo_deg.push(deg)
+                    total_deg += deg
+                }
+            }
+        }
+        let idx = ColdRankLookup {
+            prefix, seeded, max_ord, dense,
+            ord_to_base: move ord_to_base, row_memos: move row_memos,
+            sparse: move sparse, prefix_obs: Map.new<u32, u32>(),
+        }
+        if seeded && prefix_obs_deps.len() != 0u64 {
+            let pobs = Map.with_capacity<u32, u32>(prefix_obs_deps.len())
+            let ks = prefix_obs_deps.keys_view()
+            let vs = prefix_obs_deps.values_view()
+            for k in 0..ks.len() {
+                let hit = cold_rank_lookup(vs[k], idx)
+                if hit != 0u32 { pobs.insert(ks[k], hit) }
+            }
+            idx.prefix_obs = move pobs
+        }
+        let obs_dep_memo = cold_rank_obs_memo(cache.ordinals.from_ord.view_of(), idx, workers)
+        cold_rank_dep_chunks(
+            cache.rows.view_of(), memo_row.view_of(), memo_slot.view_of(), memo_count,
+            obs_dep_memo.view_of(), idx, memo_deg.view_of(), total_deg, workers,
+        )
+    }
+    let single = parts.len() == 1u64
+    let total_edges = 0u64
+    if !single {
+        for p in 0..parts.len() { total_edges += parts[p].edges.len() }
+    }
+    let csr_off: Vec<u64> = Vec.with_capacity<u64>(memo_count + 1u64)
+    csr_off.push(0u64)
+    let csr_edges: Vec<u64> =
+        if single { Vec.new<u64>() } else { Vec.with_capacity<u64>(total_edges) }
+    let memo_unk: Vec<bool> = if single { Vec.new<bool>() } else { Vec.with_capacity<bool>(memo_count) }
+    let off = 0u64
+    for part in move parts {
+        let RankDepChunk { edges, lens, unk } = move part
+        for k in 0..lens.len() {
+            off += lens[k].to_u64()
+            csr_off.push(off)
+        }
+        if single {
+            csr_edges = move edges
+            memo_unk = move unk
+        } else {
+            csr_edges.append_copy(edges)
+            memo_unk.append_copy(unk)
+        }
+    }
+    let rank = cold_rank_tarjan(memo_count, csr_off.view_of(), csr_edges.view_of(), memo_unk.view_of())
+    for i in 0..memo_count {
+        cache.rows[memo_row[i].to_u64()].memos[memo_slot[i].to_u64()].rank = rank[i]
+    }
+}
+
+/// Fewest rows worth forking for in `canonical_rows`.
+priv const CANON_ROW_PAR_MIN: u64 = 256
+
+/// Renumber every row's memos and links (`canonical_install`), each row on its own: across at most
+/// `workers` contiguous chunks when `workers >= 2`, else in order. The result is the same either way.
+priv fn canonical_rows(mut rows: Vec<Row>, base: u32, map: [u32], workers: u64) {
+    let all: [Row] = rows.view_of_mut()
+    let chunk = canonical_chunk(all.len(), CANON_ROW_PAR_MIN, workers)
+    if chunk == 0 {
+        for item in mut all { canonical_row(mut item, base, map) }
+        return
+    }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        std.tasks.par_for_chunks_mut<Row>(mut all, chunk, |_c: u64, mut part: [Row]| -> () {
+            for item in mut part { canonical_row(mut item, base, map) }
+        })
+    }
+}
+
+/// Renumber one row's memos and links. A row holds one memo per phase and one link per task, in
+/// the order they settled, so both are sorted again.
+priv fn canonical_row(mut row: Row, base: u32, map: [u32]) {
+    for memo in mut row.memos { remap_memo(mut memo, base, map) }
+    for group in mut row.groups {
+        let link = group
+        group = GroupLink { task: remap_task(link.task, base, map), next: remap_task(link.next, base, map) }
+    }
+    row.memos.sort_by_key(|memo: Memo| -> u64 { phase_code(memo.probe.product.phase) })
+    row.groups.sort_by_key(|link: GroupLink| -> u64 { link.task })
+}
+
+@derive(Copy, Eq)
+priv enum RingVisit { Unseen, Active, Done }
+
+/// Re-close every resident ring (`tarjan`) in ascending task order once its members are
+/// renumbered (`canonical_install`), so a ring of `A, B, C` always links `A→B→C→A` whatever
+/// order its members were first numbered in. Open chains (with a non-resident member) and lasso
+/// tails keep their links. Visits each resident link once (`Unseen -> Active -> Done`, matching
+/// `splice_links`) and returns the number of successor probes performed (`<= next_of.len()`).
+priv fn canonical_rings(mut cache: Cache) -> u64 {
+    let next_of: Map<u64, u64> = Map.new()
+    for i in 0..cache.rows.len() {
+        for link in cache.rows[i].groups.view_of() { next_of.insert(link.task, link.next) }
+    }
+    let n = next_of.len()
+    if n == 0 { return 0u64 }
+    let keys = next_of.keys_view()
+    let vals = next_of.values_view()
+    let state = Vec.filled(n, RingVisit.Unseen)
+    let pos = Vec.filled(n, 0u64)
+    let ring_next = Map.with_capacity<u64, u64>(n)
+    let path: Vec<u64> = []
+    let members: Vec<u64> = []
+    let hops: u64 = 0
+    for start in 0..n {
+        if !(state[start] is .Unseen) { continue }
+        path.clear()
+        let cur = start
+        let cycle_start: Option<u64> = .None
+        loop {
+            state[cur] = .Active
+            pos[cur] = path.len()
+            path.push(cur)
+            hops += 1
+            let .Some(nxt) = next_of.index_of_opt(vals[cur]) else { break }
+            match state[nxt] {
+                .Unseen => { cur = nxt }
+                .Active => { cycle_start = .Some(pos[nxt]); break }
+                .Done => break
+            }
+        }
+        for idx in path.view_of() { state[idx] = .Done }
+        let .Some(from) = cycle_start else { continue }
+        members.clear()
+        for k in from..path.len() { members.push(keys[path[k]]) }
+        members.sort()
+        let m = members.len()
+        for k in 0..m { ring_next.insert(members[k], members[(k + 1) % m]) }
+    }
+    if ring_next.len() == 0 { return hops }
+    for i in 0..cache.rows.len() {
+        for g in 0..cache.rows[i].groups.len() {
+            let task = cache.rows[i].groups[g].task
+            if ring_next.get_cloned(task) is .Some(next) {
+                cache.rows[i].groups[g] = GroupLink { task, next }
+            }
+        }
+    }
+    hops
+}
+
+/// Renumber one memo's reads and peers (`canonical_install`). Reads stay a sorted set, except a
+/// selection memo's that retain operands, which keep their read order with them; peers keep their
+/// recorded order.
+priv fn remap_memo(mut memo: Memo, base: u32, remap: [u32]) {
+    for read in mut memo.reads { read = remap_ordinal(read, base, remap) }
+    if memo.operands.len() == 0 { sort_u32_vec(mut memo.reads) }
+    for item in mut memo.peers {
+        let peer = item
+        item = Peer { task: remap_task(peer.task.to_u64(), base, remap).to_u32(), facet: peer.facet }
+    }
+}

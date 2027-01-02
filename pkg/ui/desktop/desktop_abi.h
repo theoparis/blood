@@ -1,7 +1,9 @@
-/* Shared C ABI for `pkg/ui_desktop` (`namespace ui.desktop`).
+/* Shared C ABI for `pkg/ui/desktop` (`namespace ui.desktop`).
  *
- * Implemented on macOS in `mac/desktop_mac.m` and stubbed (returning
- * `BLOOD_DESKTOP_ERR_UNSUPPORTED`) on Linux and Windows in `desktop_stub.c`.
+ * Implemented on macOS in `mac/desktop_mac.m`, on Windows in `win/desktop_win.c`
+ * (dock badges, notifications, and mixed file/directory selection return
+ * `BLOOD_DESKTOP_ERR_UNSUPPORTED`), and stubbed (returning
+ * `BLOOD_DESKTOP_ERR_UNSUPPORTED`) on Linux in `desktop_stub.c`.
  * Blood validates inputs (including strict URL scheme filtering and embedded
  * NUL checks) before crossing FFI; the macOS implementation repeats length,
  * overflow, NUL, and scheme checks as defense-in-depth.

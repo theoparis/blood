@@ -37,11 +37,11 @@ priv fn is_secondary_index_step(step: JoinStep) -> bool {
     }
 }
 
-priv fn try_build_index_step_many(q: Query, schema: Schema, tidx: u64, hint: IndexHint, keys: [JoinKey], on_flags: [bool], on: ProbeOn, outer_est: u64, inner_est: u64) -> Option<(JoinStep, Vec<u64>)> fails { Error } {
+priv fn try_build_index_step_many(q: Query, schema: Schema, tidx: u64, hint: IndexHint, keys: [JoinKey], on_flags: [bool], on: ProbeOn, outer_est: u64, guard_outer: u64, inner_est: u64) -> Option<(JoinStep, Vec<u64>)> fails { Error } {
     if keys.len == 0 { return .None }
     let table: Table = schema.tables[tidx]
     let .Some(pm) = find_best_join_probe(schema, table, hint, keys) else { return .None }
-    if !should_use_join_probe(pm, keys.len, outer_est, inner_est) { return .None }
+    if !should_use_join_probe(pm, keys.len, outer_est, guard_outer, inner_est) { return .None }
     if pm.target is .Rowid {
         let ki: u64 = pm.key_idxs[0].to_u64()
         let k: JoinKey = keys[ki]
@@ -68,6 +68,124 @@ priv fn limit_cap_est(q: Query, est: u64) -> u64 {
         }
     }
     est
+}
+
+@derive(Copy, Eq)
+priv enum StreamPredMode {
+    /// No TVF sources and every `ON`/`WHERE` conjunct passes `collect_sources`
+    /// (`starts` and `s0` are unused).
+    SafeOnly,
+    /// `SafeOnly` plus no `HAVING` and no non-key predicate on a non-driving source.
+    OuterOnly,
+    /// `OuterOnly` plus no constant or `s0`-only `WHERE` conjuncts.
+    JoinKeysOnly,
+}
+
+/// Checks join `ON`/`WHERE` predicates (and TVF absence) for ordered outer
+/// streaming. `SafeOnly` preserves runtime error order; `OuterOnly` avoids
+/// capping `outer_est` when non-driving predicates can reject joined rows;
+/// `JoinKeysOnly` keeps unindexed filters off order-only secondary index scans.
+priv fn can_cap_outer_stream(q: Query, t: TableRef, starts: [u64], s0: u64, mode: StreamPredMode) -> bool {
+    let safe_only: bool = mode is .SafeOnly
+    if !safe_only && q.having is .Some { return false }
+    let n: u64 = q.sources.len()
+    if !safe_only && starts.len != n { return false }
+    let raw: Vec<ExprId> = []
+    let srcs: Vec<u64> = []
+    for i in 0..n {
+        if !(q.sources[i].tvf_kind is .None) { return false }
+        if i == 0 { continue }
+        let .Some(e) = q.sources[i].on else { continue }
+        raw.clear()
+        flatten_and(q, e, mut raw)
+        for ce in raw {
+            srcs.clear()
+            if !collect_sources(q, t, n, ce, mut srcs) { return false }
+            if !safe_only && join_key(q, t, i, starts[i], ce) is .None { return false }
+        }
+    }
+    if q.filter is .Some(fe) {
+        raw.clear()
+        flatten_and(q, fe, mut raw)
+        for ce in raw {
+            srcs.clear()
+            if !collect_sources(q, t, n, ce, mut srcs) { return false }
+            if safe_only { continue }
+            if srcs.len() == 0 {
+                if mode is .JoinKeysOnly { return false }
+                continue
+            }
+            if srcs.len() == 1 {
+                if mode is .JoinKeysOnly || srcs[0] != s0 { return false }
+                continue
+            }
+            if srcs.len() != 2 { return false }
+            let hi: u64 = std.num.max(srcs[0], srcs[1])
+            // `plan_fixed` only promotes WHERE equalities to join keys for INNER
+            // sources; on a LEFT JOIN a WHERE equality filters after NULL padding.
+            if !(q.sources[hi].join is .Inner) { return false }
+            if join_key(q, t, hi, starts[hi], ce) is .None { return false }
+        }
+    }
+    true
+}
+
+/// Upgrades a driving source's `.FullTable` access to an order-only `.IndexScan`
+/// when `ORDER BY ... LIMIT` matches an index (and not `outer.rowid`) with
+/// infallible projections and predicates. A `WITHOUT ROWID` clustered primary
+/// key needs no extra table lookups; a secondary index is chosen only when
+/// `cap * 4 <= table_rows` and no unindexed or non-key filter can force
+/// scanning the whole index with random seeks.
+priv fn outer_order_index_upgrade(
+    q: Query, t: TableRef, schema: Schema, tidx: u64, s0: u64, starts: [u64], est: SourceEstimate,
+) -> Option<(IndexPlan, u64)> {
+    if !(est.access is .FullTable) { return .None }
+    let table = schema.tables[tidx]
+    let start: u64 = starts[s0]
+    if !(outer_rowid_stream(q, table, start) is .Off) { return .None }
+    let .Some((plan, cap)) = choose_outer_order_index(q, t, schema, tidx, q.sources[s0].hint, start) else {
+        return .None
+    }
+    if plan.tail is .Clustered { return .Some((plan, cap)) }
+    if cap.saturating_mul(4) > est.table_rows { return .None }
+    if !can_cap_outer_stream(q, t, starts, s0, .JoinKeysOnly) { return .None }
+    .Some((plan, cap))
+}
+
+/// Cap the driving source's row estimate when `join_outer` streams it in
+/// `ORDER BY` order (rowid or matching index) and stops at `OFFSET + LIMIT`.
+/// Skips capping when `HAVING` or a non-key predicate on a non-driving source
+/// could discard joined rows before `LIMIT` and turn a filtered hash join into
+/// repeated unselective index probes.
+priv fn outer_limit_cap_est(q: Query, t: TableRef, schema: Schema, tidx: Option<u64>, s0: u64, starts: [u64], est: SourceEstimate, rows: u64) -> u64 {
+    let capped: u64 = limit_cap_est(q, rows)
+    if capped < rows { return capped }
+    let .Some(ti) = tidx else { return capped }
+    let table = schema.tables[ti]
+    let start: u64 = starts[s0]
+    let stream: OuterStream = match est.access {
+        .RowidRange => outer_rowid_stream(q, table, start),
+        .FullTable => {
+            let rs = outer_rowid_stream(q, table, start)
+            if !(rs is .Off) {
+                rs
+            } else if outer_order_index_upgrade(q, t, schema, ti, s0, starts, est) is .Some((plan, cap)) {
+                // Secondary-index upgrades already passed `can_cap_outer_stream(..., .JoinKeysOnly)`.
+                if !(plan.tail is .Clustered) { return std.num.min(capped, std.num.max(1u64, cap)) }
+                .Rows { reverse: false, cap }
+            } else {
+                .Off
+            }
+        }
+        .IndexScan(plan, false, _) => outer_index_plan_stream(q, t, schema, table, q.sources[s0].hint, start, plan),
+        _ => .Off,
+    }
+    let cap: u64 = match stream {
+        .Rows { cap, .. } | .Groups { cap, .. } => cap,
+        .Off => return capped,
+    }
+    if !can_cap_outer_stream(q, t, starts, s0, .OuterOnly) { return capped }
+    std.num.min(capped, std.num.max(1u64, cap))
 }
 
 priv fn collect_single_on(q: Query, t: TableRef, n: u64, source: u64, mut out: Vec<ExprId>) {
@@ -106,7 +224,9 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
     let placed: Vec<bool> = Vec.filled(n, false)
     let steps: Vec<StepPlan> = Vec.with_capacity(n)
     let plan: Plan = base_plan
-    let outer_est: u64 = limit_cap_est(q, ests[0].est_rows)
+    ests[0] = prefer_outer_index_conj(q, t, schema, env.tables[ids[0]].outer, 0, starts[0], wconj, ests[0])
+    let guard_outer: u64 = limit_cap_est(q, ests[0].est_rows)
+    let outer_est: u64 = outer_limit_cap_est(q, t, schema, env.tables[ids[0]].outer, 0, starts, ests[0], ests[0].est_rows)
     for i in 0..n {
         let id: u64 = ids[i]
         let is_left: bool = q.sources[i].join is .Left
@@ -169,7 +289,7 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
                     .None
                 }
                 let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
-                    try_build_index_step_many(q, schema, ti, hint, step_keys.view_of(), step_on_flags.view_of(), on_mode, outer_est, ests[i].est_rows)?
+                    try_build_index_step_many(q, schema, ti, hint, step_keys.view_of(), step_on_flags.view_of(), on_mode, outer_est, guard_outer, ests[i].est_rows)?
                 } else { .None }
                 if idx_step is .Some((built, stripped)) {
                     if !(tail_where == .Inline && is_secondary_index_step(built)) {
@@ -210,6 +330,7 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
             }
         }
         if i > 0 {
+            guard_outer = limit_cap_est(q, next_outer_est(guard_outer, ests[i].est_rows, step, is_left))
             outer_est = limit_cap_est(q, next_outer_est(outer_est, ests[i].est_rows, step, is_left))
         }
         placed[i] = true
@@ -247,7 +368,7 @@ priv fn can_probe_source_zero(q: Query, t: TableRef, schema: Schema, env: Scope,
     }
     if keys.len() == 0 { return false }
     if find_best_join_probe(schema, schema.tables[ti], q.sources[0].hint, keys.view_of()) is .Some(pm) {
-        return should_use_join_probe(pm, keys.len(), outer_est, ests[0].est_rows)
+        return should_use_join_probe(pm, keys.len(), outer_est, outer_est, ests[0].est_rows)
     }
     false
 }

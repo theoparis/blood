@@ -1,0 +1,2883 @@
+namespace backend.opt
+
+// Memory-copy/memset simplification: no-op removal, Memmove -> Memcpy when
+// proven non-aliasing, and small constant-length expansion to typed loads/stores.
+
+@derive(Copy, Show)
+priv struct McoChunk {
+    off: u64,
+    ty: backend.ir.Ty,
+    val: backend.ir.Val,
+}
+
+/// Non-volatile, non-atomic memory proof bits: `MEM_NOTRAP` permits hoisting
+/// and deletion; `MEM_DROPPABLE` permits deletion only at its execution point.
+priv const MEM_PROOF_MASK: u8 = backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE
+
+/// Shared proof-flag classification for non-atomic memory accesses.
+@derive(Copy, Eq)
+priv enum MemProofGroup {
+    Plain,
+    Droppable,
+    Notrap,
+}
+
+/// Fold one memory instruction's `MEM_NOTRAP` / `MEM_DROPPABLE` proof bits into
+/// `acc` (seed `acc` with `MEM_PROOF_MASK`). Volatile and atomic instructions
+/// always yield `0`, and `MEM_DROPPABLE` is never upgraded to `MEM_NOTRAP`.
+priv fn opt_merge_mem_flag_bits(acc: u8, inst: backend.ir.Inst) -> u8 {
+    if (acc & MEM_PROOF_MASK) == 0 || !inst.is_mem_droppable() {
+        return 0
+    }
+    if (acc & backend.ir.MEM_NOTRAP) != 0 && inst.is_mem_notrap() {
+        return backend.ir.MEM_NOTRAP | (acc & inst.flags & backend.ir.MEM_DROPPABLE)
+    }
+    backend.ir.MEM_DROPPABLE
+}
+
+/// Combine `MEM_NOTRAP` and `MEM_DROPPABLE` across two memory instructions.
+priv fn opt_merge_mem_flags(a: backend.ir.Inst, b: backend.ir.Inst) -> u8 {
+    opt_merge_mem_flag_bits(opt_merge_mem_flag_bits(MEM_PROOF_MASK, a), b)
+}
+
+/// Preserve non-volatile proof bits (`MEM_NOTRAP`, `MEM_DROPPABLE`) from a
+/// non-atomic `Load`/`Store` flag byte when every byte is covered by the
+/// scalar access. Callers must exclude `Atomic*` ops (whose flags hold `AtomicOrd`).
+@inline(always)
+priv fn opt_vec_mem_flags(flags: u8) -> u8 {
+    if (flags & backend.ir.MEM_VOLATILE) != 0 { return 0 }
+    flags & MEM_PROOF_MASK
+}
+
+/// Classify a non-atomic `Load`/`Store` flag byte by its strongest proof bit.
+@inline(always)
+priv fn opt_mem_proof_group(raw_flags: u8) -> MemProofGroup {
+    let fl = opt_vec_mem_flags(raw_flags)
+    if fl == 0 {
+        .Plain
+    } else if (fl & backend.ir.MEM_NOTRAP) != 0 {
+        .Notrap
+    } else {
+        .Droppable
+    }
+}
+
+/// Combine two proof groups, rejecting mixed plain and proved accesses so
+/// widening a proved access (or hoisting an invariant load into a preheader)
+/// cannot turn a later plain access's `MemFault` into a `ProofViolation` under
+/// `check_proofs`.
+@inline(always)
+priv fn opt_combine_mem_proof_group(a: MemProofGroup, b: MemProofGroup) -> Option<MemProofGroup> {
+    if (a == .Plain) != (b == .Plain) { return .None }
+    if a == .Plain { return .Some(.Plain) }
+    if a == .Notrap && b == .Notrap { .Some(.Notrap) } else { .Some(.Droppable) }
+}
+
+priv fn mco_flush_stores(
+    mut f: backend.ir.Func,
+    mut seq: Vec<backend.ir.InstId>,
+    chunks: [McoChunk],
+    dst: u32,
+    flags: u8,
+    base_align: u8,
+) {
+    for ci in 0..chunks.len() {
+        let c = chunks[ci]
+        let align = opt_align_at(base_align, c.off.to_i64())
+        let si = f.alloc_inst(backend.ir.Inst {
+            op: .Store, ty: c.ty, flags, extra: align,
+            a: dst, b: c.val.id, c: c.off.to_u32(),
+            res: backend.ir.NONE, res2: backend.ir.NONE,
+        })
+        seq.push(si)
+    }
+}
+
+priv fn mco_chunk_ty(remaining: u64, cap4: bool) -> backend.ir.Ty {
+    if !cap4 && remaining >= 8 { return .I64 }
+    if remaining >= 4 { return .I32 }
+    if remaining >= 2 { return .I16 }
+    .I8
+}
+
+priv fn mco_vec_chunk_ty(remaining: u64, vt: backend.ir.Ty) -> backend.ir.Ty {
+    if vt.bytes() == 32 && remaining >= 32 { return vt }
+    if remaining >= 16 {
+        if vt.bytes() == 16 { return vt }
+        return .I64x2
+    }
+    mco_chunk_ty(remaining, false)
+}
+
+// Overlapping tail chunk covering `[len - w, len)` when it strictly reduces the
+// remaining disjoint chunk count (non-power-of-two `rem`).
+priv fn mco_overlap_tail_ty(len: u64, rem: u64, vt: backend.ir.Ty, cap4: bool) -> backend.ir.Ty {
+    if rem == 0 || (rem & (rem - 1)) == 0 { return .Void }
+    if vt.is_vec() && len >= 16 && rem < 16 {
+        if vt.bytes() == 16 { return vt }
+        return .I64x2
+    }
+    if !cap4 && len >= 8 && rem < 8 { return .I64 }
+    if len >= 4 && rem == 3 { return .I32 }
+    .Void
+}
+
+@derive(Copy)
+priv struct McoSlotInfo {
+    vt: backend.ir.Ty,
+    has4: bool,
+    has8: bool,
+    // True when a DCE-root call or store-value references this slot, so SROA
+    // cannot promote it and `MemcpyOpt`'s clean bit stays valid across `Dce`.
+    pinned: bool,
+}
+
+// True when `Dce` cannot drop `inst`; delegates to `aa_call_is_dce_root` to
+// stay identical to `dce_inst_is_root` without an `opt/mem -> opt/scalar` cycle.
+@inline(always)
+priv fn mco_call_is_pinned(m: backend.ir.Module, inst: backend.ir.Inst) -> bool {
+    aa_call_is_dce_root(m, inst)
+}
+
+priv fn mco_mark_pinned_val(ai: AliasInfo, f: backend.ir.Func, v: backend.ir.Val, mut out: Vec<McoSlotInfo>) {
+    if v.is_none() || v.idx() >= f.val_ty.len() || f.val_ty[v.idx()] != .Ptr { return }
+    let loc = ai.loc(f, v, 0, 0)
+    if loc.base is .Slot(sid) {
+        let si = sid.idx()
+        if si < out.len() { out[si].pinned = true }
+    }
+}
+
+priv fn mco_slot_infos(m: backend.ir.Module, ai: AliasInfo, f: backend.ir.Func, cfg: backend.ir.FlowGraph) -> Vec<McoSlotInfo> {
+    let ns = f.slots.len()
+    let out: Vec<McoSlotInfo> = Vec.with_capacity<McoSlotInfo>(ns)
+    let any_elig = false
+    for i in 0..ns {
+        out.push(McoSlotInfo { vt: .Void, has4: false, has8: false, pinned: false })
+        if !f.slots[i].dead && f.slots[i].size >= 8 { any_elig = true }
+    }
+    if !any_elig { return out }
+    let insts = f.insts.view_of()
+    let nrpo = cfg.rpo.len()
+    for ri in 0..nrpo {
+        let bi = cfg.rpo[ri].idx()
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            let op = insts[iidx].op
+            if op == .Call || op == .CallIndirect {
+                let inst = insts[iidx]
+                if mco_call_is_pinned(m, inst) {
+                    let b = inst.b.to_u64()
+                    let astart = if op == .CallIndirect { b + 1 } else { b }
+                    let argc = inst.c.to_u64()
+                    if astart <= f.pool.len() && argc <= f.pool.len() - astart {
+                        for k in 0..argc {
+                            mco_mark_pinned_val(ai, f, backend.ir.Val { id: f.pool[astart + k] }, mut out)
+                        }
+                    }
+                }
+                continue
+            }
+            if op != .Load && op != .Store { continue }
+            let inst = insts[iidx]
+            if op == .Store {
+                mco_mark_pinned_val(ai, f, backend.ir.Val { id: inst.b }, mut out)
+            }
+            let tb = inst.ty.bytes()
+            if !inst.ty.is_vec() && tb < 4 { continue }
+            let raw_off: i32 = if inst.op == .Load { inst.b.to_i32() } else { inst.c.to_i32() }
+            let loc = ai.loc(f, backend.ir.Val { id: inst.a }, raw_off, 0)
+            if loc.base is .Slot(sid) {
+                let si = sid.idx()
+                if si >= ns { continue }
+                if inst.ty.is_vec() {
+                    if tb > out[si].vt.bytes() { out[si].vt = inst.ty }
+                    out[si].has8 = true
+                } else if tb >= 8 {
+                    out[si].has8 = true
+                } else if tb == 4 && loc.exact && (loc.off & 3) == 0 {
+                    out[si].has4 = true
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mco_ptr_vec_ty(ai: AliasInfo, f: backend.ir.Func, slot_info: Vec<McoSlotInfo>, ptr: backend.ir.Val) -> backend.ir.Ty {
+    if slot_info.is_empty() { return .Void }
+    let loc = ai.loc(f, ptr, 0, 0)
+    if loc.base is .Slot(sid) {
+        let si = sid.idx()
+        if si < slot_info.len() { return slot_info[si].vt }
+    }
+    .Void
+}
+
+priv fn mco_ptr_cap4(ai: AliasInfo, f: backend.ir.Func, slot_info: Vec<McoSlotInfo>, ptr: backend.ir.Val) -> bool {
+    if slot_info.is_empty() { return false }
+    let loc = ai.loc(f, ptr, 0, 0)
+    if loc.base is .Slot(sid) {
+        let si = sid.idx()
+        if si < slot_info.len() && si < f.slots.len() && f.slots[si].size <= 512 {
+            let info = slot_info[si]
+            if info.has4 && !info.has8 && !info.vt.is_vec() && (!loc.exact || (loc.off & 3) == 0) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mco_is_small_slot(ai: AliasInfo, f: backend.ir.Func, slot_info: Vec<McoSlotInfo>, ptr: backend.ir.Val) -> bool {
+    if f.slots.is_empty() || ptr.is_none() { return false }
+    let loc = ai.loc(f, ptr, 0, 0)
+    if loc.base is .Slot(sid) {
+        let si = sid.idx()
+        if si < f.slots.len() && !f.slots[si].dead && f.slots[si].size <= 512 {
+            if si < slot_info.len() && slot_info[si].pinned { return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn mco_insert_seq_after(mut f: backend.ir.Func, blk: backend.ir.BlockId, after: backend.ir.InstId, seq: Vec<backend.ir.InstId>) {
+    let nseq = seq.len()
+    if nseq == 0 { return }
+    let bi = blk.idx()
+    let n = f.blocks[bi].insts.len()
+    let pos = for k in 0..n {
+        if f.blocks[bi].insts[k].id == after.id { break k }
+    } else { n }
+    if pos >= n {
+        for j in 0..nseq {
+            f.blocks[bi].insts.push(seq[j])
+        }
+        return
+    }
+    let j: u64 = 0
+    while j < nseq {
+        let _ = f.blocks[bi].insts.insert(pos + 1 + j, seq[j]) ?? ()
+        j += 1
+    }
+}
+
+@derive(Copy, Show)
+priv struct McoFill {
+    base: AliasBase,
+    off: i64,
+    len: u64,
+    byte_val: backend.ir.Val,
+}
+
+@derive(Copy, Show)
+priv struct McoMergeIns {
+    before: backend.ir.InstId,
+    cid: backend.ir.InstId,
+}
+
+priv fn mco_rebuild_with_inserts(mut f: backend.ir.Func, bi: u64, orig: [backend.ir.InstId], inserts: [McoMergeIns]) {
+    let ni = orig.len()
+    let out: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni + inserts.len())
+    for ii in 0..ni {
+        let iid = orig[ii]
+        if f.insts[iid.idx()].op != .Nop {
+            for ki in 0..inserts.len() {
+                if inserts[ki].before.id == iid.id {
+                    out.push(inserts[ki].cid)
+                }
+            }
+            out.push(iid)
+        } else {
+            for ki in 0..inserts.len() {
+                if inserts[ki].before.id == iid.id {
+                    f.kill_inst(inserts[ki].cid)
+                }
+            }
+        }
+    }
+    f.blocks[bi].insts = move out
+}
+
+priv fn mco_same_byte(f: backend.ir.Func, v1: backend.ir.Val, v2: backend.ir.Val) -> bool {
+    if f.as_iconst(v1) is .Some(a) {
+        if f.as_iconst(v2) is .Some(b) {
+            return (a & 0xFF) == (b & 0xFF)
+        }
+    }
+    let r1 = f.resolve(v1)
+    let r2 = f.resolve(v2)
+    r1.is_some() && r2.is_some() && r1.id == r2.id
+}
+
+priv fn mco_is_volatile_mem(inst: backend.ir.Inst) -> bool {
+    match inst.op {
+        .Load | .Store | .Memcpy | .Memmove | .Memset => (inst.flags & backend.ir.MEM_VOLATILE) != 0,
+        _ => false,
+    }
+}
+
+priv fn mco_is_merge_barrier(inst: backend.ir.Inst) -> bool {
+    inst.may_trap() || inst.op == .Fence || inst.op == .CompilerBarrier ||
+        inst.op == .Assume || inst.is_atomic_sync() || mco_is_volatile_mem(inst)
+}
+
+// Attempt to merge `orig[ii]` (a non-volatile Memset of constant length `len`)
+// with the earlier anchor `orig[anchor_pos]`. Returns the surviving anchor
+// position (`anchor_pos` or `ii`) when merged.
+priv fn mco_try_merge_pair(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ai: AliasInfo,
+    orig: [backend.ir.InstId],
+    anchor_pos: u64,
+    ii: u64,
+    len: u64,
+    mut inserts: Vec<McoMergeIns>,
+) -> Option<u64> {
+    let anchor = orig[anchor_pos]
+    let iid = orig[ii]
+    let ainst = f.insts[anchor.idx()]
+    let inst = f.insts[iid.idx()]
+    if ainst.op != .Memset || (ainst.flags & backend.ir.MEM_VOLATILE) != 0 { return .None }
+    let .Some(alen) = f.as_iconst(backend.ir.Val { id: ainst.c }) else { return .None }
+    if alen.to_i64() <= 0 || alen > 0x4000_0000 || len > 0x4000_0000 { return .None }
+    let loc1 = ai.loc(f, backend.ir.Val { id: ainst.a }, 0, alen)
+    let loc2 = ai.loc(f, backend.ir.Val { id: inst.a }, 0, len)
+    if !loc1.exact || !loc2.exact || loc1.base == .Unknown || loc1.base != loc2.base {
+        return .None
+    }
+    if !mco_same_byte(f, backend.ir.Val { id: ainst.b }, backend.ir.Val { id: inst.b }) { return .None }
+
+    let can_merge = false
+    let reverse = false
+    let total: u64 = 0
+    if opt_checked_sub_i64(loc2.off, loc1.off) is .Some(d) {
+        if d >= 0 && d.to_u64() <= alen {
+            let end2 = d.to_u64() + len
+            total = if end2 > alen { end2 } else { alen }
+            can_merge = true
+        }
+    }
+    if !can_merge {
+        if opt_checked_sub_i64(loc1.off, loc2.off) is .Some(rd) {
+            if rd > 0 && rd.to_u64() <= len {
+                let end1 = rd.to_u64() + alen
+                total = if end1 > len { end1 } else { len }
+                can_merge = true
+                reverse = true
+            }
+        }
+    }
+    if !can_merge { return .None }
+
+    let base_ptr = if reverse { backend.ir.Val { id: inst.a } } else { backend.ir.Val { id: ainst.a } }
+    let comb = ai.loc(f, base_ptr, 0, total)
+    let second_notrap = inst.is_mem_notrap() || ai.is_writable_notrap(m, f, loc2)
+    let first_notrap = ainst.is_mem_notrap() || ai.is_writable_notrap(m, f, loc1)
+    let allow_side_effect = if reverse { first_notrap && second_notrap } else { second_notrap }
+    for pp in (anchor_pos + 1)..ii {
+        let pid = orig[pp]
+        let pinst = f.insts[pid.idx()]
+        if pinst.op == .Nop { continue }
+        if mco_is_merge_barrier(pinst) { return .None }
+        if mco_inst_touches_lifetime(ai, pinst, comb) { return .None }
+        if !allow_side_effect && pinst.has_side_effect() { return .None }
+        if !pinst.op.may_read_mem() && !pinst.op.may_write_mem() { continue }
+        if ai.inst_may_read(m, f, pid, comb) || ai.inst_may_write(m, f, pid, comb) {
+            return .None
+        }
+    }
+
+    let base_mask: u8 = 0xFF ^ (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)
+    let new_flags: u8 = (ainst.flags & inst.flags & base_mask) | opt_merge_mem_flags(ainst, inst)
+    if reverse {
+        // Sink into iid so inst.a dominates the merged Memset.
+        if total != len {
+            let (cid, cv) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0,
+                backend.ir.u64_lo(total), backend.ir.u64_hi(total), 0)
+            f.insts[iid.idx()].c = cv.id
+            inserts.push(McoMergeIns { before: iid, cid: cid })
+        }
+        f.insts[iid.idx()].flags = new_flags
+        f.kill_inst(anchor)
+        return .Some(ii)
+    }
+    if total != alen {
+        let (cid, cv) = backend.ir.make1(mut f, .Iconst, .I64, 0, 0,
+            backend.ir.u64_lo(total), backend.ir.u64_hi(total), 0)
+        f.insts[anchor.idx()].c = cv.id
+        inserts.push(McoMergeIns { before: anchor, cid: cid })
+    }
+    f.insts[anchor.idx()].flags = new_flags
+    f.kill_inst(iid)
+    .Some(anchor_pos)
+}
+
+// Merge adjacent or overlapping non-volatile Memsets writing the same byte
+// (in either forward or reverse offset order) with no intervening aliasing
+// read or write, barrier, or observable side effect across a potentially
+// trapping memset.
+priv fn mco_merge_memsets(m: backend.ir.Module, mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo) -> bool {
+    let changed = false
+    let nrpo = cfg.rpo.len()
+    for ri in 0..nrpo {
+        let bi = cfg.rpo[ri].idx()
+        let ni = f.blocks[bi].insts.len()
+        if ni < 2 { continue }
+        let ms_cnt: u64 = 0
+        for ii in 0..ni {
+            if f.insts[f.blocks[bi].insts[ii].idx()].op == .Memset {
+                ms_cnt += 1
+            }
+        }
+        if ms_cnt < 2 { continue }
+        let orig: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ni)
+        for ii in 0..ni { orig.push(f.blocks[bi].insts[ii]) }
+        let anchor = backend.ir.InstId.none()
+        let anchor_pos: u64 = 0
+        let inserts: Vec<McoMergeIns> = []
+        let blk_changed = false
+
+        for ii in 0..ni {
+            let iid = orig[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Nop { continue }
+            if inst.op != .Memset || (inst.flags & backend.ir.MEM_VOLATILE) != 0 {
+                if mco_is_merge_barrier(inst) {
+                    anchor = backend.ir.InstId.none()
+                }
+                continue
+            }
+            let .Some(len) = f.as_iconst(backend.ir.Val { id: inst.c }) else {
+                if mco_is_merge_barrier(inst) {
+                    anchor = backend.ir.InstId.none()
+                }
+                continue
+            }
+            if len.to_i64() <= 0 {
+                if mco_is_merge_barrier(inst) {
+                    anchor = backend.ir.InstId.none()
+                }
+                continue
+            }
+            if anchor.is_some() {
+                if mco_try_merge_pair(m, mut f, ai, orig.view_of(), anchor_pos, ii, len, mut inserts) is .Some(new_pos) {
+                    anchor_pos = new_pos
+                    anchor = orig[new_pos]
+                    blk_changed = true
+                    continue
+                }
+            }
+            anchor = iid
+            anchor_pos = ii
+        }
+
+        if !blk_changed { continue }
+        mco_rebuild_with_inserts(mut f, bi, orig.view_of(), inserts.view_of())
+        changed = true
+    }
+    changed
+}
+
+// Forward a StackAddr slot whose only write is a dominating full-slot
+// constant-byte Memset into every Memcpy reading from it:
+// Memcpy(dst, s + off, M) -> Memset(dst, b, M).
+priv fn mco_forward_stack_zero(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache) -> bool {
+    let ns = f.slots.len()
+    if ns == 0 { return false }
+    let zvalid: Vec<bool> = Vec.with_capacity<bool>(ns)
+    let zinst: Vec<backend.ir.InstId> = Vec.with_capacity<backend.ir.InstId>(ns)
+    let zblock: Vec<backend.ir.BlockId> = Vec.with_capacity<backend.ir.BlockId>(ns)
+    for _ in 0..ns {
+        zvalid.push(false)
+        zinst.push(backend.ir.InstId.none())
+        zblock.push(backend.ir.BlockId.none())
+    }
+
+    // Pass 1: collect non-escaped live slots covered by a single full-slot constant-byte Memset.
+    let nrpo = ac.flow.rpo.len()
+    let cands: Vec<u64> = []
+    for ri in 0..nrpo {
+        let blk = ac.flow.rpo[ri]
+        let bi = blk.idx()
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let iidx = iid.idx()
+            if f.insts[iidx].op != .Memset { continue }
+            let inst = f.insts[iidx]
+            if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { continue }
+            let .Some(lv) = f.as_iconst(backend.ir.Val { id: inst.c }) else { continue }
+            let .Some(_) = f.as_iconst(backend.ir.Val { id: inst.b }) else { continue }
+            let loc = ac.ai.loc(f, backend.ir.Val { id: inst.a }, 0, lv)
+            if !loc.exact || loc.off != 0 { continue }
+            if loc.base is .Slot(sid) {
+                let si = sid.idx()
+                if si >= ns || f.slots[si].dead { continue }
+                if ac.ai.slot_is_untracked(sid) { continue }
+                if lv == 0 || lv > f.slots[si].size.to_u64() { continue }
+                if zinst[si].is_none() {
+                    zinst[si] = iid
+                    zblock[si] = blk
+                    zvalid[si] = true
+                    cands.push(si)
+                } else {
+                    zvalid[si] = false
+                }
+            }
+        }
+    }
+    let rem: u64 = 0
+    for ci in 0..cands.len() {
+        if zvalid[cands[ci]] { rem += 1 }
+    }
+    if rem == 0 { return false }
+
+    // Pass 2: invalidate any candidate slot touched by another memory write or lifetime marker.
+    for ri in 0..nrpo {
+        if rem == 0 { break }
+        let bi = ac.flow.rpo[ri].idx()
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            if rem == 0 { break }
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Nop { continue }
+            if inst.op == .LifetimeStart || inst.op == .LifetimeEnd {
+                let si = inst.a.to_u64()
+                if si < ns && zvalid[si] {
+                    zvalid[si] = false
+                    rem -= 1
+                }
+                continue
+            }
+            if !inst.op.may_write_mem() { continue }
+            if inst.op == .Call || inst.op == .CallIndirect || inst.op == .VaStart || inst.op == .DynAlloca {
+                for ci in 0..cands.len() {
+                    let si = cands[ci]
+                    if !zvalid[si] { continue }
+                    let sz = f.slots[si].size.to_u64()
+                    let sl = MemLoc { base: .Slot(backend.ir.SlotId { id: si.to_u32() }), off: 0, size: sz, exact: true }
+                    if aa_inst_may_clobber(ac.ai, m, f, iid, sl) {
+                        zvalid[si] = false
+                        rem -= 1
+                    }
+                }
+                continue
+            }
+            if inst.op == .Fence || inst.op == .CompilerBarrier || inst.is_atomic_sync() {
+                return false
+            }
+            let loc: MemLoc = if inst.op == .Store {
+                ac.ai.loc(f, backend.ir.Val { id: inst.a }, inst.c.to_i32(), inst.ty.bytes().to_u64())
+            } else if inst.op == .Memset || inst.op == .Memcpy || inst.op == .Memmove {
+                let lenv: u64 = if f.as_iconst(backend.ir.Val { id: inst.c }) is .Some(lv) { lv } else { 0 }
+                ac.ai.loc(f, backend.ir.Val { id: inst.a }, 0, lenv)
+            } else {
+                ac.ai.loc(f, backend.ir.Val { id: inst.a }, 0, inst.ty.bytes().to_u64())
+            }
+            if loc.base is .Slot(sid) {
+                let si = sid.idx()
+                if si < ns && zvalid[si] && iid.id != zinst[si].id {
+                    zvalid[si] = false
+                    rem -= 1
+                }
+            }
+        }
+    }
+    if rem == 0 { return false }
+
+    // Pass 3: verify dominance over all reachable reads of surviving candidates.
+    let zero_slot: Vec<bool> = Vec.filled<bool>(ns, false)
+    let any_ok = false
+    ac.ensure_dt(f)
+    for ci in 0..cands.len() {
+        let si = cands[ci]
+        if !zvalid[si] { continue }
+        let mb = zblock[si]
+        if !ac.flow.is_reachable(mb) { continue }
+        let ps = ac.flow.preds(mb)
+        let in_cycle = for pi in 0..ps.len() {
+            if ac.dt.dominates(mb, ps[pi].pred) { break true }
+        } else {
+            false
+        }
+        if in_cycle { continue }
+        let sz = f.slots[si].size.to_u64()
+        let slotLoc = MemLoc { base: .Slot(backend.ir.SlotId { id: si.to_u32() }), off: 0, size: sz, exact: true }
+        let ok = true
+        let mpos: u64 = 0
+        for k in 0..f.blocks[mb.idx()].insts.len() {
+            if f.blocks[mb.idx()].insts[k].id == zinst[si].id { mpos = k }
+        }
+        let zid = zinst[si].id
+        for ri in 0..nrpo {
+            let rb = ac.flow.rpo[ri]
+            let is_mb = rb == mb
+            if !is_mb && ac.dt.dominates(mb, rb) { continue }
+            let binsts = f.blocks[rb.idx()].insts.view_of()
+            let ni = binsts.len()
+            let lim = if is_mb && mpos < ni { mpos + 1 } else { ni }
+            for ii in 0..lim {
+                let iid = binsts[ii]
+                if iid.id == zid { continue }
+                if !f.insts[iid.idx()].op.may_read_mem() { continue }
+                if ac.ai.inst_may_read(m, f, iid, slotLoc) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok {
+            zero_slot[si] = true
+            any_ok = true
+        }
+    }
+    if !any_ok { return false }
+
+    let changed = false
+    for ri in 0..nrpo {
+        let bi = ac.flow.rpo[ri].idx()
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op != .Memcpy || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { continue }
+            let .Some(len) = f.as_iconst(backend.ir.Val { id: inst.c }) else { continue }
+            if len.to_i64() < 0 { continue }
+            let sloc = ac.ai.loc(f, backend.ir.Val { id: inst.b }, 0, len)
+            if !sloc.exact { continue }
+            if sloc.base is .Slot(sid) {
+                let si = sid.idx()
+                if si >= ns || !zero_slot[si] { continue }
+                if sloc.off < 0 { continue }
+                let off_u = sloc.off.to_u64()
+                let zi = f.insts[zinst[si].idx()]
+                let .Some(zlen) = f.as_iconst(backend.ir.Val { id: zi.c }) else { continue }
+                if off_u > zlen || len > zlen - off_u { continue }
+                let zbyte = zi.b
+                f.insts[iid.idx()].op = .Memset
+                f.insts[iid.idx()].b = zbyte
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+// Forward a same-block non-volatile Memset into a later Memcpy reading from its range.
+priv fn mco_forward_same_block(m: backend.ir.Module, mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, ai: AliasInfo) -> bool {
+    let changed = false
+    let nrpo = cfg.rpo.len()
+    let active: Vec<McoFill> = []
+    for ri in 0..nrpo {
+        let bi = cfg.rpo[ri].idx()
+        let ni = f.blocks[bi].insts.len()
+        if ni < 2 { continue }
+        let has_ms = false
+        let has_mc = false
+        for ii in 0..ni {
+            let op = f.insts[f.blocks[bi].insts[ii].idx()].op
+            if op == .Memset { has_ms = true } else if op == .Memcpy { has_mc = true }
+        }
+        if !has_ms || !has_mc { continue }
+        active.clear()
+
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Nop { continue }
+            if inst.op == .Memcpy && (inst.flags & backend.ir.MEM_VOLATILE) == 0 && active.len() > 0 {
+                if f.as_iconst(backend.ir.Val { id: inst.c }) is .Some(copy_len) {
+                    if copy_len.to_i64() > 0 {
+                        let sloc = ai.loc(f, backend.ir.Val { id: inst.b }, 0, copy_len)
+                        if sloc.exact && sloc.base != .Unknown {
+                            let mi = active.len()
+                            while mi > 0 {
+                                mi -= 1
+                                let fill = active[mi]
+                                if fill.base != sloc.base { continue }
+                                if opt_checked_sub_i64(sloc.off, fill.off) is .Some(delta) {
+                                    if delta >= 0 {
+                                        let du = delta.to_u64()
+                                        if du <= fill.len && copy_len <= fill.len - du {
+                                            f.insts[iid.idx()].op = .Memset
+                                            f.insts[iid.idx()].b = fill.byte_val.id
+                                            changed = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Invalidate active fills overlapping this instruction's writes or lifetime markers.
+            let is_lt = inst.op == .LifetimeStart || inst.op == .LifetimeEnd
+            if active.len() > 0 && (inst.op.may_write_mem() || is_lt) {
+                if inst.is_atomic_sync() {
+                    active.clear()
+                    continue
+                }
+                let w: u64 = 0
+                let alen = active.len()
+                for fi in 0..alen {
+                    let fill = active[fi]
+                    let floc = MemLoc { base: fill.base, off: fill.off, size: fill.len, exact: true }
+                    let clob = if is_lt {
+                        mco_inst_touches_lifetime(ai, inst, floc)
+                    } else {
+                        aa_inst_may_clobber(ai, m, f, iid, floc)
+                    }
+                    if !clob {
+                        if w != fi { active[w] = fill }
+                        w += 1
+                    }
+                }
+                active.truncate(w)
+            }
+            let cur = f.insts[iid.idx()]
+            if cur.op == .Memset && (cur.flags & backend.ir.MEM_VOLATILE) == 0 {
+                if f.as_iconst(backend.ir.Val { id: cur.c }) is .Some(mlen) {
+                    if mlen.to_i64() >= 0 {
+                        let dloc = ai.loc(f, backend.ir.Val { id: cur.a }, 0, mlen)
+                        if dloc.exact && dloc.base != .Unknown {
+                            if active.len() < 32 {
+                                active.push(McoFill {
+                                    base: dloc.base,
+                                    off: dloc.off,
+                                    len: mlen,
+                                    byte_val: backend.ir.Val { id: cur.b },
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv const MCO_FWD_WINDOW: u64 = 64
+priv const MCO_MAX_PRED_STEPS: u64 = 4
+
+@derive(Copy)
+priv struct McoSlotUse {
+    use_count: u32,
+    bad: bool,
+    u0: backend.ir.InstId,
+    u1: backend.ir.InstId,
+}
+
+@derive(Copy)
+priv struct McoRoCheck {
+    tmp_slot: backend.ir.SlotId,
+    len: u64,
+    req_align: u32,
+    param_attrs: u16,
+    callee_attrs: u64,
+}
+
+@derive(Copy)
+priv struct McoSretDst {
+    off: u64,
+    slot: backend.ir.SlotId,
+    param_idx: u32,
+}
+
+@derive(Copy)
+priv struct McoSccFrame {
+    node: u32,
+    edge_idx: u32,
+}
+
+priv struct McoFwdState {
+    slot_uses: Vec<McoSlotUse>,
+    slot_uses_ready: bool,
+    inserts: Vec<McoMergeIns>,
+    dead_slots: Vec<backend.ir.SlotId>,
+    in_cycle: Vec<bool>,
+    cycle_ready: bool,
+}
+
+@inline(always)
+priv fn mco_slot_align(slot: backend.ir.StackSlot) -> u32 {
+    let al: u32 = if slot.align_log2 > 20 { 20 } else { slot.align_log2.to_u32() }
+    let one: u32 = 1
+    one << al
+}
+
+@inline(always)
+priv fn mco_align_bytes_at(base_align: u32, off: u64) -> u32 {
+    let ba: u32 = if base_align == 0 { 1 } else { base_align }
+    if off == 0 { return ba }
+    let tz = std.u64.trailing_zeros(off)
+    if tz >= 31 { return ba }
+    let one: u32 = 1
+    let low = one << tz.to_u32()
+    if ba < low { ba } else { low }
+}
+
+@inline(always)
+priv fn mco_param_req_align(param: backend.ir.Param, fallback_slot: backend.ir.StackSlot) -> u32 {
+    let pa = param.pointee_align()
+    // byval creates a callee-owned aligned copy, so an explicit byval alignment
+    // does not need the temporary slot's higher alignment as a floor.
+    if (param.attrs & backend.ir.PATTR_BYVAL) != 0 && pa != 0 { return pa }
+    let sa = mco_slot_align(fallback_slot)
+    if pa > sa { pa } else { sa }
+}
+
+priv fn mco_const_memcpy_len(f: backend.ir.Func, inst: backend.ir.Inst) -> Option<u64> {
+    if inst.op != .Memcpy || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return .None }
+    let .Some(lv) = f.as_iconst(backend.ir.Val { id: inst.c }) else { return .None }
+    if lv == 0 || lv.to_i64() <= 0 || lv > 0x4000_0000 { return .None }
+    .Some(lv)
+}
+
+@inline(always)
+priv fn mco_as_slot_zero(f: backend.ir.Func, v: backend.ir.Val) -> backend.ir.SlotId {
+    let rv = f.resolve(v)
+    let ri = rv.idx()
+    if ri >= f.val_def.len() { return backend.ir.SlotId.none() }
+    let d = f.val_def[ri]
+    if d.kind != .Inst { return backend.ir.SlotId.none() }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() || f.insts[oi].op != .StackAddr || f.insts[oi].b != 0 {
+        return backend.ir.SlotId.none()
+    }
+    let sa = f.insts[oi].a
+    let si = sa.to_u64()
+    if si >= f.slots.len() || f.slots[si].dead { return backend.ir.SlotId.none() }
+    backend.ir.SlotId { id: sa }
+}
+
+@inline(always)
+priv fn mco_record_slot_use(f: backend.ir.Func, raw: u32, iid: backend.ir.InstId, mut out: Vec<McoSlotUse>) {
+    if raw == backend.ir.NONE { return }
+    let sid = mco_as_slot_zero(f, backend.ir.Val { id: raw })
+    if sid.is_none() { return }
+    let si = sid.idx()
+    let cnt = out[si].use_count
+    if cnt == 0 {
+        out[si].u0 = iid
+    } else if cnt == 1 {
+        out[si].u1 = iid
+    }
+    if cnt < 0xFFFF_FFFF {
+        out[si].use_count = cnt + 1
+    } else {
+        out[si].bad = true
+    }
+}
+
+priv fn mco_collect_slot_uses(f: backend.ir.Func) -> Vec<McoSlotUse> {
+    let ns = f.slots.len()
+    let out: Vec<McoSlotUse> = Vec.with_capacity<McoSlotUse>(ns)
+    for _ in 0..ns {
+        out.push(McoSlotUse {
+            use_count: 0,
+            bad: false,
+            u0: backend.ir.InstId.none(),
+            u1: backend.ir.InstId.none(),
+        })
+    }
+    if ns == 0 || !olib_has_live_slot(f) { return out }
+    let insts = f.insts.view_of()
+    let tmp: Vec<backend.ir.Val> = []
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iid = binsts[ii]
+            let iidx = iid.idx()
+            let op = insts[iidx].op
+            if op == .Nop || op == .Iconst || op == .LifetimeStart || op == .LifetimeEnd { continue }
+            if op == .StackAddr {
+                let si = insts[iidx].a.to_u64()
+                if si < ns && insts[iidx].b != 0 { out[si].bad = true }
+                continue
+            }
+            match op.use_shape() {
+                .Nullary => {}
+                .Unary => mco_record_slot_use(f, insts[iidx].a, iid, mut out),
+                .PtrAdd | .Binary => {
+                    mco_record_slot_use(f, insts[iidx].a, iid, mut out)
+                    mco_record_slot_use(f, insts[iidx].b, iid, mut out)
+                }
+                .Ternary => {
+                    mco_record_slot_use(f, insts[iidx].a, iid, mut out)
+                    mco_record_slot_use(f, insts[iidx].b, iid, mut out)
+                    mco_record_slot_use(f, insts[iidx].c, iid, mut out)
+                }
+                _ => {
+                    tmp.clear()
+                    f.inst_uses(iid, mut tmp)
+                    for ui in 0..tmp.len() {
+                        mco_record_slot_use(f, tmp[ui].id, iid, mut out)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn mco_slot_only_two_uses(su: McoSlotUse, a: backend.ir.InstId, b: backend.ir.InstId) -> bool {
+    if su.bad || su.use_count != 2 || a.id == b.id { return false }
+    (su.u0.id == a.id && su.u1.id == b.id) || (su.u0.id == b.id && su.u1.id == a.id)
+}
+
+@inline(always)
+priv fn mco_val_is_fresh(ai: AliasInfo, f: backend.ir.Func, raw: u32) -> bool {
+    if raw == backend.ir.NONE { return false }
+    let rv = f.resolve(backend.ir.Val { id: raw })
+    rv.is_some() && rv.idx() >= ai.nvals
+}
+
+// Conservatively treat any instruction referencing a pointer value allocated
+// after `ai` was computed as potentially aliasing everything, because `ai.loc`
+// returns `Unknown` for ids >= `ai.nvals` (which would otherwise look NoAlias
+// against non-escaped stack slots).
+priv fn mco_inst_has_fresh_val(ai: AliasInfo, f: backend.ir.Func, inst: backend.ir.Inst) -> bool {
+    if f.val_ty.len() <= ai.nvals { return false }
+    match inst.op {
+        .Memcpy | .Memmove => mco_val_is_fresh(ai, f, inst.a) || mco_val_is_fresh(ai, f, inst.b),
+        .Memset | .Load | .Store | .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCas => {
+            mco_val_is_fresh(ai, f, inst.a)
+        }
+        .Call => {
+            let st = inst.b.to_u64()
+            let n = inst.c.to_u64()
+            if st > f.pool.len() || n > f.pool.len() - st { return true }
+            for k in 0..n {
+                if mco_val_is_fresh(ai, f, f.pool[st + k]) { return true }
+            }
+            false
+        }
+        .CallIndirect => true,
+        _ => false,
+    }
+}
+
+priv fn mco_inst_touches_lifetime(ai: AliasInfo, inst: backend.ir.Inst, loc: MemLoc) -> bool {
+    if inst.op != .LifetimeStart && inst.op != .LifetimeEnd { return false }
+    match loc.base {
+        .Slot(sid) => inst.a == sid.id,
+        .Global(_) | .Tls(_) | .NoAliasParam(_) | .FreshAlloc(_) => false,
+        .Ptr(_) | .Unknown => {
+            // Include Merged slots (tracked Select pairs), not only Escaped.
+            ai.slot_is_untracked(backend.ir.SlotId { id: inst.a })
+        }
+    }
+}
+
+priv fn mco_inst_clobbers(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, iid: backend.ir.InstId, loc: MemLoc) -> bool {
+    let inst = f.insts[iid.idx()]
+    if inst.op == .Nop { return false }
+    if inst.op == .Fence || inst.op == .CompilerBarrier || inst.is_atomic_sync() { return true }
+    if mco_inst_touches_lifetime(ai, inst, loc) { return true }
+    if !inst.op.may_write_mem() { return false }
+    if mco_inst_has_fresh_val(ai, f, inst) { return true }
+    aa_inst_may_clobber(ai, m, f, iid, loc)
+}
+
+// Return the unique reachable predecessor block of `blk` (allowing up to 8
+// edges from the same predecessor, such as switch arms, for an O(1) bound),
+// or `BlockId.none()`.
+priv fn mco_single_pred(flow: backend.ir.FlowGraph, entry: backend.ir.BlockId, blk: backend.ir.BlockId) -> backend.ir.BlockId {
+    if blk.is_none() || blk.id == entry.id { return backend.ir.BlockId.none() }
+    let ps = flow.preds(blk)
+    if ps.is_empty() || ps.len() > 8 { return backend.ir.BlockId.none() }
+    let p = ps[0].pred
+    if p.is_none() || p.id == blk.id || !flow.is_reachable(p) { return backend.ir.BlockId.none() }
+    for k in 1..ps.len() {
+        if ps[k].pred.id != p.id { return backend.ir.BlockId.none() }
+    }
+    p
+}
+
+priv fn mco_range_no_write(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    orig: Vec<backend.ir.InstId>,
+    lo: u64,
+    hi: u64,
+    loc: MemLoc,
+) -> bool {
+    for pp in lo..hi {
+        if mco_inst_clobbers(m, f, ai, orig[pp], loc) { return false }
+    }
+    true
+}
+
+priv fn mco_block_no_write(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    bi: u64,
+    lo: u64,
+    hi: u64,
+    loc: MemLoc,
+) -> bool {
+    for pp in lo..hi {
+        if mco_inst_clobbers(m, f, ai, f.blocks[bi].insts[pp], loc) { return false }
+    }
+    true
+}
+
+priv fn mco_range_no_rw(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    orig: Vec<backend.ir.InstId>,
+    lo: u64,
+    hi: u64,
+    loc: MemLoc,
+) -> bool {
+    for pp in lo..hi {
+        let pid = orig[pp]
+        let pinst = f.insts[pid.idx()]
+        if pinst.op == .Nop { continue }
+        if pinst.op == .Fence || pinst.op == .CompilerBarrier || pinst.is_atomic_sync() { return false }
+        if mco_inst_touches_lifetime(ai, pinst, loc) { return false }
+        let mr = pinst.op.may_read_mem()
+        let mw = pinst.op.may_write_mem()
+        if !mr && !mw { continue }
+        if mco_inst_has_fresh_val(ai, f, pinst) { return false }
+        if mw && aa_inst_may_clobber(ai, m, f, pid, loc) { return false }
+        if mr && ai.inst_may_read(m, f, pid, loc) { return false }
+    }
+    true
+}
+
+priv fn mco_range_is_pure_mem(f: backend.ir.Func, orig: Vec<backend.ir.InstId>, lo: u64, hi: u64) -> bool {
+    for pp in lo..hi {
+        let pinst = f.insts[orig[pp].idx()]
+        if pinst.op == .Nop { continue }
+        if pinst.op == .Call || pinst.op == .CallIndirect { return false }
+        if pinst.op == .Fence || pinst.op == .CompilerBarrier || pinst.is_atomic_sync() { return false }
+        // has_side_effect covers OPB_EFFECT (Assume, Pause, LifetimeStart/End).
+        if pinst.op.may_read_mem() || pinst.op.may_write_mem() || pinst.may_trap() ||
+            pinst.has_side_effect() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mco_val_defined_in_range(f: backend.ir.Func, orig: Vec<backend.ir.InstId>, lo: u64, hi: u64, v: backend.ir.Val) -> bool {
+    if v.is_none() || v.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[v.idx()]
+    if d.kind != .Inst { return false }
+    for pp in lo..hi {
+        if orig[pp].id == d.owner { return true }
+    }
+    false
+}
+
+priv fn mco_call_other_args_noalias(
+    ai: AliasInfo,
+    f: backend.ir.Func,
+    call_id: backend.ir.InstId,
+    skip_pi: u64,
+    loc: MemLoc,
+) -> bool {
+    let cinst = f.insts[call_id.idx()]
+    let st = cinst.b.to_u64()
+    let argc = cinst.c.to_u64()
+    if st > f.pool.len() || argc > f.pool.len() - st { return false }
+    for k in 0..argc {
+        if k == skip_pi { continue }
+        let argv = backend.ir.Val { id: f.pool[st + k] }
+        if !aa_arg_is_ptr(f, argv) { continue }
+        let rv = f.resolve(argv)
+        if rv.is_none() || rv.idx() >= ai.nvals { return false }
+        let aloc = ai.loc(f, rv, 0, 0)
+        if ai.query_addr(loc, aloc) != .NoAlias { return false }
+    }
+    true
+}
+
+priv fn mco_set_call_arg(mut f: backend.ir.Func, call_id: backend.ir.InstId, pi: u64, new_val: backend.ir.Val) {
+    let st = f.insts[call_id.idx()].b.to_u64()
+    let argc = f.insts[call_id.idx()].c.to_u64()
+    let args: Vec<backend.ir.Val> = Vec.with_capacity<backend.ir.Val>(argc)
+    for k in 0..argc {
+        if k == pi {
+            args.push(new_val)
+        } else {
+            args.push(backend.ir.Val { id: f.pool[st + k] })
+        }
+    }
+    let (nst, nlen) = f.push_pool(args.view_of())
+    f.insts[call_id.idx()].b = nst
+    f.insts[call_id.idx()].c = nlen
+}
+
+// Populate slot_uses lazily on first read or right before the first IR mutation
+// in mco_forward_copies_once so counts always match the pre-iteration IR.
+@inline
+priv fn mco_ensure_slot_uses(f: backend.ir.Func, mut st: McoFwdState) {
+    if !st.slot_uses_ready {
+        st.slot_uses = mco_collect_slot_uses(f)
+        st.slot_uses_ready = true
+    }
+}
+
+priv fn mco_mark_slot_bad(mut st: McoFwdState, base: AliasBase) {
+    if base is .Slot(sid) {
+        let si = sid.idx()
+        if si < st.slot_uses.len() {
+            st.slot_uses[si].bad = true
+        }
+    }
+}
+
+priv fn mco_check_sret_dst(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    tmp_slot: backend.ir.SlotId,
+    dloc: MemLoc,
+    n: u64,
+    req_align: u32,
+) -> Option<McoSretDst> {
+    if !dloc.exact || dloc.off < 0 { return .None }
+    let doff = dloc.off.to_u64()
+    if doff > 0x7FFF_FFFF { return .None }
+    match dloc.base {
+        .Slot(dslot) => {
+            if dslot.id == tmp_slot.id { return .None }
+            let dsi = dslot.idx()
+            if dsi >= f.slots.len() || f.slots[dsi].dead { return .None }
+            if ai.slot_addr_escaped(dslot) { return .None }
+            let dsz = f.slots[dsi].size.to_u64()
+            if doff > dsz || n > dsz - doff { return .None }
+            let dal = mco_align_bytes_at(mco_slot_align(f.slots[dsi]), doff)
+            if dal < req_align { return .None }
+            .Some(McoSretDst { off: doff, slot: dslot, param_idx: backend.ir.NONE })
+        }
+        .NoAliasParam(pidx) => {
+            let fsid = f.sig.idx()
+            if fsid >= m.sigs.len() { return .None }
+            let pu = pidx.to_u64()
+            if pu >= m.sigs[fsid].params.len() { return .None }
+            let dp = m.sigs[fsid].params[pu]
+            let want = backend.ir.PATTR_SRET | backend.ir.PATTR_NOALIAS
+            if (dp.attrs & want) != want || (dp.attrs & backend.ir.PATTR_READONLY) != 0 { return .None }
+            if aa_param_is_escaped(ai, pidx) { return .None }
+            // `deref_bytes` is a readability bound; writability relies on the
+            // `sret` contract plus `mco_fwd_sret`'s `mco_range_is_pure_mem`
+            // guard keeping the following `memcpy(dst, tmp, n)` unconditional.
+            let db = dp.deref_bytes.to_u64()
+            if doff > db || n > db - doff { return .None }
+            let base_al: u32 = if dp.pointee_align() != 0 { dp.pointee_align() } else { 1 }
+            if mco_align_bytes_at(base_al, doff) < req_align { return .None }
+            .Some(McoSretDst { off: doff, slot: backend.ir.SlotId.none(), param_idx: pidx })
+        }
+        _ => .None,
+    }
+}
+
+priv fn mco_materialize_sret_dst(
+    mut f: backend.ir.Func,
+    orig: Vec<backend.ir.InstId>,
+    jj: u64,
+    ii: u64,
+    call_id: backend.ir.InstId,
+    dst_val: backend.ir.Val,
+    info: McoSretDst,
+    mut st: McoFwdState,
+) -> Option<backend.ir.Val> {
+    if !mco_val_defined_in_range(f, orig, jj, ii, dst_val) {
+        return .Some(dst_val)
+    }
+    let off_bits = info.off.to_i32().to_u32()
+    if !info.slot.is_none() {
+        let (sid, sv) = backend.ir.make1(mut f, .StackAddr, .Ptr, 0, 0, info.slot.id, off_bits, 0)
+        st.inserts.push(McoMergeIns { before: call_id, cid: sid })
+        return .Some(sv)
+    }
+    if f.entry.is_none() || f.entry.idx() >= f.blocks.len() { return .None }
+    let pu = info.param_idx.to_u64()
+    if pu >= f.blocks[f.entry.idx()].params.len() { return .None }
+    let base_pv = f.blocks[f.entry.idx()].params[pu]
+    if info.off == 0 { return .Some(base_pv) }
+    let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0, base_pv.id, backend.ir.NONE, off_bits)
+    st.inserts.push(McoMergeIns { before: call_id, cid: pid })
+    .Some(pv)
+}
+
+priv fn mco_has_live_lifetime_start(f: backend.ir.Func, orig: Vec<backend.ir.InstId>, jj: u64, slot: backend.ir.SlotId) -> bool {
+    let k = jj
+    while k > 0 {
+        k -= 1
+        let inst = f.insts[orig[k].idx()]
+        if inst.a != slot.id { continue }
+        if inst.op == .LifetimeStart { return true }
+        if inst.op == .LifetimeEnd { return false }
+    }
+    false
+}
+
+// Iterative Tarjan SCC marking every reachable block in an SCC of size > 1 or
+// with a self-loop edge (covers both natural loops and irreducible cycles).
+priv fn mco_compute_in_cycle(flow: backend.ir.FlowGraph, mut out: Vec<bool>) {
+    let nb = flow.block_count()
+    out.clear()
+    out.reserve(nb)
+    let disc: Vec<u32> = Vec.with_capacity<u32>(nb)
+    let low: Vec<u32> = Vec.with_capacity<u32>(nb)
+    let on_stack: Vec<bool> = Vec.with_capacity<bool>(nb)
+    for _ in 0..nb {
+        out.push(false)
+        disc.push(backend.ir.NONE)
+        low.push(0)
+        on_stack.push(false)
+    }
+    let tarjan_stk: Vec<u32> = []
+    let call_stk: Vec<McoSccFrame> = []
+    let timer: u32 = 0
+    let nrpo = flow.rpo.len()
+    for ri in 0..nrpo {
+        let root = flow.rpo[ri].id
+        let rui = root.to_u64()
+        if rui >= nb || disc[rui] != backend.ir.NONE { continue }
+        disc[rui] = timer
+        low[rui] = timer
+        timer += 1
+        tarjan_stk.push(root)
+        on_stack[rui] = true
+        call_stk.push(McoSccFrame { node: root, edge_idx: 0 })
+        while !call_stk.is_empty() {
+            let top = call_stk.len() - 1
+            let u = call_stk[top].node
+            let ui = u.to_u64()
+            let ei = call_stk[top].edge_idx.to_u64()
+            let succs = flow.succs(backend.ir.BlockId { id: u })
+            if ei < succs.len() {
+                call_stk[top].edge_idx = (ei + 1).to_u32()
+                let w = succs[ei].id
+                let wi = w.to_u64()
+                if wi >= nb { continue }
+                if w == u { out[ui] = true }
+                if disc[wi] == backend.ir.NONE {
+                    disc[wi] = timer
+                    low[wi] = timer
+                    timer += 1
+                    tarjan_stk.push(w)
+                    on_stack[wi] = true
+                    call_stk.push(McoSccFrame { node: w, edge_idx: 0 })
+                } else if on_stack[wi] && disc[wi] < low[ui] {
+                    low[ui] = disc[wi]
+                }
+            } else {
+                call_stk.truncate(top)
+                if low[ui] == disc[ui] {
+                    let scc_top = tarjan_stk.len()
+                    let multi = scc_top > 0 && tarjan_stk[scc_top - 1] != u
+                    while !tarjan_stk.is_empty() {
+                        let last = tarjan_stk.len() - 1
+                        let x = tarjan_stk[last]
+                        tarjan_stk.truncate(last)
+                        let xi = x.to_u64()
+                        on_stack[xi] = false
+                        if multi { out[xi] = true }
+                        if x == u { break }
+                    }
+                }
+                if !call_stk.is_empty() {
+                    let pi = call_stk[call_stk.len() - 1].node.to_u64()
+                    if low[ui] < low[pi] { low[pi] = low[ui] }
+                }
+            }
+        }
+    }
+}
+
+priv fn mco_block_in_cycle(flow: backend.ir.FlowGraph, bi: u64, mut st: McoFwdState) -> bool {
+    if !st.cycle_ready {
+        mco_compute_in_cycle(flow, mut st.in_cycle)
+        st.cycle_ready = true
+    }
+    bi < st.in_cycle.len() && st.in_cycle[bi]
+}
+
+// Transform B: call f(..., sret tmp, ...); ...; memcpy(dst, tmp, N)
+// -> call f(..., sret dst, ...) when `tmp` has no other uses in `f`.
+priv fn mco_fwd_sret(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    bi: u64,
+    ai: AliasInfo,
+    orig: Vec<backend.ir.InstId>,
+    ii: u64,
+    n: u64,
+    mut st: McoFwdState,
+) -> bool {
+    if f.has_returns_twice { return false }
+    let iid = orig[ii]
+    let inst = f.insts[iid.idx()]
+    let tmp_slot = mco_as_slot_zero(f, backend.ir.Val { id: inst.b })
+    if tmp_slot.is_none() { return false }
+    mco_ensure_slot_uses(f, mut st)
+    let tsi = tmp_slot.idx()
+    let su = st.slot_uses[tsi]
+    if su.bad || su.use_count != 2 { return false }
+    let call_id = if su.u0.id == iid.id {
+        su.u1
+    } else if su.u1.id == iid.id {
+        su.u0
+    } else {
+        return false
+    }
+    if call_id.is_none() || call_id.id == iid.id { return false }
+    let cinst = f.insts[call_id.idx()]
+    if cinst.op != .Call || (cinst.flags & (backend.ir.CALL_TAIL | backend.ir.CALL_MUSTTAIL)) != 0 { return false }
+
+    let start: u64 = if ii > MCO_FWD_WINDOW { ii - MCO_FWD_WINDOW } else { 0 }
+    let jj: u64 = ii
+    let scan = ii
+    while scan > start {
+        scan -= 1
+        if orig[scan].id == call_id.id {
+            jj = scan
+            break
+        }
+    }
+    if jj >= ii { return false }
+
+    let callee_idx = cinst.a.to_u64()
+    if callee_idx >= m.funcs.len() { return false }
+    // PATTR_SRET survives ABI masking and CallConv.Fast skips PATTR_NOCAPTURE,
+    // so interposable callees must still be rejected.
+    if !aa_callee_attrs_trusted(m, callee_idx, false) { return false }
+    let csid = m.funcs[callee_idx].sig.idx()
+    if csid >= m.sigs.len() { return false }
+    let astart = cinst.b.to_u64()
+    let argc = cinst.c.to_u64()
+    if astart > f.pool.len() || argc > f.pool.len() - astart { return false }
+    let pi: u64 = argc
+    for k in 0..argc {
+        if mco_as_slot_zero(f, backend.ir.Val { id: f.pool[astart + k] }).id == tmp_slot.id {
+            if pi != argc { return false }
+            pi = k
+        }
+    }
+    if pi >= argc || pi >= m.sigs[csid].params.len() { return false }
+    let param = m.sigs[csid].params[pi]
+    let (has_pa, pa) = aa_callee_param_attrs(m, backend.ir.FuncId { id: cinst.a }, pi)
+    if !has_pa || (pa & backend.ir.PATTR_SRET) == 0 { return false }
+    if (pa & backend.ir.PATTR_NOCAPTURE) == 0 && m.sigs[csid].cc != .Fast { return false }
+    // `param.deref_bytes` is a minimum readable bound, not a maximum write
+    // extent; require the copy to cover the entire temporary slot.
+    let slot_sz = f.slots[tsi].size.to_u64()
+    if slot_sz != n { return false }
+
+    let dst_val = f.resolve(backend.ir.Val { id: inst.a })
+    if dst_val.is_none() || dst_val.idx() >= ai.nvals { return false }
+    let dloc = ai.loc(f, dst_val, 0, n)
+    let req_align = mco_param_req_align(param, f.slots[tsi])
+    let .Some(dinfo) = mco_check_sret_dst(m, f, ai, tmp_slot, dloc, n, req_align) else {
+        return false
+    }
+    if !mco_call_other_args_noalias(ai, f, call_id, pi, dloc) { return false }
+    if !dinfo.slot.is_none() {
+        if !mco_range_no_rw(m, f, ai, orig, jj + 1, ii, dloc) { return false }
+    } else {
+        if !mco_range_is_pure_mem(f, orig, jj + 1, ii) { return false }
+    }
+
+    // In a CFG cycle without a fresh LifetimeStart(tmp) before the call, a
+    // callee that only partially writes sret would observe prior-iteration bytes
+    // of `tmp` that forwarding into a mutated `dst` would lose.
+    if flow.has_backedge && !mco_has_live_lifetime_start(f, orig, jj, tmp_slot) {
+        if mco_block_in_cycle(flow, bi, mut st) { return false }
+    }
+
+    let .Some(new_dst) = mco_materialize_sret_dst(mut f, orig, jj, ii, call_id, dst_val, dinfo, mut st) else {
+        return false
+    }
+    mco_set_call_arg(mut f, call_id, pi, new_dst)
+    f.kill_inst(iid)
+    st.slot_uses[tsi].bad = true
+    st.dead_slots.push(tmp_slot)
+    mco_mark_slot_bad(mut st, dloc.base)
+    true
+}
+
+@derive(Copy, Eq)
+priv enum McoZeroStep {
+    Next,
+    Done,
+    Stop,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mco_byte_mask(lo: u64, hi: u64) -> u64 {
+    if lo >= hi || lo >= 64 { return 0 }
+    let end = if hi > 64 { 64 } else { hi }
+    let w = end - lo
+    let one: u64 = 1
+    let ones: u64 = if w >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (one << w) - 1 }
+    ones << lo
+}
+
+// Bitmask of bytes in `[base_off, base_off + base_len)` (with `base_len <= 64`)
+// overlapped by `[w_off, w_off + w_len)` (with `w_len <= 0x4000_0000`).
+@overflow(wrap)
+priv fn mco_overlap_mask(base_off: i64, base_len: u64, w_off: i64, w_len: u64) -> u64 {
+    if base_len == 0 || w_len == 0 { return 0 }
+    let ub = base_off.to_u64()
+    let uw = w_off.to_u64()
+    let du = uw - ub
+    if du < base_len {
+        let hi = if w_len > base_len - du { base_len } else { du + w_len }
+        return mco_byte_mask(du, hi)
+    }
+    let ndu = ub - uw
+    if ndu >= w_len { return 0 }
+    let rem = w_len - ndu
+    let hi = if rem > base_len { base_len } else { rem }
+    mco_byte_mask(0, hi)
+}
+
+// True when every stored byte of `v` is provably `0x00` (exact IEEE bits for
+// floats, so `-0.0` returns false).
+priv fn mco_is_all_zero_val(f: backend.ir.Func, v: backend.ir.Val) -> bool {
+    let rv = f.resolve(v)
+    if rv.is_none() { return false }
+    if f.as_iconst(rv) is .Some(c) { return c == 0 }
+    if f.as_fconst(rv) is .Some(bits) { return bits == 0 }
+    if rv.idx() >= f.val_def.len() { return false }
+    let d = f.val_def[rv.idx()]
+    if d.kind != .Inst { return false }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() { return false }
+    let di = f.insts[oi]
+    match di.op {
+        .IntToPtr => {
+            if f.as_iconst(backend.ir.Val { id: di.a }) is .Some(c) { c == 0 } else { false }
+        }
+        .Vconst | .I128Const => {
+            let ci = di.a.to_u64()
+            if ci >= f.consts.len() { return false }
+            let need = di.ty.bytes().to_u64()
+            if need == 0 || f.consts[ci].bytes.len() < need { return false }
+            for i in 0..need {
+                if f.consts[ci].bytes[i] != 0 { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn mco_zero_step(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    jid: backend.ir.InstId,
+    sloc: MemLoc,
+    need: u64,
+    mut covered: u64,
+) -> McoZeroStep {
+    let jinst = f.insts[jid.idx()]
+    if jinst.op == .Nop { return .Next }
+    if jinst.op == .Store && (jinst.flags & backend.ir.MEM_VOLATILE) == 0 && !jinst.is_atomic_sync() &&
+        !mco_val_is_fresh(ai, f, jinst.a) {
+        let sb = jinst.ty.bytes().to_u64()
+        if sb > 0 && sb <= 64 {
+            let wloc = ai.loc(f, backend.ir.Val { id: jinst.a }, jinst.c.to_i32(), sb)
+            wloc.addr_space = jinst.flags & backend.ir.MEM_AS_MASK
+            if wloc.exact && wloc.base == sloc.base && aa_mem_as_equal(wloc, sloc) {
+                let ov = mco_overlap_mask(sloc.off, sloc.size, wloc.off, sb)
+                if ov == 0 || (ov & (need ^ covered)) == 0 { return .Next }
+                if jinst.ty != .I1 && mco_is_all_zero_val(f, backend.ir.Val { id: jinst.b }) {
+                    covered = covered | ov
+                    return if covered == need { .Done } else { .Next }
+                }
+                return .Stop
+            }
+        }
+    } else if jinst.op == .Memset && (jinst.flags & backend.ir.MEM_VOLATILE) == 0 && !jinst.is_atomic_sync() &&
+        !mco_val_is_fresh(ai, f, jinst.a) {
+        if f.as_iconst(backend.ir.Val { id: jinst.c }) is .Some(mlen) {
+            if mlen == 0 { return .Next }
+            if mlen.to_i64() > 0 && mlen <= 0x4000_0000 {
+                let wloc = ai.loc(f, backend.ir.Val { id: jinst.a }, 0, mlen)
+                if wloc.exact && wloc.base == sloc.base {
+                    let ov = mco_overlap_mask(sloc.off, sloc.size, wloc.off, mlen)
+                    if ov == 0 || (ov & (need ^ covered)) == 0 { return .Next }
+                    if f.as_iconst(backend.ir.Val { id: jinst.b }) is .Some(bv) {
+                        if (bv & 0xFF) == 0 {
+                            covered = covered | ov
+                            return if covered == need { .Done } else { .Next }
+                        }
+                    }
+                    return .Stop
+                }
+            }
+        }
+    }
+    if mco_inst_clobbers(m, f, ai, jid, sloc) { .Stop } else { .Next }
+}
+
+// Rewrite non-volatile `memcpy(dst, src, N)` (`1 <= N <= 64`) to
+// `memset(dst, 0, N)` when dominating constant-zero stores or zero memsets
+// within `MCO_FWD_WINDOW` (same block or unique-predecessor chain) cover every
+// byte of `[src, src + N)` with no intervening clobber of an uncovered byte.
+// Dropping the read of `src` requires `iid` to be droppable (`MEM_DROPPABLE`
+// or `MEM_NOTRAP`) or `src[0..N)` to be provably non-trapping; `dst` keeps
+// `iid`'s flags and alignment unchanged.
+priv fn mco_fwd_zero_stores(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    blk: backend.ir.BlockId,
+    ai: AliasInfo,
+    orig: Vec<backend.ir.InstId>,
+    ii: u64,
+    n: u64,
+    mut st: McoFwdState,
+) -> bool {
+    if n == 0 || n > 64 { return false }
+    let iid = orig[ii]
+    let inst = f.insts[iid.idx()]
+    if inst.op != .Memcpy || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+    let src_val = f.resolve(backend.ir.Val { id: inst.b })
+    if src_val.is_none() || src_val.idx() >= ai.nvals { return false }
+    let sloc = ai.loc(f, src_val, 0, n)
+    if !sloc.exact || sloc.base == .Unknown { return false }
+    if !inst.is_mem_droppable() && !ai.is_notrap(m, f, sloc) { return false }
+
+    let need = mco_byte_mask(0, n)
+    let covered: u64 = 0
+    let budget: u64 = MCO_FWD_WINDOW
+    let done = false
+    let jj = ii
+    while jj > 0 && budget > 0 {
+        jj -= 1
+        budget -= 1
+        let step = mco_zero_step(m, f, ai, orig[jj], sloc, need, mut covered)
+        if step == .Done {
+            done = true
+            break
+        }
+        if step == .Stop { return false }
+    }
+    if !done && jj == 0 && budget > 0 {
+        let cur = blk
+        let steps: u64 = 0
+        while !done && budget > 0 && steps < MCO_MAX_PRED_STEPS {
+            let pred = mco_single_pred(flow, f.entry, cur)
+            if pred.is_none() { break }
+            steps += 1
+            let pbi = pred.idx()
+            let pk = f.blocks[pbi].insts.len()
+            while pk > 0 && budget > 0 {
+                pk -= 1
+                budget -= 1
+                let pid = f.blocks[pbi].insts[pk]
+                let step = mco_zero_step(m, f, ai, pid, sloc, need, mut covered)
+                if step == .Done {
+                    done = true
+                    break
+                }
+                if step == .Stop { return false }
+            }
+            if pk > 0 { break }
+            cur = pred
+        }
+    }
+    if !done { return false }
+
+    mco_ensure_slot_uses(f, mut st)
+    let (zid, zv) = backend.ir.make1(mut f, .Iconst, .I8, 0, 0, 0, 0, 0)
+    st.inserts.push(McoMergeIns { before: iid, cid: zid })
+    f.insts[iid.idx()].op = .Memset
+    f.insts[iid.idx()].b = zv.id
+    mco_mark_slot_bad(mut st, sloc.base)
+    true
+}
+
+@derive(Copy)
+priv struct McoFwdHit {
+    jid: backend.ir.InstId,
+    n1: u64,
+    du: u64,
+    jj: u64,
+    depth: u64,
+}
+
+priv fn mco_match_memcpy_src(
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    jid: backend.ir.InstId,
+    t2_loc: MemLoc,
+    n2: u64,
+) -> Option<(u64, u64)> {
+    let jinst = f.insts[jid.idx()]
+    let .Some(n1) = mco_const_memcpy_len(f, jinst) else { return .None }
+    if mco_val_is_fresh(ai, f, jinst.a) { return .None }
+    let t1_loc = ai.loc(f, backend.ir.Val { id: jinst.a }, 0, n1)
+    if !t1_loc.exact || t1_loc.base != t2_loc.base { return .None }
+    let .Some(delta) = opt_checked_sub_i64(t2_loc.off, t1_loc.off) else { return .None }
+    if delta < 0 { return .None }
+    let du = delta.to_u64()
+    if du > n1 || n2 > n1 - du || du > 0x7FFF_FFFF { return .None }
+    // Overlapping `.Memcpy` is total (non-trapping) in `interp`, so the
+    // producer must not overwrite its own source before forwarding to it.
+    let s1_val = f.resolve(backend.ir.Val { id: jinst.b })
+    if s1_val.is_none() || s1_val.idx() >= ai.nvals { return .None }
+    let s1_loc = ai.loc(f, s1_val, 0, n1)
+    if ai.query_addr(t1_loc, s1_loc) != .NoAlias { return .None }
+    .Some((n1, du))
+}
+
+// Transform A: memcpy(tmp, src, N1); ...; memcpy(dst, tmp + d, N2)
+// -> memcpy/memmove(dst, src + d, N2) (or delete self-copy when safe).
+// Scans within `MCO_FWD_WINDOW` across the current block and up to
+// `MCO_MAX_PRED_STEPS` unique-predecessor blocks.
+priv fn mco_fwd_memcpy(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    flow: backend.ir.FlowGraph,
+    blk: backend.ir.BlockId,
+    ai: AliasInfo,
+    orig: Vec<backend.ir.InstId>,
+    ii: u64,
+    n2: u64,
+    mut st: McoFwdState,
+) -> bool {
+    let iid = orig[ii]
+    let inst = f.insts[iid.idx()]
+    let dst_val = f.resolve(backend.ir.Val { id: inst.a })
+    let tmp2_val = f.resolve(backend.ir.Val { id: inst.b })
+    if dst_val.is_none() || tmp2_val.is_none() { return false }
+    if dst_val.idx() >= ai.nvals || tmp2_val.idx() >= ai.nvals { return false }
+    let t2_loc = ai.loc(f, tmp2_val, 0, n2)
+    if !t2_loc.exact || t2_loc.base == .Unknown { return false }
+
+    let budget: u64 = MCO_FWD_WINDOW
+    let hit: Option<McoFwdHit> = .None
+    let jj = ii
+    while jj > 0 && budget > 0 {
+        jj -= 1
+        let jid = orig[jj]
+        if f.insts[jid.idx()].op == .Nop { continue }
+        budget -= 1
+        if mco_match_memcpy_src(f, ai, jid, t2_loc, n2) is .Some(pair) {
+            hit = .Some(McoFwdHit { jid, n1: pair.0, du: pair.1, jj, depth: 0 })
+            break
+        }
+        if mco_inst_clobbers(m, f, ai, jid, t2_loc) { return false }
+    }
+
+    let preds: Vec<u64> = []
+    if hit is .None && jj == 0 && budget > 0 {
+        let cur = blk
+        while hit is .None && budget > 0 && preds.len() < MCO_MAX_PRED_STEPS {
+            let pred = mco_single_pred(flow, f.entry, cur)
+            if pred.is_none() { break }
+            let pbi = pred.idx()
+            preds.push(pbi)
+            let pk = f.blocks[pbi].insts.len()
+            while pk > 0 && budget > 0 {
+                pk -= 1
+                let pid = f.blocks[pbi].insts[pk]
+                if f.insts[pid.idx()].op == .Nop { continue }
+                budget -= 1
+                if mco_match_memcpy_src(f, ai, pid, t2_loc, n2) is .Some(pair) {
+                    hit = .Some(McoFwdHit { jid: pid, n1: pair.0, du: pair.1, jj: pk, depth: preds.len() })
+                    break
+                }
+                if mco_inst_clobbers(m, f, ai, pid, t2_loc) { return false }
+            }
+            if pk > 0 { break }
+            cur = pred
+        }
+    }
+
+    let .Some(h) = hit else { return false }
+    let jid = h.jid
+    let jinst = f.insts[jid.idx()]
+    let n1 = h.n1
+    let du = h.du
+    let src_val = f.resolve(backend.ir.Val { id: jinst.b })
+    if src_val.is_none() || src_val.idx() >= ai.nvals { return false }
+    let src_sub = ai.loc(f, src_val, du.to_i32(), n2)
+    let same_blk = h.depth == 0
+    if same_blk {
+        if !mco_range_no_write(m, f, ai, orig, h.jj + 1, ii, src_sub) { return false }
+    } else {
+        let last_bi = preds[h.depth - 1]
+        let last_len = f.blocks[last_bi].insts.len()
+        if !mco_block_no_write(m, f, ai, last_bi, h.jj + 1, last_len, src_sub) { return false }
+        for si in 0..(h.depth - 1) {
+            let mbi = preds[si]
+            let mlen = f.blocks[mbi].insts.len()
+            if !mco_block_no_write(m, f, ai, mbi, 0, mlen, src_sub) { return false }
+        }
+        if !mco_range_no_write(m, f, ai, orig, 0, ii, src_sub) { return false }
+    }
+
+    let dst_loc = ai.loc(f, dst_val, 0, n2)
+    let ak = ai.query_addr(dst_loc, src_sub)
+    let is_self = (du == 0 && dst_val.id == src_val.id) || ak == .MustAlias
+    mco_ensure_slot_uses(f, mut st)
+    let killed_second = false
+    if is_self && (inst.is_mem_droppable() || ai.is_writable_notrap(m, f, dst_loc)) {
+        f.kill_inst(iid)
+        killed_second = true
+    } else {
+        let new_src = if du == 0 {
+            src_val
+        } else {
+            let (pid, pv) = backend.ir.make1(mut f, .PtrAdd, .Ptr, 0, 0,
+                src_val.id, backend.ir.NONE, du.to_i32().to_u32())
+            st.inserts.push(McoMergeIns { before: iid, cid: pid })
+            pv
+        }
+        let sa = opt_align_at(jinst.extra, du.to_i64())
+        let new_align: u8 = if sa < inst.extra { sa } else { inst.extra }
+        let base_mask: u8 = 0xFF ^ (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)
+        let proof = opt_merge_mem_flags(inst, jinst)
+        let new_flags: u8 = (inst.flags & base_mask) | proof
+        if (new_flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)) == 0 &&
+            inst.is_mem_droppable() && ai.is_notrap(m, f, src_sub) {
+            new_flags = new_flags | backend.ir.MEM_DROPPABLE
+        }
+        let disjoint = ak == .NoAlias || mco_move_is_disjoint(m, f, ai, dst_loc, src_sub, inst.is_mem_droppable(), 2)
+        f.insts[iid.idx()].op = if disjoint { .Memcpy } else { .Memmove }
+        f.insts[iid.idx()].b = new_src.id
+        f.insts[iid.idx()].extra = new_align
+        f.insts[iid.idx()].flags = new_flags
+        mco_mark_slot_bad(mut st, src_sub.base)
+    }
+    let tslot = mco_as_slot_zero(f, backend.ir.Val { id: jinst.a })
+    if du == 0 && !tslot.is_none() && !ai.slot_addr_escaped(tslot) {
+        let tsi = tslot.idx()
+        if f.slots[tsi].size.to_u64() >= n1 &&
+            mco_slot_only_two_uses(st.slot_uses[tsi], jid, iid) {
+            let src_full = ai.loc(f, src_val, 0, n1)
+            // Across a branch, `jid` may execute without reaching `iid`, so only
+            // drop `jid` when it is droppable or `src_full` cannot trap.
+            let safe_drop = jinst.is_mem_droppable() ||
+                ai.is_notrap(m, f, src_full) ||
+                (same_blk && !killed_second && n2 == n1 && mco_range_is_pure_mem(f, orig, h.jj + 1, ii))
+            if safe_drop {
+                f.kill_inst(jid)
+                st.slot_uses[tsi].bad = true
+                st.dead_slots.push(tslot)
+            }
+        }
+    }
+    true
+}
+
+// Returns the proven effective byte alignment of `src_loc` when it is eligible
+// for readonly/byval forwarding and satisfies `chk.req_align` (`chk.len > 0`
+// is enforced by `mco_const_memcpy_len`).
+priv fn mco_check_ro_src(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    ai: AliasInfo,
+    src_loc: MemLoc,
+    chk: McoRoCheck,
+) -> Option<u32> {
+    if !src_loc.exact || src_loc.off < 0 { return .None }
+    let soff = src_loc.off.to_u64()
+    let n = chk.len
+    match src_loc.base {
+        .Slot(sslot) => {
+            if sslot.id == chk.tmp_slot.id { return .None }
+            let ssi = sslot.idx()
+            if ssi >= f.slots.len() || f.slots[ssi].dead { return .None }
+            if ai.slot_addr_escaped(sslot) { return .None }
+            let ssz = f.slots[ssi].size.to_u64()
+            if soff > ssz || n > ssz - soff { return .None }
+            let al = mco_align_bytes_at(mco_slot_align(f.slots[ssi]), soff)
+            if al >= chk.req_align { .Some(al) } else { .None }
+        }
+        .NoAliasParam(pidx) => {
+            let fsid = f.sig.idx()
+            if fsid >= m.sigs.len() { return .None }
+            let pu = pidx.to_u64()
+            if pu >= m.sigs[fsid].params.len() { return .None }
+            let sp = m.sigs[fsid].params[pu]
+            let want = backend.ir.PATTR_READONLY | backend.ir.PATTR_NOALIAS
+            if (sp.attrs & want) != want { return .None }
+            if aa_param_is_escaped(ai, pidx) { return .None }
+            let db = sp.deref_bytes.to_u64()
+            if soff > db || n > db - soff { return .None }
+            let base_al: u32 = if sp.pointee_align() != 0 { sp.pointee_align() } else { 1 }
+            let al = mco_align_bytes_at(base_al, soff)
+            if al >= chk.req_align { .Some(al) } else { .None }
+        }
+        .Global(gid) => {
+            let gi = gid.idx()
+            if gi >= m.globals.len() { return .None }
+            if !m.globals[gi].readonly || m.globals[gi].tls || (m.globals[gi].init is .Extern) {
+                return .None
+            }
+            if !opt_global_size_known(m.globals[gi].linkage) || !opt_global_content_exact(m.globals[gi]) {
+                return .None
+            }
+            let gsz = m.globals[gi].byte_size()
+            if gsz == 0 || soff > gsz || n > gsz - soff { return .None }
+            let al = mco_align_bytes_at(m.globals[gi].align, soff)
+            if al < chk.req_align { return .None }
+            let need_na = (chk.param_attrs & backend.ir.PATTR_NOALIAS) != 0
+            let is_byval = (chk.param_attrs & backend.ir.PATTR_BYVAL) != 0
+            if need_na && !is_byval {
+                let no_glob = backend.ir.FATTR_ARGMEM_ONLY | backend.ir.FATTR_READNONE
+                if (chk.callee_attrs & no_glob) == 0 { return .None }
+            }
+            .Some(al)
+        }
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn mco_bound_allows(bound: u64, copy_len: u64, src_align: u32, allow_null_cmp: bool) -> bool {
+    if (bound & MCO_RO_END_MASK) > copy_len { return false }
+    if !allow_null_cmp && (bound & MCO_RO_NULL_CMP) != 0 { return false }
+    let al = mco_bound_align_log2(bound)
+    if al == 0 { return true }
+    if al > 20 { return false }
+    let one: u32 = 1
+    src_align >= (one << al.to_u32())
+}
+
+priv fn mco_lookup_ro_bound(bounds: [RoParamBound], fi: u32, pi: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = bounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = bounds[mid]
+        if e.fi < fi || (e.fi == fi && e.pi < pi) {
+            lo = mid + 1
+        } else if e.fi > fi || e.pi > pi {
+            hi = mid
+        } else {
+            return .Some(e.bound)
+        }
+    }
+    .None
+}
+
+priv fn mco_has_ro_bound_func(bounds: [RoParamBound], fi: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = bounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let efi = bounds[mid].fi
+        if efi < fi {
+            lo = mid + 1
+        } else if efi > fi {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+// True when `f` has a block containing a `Memcpy` or `Memmove` followed by a
+// direct call to a callee present in `bounds`. Used when entering `Late` to
+// drop a stale `Early` `MemcpyOpt` clean bit after `ro_bounds` is refreshed.
+priv fn mco_may_use_ro_bounds(f: backend.ir.Func, bounds: [RoParamBound]) -> bool {
+    let nb = f.blocks.len()
+    let ninst = f.insts.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        if ni < 2 { continue }
+        let saw_copy = false
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            if iid.is_none() || iid.idx() >= ninst { continue }
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Memcpy || inst.op == .Memmove {
+                saw_copy = true
+            } else if saw_copy && inst.op == .Call && mco_has_ro_bound_func(bounds, inst.a) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mco_sig_has_ro_nc_ptr(m: backend.ir.Module, sid: u64) -> bool {
+    let ro_nc = backend.ir.PATTR_READONLY | backend.ir.PATTR_NOCAPTURE
+    let skip_mask = backend.ir.PATTR_SRET | backend.ir.PATTR_BYVAL
+    let np = m.sigs[sid].params.len()
+    for pi in 0..np {
+        let p = m.sigs[sid].params[pi]
+        if p.ty == .Ptr && (p.attrs & skip_mask) == 0 && (p.attrs & ro_nc) == ro_nc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mco_max_live_slot_size(f: backend.ir.Func) -> u64 {
+    let max_sz: u64 = 0
+    for si in 0..f.slots.len() {
+        if !f.slots[si].dead {
+            let sz = f.slots[si].size.to_u64()
+            if sz > max_sz { max_sz = sz }
+        }
+    }
+    max_sz
+}
+
+@overflow(wrap)
+priv fn mco_func_has_slot_copy_cand(f: backend.ir.Func, max_slot_sz: u64) -> bool {
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    for bi in 0..blocks.len() {
+        let binsts = blocks[bi].insts.view_of()
+        for ii in 0..binsts.len() {
+            let iidx = binsts[ii].idx()
+            let op = insts[iidx].op
+            if (op == .Memcpy || op == .Memmove) && (insts[iidx].flags & backend.ir.MEM_VOLATILE) == 0 {
+                if f.as_iconst(backend.ir.Val { id: insts[iidx].c }) is .Some(lv) {
+                    if lv == 0 || lv.to_i64() <= 0 || lv > max_slot_sz { continue }
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Snapshot identity-blind readonly+nocapture parameter read bounds for every
+/// demanded eligible defined function in `m`, sorted by `(fi, pi)`. Only
+/// callees with an eligible `Ptr` parameter that are directly called from a
+/// function holding a live stack slot and a candidate `Memcpy`/`Memmove` are
+/// analyzed. Computed once on the intact module before `Early` and `Late` so
+/// serial and sharded `MemcpyOpt` observe identical callee facts regardless of
+/// shard boundaries or function visit order.
+pub fn collect_ro_param_bounds(m: backend.ir.Module) -> Vec<RoParamBound> {
+    let nf = m.funcs.len()
+    let ns = m.sigs.len()
+    if nf == 0 || ns == 0 { return [] }
+    // 0 = ineligible, 1 = eligible candidate, 2 = demanded by a copy caller.
+    let state: Vec<u8> = []
+    for fi in 0..nf {
+        if !fa_param_linkage_eligible(m.funcs[fi].linkage) || !aa_callee_attrs_trusted(m, fi, false) { continue }
+        if m.funcs[fi].body is .None { continue }
+        let sid = m.funcs[fi].sig.idx()
+        if sid >= ns || !mco_sig_has_ro_nc_ptr(m, sid) { continue }
+        if state.is_empty() { state = Vec.filled<u8>(nf, 0) }
+        state[fi] = 1
+    }
+    if state.is_empty() { return [] }
+
+    let max_mod_slot_sz: u64 = 0
+    let any_needed = false
+    let tail_mask = backend.ir.CALL_TAIL | backend.ir.CALL_MUSTTAIL
+    for fi in 0..nf {
+        if (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) != 0 { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        if f.slots.is_empty() { continue }
+        let max_slot_sz = mco_max_live_slot_size(f)
+        if max_slot_sz == 0 || !mco_func_has_slot_copy_cand(f, max_slot_sz) { continue }
+        if max_slot_sz > max_mod_slot_sz { max_mod_slot_sz = max_slot_sz }
+        let insts = f.insts.view_of()
+        let nb = f.blocks.len()
+        for bi in 0..nb {
+            let binsts = f.blocks[bi].insts.view_of()
+            for ii in 0..binsts.len() {
+                let inst = insts[binsts[ii].idx()]
+                if inst.op == .Call && (inst.flags & tail_mask) == 0 {
+                    let ci = inst.a.to_u64()
+                    if ci < nf && state[ci] == 1 {
+                        state[ci] = 2
+                        any_needed = true
+                    }
+                }
+            }
+        }
+    }
+    if !any_needed { return [] }
+
+    let out: Vec<RoParamBound> = []
+    let derived: Vec<McoDerivedPtr> = []
+    let uses: Vec<backend.ir.Val> = []
+    let ro_nc = backend.ir.PATTR_READONLY | backend.ir.PATTR_NOCAPTURE
+    let skip_mask = backend.ir.PATTR_SRET | backend.ir.PATTR_BYVAL
+    for fi in 0..nf {
+        if state[fi] != 2 { continue }
+        let sid = m.funcs[fi].sig.idx()
+        let .Some(cf) = m.funcs[fi].body else { continue }
+        let np = m.sigs[sid].params.len()
+        let checked_sz = false
+        for pi in 0..np {
+            let p = m.sigs[sid].params[pi]
+            if p.ty != .Ptr || (p.attrs & skip_mask) != 0 || (p.attrs & ro_nc) != ro_nc { continue }
+            if p.deref_bytes.to_u64() > max_mod_slot_sz { continue }
+            if !checked_sz {
+                if !mco_func_scan_eligible(cf) { break }
+                checked_sz = true
+            }
+            if mco_param_read_bound(m, cf, pi, mut derived, mut uses) is .Some(bound) {
+                out.push(RoParamBound { fi: fi.to_u32(), pi: pi.to_u32(), bound })
+            }
+        }
+    }
+    out
+}
+
+// True when direct callee `callee_idx` is a defined non-interposable function
+// whose parameter `pi` cannot observe pointer identity and whose every read
+// through `pi` lies wholly within `[0, copy_len)` and has declared alignment
+// satisfied by `src_align` at its constant offset. Uses the frozen stage
+// snapshot in `ac` when present so sharded and serial runs match byte-for-byte.
+priv fn mco_param_reads_within_no_addr(
+    m: backend.ir.Module,
+    ac: AnalysisCache,
+    callee_idx: u64,
+    pi: u64,
+    copy_len: u64,
+    src_align: u32,
+    allow_null_cmp: bool,
+) -> bool {
+    if ac.ro_bounds_ready {
+        let .Some(b) = mco_lookup_ro_bound(ac.ro_bounds.view_of(), callee_idx.to_u32(), pi.to_u32()) else {
+            return false
+        }
+        return mco_bound_allows(b, copy_len, src_align, allow_null_cmp)
+    }
+    if callee_idx >= m.funcs.len() { return false }
+    if !fa_param_linkage_eligible(m.funcs[callee_idx].linkage) || !aa_callee_attrs_trusted(m, callee_idx, false) { return false }
+    let .Some(cf) = m.funcs[callee_idx].body else { return false }
+    if !mco_func_scan_eligible(cf) { return false }
+    let derived: Vec<McoDerivedPtr> = []
+    let uses: Vec<backend.ir.Val> = []
+    let .Some(b) = mco_param_read_bound(m, cf, pi, mut derived, mut uses) else { return false }
+    mco_bound_allows(b, copy_len, src_align, allow_null_cmp)
+}
+
+// Transform C: memcpy(tmp, src, N); ...; call f(..., tmp, ...)
+// -> call f(..., src, ...) for byval or identity-blind readonly+nocapture params.
+priv fn mco_fwd_ro_args(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ac: AnalysisCache,
+    orig: Vec<backend.ir.InstId>,
+    ii: u64,
+    mut st: McoFwdState,
+) -> bool {
+    let iid = orig[ii]
+    let cinst = f.insts[iid.idx()]
+    if (cinst.flags & (backend.ir.CALL_TAIL | backend.ir.CALL_MUSTTAIL)) != 0 { return false }
+    let callee_idx = cinst.a.to_u64()
+    if callee_idx >= m.funcs.len() { return false }
+    let callee_id = backend.ir.FuncId { id: cinst.a }
+    let callee_attrs = aa_callee_attrs(m, callee_id)
+    let csid = m.funcs[callee_idx].sig.idx()
+    if csid >= m.sigs.len() { return false }
+    let argc = cinst.c.to_u64()
+    let nparams = m.sigs[csid].params.len()
+    let limit = if argc < nparams { argc } else { nparams }
+    let start: u64 = if ii > MCO_FWD_WINDOW { ii - MCO_FWD_WINDOW } else { 0 }
+    let ro_nc = backend.ir.PATTR_READONLY | backend.ir.PATTR_NOCAPTURE
+    let changed = false
+
+    for pi in 0..limit {
+        let param = m.sigs[csid].params[pi]
+        let (has_pa, pa) = aa_callee_param_attrs(m, callee_id, pi)
+        if !has_pa || param.ty != .Ptr || (pa & backend.ir.PATTR_SRET) != 0 { continue }
+        let is_byval = (pa & backend.ir.PATTR_BYVAL) != 0
+        if (pa & ro_nc) != ro_nc && !is_byval { continue }
+        let astart = f.insts[iid.idx()].b.to_u64()
+        if astart > f.pool.len() || argc > f.pool.len() - astart { break }
+        let tmp_slot = mco_as_slot_zero(f, backend.ir.Val { id: f.pool[astart + pi] })
+        if tmp_slot.is_none() || ac.ai.slot_addr_escaped(tmp_slot) { continue }
+        let tsi = tmp_slot.idx()
+        let slot_sz = f.slots[tsi].size.to_u64()
+        if slot_sz == 0 || param.deref_bytes.to_u64() > slot_sz { continue }
+        if is_byval && param.byval_size.to_u64() > slot_sz { continue }
+        let tmp_loc = MemLoc { base: .Slot(tmp_slot), off: 0, size: slot_sz, exact: true }
+
+        let jj = ii
+        while jj > start {
+            jj -= 1
+            let jid = orig[jj]
+            let jinst = f.insts[jid.idx()]
+            if jinst.op == .Nop { continue }
+            if mco_const_memcpy_len(f, jinst) is .Some(n) {
+                if n == slot_sz && mco_as_slot_zero(f, backend.ir.Val { id: jinst.a }).id == tmp_slot.id {
+                    let src_val = f.resolve(backend.ir.Val { id: jinst.b })
+                    if src_val.is_none() || src_val.idx() >= ac.ai.nvals { break }
+                    let src_loc = ac.ai.loc(f, src_val, 0, n)
+                    let chk = McoRoCheck {
+                        tmp_slot,
+                        len: n,
+                        req_align: mco_param_req_align(param, f.slots[tsi]),
+                        param_attrs: pa,
+                        callee_attrs,
+                    }
+                    let .Some(src_align) = mco_check_ro_src(m, f, ac.ai, src_loc, chk) else { break }
+                    if !mco_call_other_args_noalias(ac.ai, f, iid, pi, src_loc) { break }
+                    if !is_byval {
+                        if !mco_call_other_args_noalias(ac.ai, f, iid, pi, tmp_loc) { break }
+                        let allow_null_cmp = match src_loc.base {
+                            .Slot(_) => true,
+                            .NoAliasParam(pidx) => {
+                                let fsid = f.sig.idx()
+                                let pu = pidx.to_u64()
+                                src_loc.off == 0 && fsid < m.sigs.len() && pu < m.sigs[fsid].params.len() &&
+                                    (m.sigs[fsid].params[pu].attrs & backend.ir.PATTR_NONNULL) != 0
+                            }
+                            _ => false,
+                        }
+                        if !mco_param_reads_within_no_addr(m, ac, callee_idx, pi, n, src_align, allow_null_cmp) { break }
+                    }
+                    if !mco_range_no_write(m, f, ac.ai, orig, jj + 1, ii, src_loc) { break }
+                    mco_ensure_slot_uses(f, mut st)
+                    mco_set_call_arg(mut f, iid, pi, src_val)
+                    mco_mark_slot_bad(mut st, src_loc.base)
+                    if mco_slot_only_two_uses(st.slot_uses[tsi], jid, iid) {
+                        f.kill_inst(jid)
+                        st.dead_slots.push(tmp_slot)
+                    }
+                    st.slot_uses[tsi].bad = true
+                    changed = true
+                    break
+                }
+            }
+            if mco_inst_clobbers(m, f, ac.ai, jid, tmp_loc) { break }
+        }
+    }
+    changed
+}
+
+priv fn mco_kill_dead_slot_lifetimes(mut f: backend.ir.Func, dead_slots: Vec<backend.ir.SlotId>) {
+    if dead_slots.is_empty() { return }
+    let ns = f.slots.len()
+    let is_dead: Vec<bool> = Vec.with_capacity<bool>(ns)
+    for _ in 0..ns { is_dead.push(false) }
+    for i in 0..dead_slots.len() {
+        let si = dead_slots[i].idx()
+        if si < ns { is_dead[si] = true }
+    }
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            let inst = f.insts[iid.idx()]
+            if inst.op == .LifetimeStart || inst.op == .LifetimeEnd {
+                let si = inst.a.to_u64()
+                if si < ns && is_dead[si] { f.kill_inst(iid) }
+            }
+        }
+    }
+}
+
+priv fn mco_forward_copies_once(m: backend.ir.Module, mut f: backend.ir.Func, ac: AnalysisCache) -> bool {
+    let st = McoFwdState {
+        slot_uses: [],
+        slot_uses_ready: false,
+        inserts: [],
+        dead_slots: [],
+        in_cycle: [],
+        cycle_ready: false,
+    }
+    let has_slots = olib_has_live_slot(f)
+    let changed = false
+    let orig: Vec<backend.ir.InstId> = []
+    let nrpo = ac.flow.rpo.len()
+    for ri in 0..nrpo {
+        let blk = ac.flow.rpo[ri]
+        let bi = blk.idx()
+        let ni = f.blocks[bi].insts.len()
+        if ni < 2 { continue }
+        let mc_cnt: u64 = 0
+        let has_call = false
+        let has_store = false
+        let has_ms = false
+        for ii in 0..ni {
+            let op = f.insts[f.blocks[bi].insts[ii].idx()].op
+            if op == .Memcpy {
+                mc_cnt += 1
+            } else if op == .Call {
+                has_call = true
+            } else if op == .Store {
+                has_store = true
+            } else if op == .Memset {
+                has_ms = true
+            }
+        }
+        if mc_cnt == 0 { continue }
+        let has_sp = !mco_single_pred(ac.flow, f.entry, blk).is_none()
+        let can_call = has_call && has_slots
+        let can_mc = mc_cnt >= 2 || has_sp
+        let can_zero = has_store || has_ms || has_sp
+        if !can_call && !can_mc && !can_zero { continue }
+        orig.clear()
+        orig.reserve(ni)
+        for ii in 0..ni { orig.push(f.blocks[bi].insts[ii]) }
+        st.inserts.clear()
+        let blk_changed = false
+        for ii in 0..ni {
+            let iid = orig[ii]
+            let op = f.insts[iid.idx()].op
+            if op == .Memcpy {
+                let inst = f.insts[iid.idx()]
+                let .Some(n) = mco_const_memcpy_len(f, inst) else { continue }
+                if can_call && mco_fwd_sret(m, mut f, ac.flow, bi, ac.ai, orig, ii, n, mut st) {
+                    blk_changed = true
+                    continue
+                }
+                if can_zero && n <= 64 && mco_fwd_zero_stores(m, mut f, ac.flow, blk, ac.ai, orig, ii, n, mut st) {
+                    blk_changed = true
+                    continue
+                }
+                if can_mc && mco_fwd_memcpy(m, mut f, ac.flow, blk, ac.ai, orig, ii, n, mut st) {
+                    blk_changed = true
+                }
+            } else if op == .Call && has_slots {
+                if mco_fwd_ro_args(m, mut f, ac, orig, ii, mut st) {
+                    blk_changed = true
+                }
+            }
+        }
+        if blk_changed {
+            mco_rebuild_with_inserts(mut f, bi, orig.view_of(), st.inserts.view_of())
+            changed = true
+        }
+    }
+    if !st.dead_slots.is_empty() {
+        mco_kill_dead_slot_lifetimes(mut f, st.dead_slots)
+    }
+    changed
+}
+
+priv fn mco_run_copy_fwd(m: backend.ir.Module, mut f: backend.ir.Func, mut ac: AnalysisCache) -> (bool, bool) {
+    let changed = false
+    let converged = for _ in 0..6 {
+        if !mco_forward_copies_once(m, mut f, ac) { break true }
+        changed = true
+        f.bump()
+        ac.invalidate_values()
+        ac.ensure_ai(m, f)
+    } else {
+        false
+    }
+    (changed, converged)
+}
+
+// Split a `.Ptr(q)` location whose base is a pointer `Select` (either tracked in
+// `AliasInfo.sel_pairs` or an untracked/nested `Select`, such as two `.Ptr`
+// arms or past `AA_MAX_SEL_PAIRS`) into its two arm locations. Untracked arms
+// use `size = 0` so `query_addr` checks base-object disjointness only.
+priv fn mco_select_arms(f: backend.ir.Func, ai: AliasInfo, loc: MemLoc) -> Option<(MemLoc, MemLoc)> {
+    let .Ptr(q) = loc.base else { return .None }
+    if aa_sel_pair(ai, q) is .Some(sp) {
+        return .Some((aa_sel_arm_loc(ai, sp.a, loc), aa_sel_arm_loc(ai, sp.b, loc)))
+    }
+    let qi = q.idx()
+    if q.is_none() || qi >= f.val_def.len() { return .None }
+    let d = f.val_def[qi]
+    if d.kind != .Inst { return .None }
+    let oi = d.owner.to_u64()
+    if oi >= f.insts.len() { return .None }
+    let inst = f.insts[oi]
+    if inst.op != .Select || inst.ty != .Ptr || inst.res != q.id { return .None }
+    if inst.b == backend.ir.NONE || inst.c == backend.ir.NONE { return .None }
+    let la = ai.loc(f, backend.ir.Val { id: inst.b }, 0, 0)
+    let lb = ai.loc(f, backend.ir.Val { id: inst.c }, 0, 0)
+    .Some((la, lb))
+}
+
+// True when `Memmove(dst, src, len)` is guaranteed not to overlap and may be
+// rewritten to `Memcpy`. When `allow_immut` is true (non-volatile and valid at
+// the execution point via `MEM_NOTRAP` or `MEM_DROPPABLE`), an immutable `src`
+// (readonly global or non-byval `noalias readonly` param) cannot overlap any
+// valid `len > 0` write to `dst`, and `len == 0` is a no-op.
+priv fn mco_move_is_disjoint(m: backend.ir.Module, f: backend.ir.Func, ai: AliasInfo, dloc: MemLoc, sloc: MemLoc, allow_immut: bool, depth: u32) -> bool {
+    if ai.query_addr(dloc, sloc) == .NoAlias { return true }
+    if allow_immut && dloc.base != sloc.base && ai.is_immutable(m, sloc) { return true }
+    if depth == 0 { return false }
+    if mco_select_arms(f, ai, sloc) is .Some(sp) {
+        return mco_move_is_disjoint(m, f, ai, dloc, sp.0, allow_immut, depth - 1) &&
+            mco_move_is_disjoint(m, f, ai, dloc, sp.1, allow_immut, depth - 1)
+    }
+    if mco_select_arms(f, ai, dloc) is .Some(dp) {
+        return mco_move_is_disjoint(m, f, ai, dp.0, sloc, allow_immut, depth - 1) &&
+            mco_move_is_disjoint(m, f, ai, dp.1, sloc, allow_immut, depth - 1)
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct McoExpandClass {
+    scalar: bool,
+    needs_slot: bool,
+    vec: bool,
+}
+
+// Shared len/align/slot/vec_limit expansion gate for positive constant-length
+// non-volatile Memcpy/Memset.
+@inline(always)
+priv fn mco_expand_size_class(len: u64, align_log2: u8, limit: u64, vec_limit: u64) -> McoExpandClass {
+    let pos = len > 0 && len.to_i64() > 0
+    McoExpandClass {
+        scalar: pos && len <= limit,
+        needs_slot: pos && len >= 16 && (align_log2 < 3 || len >= 32),
+        vec: pos && len >= 16 && (len & 15) == 0 && len <= vec_limit,
+    }
+}
+
+priv const MCO_MAX_CONST_RELOCS: u64 = 64
+
+priv fn mco_expand_copy(
+    m: backend.ir.Module,
+    mut f: backend.ir.Func,
+    ai: AliasInfo,
+    slot_info: Vec<McoSlotInfo>,
+    blk: backend.ir.BlockId,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    limit: u64,
+    vec_limit: u64,
+) -> bool {
+    let is_copy = inst.op == .Memcpy
+    let is_move = inst.op == .Memmove
+    let has_len = false
+    let len: u64 = 0
+    if f.as_iconst(backend.ir.Val { id: inst.c }) is .Some(lv) {
+        has_len = true
+        len = lv
+    }
+    if has_len && len == 0 && (inst.flags & backend.ir.MEM_VOLATILE) == 0 {
+        f.kill_inst(iid)
+        return true
+    }
+    if has_len && len.to_i64() < 0 { return false }
+    let dstv = f.resolve(backend.ir.Val { id: inst.a })
+    let srcv = f.resolve(backend.ir.Val { id: inst.b })
+    if (inst.flags & backend.ir.MEM_VOLATILE) == 0 && dstv.is_some() && srcv.is_some() && dstv.id == srcv.id {
+        let safe_self = inst.is_mem_droppable() ||
+            (has_len && ai.is_writable_notrap(m, f, ai.loc(f, dstv, 0, len)))
+        if safe_self {
+            f.kill_inst(iid)
+            return true
+        }
+        return false
+    }
+    let changed = false
+    let do_copy = is_copy
+    if is_move {
+        let sz: u64 = if has_len && len.to_i64() >= 0 { len } else { 0 }
+        let dloc = ai.loc(f, backend.ir.Val { id: inst.a }, 0, sz)
+        let sloc = ai.loc(f, backend.ir.Val { id: inst.b }, 0, sz)
+        let allow_immut = inst.is_mem_droppable()
+        if mco_move_is_disjoint(m, f, ai, dloc, sloc, allow_immut, 2) {
+            f.insts[iid.idx()].op = .Memcpy
+            changed = true
+            do_copy = true
+        }
+    }
+    if !has_len || (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return changed }
+    let cls = mco_expand_size_class(len, inst.extra, limit, vec_limit)
+    if !cls.scalar && !cls.vec { return changed }
+    let svt = mco_ptr_vec_ty(ai, f, slot_info, backend.ir.Val { id: inst.b })
+    let dvt = mco_ptr_vec_ty(ai, f, slot_info, backend.ir.Val { id: inst.a })
+    let vt = if svt.bytes() >= dvt.bytes() { svt } else { dvt }
+    let has_small = mco_is_small_slot(ai, f, slot_info, backend.ir.Val { id: inst.a }) ||
+        mco_is_small_slot(ai, f, slot_info, backend.ir.Val { id: inst.b })
+    let is_nvptx = m.arch() == .Some(.Nvptx64)
+    let want_vec = false
+    let can_expand = if do_copy {
+        if vt.is_vec() && !is_nvptx {
+            want_vec = cls.vec
+            cls.vec || (len < 16 && cls.scalar)
+        } else {
+            cls.scalar && (!cls.needs_slot || has_small)
+        }
+    } else {
+        // Small may-alias Memmove (1..=limit) loads all source chunks before
+        // storing any destination chunk; AArch64 also uses I64x2 for >= 16B.
+        want_vec = !is_nvptx && cls.scalar && len >= 16 && (vt.is_vec() || m.arch() == .Some(.Arm64))
+        is_move && cls.scalar
+    }
+    if !can_expand { return changed }
+    let eff_vt: backend.ir.Ty = if vt.is_vec() { vt } else { .I64x2 }
+    let tail_vt: backend.ir.Ty = if want_vec { eff_vt } else { .Void }
+    let nf = inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)
+    let seq: Vec<backend.ir.InstId> = []
+    let chunks: Vec<McoChunk> = []
+    let cap4 = !want_vec && (len % 4) == 0 && ((is_nvptx && inst.extra < 3) || mco_ptr_cap4(ai, f, slot_info, backend.ir.Val { id: inst.a }) || mco_ptr_cap4(ai, f, slot_info, backend.ir.Val { id: inst.b }))
+    // Fold scalar chunks from an exact, fully in-bounds readonly global directly
+    // to Iconst because LateMemcpy runs after Cse and LateTailIc. Requiring the
+    // full [off, off + len) range in bounds preserves trap ordering on partial
+    // OOB copies; AliasInfo.read_const_global owns readonly, TLS, linkage, and reloc checks.
+    let src_loc = ai.loc(f, backend.ir.Val { id: inst.b }, 0, len)
+    let fold_const_src = false
+    if src_loc.exact && src_loc.off >= 0 {
+        if src_loc.base is .Global(gid) {
+            let gi = gid.idx()
+            if gi < m.globals.len() &&
+                m.globals[gi].relocs.len() <= MCO_MAX_CONST_RELOCS {
+                let bsz = m.globals[gi].byte_size()
+                let soff = src_loc.off.to_u64()
+                let max_off: u64 = 0x7FFF_FFFF_FFFF_FFFF
+                if len <= bsz && soff <= bsz - len && soff <= max_off - len {
+                    fold_const_src = true
+                }
+            }
+        }
+    }
+    let off: u64 = 0
+    while off < len {
+        let rem = len - off
+        let ct: backend.ir.Ty = if !has_small { mco_overlap_tail_ty(len, rem, tail_vt, cap4) } else { .Void }
+        let coff = off
+        if ct != .Void {
+            coff = len - ct.bytes().to_u64()
+        } else {
+            ct = if want_vec { mco_vec_chunk_ty(rem, eff_vt) } else { mco_chunk_ty(rem, cap4) }
+        }
+        let cval: Option<u64> = if fold_const_src &&
+            (ct == .I8 || ct == .I16 || ct == .I32) {
+            let cloc = MemLoc {
+                base: src_loc.base,
+                off: src_loc.off + coff.to_i64(),
+                size: ct.bytes().to_u64(),
+                exact: true,
+            }
+            AliasInfo.read_const_global(m, cloc)
+        } else {
+            .None
+        }
+        let lp = match cval {
+            .Some(gbits) => {
+                let cbits = gbits & ct.mask64()
+                backend.ir.make1(mut f, .Iconst, ct, 0, 0, backend.ir.u64_lo(cbits), backend.ir.u64_hi(cbits), 0)
+            }
+            .None => {
+                let align = opt_align_at(inst.extra, coff.to_i64())
+                backend.ir.make1(mut f, .Load, ct, nf, align, inst.b, coff.to_u32(), backend.ir.NONE)
+            }
+        }
+        seq.push(lp.0)
+        chunks.push(McoChunk { off: coff, ty: ct, val: lp.1 })
+        off = coff + ct.bytes().to_u64()
+        // Non-overlapping Memcpy flushes stores in pairs to cap register
+        // pressure while keeping adjacent loads paired for SLP copy merging.
+        // May-alias Memmove must load every source chunk before any store.
+        if do_copy && chunks.len() == 2 {
+            mco_flush_stores(mut f, mut seq, chunks.view_of(), inst.a, nf, inst.extra)
+            chunks.clear()
+        }
+    }
+    mco_flush_stores(mut f, mut seq, chunks.view_of(), inst.a, nf, inst.extra)
+    f.kill_inst(iid)
+    mco_insert_seq_after(mut f, blk, iid, seq)
+    true
+}
+
+priv fn mco_emit_vec_splat(mut f: backend.ir.Func, mut seq: Vec<backend.ir.InstId>, ty: backend.ir.Ty, bval: u64) -> backend.ir.Val {
+    let nb = ty.bytes().to_u64()
+    let b = (bval & 0xFF).to_u8()
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(nb)
+    for _ in 0..nb { bytes.push(b) }
+    let cid = f.add_const(move bytes)
+    let vp = backend.ir.make1(mut f, .Vconst, ty, 0, 0, cid.id, 0, 0)
+    seq.push(vp.0)
+    vp.1
+}
+
+priv fn mco_expand_memset(
+    mut f: backend.ir.Func,
+    ai: AliasInfo,
+    slot_info: Vec<McoSlotInfo>,
+    blk: backend.ir.BlockId,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+    limit: u64,
+    vec_limit: u64,
+) -> bool {
+    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+    let .Some(len) = f.as_iconst(backend.ir.Val { id: inst.c }) else { return false }
+    if len == 0 {
+        f.kill_inst(iid)
+        return true
+    }
+    let .Some(bval) = f.as_iconst(backend.ir.Val { id: inst.b }) else { return false }
+    let cls = mco_expand_size_class(len, inst.extra, limit, vec_limit)
+    if !cls.scalar && !cls.vec { return false }
+    let dvt = mco_ptr_vec_ty(ai, f, slot_info, backend.ir.Val { id: inst.a })
+    let use_vec = dvt.is_vec() && cls.vec
+    let dst_small = mco_is_small_slot(ai, f, slot_info, backend.ir.Val { id: inst.a })
+    if !use_vec && (!cls.scalar || (cls.needs_slot && !dst_small)) {
+        return false
+    }
+    let tail_vt: backend.ir.Ty = if use_vec { dvt } else { .Void }
+    let nf = inst.flags & (backend.ir.MEM_NOTRAP | backend.ir.MEM_DROPPABLE)
+    let seq: Vec<backend.ir.InstId> = []
+    let cap4 = !use_vec && (len % 4) == 0 && mco_ptr_cap4(ai, f, slot_info, backend.ir.Val { id: inst.a })
+    let v32 = backend.ir.Val.none()
+    let v16 = backend.ir.Val.none()
+    let s8 = backend.ir.Val.none()
+    let s4 = backend.ir.Val.none()
+    let off: u64 = 0
+    while off < len {
+        let rem = len - off
+        let ct: backend.ir.Ty = if !dst_small { mco_overlap_tail_ty(len, rem, tail_vt, cap4) } else { .Void }
+        let coff = off
+        if ct != .Void {
+            coff = len - ct.bytes().to_u64()
+        } else {
+            ct = if use_vec { mco_vec_chunk_ty(rem, dvt) } else { mco_chunk_ty(rem, cap4) }
+        }
+        let sv = if ct.is_vec() {
+            if ct.bytes() == 32 {
+                if v32.is_none() { v32 = mco_emit_vec_splat(mut f, mut seq, ct, bval) }
+                v32
+            } else {
+                if v16.is_none() { v16 = mco_emit_vec_splat(mut f, mut seq, ct, bval) }
+                v16
+            }
+        } else if ct == .I64 && s8.is_some() {
+            s8
+        } else if ct == .I32 && s4.is_some() {
+            s4
+        } else {
+            let bits = opt_splat_byte(bval, ct.bytes().to_u64()) & ct.mask64()
+            let cp = backend.ir.make1(mut f, .Iconst, ct, 0, 0, backend.ir.u64_lo(bits), backend.ir.u64_hi(bits), 0)
+            seq.push(cp.0)
+            if ct == .I64 { s8 = cp.1 } else if ct == .I32 { s4 = cp.1 }
+            cp.1
+        }
+        let align = opt_align_at(inst.extra, coff.to_i64())
+        let si = f.alloc_inst(backend.ir.Inst {
+            op: .Store, ty: ct, flags: nf, extra: align,
+            a: inst.a, b: sv.id, c: coff.to_u32(),
+            res: backend.ir.NONE, res2: backend.ir.NONE,
+        })
+        seq.push(si)
+        off = coff + ct.bytes().to_u64()
+    }
+    f.kill_inst(iid)
+    mco_insert_seq_after(mut f, blk, iid, seq)
+    true
+}
+
+priv fn mco_unreach_has_memop(f: backend.ir.Func, flow: backend.ir.FlowGraph) -> bool {
+    let ninst = f.insts.len()
+    for bi in 0..f.blocks.len() {
+        if flow.is_reachable(backend.ir.BlockId.from_idx(bi)) { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[ii]
+            if iid.is_none() || iid.idx() >= ninst { continue }
+            let op = f.insts[iid.idx()].op
+            if op == .Memcpy || op == .Memmove || op == .Memset { return true }
+        }
+    }
+    false
+}
+
+priv fn mco_memop_needs_slot_info(f: backend.ir.Func, ai: AliasInfo, inst: backend.ir.Inst, limit: u64, vec_limit: u64) -> bool {
+    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { return false }
+    let .Some(lv) = f.as_iconst(backend.ir.Val { id: inst.c }) else { return false }
+    let cls = mco_expand_size_class(lv, inst.extra, limit, vec_limit)
+    if !cls.scalar && !cls.vec { return false }
+    if inst.op == .Memset && f.as_iconst(backend.ir.Val { id: inst.b }) is .None { return false }
+    if ai.loc(f, backend.ir.Val { id: inst.a }, 0, 0).base is .Slot(_) { return true }
+    inst.op != .Memset && ai.loc(f, backend.ir.Val { id: inst.b }, 0, 0).base is .Slot(_)
+}
+
+@overflow(wrap)
+priv fn run_memcpyopt_cached(m: backend.ir.Module, mut f: backend.ir.Func, opt_size: bool, mut ac: AnalysisCache) -> PassOutcome {
+    let nb = f.blocks.len()
+    if nb == 0 {
+        let out = pass_outcome(false)
+        out.feat_absent_set = out.feat_absent_set | OLIB_FEAT_MEMOP
+        return out
+    }
+    ac.ensure_flow(f)
+    let limit: u64 = if opt_size { 16 } else { 64 }
+    let vec_limit: u64 = if m.arch() == .Some(.Nvptx64) { 0 } else if opt_size { 16 } else { 128 }
+    let nrpo = ac.flow.rpo.len()
+    let n_memset: u64 = 0
+    let n_memcpy: u64 = 0
+    let n_memmove: u64 = 0
+    let n_const_ms: u64 = 0
+    let n_const_mc: u64 = 0
+    let n_pos_mc: u64 = 0
+    let has_pos_cbyte_ms = false
+    let has_any_store = false
+    let has_sp_mc = false
+    let has_sp_small_mc = false
+    let has_blk_2ms = false
+    let has_blk_ms_mc = false
+    let has_copy_fwd_cand = false
+    let has_expand_cand = false
+    let has_vec_expand_cand = false
+    let has_slots = false
+    let has_small_slot = false
+    for si in 0..f.slots.len() {
+        if !f.slots[si].dead {
+            has_slots = true
+            if f.slots[si].size <= 512 { has_small_slot = true }
+        }
+    }
+    for ri in 0..nrpo {
+        let blk = ac.flow.rpo[ri]
+        let bi = blk.idx()
+        let binsts = f.blocks[bi].insts.view_of()
+        let insts = f.insts.view_of()
+        let ni = binsts.len()
+        let blk_const_ms: u64 = 0
+        let blk_const_mc: u64 = 0
+        let blk_small_mc = false
+        let blk_slot_mc = false
+        let blk_has_call = false
+        let blk_has_store = false
+        for ii in 0..ni {
+            let iidx = binsts[ii].idx()
+            match insts[iidx].op {
+                .Memset => {
+                    n_memset += 1
+                    let inst = insts[iidx]
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { continue }
+                    let .Some(lv) = f.as_iconst(backend.ir.Val { id: inst.c }) else { continue }
+                    if lv.to_i64() < 0 { continue }
+                    n_const_ms += 1
+                    if lv == 0 {
+                        has_expand_cand = true
+                        continue
+                    }
+                    blk_const_ms += 1
+                    if f.as_iconst(backend.ir.Val { id: inst.b }) is .None { continue }
+                    has_pos_cbyte_ms = true
+                    if !has_expand_cand {
+                        let cls = mco_expand_size_class(lv, inst.extra, limit, vec_limit)
+                        has_expand_cand = cls.scalar && (!cls.needs_slot || has_small_slot)
+                        if !has_expand_cand && has_slots && cls.vec { has_vec_expand_cand = true }
+                    }
+                }
+                .Memcpy => {
+                    n_memcpy += 1
+                    let inst = insts[iidx]
+                    if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { continue }
+                    if f.as_iconst(backend.ir.Val { id: inst.c }) is .Some(lv) {
+                        if lv.to_i64() >= 0 {
+                            n_const_mc += 1
+                            if lv == 0 {
+                                has_expand_cand = true
+                            } else {
+                                blk_const_mc += 1
+                                n_pos_mc += 1
+                                if blk_const_ms >= 1 { has_blk_ms_mc = true }
+                                if lv <= 64 {
+                                    blk_small_mc = true
+                                    if blk_has_store || blk_const_ms >= 1 { has_copy_fwd_cand = true }
+                                }
+                                if has_slots && !blk_slot_mc && !has_copy_fwd_cand {
+                                    if !mco_as_slot_zero(f, backend.ir.Val { id: inst.a }).is_none() ||
+                                        !mco_as_slot_zero(f, backend.ir.Val { id: inst.b }).is_none() {
+                                        blk_slot_mc = true
+                                    }
+                                }
+                                if !has_expand_cand {
+                                    let cls = mco_expand_size_class(lv, inst.extra, limit, vec_limit)
+                                    has_expand_cand = cls.scalar && (!cls.needs_slot || has_small_slot)
+                                    if !has_expand_cand && has_slots && cls.vec { has_vec_expand_cand = true }
+                                }
+                            }
+                        }
+                    }
+                    if !has_expand_cand {
+                        let dv = f.resolve(backend.ir.Val { id: inst.a })
+                        let sv = f.resolve(backend.ir.Val { id: inst.b })
+                        if dv.is_some() && dv.id == sv.id { has_expand_cand = true }
+                    }
+                }
+                .Memmove => {
+                    n_memmove += 1
+                    has_expand_cand = true
+                }
+                .Call => {
+                    blk_has_call = true
+                }
+                .Store => {
+                    blk_has_store = true
+                    has_any_store = true
+                }
+                _ => {}
+            }
+        }
+        if blk_const_ms >= 2 { has_blk_2ms = true }
+        if !has_copy_fwd_cand {
+            if blk_const_mc >= 2 || (blk_slot_mc && blk_has_call) {
+                has_copy_fwd_cand = true
+            } else if blk_const_mc >= 1 && !mco_single_pred(ac.flow, f.entry, blk).is_none() {
+                has_sp_mc = true
+                if blk_small_mc { has_sp_small_mc = true }
+            }
+        }
+    }
+    if (has_sp_mc && n_pos_mc >= 2) || (has_sp_small_mc && (has_any_store || n_const_ms >= 1)) {
+        has_copy_fwd_cand = true
+    }
+    if n_memset == 0 && n_memcpy == 0 && n_memmove == 0 {
+        let out = pass_outcome(false)
+        // `olib_scan_feats` scans all `f.blocks`, including unreachable ones.
+        if nrpo == nb || !mco_unreach_has_memop(f, ac.flow) {
+            out.feat_absent_set = out.feat_absent_set | OLIB_FEAT_MEMOP
+        }
+        return out
+    }
+    if has_vec_expand_cand && !has_expand_cand && olib_has_vec(f, 0) {
+        has_expand_cand = true
+    }
+    let can_fwd_sz = has_slots && has_pos_cbyte_ms && n_const_mc >= 1
+    if !has_blk_2ms && !can_fwd_sz && !has_blk_ms_mc && !has_copy_fwd_cand && !has_expand_cand {
+        return pass_outcome(false)
+    }
+    ac.ensure_ai(m, f)
+    let changed = false
+    let last_fwd = false
+    let can_merge = has_blk_2ms
+    let can_fwd_sb = has_blk_ms_mc
+    let ms_conv = for _ in 0..3 {
+        let iter_ch = false
+        if can_merge && n_memset >= 2 {
+            if mco_merge_memsets(m, mut f, ac.flow, ac.ai) {
+                changed = true
+                iter_ch = true
+            }
+        }
+        let fwd = false
+        if can_fwd_sz {
+            if mco_forward_stack_zero(m, mut f, mut ac) {
+                changed = true
+                iter_ch = true
+                fwd = true
+                can_fwd_sb = true
+            }
+        }
+        if can_fwd_sb {
+            if mco_forward_same_block(m, mut f, ac.flow, ac.ai) {
+                changed = true
+                iter_ch = true
+                fwd = true
+            }
+        }
+        last_fwd = fwd
+        if fwd {
+            n_memset += 1
+            can_merge = true
+        }
+        if !iter_ch { break true }
+    } else {
+        false
+    }
+    if last_fwd && n_memset >= 2 {
+        if mco_merge_memsets(m, mut f, ac.flow, ac.ai) { changed = true }
+    }
+    // Stage 1 can allocate fresh Iconst values (raising f.val_ty.len() above
+    // ac.ai.nvals), which makes mco_inst_has_fresh_val conservatively treat
+    // CallIndirect as clobbering during Stage 2 until AliasInfo is rebuilt.
+    let converged = ms_conv && (!changed || f.val_ty.len() <= ac.ai.nvals)
+    let copy_fwd_ch = false
+    if has_copy_fwd_cand {
+        let (fwd_ch, fwd_conv) = mco_run_copy_fwd(m, mut f, mut ac)
+        if fwd_ch {
+            changed = true
+            copy_fwd_ch = true
+        }
+        if !fwd_conv { converged = false }
+    }
+    if !has_expand_cand && !changed { return pass_outcome(false) }
+    // Earlier non-slot expansions only emit non-slot loads/stores with fresh
+    // non-pointer values (idx >= ai.nvals), so computing slot_info on the first
+    // slot-backed expandable memop matches computing it up front.
+    let slot_info: Vec<McoSlotInfo> = []
+    let slot_info_ready = false
+    let rem_memop = false
+    let rem_memset = false
+    let expand_ch = false
+
+    let ids: Vec<backend.ir.InstId> = []
+    for ri in 0..nrpo {
+        let blk = ac.flow.rpo[ri]
+        let bi = blk.idx()
+        let blen = f.blocks[bi].insts.len()
+        ids.clear()
+        for k in 0..blen {
+            let iid = f.blocks[bi].insts[k]
+            let op = f.insts[iid.idx()].op
+            if op == .Memcpy || op == .Memmove || op == .Memset {
+                ids.push(iid)
+            }
+        }
+        if ids.is_empty() { continue }
+        for idx in 0..ids.len() {
+            let iid = ids[idx]
+            let ii = iid.idx()
+            if ii >= f.insts.len() { continue }
+            let inst = f.insts[ii]
+            if inst.op == .Nop { continue }
+            if has_slots && !slot_info_ready && mco_memop_needs_slot_info(f, ac.ai, inst, limit, vec_limit) {
+                slot_info = mco_slot_infos(m, ac.ai, f, ac.flow)
+                slot_info_ready = true
+            }
+            if inst.op == .Memcpy || inst.op == .Memmove {
+                if mco_expand_copy(m, mut f, ac.ai, slot_info, blk, iid, inst, limit, vec_limit) {
+                    changed = true
+                    expand_ch = true
+                }
+            } else if inst.op == .Memset {
+                if mco_expand_memset(mut f, ac.ai, slot_info, blk, iid, inst, limit, vec_limit) {
+                    changed = true
+                    expand_ch = true
+                }
+            }
+            let after_op = f.insts[ii].op
+            if after_op == .Memcpy || after_op == .Memmove || after_op == .Memset {
+                rem_memop = true
+                if after_op == .Memset { rem_memset = true }
+            }
+        }
+    }
+
+    if changed {
+        f.bump()
+        ac.invalidate_values()
+    }
+    // Later sub-passes can unlock earlier ones while a reachable memop remains:
+    // copy forwarding can emit or expose memsets for Stage 1, and expansion can
+    // demote Memmove to Memcpy, drop zero-len or self-copy barriers and slot
+    // uses, clear a memset merge anchor, or add vector accesses to slot_info.
+    if expand_ch || (copy_fwd_ch && rem_memset) {
+        converged = false
+    }
+    let out = pass_outcome(changed)
+    out.converged = !changed || !rem_memop || converged
+    if changed && !rem_memop && (nrpo == nb || !mco_unreach_has_memop(f, ac.flow)) {
+        // `olib_scan_feats` scans all `f.blocks`, including unreachable ones.
+        out.feat_absent_set = out.feat_absent_set | OLIB_FEAT_MEMOP
+    }
+    out
+}

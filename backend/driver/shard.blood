@@ -1,0 +1,1917 @@
+namespace backend.driver
+
+// Deterministic, K-independent module sharding for parallel compilation.
+//
+// Mode 1 (byte-identical to serial `-j1`):
+//   Early:    partition_early -> run_early_shard_bytes -> merge_early_shards
+//   Post-IPO: partition_post_ipo -> compile_shard_bytes -> finish_post_ipo
+// Mode 2 (standalone multi-object sharding for `--shard-dir`):
+//   Pre-inline call-DAG SCC partitioning: partition_pre_inline (partition.blood)
+//
+// Wire format ("BBSH" v2, 52-byte little-endian header):
+//   0..4 magic "BBSH", 4..8 version u32=2, 8 kind u8 (0=early-in, 1=early-out, 2=late-in, 3=late-out),
+//   9..12 reserved (0), 12..20 payload_len u64, 20..52 blake3_digest [u8; 32].
+//   blake3_digest covers the metadata prefix, embedded frame length (u64 LE),
+//   and inner[0..min(len, 52)] (the BBIR/BBFG header including its own 32-byte
+//   BLAKE3 payload digest); ir.decode_bin / codegen.decode_fragments verify the inner payload.
+
+pub const SHARD_RECIPE: str = "7"
+pub const SHARD_TARGET_INSTS: u64 = 16384
+
+priv const SHARD_MAGIC: [u8; 4] = [0x42, 0x42, 0x53, 0x48]
+priv const SHARD_VERSION: u32 = 2
+priv const SHARD_MAX_COUNT: u64 = 64
+priv const SHARD_KIND_EARLY_IN: u8 = 0
+priv const SHARD_KIND_EARLY_OUT: u8 = 1
+priv const SHARD_KIND_LATE_IN: u8 = 2
+priv const SHARD_KIND_LATE_OUT: u8 = 3
+
+pub struct ShardPlan {
+    pub shards: Vec<Vec<u8>>,
+    priv orig_fis: Vec<Vec<u32>>,
+}
+
+@derive(Copy, Eq)
+priv enum SkelMode { Early, Late }
+
+@derive(Copy, Eq)
+priv enum CloneDetail { Full, Trimmed }
+
+@derive(Copy, Eq)
+priv enum DebugMeta { Keep, Drop }
+
+@derive(Copy, Eq)
+priv struct ShScc { start: u32, len: u32, weight: u64, min_fi: u32 }
+
+priv struct ShSccGraph { sccs: Vec<ShScc>, members: Vec<u32>, total_insts: u64 }
+@derive(Copy, Eq)
+priv enum ShardStage { Early, Late(backend.codegen.IsaLevel) }
+
+@derive(Copy, Eq)
+priv enum ShBucketBudget { TargetInsts(u64), MaxBuckets(u64) }
+
+priv struct ShEarlyFunc {
+    fi: u32,
+    attrs: u64,
+    state: backend.opt.EarlyFuncState,
+    body: backend.ir.Func,
+}
+
+priv struct ShEarlyAbiReq {
+    name: str,
+    triple: str,
+}
+
+@derive(Copy, Eq)
+priv struct ShEarlyRetention {
+    live_modules: u64,
+    peak_modules: u64,
+    live_decls: u64,
+    peak_decls: u64,
+    released_modules: u64,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ShPoolSpan {
+    sig_id: u32,
+    start: u32,
+    count: u32,
+    kind: u8,
+}
+
+@derive(Copy, Eq)
+priv enum ShBodySigStatus {
+    Ok,
+    Incompatible,
+    SpanLimit,
+}
+
+priv const SH_SPAN_BUDGET_MULT: u64 = 4
+priv const SH_SPAN_BUDGET_BASE: u64 = 256
+
+priv struct ShSpanCache {
+    has_last: bool,
+    seen_active: bool,
+    last: ShPoolSpan,
+    checked: u64,
+    threshold: u64,
+    budget: u64,
+    seen: Map<ShPoolSpan, u8>,
+}
+
+priv struct ShEarlyMerge {
+    early: Vec<backend.opt.EarlyFuncState>,
+    seen: Vec<u32>,
+    sig_stamp: Vec<u32>,
+    sig_epoch: u32,
+    parent_sig_digest: Option<[u8; 32]>,
+    stats: backend.opt.Stats,
+    staged: Vec<ShEarlyFunc>,
+    abi_req: Option<ShEarlyAbiReq>,
+    retention: ShEarlyRetention,
+}
+
+// ---------------------------------------------------------------------------
+// BBSH wire encoding / decoding
+// ---------------------------------------------------------------------------
+
+priv fn sh_malformed(at: u64, what: str) -> Error {
+    .Malformed { item: "bbsh", at, what: what.clone() }
+}
+
+priv fn sh_encode_bin(m: backend.ir.Module) -> Vec<u8> fails { Error } {
+    match try backend.ir.encode_bin(m) {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail .Internal { item: "bbbin", what: e.msg.clone() },
+    }
+}
+
+priv fn sh_finish_frame(move out: backend.ir.FrameWriter, bbbin: [u8]) -> Vec<u8> fails { Error } {
+    let w = move out
+    w.push_u64_le(bbbin.len())
+    let head_len = if bbbin.len() < backend.ir.FRAME_HEADER_LEN { bbbin.len() } else { backend.ir.FRAME_HEADER_LEN }
+    if head_len > 0 { w.push_raw(bbbin[0..head_len]) }
+    w.mark_digest_end()
+    if head_len < bbbin.len() { w.push_raw(bbbin[head_len..bbbin.len()]) }
+    match try w.finish() {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail .Internal { item: "bbsh", what: e.msg.clone() },
+    }
+}
+
+priv fn sh_check_header(bytes: [u8], expect_kind: u8) -> backend.ir.FrameReader fails { backend.ir.DecodeError } {
+    let r = backend.ir.FrameReader.open_header(bytes, SHARD_MAGIC, SHARD_VERSION, 0xFF, "shard")?
+    let kind = r.flags().to_u8()
+    if kind != expect_kind {
+        fail backend.ir.DecodeError { offset: 8, msg: "unexpected shard kind $kind (expected $expect_kind)" }
+    }
+    r
+}
+
+priv fn sh_read_module_start(mut r: backend.ir.FrameReader) -> u64 fails { backend.ir.DecodeError } {
+    let off = r.pos()
+    let n = r.read_u64_le()?
+    if n > r.remaining() {
+        fail backend.ir.DecodeError { offset: off, msg: "truncated embedded module" }
+    }
+    let start = r.pos()
+    r.skip(n)?
+    r.expect_end("shard")?
+    let head_len = if n < backend.ir.FRAME_HEADER_LEN { n } else { backend.ir.FRAME_HEADER_LEN }
+    r.verify_digest(start + head_len, "shard")?
+    start
+}
+
+priv fn sh_decode_module(bytes: [u8], start: u64) -> backend.ir.Module fails { Error } {
+    match try backend.ir.decode_bin(bytes[start..bytes.len()]) {
+        .Ok(m) => m,
+        .Err(e) => fail .Malformed { item: "bbbin", at: start + e.offset, what: e.msg.clone() },
+    }
+}
+
+priv fn sh_write_ro_bounds(mut out: backend.ir.FrameWriter, bounds: [backend.opt.RoParamBound]) {
+    out.push_count(bounds.len())
+    for i in 0..bounds.len() {
+        let b = bounds[i]
+        out.push_u32_le(b.fi)
+        out.push_u32_le(b.pi)
+        out.push_u64_le(b.bound)
+    }
+}
+
+priv fn sh_read_ro_bounds(mut r: backend.ir.FrameReader) -> Vec<backend.opt.RoParamBound> fails { backend.ir.DecodeError } {
+    let n = r.read_count(16, "ro param bounds")?
+    let out = Vec.with_capacity<backend.opt.RoParamBound>(n)
+    for _ in 0..n {
+        let fi = r.read_u32_le()?
+        let pi = r.read_u32_le()?
+        let bound = r.read_u64_le()?
+        out.push(backend.opt.RoParamBound { fi, pi, bound })
+    }
+    out
+}
+
+priv fn sh_encode_early_in(has_deep_frame_addr: bool, fis: [u32], ro_bounds: [backend.opt.RoParamBound], bbbin: [u8]) -> Vec<u8> fails { Error } {
+    let cap = 17 + fis.len() * 4 + ro_bounds.len() * 16 + bbbin.len()
+    let out = backend.ir.FrameWriter.begin(SHARD_MAGIC, SHARD_VERSION, SHARD_KIND_EARLY_IN.to_u32(), cap)
+    out.push_bool(has_deep_frame_addr)
+    out.push_count(fis.len())
+    for i in 0..fis.len() { out.push_u32_le(fis[i]) }
+    sh_write_ro_bounds(mut out, ro_bounds)
+    sh_finish_frame(move out, bbbin)?
+}
+
+priv fn sh_read_early_in(bytes: [u8]) -> (bool, Vec<u32>, Vec<backend.opt.RoParamBound>, u64) fails { backend.ir.DecodeError } {
+    let r = sh_check_header(bytes, SHARD_KIND_EARLY_IN)?
+    let has_deep = r.read_bool()?
+    let n = r.read_count(4, "early fis")?
+    let fis = Vec.with_capacity<u32>(n)
+    for _ in 0..n { fis.push(r.read_u32_le()?) }
+    let ro_bounds = sh_read_ro_bounds(mut r)?
+    let start = sh_read_module_start(mut r)?
+    (has_deep, move fis, move ro_bounds, start)
+}
+
+priv fn sh_decode_early_in(bytes: [u8]) -> EarlyShardJob fails { Error } {
+    let res = try sh_read_early_in(bytes)
+    let (has_deep, fis, ro_bounds, start) = match res { .Ok(v) => v, .Err(e) => fail sh_malformed(e.offset, e.msg) }
+    let m = sh_decode_module(bytes, start)?
+    EarlyShardJob { module: move m, fis: move fis, has_deep_frame_addr: has_deep, ro_bounds: move ro_bounds }
+}
+
+priv fn sh_encode_early_out(fis: [u32], states: [backend.opt.EarlyFuncState], stats: backend.opt.Stats, bbbin: [u8]) -> Vec<u8> fails { Error } {
+    let cap = 32 + fis.len() * (4 + backend.opt.EARLY_FUNC_STATE_KEY_LEN + 4) + stats.passes.len() * 25 + bbbin.len()
+    let out = backend.ir.FrameWriter.begin(SHARD_MAGIC, SHARD_VERSION, SHARD_KIND_EARLY_OUT.to_u32(), cap)
+    out.push_count(fis.len())
+    let es_buf = Vec.with_capacity<u8>(backend.opt.EARLY_FUNC_STATE_KEY_LEN + 4)
+    for i in 0..fis.len() {
+        let es = states[i]
+        out.push_u32_le(fis[i])
+        es_buf.clear()
+        es.write_key(mut es_buf)
+        out.push_raw(es_buf.view_of())
+    }
+    out.push_u64_le(stats.insts_before)
+    out.push_u64_le(stats.insts_after)
+    out.push_count(stats.passes.len())
+    for i in 0..stats.passes.len() {
+        let ps = stats.passes[i]
+        out.push_u8(ps.pass.tag())
+        out.push_u64_le(ps.runs)
+        out.push_u64_le(ps.changed)
+        out.push_u64_le(ps.skipped)
+    }
+    sh_finish_frame(move out, bbbin)?
+}
+
+priv fn sh_read_early_out(bytes: [u8]) -> (Vec<u32>, Vec<backend.opt.EarlyFuncState>, backend.opt.Stats, u64) fails { backend.ir.DecodeError } {
+    let r = sh_check_header(bytes, SHARD_KIND_EARLY_OUT)?
+    let n = r.read_count(4 + backend.opt.EARLY_FUNC_STATE_KEY_LEN, "early states")?
+    let fis = Vec.with_capacity<u32>(n)
+    let states = Vec.with_capacity<backend.opt.EarlyFuncState>(n)
+    for _ in 0..n {
+        fis.push(r.read_u32_le()?)
+        states.push(backend.opt.EarlyFuncState.read_key(mut r)?)
+    }
+    let insts_before = r.read_u64_le()?
+    let insts_after = r.read_u64_le()?
+    let np = r.read_count(25, "pass stats")?
+    let passes = Vec.with_capacity<backend.opt.PassStat>(np)
+    for _ in 0..np {
+        let toff = r.pos()
+        let tag = r.read_u8()?
+        let .Some(pass) = backend.opt.Pass.decode(tag) else {
+            fail backend.ir.DecodeError { offset: toff, msg: "unknown opt.Pass tag $tag" }
+        }
+        let runs = r.read_u64_le()?
+        let changed = r.read_u64_le()?
+        let skipped = r.read_u64_le()?
+        passes.push(backend.opt.PassStat { pass, runs, changed, skipped })
+    }
+    let start = sh_read_module_start(mut r)?
+    let stats = backend.opt.Stats { passes: move passes, insts_before, insts_after }
+    (move fis, move states, move stats, start)
+}
+
+priv fn sh_decode_early_out(bytes: [u8]) -> EarlyShardOut fails { Error } {
+    let res = try sh_read_early_out(bytes)
+    let (fis, states, stats, start) = match res { .Ok(v) => v, .Err(e) => fail sh_malformed(e.offset, e.msg) }
+    let m = sh_decode_module(bytes, start)?
+    EarlyShardOut { fis: move fis, states: move states, stats: move stats, module: move m }
+}
+
+priv fn sh_encode_late_in(
+    has_deep_frame_addr: bool, fis: [u32], seeds: [backend.opt.LateFuncSeed], ro_bounds: [backend.opt.RoParamBound],
+    cold_split_end_fi: u32, bbbin: [u8],
+) -> Vec<u8> fails { Error } {
+    let cap = 21 + fis.len() * 17 + ro_bounds.len() * 16 + bbbin.len()
+    let out = backend.ir.FrameWriter.begin(SHARD_MAGIC, SHARD_VERSION, SHARD_KIND_LATE_IN.to_u32(), cap)
+    out.push_bool(has_deep_frame_addr)
+    out.push_count(fis.len())
+    for i in 0..fis.len() {
+        let sd = seeds[i]
+        out.push_u32_le(fis[i])
+        out.push_u64_le(sd.init_mask)
+        out.push_u32_le(sd.init_absent)
+        out.push_bool(sd.full_simplify_clean)
+    }
+    sh_write_ro_bounds(mut out, ro_bounds)
+    out.push_u32_le(cold_split_end_fi)
+    sh_finish_frame(move out, bbbin)?
+}
+
+priv fn sh_read_late_in(bytes: [u8]) -> (bool, Vec<u32>, Vec<backend.opt.LateFuncSeed>, Vec<backend.opt.RoParamBound>, u32, u64) fails { backend.ir.DecodeError } {
+    let r = sh_check_header(bytes, SHARD_KIND_LATE_IN)?
+    let has_deep = r.read_bool()?
+    let n = r.read_count(17, "late seeds")?
+    let fis = Vec.with_capacity<u32>(n)
+    let seeds = Vec.with_capacity<backend.opt.LateFuncSeed>(n)
+    for _ in 0..n {
+        let fi = r.read_u32_le()?
+        let init_mask = r.read_u64_le()?
+        let init_absent = r.read_u32_le()?
+        let clean = r.read_bool()?
+        fis.push(fi)
+        seeds.push(backend.opt.LateFuncSeed { init_mask, init_absent, full_simplify_clean: clean })
+    }
+    let ro_bounds = sh_read_ro_bounds(mut r)?
+    let cold_split_end_fi = r.read_u32_le()?
+    let start = sh_read_module_start(mut r)?
+    (has_deep, move fis, move seeds, move ro_bounds, cold_split_end_fi, start)
+}
+
+priv fn sh_decode_late_in(bytes: [u8]) -> LateShardJob fails { Error } {
+    let res = try sh_read_late_in(bytes)
+    let (has_deep, fis, seeds, ro_bounds, cold_split_end_fi, start) = match res { .Ok(v) => v, .Err(e) => fail sh_malformed(e.offset, e.msg) }
+    let m = sh_decode_module(bytes, start)?
+    LateShardJob {
+        module: move m, fis: move fis, seeds: move seeds,
+        has_deep_frame_addr: has_deep, ro_bounds: move ro_bounds, cold_split_end_fi,
+    }
+}
+
+priv fn sh_encode_abi(abi: backend.ir.TargetAbi) -> u8 {
+    match abi {
+        .X64Linux => 0,
+        .Arm64Linux => 1,
+        .Arm64Darwin => 2,
+        .Nvptx64 => 3,
+        .X64Windows => 4,
+    }
+}
+
+priv fn sh_decode_abi(tag: u8, off: u64) -> backend.ir.TargetAbi fails { backend.ir.DecodeError } {
+    match tag {
+        0 => .X64Linux,
+        1 => .Arm64Linux,
+        2 => .Arm64Darwin,
+        3 => .Nvptx64,
+        4 => .X64Windows,
+        _ => fail backend.ir.DecodeError { offset: off, msg: "unknown shard target ABI tag $tag" },
+    }
+}
+
+priv fn sh_check_late_out_abi(actual: backend.ir.TargetAbi, expected: backend.ir.TargetAbi) fails { Error } {
+    if actual != expected {
+        fail .Unsupported {
+            item: "shard.late",
+            what: "incompatible late shard target ABI '${actual.triple()}' for '${expected.triple()}'",
+        }
+    }
+}
+
+priv fn sh_encode_late_out(abi: backend.ir.TargetAbi, bbfrag: [u8]) -> Vec<u8> fails { Error } {
+    let out = backend.ir.FrameWriter.begin(SHARD_MAGIC, SHARD_VERSION, SHARD_KIND_LATE_OUT.to_u32(), 9 + bbfrag.len())
+    out.push_u8(sh_encode_abi(abi))
+    sh_finish_frame(move out, bbfrag)?
+}
+
+priv fn sh_read_late_out(bytes: [u8]) -> (backend.ir.TargetAbi, u64) fails { backend.ir.DecodeError } {
+    let r = sh_check_header(bytes, SHARD_KIND_LATE_OUT)?
+    let off = r.pos()
+    let abi = sh_decode_abi(r.read_u8()?, off)?
+    let start = sh_read_module_start(mut r)?
+    (abi, start)
+}
+
+priv fn sh_decode_late_out(bytes: [u8], expected: backend.ir.TargetAbi) -> Vec<backend.codegen.FuncFragment> fails { Error } {
+    let res = try sh_read_late_out(bytes)
+    let (abi, start) = match res { .Ok(v) => v, .Err(e) => fail sh_malformed(e.offset, e.msg) }
+    sh_check_late_out_abi(abi, expected)?
+    match try backend.codegen.decode_fragments(bytes[start..bytes.len()]) {
+        .Ok(fs) => fs,
+        .Err(e) => fail from_codegen_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module cloning & helper utilities
+// ---------------------------------------------------------------------------
+
+priv fn sh_clone_meta(src: backend.ir.Module, detail: CloneDetail, dbg: DebugMeta) -> backend.ir.Module {
+    let full = detail == .Full
+    let dst = backend.ir.Module.new(src.name)
+    // Fresh `dst` is unbound, so `copy_abi_from` always preserves `src`'s triple and binding.
+    let _ = dst.copy_abi_from(src)
+    if full && !src.debug_comp_dir.is_empty() { dst.debug_comp_dir = src.debug_comp_dir.clone() }
+    // Trimmed skeletons preserve debug_files length for both ir.verify_func and
+    // ir.decode_bin bounds checks without cloning path strings; DWARF emission
+    // reads the parent module directly.
+    let ndf = src.debug_files.len()
+    if ndf > 0 {
+        dst.debug_files.reserve(ndf)
+        for i in 0..ndf {
+            let df = if full {
+                backend.ir.DebugFile { dir: src.debug_files[i].dir.clone(), name: src.debug_files[i].name.clone() }
+            } else {
+                backend.ir.DebugFile { dir: "", name: "" }
+            }
+            dst.debug_files.push(move df)
+        }
+    }
+    // Trimmed skeletons preserve debug_types length for ir.decode_bin bounds checks
+    // on Func.debug_vars without cloning type names; DWARF emission reads the parent.
+    // Skip entirely when debug emission is disabled (callers also drop Func.debug_vars).
+    if dbg == .Keep {
+        let ndt = src.debug_types.len()
+        if ndt > 0 {
+            dst.debug_types.reserve(ndt)
+            for i in 0..ndt {
+                let dt: backend.ir.DebugType = if full {
+                    match src.debug_types[i] {
+                        .Base { name, encoding, byte_size } => .Base { name: name.clone(), encoding, byte_size },
+                        .Pointer { pointee } => .Pointer { pointee },
+                    }
+                } else {
+                    .Pointer { pointee: backend.ir.NONE }
+                }
+                dst.debug_types.push(move dt)
+            }
+        }
+    }
+    // TBAA type names are only read by TbaaInterner during LTO merging; trimmed
+    // skeletons skip all three tables when no instruction can reference a tag.
+    if full || src.has_tbaa() { dst.copy_tbaa_from(src, full) }
+    let ns = src.sigs.len()
+    if ns > 0 {
+        dst.sigs.reserve(ns)
+        for i in 0..ns { dst.sigs.push(src.sigs[i].clone()) }
+    }
+    dst
+}
+
+@derive(Copy, Eq)
+priv enum GlobalMeta { Full, Trimmed, Import }
+
+// Project `g`'s metadata into a new `ir.Global` with caller-supplied payload.
+// `Full` keeps retention, section, and comdat; `Trimmed` drops section and
+// comdat for skeleton modules; `Import` also clears retention flags because
+// only the defining shard owns GC-root status (while preserving `tls_model`,
+// `align`, `readonly`, `addr_sig`, and visibility).
+priv fn sh_project_global(
+    g: backend.ir.Global,
+    meta: GlobalMeta,
+    move name: str,
+    linkage: backend.ir.Linkage,
+    move init: backend.ir.GlobalInit,
+    move relocs: Vec<backend.ir.GlobalReloc>,
+) -> backend.ir.Global {
+    let keep_place = meta == .Full
+    let keep_retain = meta != .Import
+    backend.ir.Global {
+        name: move name,
+        linkage,
+        align: g.align,
+        addr_space: g.addr_space,
+        readonly: g.readonly,
+        tls: g.tls,
+        tls_model: g.tls_model,
+        addr_sig: g.addr_sig,
+        dso_local: g.dso_local,
+        hidden: g.hidden,
+        retained: keep_retain && g.retained,
+        compiler_used: keep_retain && g.compiler_used,
+        section: if keep_place { g.section.clone() } else { .None },
+        comdat: if keep_place { g.comdat.clone() } else { .None },
+        init: move init,
+        relocs: move relocs,
+    }
+}
+
+priv fn sh_clone_global(g: backend.ir.Global, detail: CloneDetail) -> backend.ir.Global {
+    // Mutable global bytes and relocs are never constant-folded in Early, Late,
+    // or fragment emission; trimmed skeletons keep only definedness and byte_size.
+    let full = detail == .Full
+    let keep_data = full || g.readonly
+    let init: backend.ir.GlobalInit = match g.init {
+        .Extern => .Extern,
+        .Zero(n) => .Zero(n),
+        .Bytes(bs) => if !keep_data {
+            .Zero(bs.len())
+        } else if bs.is_empty() {
+            .Bytes([])
+        } else {
+            .Bytes(bs.clone())
+        },
+    }
+    let relocs: Vec<backend.ir.GlobalReloc> = if keep_data && !g.relocs.is_empty() { g.relocs.clone() } else { [] }
+    let meta: GlobalMeta = if full { .Full } else { .Trimmed }
+    sh_project_global(g, meta, g.name.clone(), g.linkage, move init, move relocs)
+}
+
+// Mark non-owned same-module `.External` definitions `FATTR_DSO_LOCAL` only
+// right before ARM64 fragment emission (never before `Late` optimization), so
+// `arm64` `FuncAddr` matches serial `needs_got` without altering `Late`
+// interposability queries on default-visible `.External` callees.
+// `sh_skeleton_shell` already rewrote undefined non-owned `.External` entries
+// to `.Import`, so remaining bodyless `.External` entries in `0..base_nf` are
+// strictly sibling-shard definitions.
+priv fn sh_mark_late_emit_dso_local(mut m: backend.ir.Module, base_nf: u64, spec: backend.codegen.TargetSpec) {
+    if spec.isa != .Arm64V8 || (spec.os != .Darwin && spec.pic) { return }
+    let lim = if base_nf < m.funcs.len() { base_nf } else { m.funcs.len() }
+    for fi in 0..lim {
+        if m.funcs[fi].linkage == .External && (m.funcs[fi].body is .None) {
+            m.funcs[fi].attrs = m.funcs[fi].attrs | backend.ir.FATTR_DSO_LOCAL
+        }
+    }
+}
+
+priv fn sh_debug_meta(spec: backend.codegen.TargetSpec) -> DebugMeta {
+    if spec.emit_debug_line { .Keep } else { .Drop }
+}
+
+priv fn sh_defined_mask(m: backend.ir.Module) -> Vec<bool> {
+    let nf = m.funcs.len()
+    let out = Vec.with_capacity<bool>(nf)
+    for fi in 0..nf { out.push(m.funcs[fi].body is .Some(_)) }
+    out
+}
+
+// Module metadata and globals stay trimmed; `func_detail` controls only function section/comdat.
+priv fn sh_skeleton_shell(m: backend.ir.Module, owned: [bool], defined: [bool], mode: SkelMode, func_detail: CloneDetail, dbg: DebugMeta) -> backend.ir.Module {
+    let dst = sh_clone_meta(m, .Trimmed, dbg)
+    dst.globals.reserve(m.globals.len())
+    for gi in 0..m.globals.len() { dst.globals.push(sh_clone_global(m.globals[gi], .Trimmed)) }
+    dst.funcs.reserve(m.funcs.len())
+    let full = func_detail == .Full
+    for fi in 0..m.funcs.len() {
+        let is_owned = owned[fi]
+        let linkage = m.funcs[fi].linkage
+        let attrs = m.funcs[fi].attrs
+        if !is_owned && mode == .Late && linkage == .External && !defined[fi] {
+            linkage = .Import
+        }
+        // x64 fragment emission inspects owned comdat (jump tables, cold split)
+        // and owned section (cold split); trimmed skeletons leave non-owned on the parent.
+        let keep_fn_sec = full || (is_owned && mode != .Early)
+        let section: Option<str> = if keep_fn_sec { m.funcs[fi].section.clone() } else { .None }
+        let comdat: Option<str> = if keep_fn_sec { m.funcs[fi].comdat.clone() } else { .None }
+        dst.funcs.push(backend.ir.FuncDecl {
+            name: m.funcs[fi].name.clone(), sig: m.funcs[fi].sig, linkage, attrs,
+            align: m.funcs[fi].align, addr_sig: m.funcs[fi].addr_sig, intrinsic: m.funcs[fi].intrinsic,
+            section: move section, comdat: move comdat,
+            inline_asm: m.funcs[fi].inline_asm.clone(), kernel: m.funcs[fi].kernel, body: .None,
+        })
+    }
+    dst
+}
+
+priv fn sh_clone_skeleton(m: backend.ir.Module, fis: [u32], defined: [bool], mode: SkelMode, dbg: DebugMeta) -> backend.ir.Module {
+    let owned = sh_owned_mask(m.funcs.len(), fis)
+    let dst = sh_skeleton_shell(m, owned.view_of(), defined, mode, .Full, dbg)
+    for i in 0..fis.len() {
+        let fi = fis[i].to_u64()
+        if m.funcs[fi].body is .Some(f) {
+            let cf = f.clone()
+            if dbg == .Drop && !cf.debug_vars.is_empty() { cf.debug_vars = [] }
+            dst.funcs[fi].body = .Some(move cf)
+        }
+    }
+    dst
+}
+
+priv fn sh_rebuild_func_map(mut m: backend.ir.Module) {
+    m.func_by_name = Map.new()
+    for fi in 0..m.funcs.len() {
+        let nm = m.funcs[fi].name.clone()
+        m.func_by_name.insert(move nm, backend.ir.FuncId.from_idx(fi))
+    }
+}
+
+priv fn sh_rebuild_global_map(mut m: backend.ir.Module, prefix: str) {
+    m.global_by_name = Map.new()
+    for gi in 0..m.globals.len() {
+        if prefix.is_empty() || m.globals[gi].name.starts_with(prefix) {
+            let nm = m.globals[gi].name.clone()
+            m.global_by_name.insert(move nm, backend.ir.GlobalId.from_idx(gi))
+        }
+    }
+}
+
+priv fn sh_func_inst_count(f: backend.ir.Func) -> u64 {
+    let total: u64 = 0
+    for bi in 0..f.blocks.len() { total += f.blocks[bi].insts.len() }
+    total
+}
+
+priv fn sh_shard_count(total_insts: u64, target_insts: u64, num_items: u64) -> u64 {
+    if num_items == 0 { return 0 }
+    let tgt = if target_insts == 0 { SHARD_TARGET_INSTS } else { target_insts }
+    let s = if total_insts == 0 { 1 } else { (total_insts - 1) / tgt + 1 }
+    let clamped = if s > SHARD_MAX_COUNT { SHARD_MAX_COUNT } else { s }
+    if clamped > num_items { num_items } else { clamped }
+}
+
+priv fn sh_min_weight_shard(weights: [u64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..weights.len() {
+        if weights[i] < weights[best] { best = i }
+    }
+    best
+}
+
+priv fn sh_sort_u32(mut v: Vec<u32>) {
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+priv fn sh_identity_u32(n: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0..n { out.push(i.to_u32()) }
+    out
+}
+
+priv fn sh_bool_vec(n: u64) -> Vec<bool> { Vec.filled<bool>(n, false) }
+priv fn sh_none_vec(n: u64) -> Vec<u32> { Vec.filled<u32>(n, backend.ir.NONE) }
+
+priv fn sh_owned_mask(nf: u64, fis: [u32]) -> Vec<bool> {
+    let owned = sh_bool_vec(nf)
+    for i in 0..fis.len() { owned[fis[i].to_u64()] = true }
+    owned
+}
+
+// ---------------------------------------------------------------------------
+// Iterative Tarjan SCC + LPT partitioning
+// ---------------------------------------------------------------------------
+
+priv fn sh_build_call_csr(m: backend.ir.Module, nodes: [u32], node_of: [u32]) -> (Vec<u32>, Vec<u32>, Vec<u64>, u64) {
+    let n = nodes.len()
+    let nf = m.funcs.len()
+    let adj_off = Vec.with_capacity<u32>(n + 1)
+    let adj: Vec<u32> = []
+    let weights = Vec.with_capacity<u64>(n)
+    let stamp = sh_none_vec(n)
+    let total_insts: u64 = 0
+    for u in 0..n {
+        adj_off.push(adj.len().to_u32())
+        let w: u64 = 0
+        if m.funcs[nodes[u].to_u64()].body is .Some(f) {
+            for bi in 0..f.blocks.len() {
+                let ni = f.blocks[bi].insts.len()
+                w += ni
+                for ii in 0..ni {
+                    let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                    if inst.op != .Call { continue }
+                    let ti = inst.a.to_u64()
+                    if ti >= nf { continue }
+                    let v = node_of[ti]
+                    if v != backend.ir.NONE && stamp[v.to_u64()] != u.to_u32() {
+                        stamp[v.to_u64()] = u.to_u32()
+                        adj.push(v)
+                    }
+                }
+            }
+        }
+        weights.push(w)
+        total_insts += w
+    }
+    adj_off.push(adj.len().to_u32())
+    (move adj_off, move adj, move weights, total_insts)
+}
+
+priv fn sh_tarjan_scc(m: backend.ir.Module, nodes: [u32]) -> ShSccGraph {
+    let n = nodes.len()
+    let node_of = sh_none_vec(m.funcs.len())
+    for u in 0..n { node_of[nodes[u].to_u64()] = u.to_u32() }
+    let (adj_off, adj, weights, total_insts) = sh_build_call_csr(m, nodes, node_of.view_of())
+
+    let index = sh_none_vec(n)
+    let low = Vec.filled<u32>(n, 0)
+    let on_stack = sh_bool_vec(n)
+    let tstack: Vec<u32> = []
+    let call_u: Vec<u32> = []
+    let call_ei: Vec<u32> = []
+    let sccs: Vec<ShScc> = []
+    let members = Vec.with_capacity<u32>(n)
+    let next_idx: u32 = 0
+
+    for root in 0..n {
+        if index[root] != backend.ir.NONE { continue }
+        index[root] = next_idx
+        low[root] = next_idx
+        next_idx += 1
+        tstack.push(root.to_u32())
+        on_stack[root] = true
+        call_u.push(root.to_u32())
+        call_ei.push(adj_off[root])
+
+        while !call_u.is_empty() {
+            let top = call_u.len() - 1
+            let u = call_u[top].to_u64()
+            let ei = call_ei[top].to_u64()
+            if ei < adj_off[u + 1].to_u64() {
+                call_ei[top] = (ei + 1).to_u32()
+                let v = adj[ei].to_u64()
+                if index[v] == backend.ir.NONE {
+                    index[v] = next_idx
+                    low[v] = next_idx
+                    next_idx += 1
+                    tstack.push(v.to_u32())
+                    on_stack[v] = true
+                    call_u.push(v.to_u32())
+                    call_ei.push(adj_off[v])
+                } else if on_stack[v] && index[v] < low[u] {
+                    low[u] = index[v]
+                }
+            } else {
+                call_u.truncate(top)
+                call_ei.truncate(top)
+                if top > 0 {
+                    let p = call_u[top - 1].to_u64()
+                    if low[u] < low[p] { low[p] = low[u] }
+                }
+                if low[u] == index[u] {
+                    let start = members.len().to_u32()
+                    let scc_w: u64 = 0
+                    let min_fi: u32 = backend.ir.NONE
+                    loop {
+                        let .Some(wu) = tstack.try_pop() else { break }
+                        let w = wu.to_u64()
+                        on_stack[w] = false
+                        let fi = nodes[w]
+                        members.push(fi)
+                        scc_w += weights[w]
+                        if fi < min_fi { min_fi = fi }
+                        if w == u { break }
+                    }
+                    sccs.push(ShScc { start, len: (members.len() - start.to_u64()).to_u32(), weight: scc_w, min_fi })
+                }
+            }
+        }
+    }
+
+    ShSccGraph { sccs: move sccs, members: move members, total_insts }
+}
+
+// Empty `members` treats each group as the singleton `min_fi`.
+priv fn sh_lpt_assign(mut groups: Vec<ShScc>, members: [u32], num_shards: u64) -> Vec<Vec<u32>> {
+    if num_shards == 0 { return [] }
+    groups.sort_by { a, b =>
+        if a.weight != b.weight {
+            if a.weight > b.weight { .Less } else { .Greater }
+        } else if a.min_fi < b.min_fi { .Less } else if a.min_fi > b.min_fi { .Greater } else { .Equal }
+    }
+    let buckets = Vec.with_capacity<Vec<u32>>(num_shards)
+    for _ in 0..num_shards { buckets.push([]) }
+    let weights = Vec.filled<u64>(num_shards, 0)
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let si = sh_min_weight_shard(weights.view_of())
+        if members.is_empty() {
+            buckets[si].push(g.min_fi)
+        } else {
+            let start = g.start.to_u64()
+            for k in start..(start + g.len.to_u64()) { buckets[si].push(members[k]) }
+        }
+        weights[si] += g.weight
+    }
+    for si in 0..num_shards {
+        let b = std.mem.replace(mut buckets[si], [])
+        sh_sort_u32(mut b)
+        buckets[si] = move b
+    }
+    buckets
+}
+
+priv fn sh_emitted_func_nodes(m: backend.ir.Module) -> Vec<u32> {
+    let nodes: Vec<u32> = []
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].linkage.is_emitted() && (m.funcs[fi].body is .Some(_)) { nodes.push(fi.to_u32()) }
+    }
+    nodes
+}
+
+// ---------------------------------------------------------------------------
+// Mode 1: Early-stage parallel partitioning
+// ---------------------------------------------------------------------------
+
+priv fn sh_early_items(m: backend.ir.Module) -> (Vec<ShScc>, u64) {
+    let items: Vec<ShScc> = []
+    let total_insts: u64 = 0
+    for fi in 0..m.funcs.len() {
+        if (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) != 0 { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        let w = sh_func_inst_count(f)
+        items.push(ShScc { start: 0, len: 1, weight: w, min_fi: fi.to_u32() })
+        total_insts += w
+    }
+    (move items, total_insts)
+}
+
+/// Partitions `m` for parallel `Early` optimization using K-independent LPT.
+pub fn partition_early(m: backend.ir.Module, has_deep_frame_addr: bool, target_insts: u64) -> ShardPlan fails { Error } {
+    validate_known_triple(m)?
+    validate_shard_module_arch(m, "partition_early")?
+    let (items, total_insts) = sh_early_items(m)
+    let s = sh_shard_count(total_insts, target_insts, items.len())
+    if s == 0 { return ShardPlan { shards: [], orig_fis: [] } }
+    let buckets = sh_lpt_assign(mut items, [], s)
+    let ro_bounds = backend.opt.collect_ro_param_bounds(m)
+    let shards = Vec.with_capacity<Vec<u8>>(s)
+    for si in 0..s {
+        let bbbin = sh_encode_bin(sh_clone_skeleton(m, buckets[si].view_of(), [], .Early, .Keep))?
+        shards.push(sh_encode_early_in(has_deep_frame_addr, buckets[si].view_of(), ro_bounds.view_of(), bbbin.view_of())?)
+    }
+    ShardPlan { shards: move shards, orig_fis: move buckets }
+}
+
+/// Runs the `Early` optimization stage on one encoded `early-in` shard payload.
+pub fn run_early_shard_bytes(shard_bin: [u8], options: Options) -> Vec<u8> fails { Error } {
+    validate_shard_options(options, "run_early_shard_bytes")?
+    let inp = sh_decode_early_in(shard_bin)?
+    let EarlyShardJob { module: m, fis, has_deep_frame_addr, ro_bounds } = move inp
+    prepare_shard_module(mut m, options.target)?
+    let res = try backend.opt.run_early_subset_with_bounds(mut m, fis.view_of(), has_deep_frame_addr, move ro_bounds, options.opt)
+    let (states, stats) = match res { .Ok(pair) => pair, .Err(e) => fail from_opt_error(e) }
+    if states.len() != fis.len() {
+        fail .Internal { item: "shard.early", what: "early state count mismatch" }
+    }
+    // Stub globals to keep early-out payloads small while preserving GlobalId indices.
+    for g in mut m.globals {
+        g.init = .Extern
+        g.relocs.clear()
+    }
+    let bbbin = sh_encode_bin(m)?
+    sh_encode_early_out(fis.view_of(), states.view_of(), stats, bbbin.view_of())?
+}
+
+priv fn sh_func_eligible(m: backend.ir.Module, fi: u64, taken: [bool], stage: ShardStage) -> bool {
+    let attrs = m.funcs[fi].attrs
+    let has_body = (m.funcs[fi].body is .Some(_)) || (!taken.is_empty() && taken[fi])
+    match stage {
+        .Early => has_body && (attrs & backend.ir.FATTR_OPT_NONE) == 0,
+        .Late(isa) => (m.funcs[fi].linkage.is_emitted() && has_body) || (isa == .X64V3 && backend.codegen.is_synth_x86_cpuid(m, fi)),
+    }
+}
+
+priv fn sh_check_taken_mask(m: backend.ir.Module, taken: [bool], stage: ShardStage, item: str) fails { Error } {
+    if taken.is_empty() { return }
+    let nf = m.funcs.len()
+    if taken.len() != nf {
+        fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask length mismatch" }
+    }
+    for fi in 0..nf {
+        let link = m.funcs[fi].linkage
+        let has_body = m.funcs[fi].body is .Some(_)
+        if taken[fi] {
+            if has_body {
+                fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask set for FuncId $fi with live body" }
+            }
+            if link == .Import || link == .ExternWeak {
+                fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask set for declaration FuncId $fi" }
+            }
+            match stage {
+                .Early => {
+                    if (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) != 0 {
+                        fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask set for optnone FuncId $fi" }
+                    }
+                }
+                .Late(_) => {
+                    if !link.is_emitted() {
+                        fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask set for non-emitted FuncId $fi" }
+                    }
+                }
+            }
+        } else if link.is_emitted() && !has_body {
+            // `partition_early_mem` and `partition_post_ipo_mem` normalize prior
+            // bodyless `.External` declarations to `.Import` before moving bodies
+            // out, so any remaining bodyless emitted entry is a missing definition.
+            fail .Malformed { item: item.clone(), at: 0, what: "missing body and taken flag for emitted FuncId $fi" }
+        }
+    }
+}
+
+priv fn sh_check_complete(m: backend.ir.Module, seen: [u32], taken: [bool], stage: ShardStage, item: str) fails { Error } {
+    let nf = m.funcs.len()
+    if seen.len() != nf {
+        fail .Internal { item: item.clone(), what: "shard seen mask length mismatch" }
+    }
+    sh_check_taken_mask(m, taken, stage, item)?
+    for fi in 0..nf {
+        let want = sh_func_eligible(m, fi, taken, stage)
+        if want && seen[fi] == backend.ir.NONE { fail .Malformed { item: item.clone(), at: 0, what: "missing shard output for FuncId $fi" } }
+        if !want && seen[fi] != backend.ir.NONE { fail .Malformed { item: item.clone(), at: 0, what: "unexpected shard output for FuncId $fi" } }
+    }
+}
+
+priv fn sh_early_merge_new(m: backend.ir.Module) -> ShEarlyMerge fails { Error } {
+    validate_known_triple(m)?
+    let nf = m.funcs.len()
+    let early = Vec.filled<backend.opt.EarlyFuncState>(nf, backend.opt.EarlyFuncState.empty())
+    ShEarlyMerge {
+        early: move early,
+        seen: sh_none_vec(nf),
+        sig_stamp: Vec.filled<u32>(m.sigs.len(), 0),
+        sig_epoch: 0,
+        parent_sig_digest: .None,
+        stats: backend.opt.Stats { passes: [], insts_before: 0, insts_after: 0 },
+        staged: [],
+        abi_req: .None,
+        retention: ShEarlyRetention {
+            live_modules: 0,
+            peak_modules: 0,
+            live_decls: 0,
+            peak_decls: 0,
+            released_modules: 0,
+        },
+    }
+}
+
+/// Deterministic BLAKE3 digest of `m.sigs` (every `Sig` and `Param` field) and
+/// the `m.funcs[i].sig` mapping so in-memory early shards retain O(1) (32 B)
+/// signature-table proof instead of cloning `m.sigs` per shard.
+priv fn sh_sig_table_digest(m: backend.ir.Module) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    let buf = Vec.with_capacity<u8>(256)
+    buf.push_u64_le(m.sigs.len())
+    for si in 0..m.sigs.len() {
+        m.sigs[si].write_key(mut buf)
+        if buf.len() >= 4096 {
+            h.update(buf.view_of())
+            buf.clear()
+        }
+    }
+    buf.push_u64_le(m.funcs.len())
+    for fi in 0..m.funcs.len() {
+        buf.push_u32_le(m.funcs[fi].sig.id)
+        if buf.len() >= 4096 {
+            h.update(buf.view_of())
+            buf.clear()
+        }
+    }
+    if !buf.is_empty() {
+        h.update(buf.view_of())
+    }
+    h.finish()
+}
+
+priv fn sh_decode_early_tracked(bytes: [u8], mut rt: ShEarlyRetention) -> EarlyShardOut fails { Error } {
+    let out = sh_decode_early_out(bytes)?
+    let decls = out.module.funcs.len()
+    rt.live_modules += 1
+    if rt.live_modules > rt.peak_modules { rt.peak_modules = rt.live_modules }
+    rt.live_decls += decls
+    if rt.live_decls > rt.peak_decls { rt.peak_decls = rt.live_decls }
+    out
+}
+
+priv fn sh_release_early_module(move sm: backend.ir.Module, mut rt: ShEarlyRetention) {
+    let decls = sm.funcs.len()
+    let _ = sm
+    if rt.live_modules > 0 { rt.live_modules -= 1 }
+    if rt.live_decls >= decls { rt.live_decls -= decls }
+    rt.released_modules += 1
+}
+
+// Linear bound on distinct-span pool-operand checks per merged function body.
+// Pairwise-disjoint spans never cross `threshold = npool` (zero map allocation),
+// and arbitrarily repeated disjoint spans finish within `3 * npool < budget`;
+// overlapping distinct spans cannot force quadratic validation work.
+priv fn sh_span_budget(npool: u64, ninsts: u64) -> u64 {
+    let umax: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let sum = if ninsts > umax - npool { umax } else { npool + ninsts }
+    let scaled = if sum > umax / SH_SPAN_BUDGET_MULT { umax } else { sum * SH_SPAN_BUDGET_MULT }
+    if SH_SPAN_BUDGET_BASE > umax - scaled { umax } else { scaled + SH_SPAN_BUDGET_BASE }
+}
+
+priv fn sh_span_cache_new(npool: u64, ninsts: u64) -> ShSpanCache {
+    let seen: Map<ShPoolSpan, u8> = Map.new()
+    ShSpanCache {
+        has_last: false,
+        seen_active: false,
+        last: ShPoolSpan { sig_id: 0, start: 0, count: 0, kind: 0 },
+        checked: 0,
+        threshold: npool,
+        budget: sh_span_budget(npool, ninsts),
+        seen: move seen,
+    }
+}
+
+priv fn sh_span_has(cache: ShSpanCache, key: ShPoolSpan) -> bool {
+    if cache.has_last && cache.last == key { return true }
+    if !cache.seen_active { return false }
+    cache.seen.lookup(key) is .Some(_)
+}
+
+priv fn sh_span_record(mut cache: ShSpanCache, key: ShPoolSpan) {
+    let prev_has = cache.has_last
+    let prev = cache.last
+    cache.has_last = true
+    cache.last = key
+    if cache.checked > cache.threshold {
+        if !cache.seen_active {
+            cache.seen_active = true
+            if prev_has { cache.seen.insert(prev, 1) }
+        }
+        cache.seen.insert(key, 1)
+    }
+}
+
+priv fn sh_next_sig_epoch(mut sig_stamp: Vec<u32>, prev: u32) -> u32 {
+    if prev == 0xFFFF_FFFF {
+        for i in 0..sig_stamp.len() { sig_stamp[i] = 0 }
+        1
+    } else {
+        prev + 1
+    }
+}
+
+priv fn sh_sig_entry_eq(m: backend.ir.Module, sm: backend.ir.Module, si: u64, sigs_by_digest: bool, mut sig_stamp: Vec<u32>, epoch: u32) -> bool {
+    if si >= m.sigs.len() { return false }
+    if sigs_by_digest { return true }
+    if si >= sm.sigs.len() { return false }
+    if sig_stamp[si] == epoch { return true }
+    if sm.sigs[si] != m.sigs[si] { return false }
+    sig_stamp[si] = epoch
+    true
+}
+
+priv fn sh_call_sig_check(
+    m: backend.ir.Module,
+    body: backend.ir.Func,
+    inst: backend.ir.Inst,
+    si: u64,
+    start: u64,
+    argc: u64,
+    mut spans: ShSpanCache,
+) -> ShBodySigStatus {
+    let npool = body.pool.len()
+    let nvals = body.val_ty.len()
+    let pcount = m.sigs[si].params.len()
+    if m.sigs[si].variadic {
+        if argc < pcount { return .Incompatible }
+    } else if argc != pcount {
+        return .Incompatible
+    }
+    if argc > 0 {
+        if start > npool || argc > npool - start { return .Incompatible }
+        let cacheable = si <= 0xFFFF_FFFF && start <= 0xFFFF_FFFF && argc <= 0xFFFF_FFFF
+        let key = if cacheable {
+            ShPoolSpan { sig_id: si.to_u32(), start: start.to_u32(), count: argc.to_u32(), kind: 0 }
+        } else {
+            ShPoolSpan { sig_id: 0, start: 0, count: 0, kind: 0 }
+        }
+        if !cacheable || !sh_span_has(spans, key) {
+            if argc > spans.budget - spans.checked { return .SpanLimit }
+            for k in 0..pcount {
+                spans.checked += 1
+                let av = body.pool[start + k]
+                if av == backend.ir.NONE || av.to_u64() >= nvals || body.val_ty[av.to_u64()] != m.sigs[si].params[k].ty {
+                    return .Incompatible
+                }
+            }
+            for k in pcount..argc {
+                spans.checked += 1
+                let av = body.pool[start + k]
+                if av == backend.ir.NONE || av.to_u64() >= nvals || body.val_ty[av.to_u64()] == .Void {
+                    return .Incompatible
+                }
+            }
+            if cacheable { sh_span_record(mut spans, key) }
+        }
+    }
+    let rlen = m.sigs[si].rets.len()
+    let expected_ty: backend.ir.Ty = if rlen == 0 { .Void } else { m.sigs[si].rets[0] }
+    if inst.ty != expected_ty { return .Incompatible }
+    let multi = inst.has_multi_res()
+    let rcount: u64 = if multi {
+        inst.res2.to_u64()
+    } else if inst.res == backend.ir.NONE {
+        0
+    } else if inst.res2 == backend.ir.NONE {
+        1
+    } else {
+        2
+    }
+    if rcount != rlen { return .Incompatible }
+    if multi && rcount > 0 {
+        let rstart = inst.res.to_u64()
+        if rstart > npool || rcount > npool - rstart { return .Incompatible }
+        let rcache = si <= 0xFFFF_FFFF
+        let rkey = if rcache {
+            ShPoolSpan { sig_id: si.to_u32(), start: inst.res, count: inst.res2, kind: 2 }
+        } else {
+            ShPoolSpan { sig_id: 0, start: 0, count: 0, kind: 2 }
+        }
+        if !rcache || !sh_span_has(spans, rkey) {
+            if rcount > spans.budget - spans.checked { return .SpanLimit }
+            for k in 0..rcount {
+                spans.checked += 1
+                let rid = body.pool[rstart + k]
+                if rid == backend.ir.NONE || rid.to_u64() >= nvals || body.val_ty[rid.to_u64()] != m.sigs[si].rets[k] {
+                    return .Incompatible
+                }
+            }
+            if rcache { sh_span_record(mut spans, rkey) }
+        }
+        return .Ok
+    }
+    for k in 0..rcount {
+        let rid = if k == 0 { inst.res } else { inst.res2 }
+        if rid == backend.ir.NONE || rid.to_u64() >= nvals || body.val_ty[rid.to_u64()] != m.sigs[si].rets[k] {
+            return .Incompatible
+        }
+    }
+    .Ok
+}
+
+// Returns `(status, pool_operand_checks)` so callers and tests observe the exact
+// number of pool-entry checks performed before returning.
+priv fn sh_early_body_sig_check(
+    m: backend.ir.Module,
+    sm: backend.ir.Module,
+    fi: u64,
+    body: backend.ir.Func,
+    sigs_by_digest: bool,
+    mut sig_stamp: Vec<u32>,
+    epoch: u32,
+) -> (ShBodySigStatus, u64) {
+    let dsig = m.funcs[fi].sig
+    let dsi = dsig.idx()
+    if sm.funcs[fi].sig != dsig || body.sig != dsig { return (.Incompatible, 0) }
+    // Validate against `sm.sigs` directly when present, or via the verified
+    // 32-byte `sig_digest` when `sh_drop_early_meta` cleared `sm.sigs`.
+    if !sh_sig_entry_eq(m, sm, dsi, sigs_by_digest, mut sig_stamp, epoch) { return (.Incompatible, 0) }
+    if !body.entry.is_some() || body.entry.idx() >= body.blocks.len() { return (.Incompatible, 0) }
+    let eidx = body.entry.idx()
+    let ep_len = body.blocks[eidx].params.len()
+    if ep_len != m.sigs[dsi].params.len() { return (.Incompatible, 0) }
+    let nvals = body.val_ty.len()
+    for pi in 0..ep_len {
+        let pv = body.blocks[eidx].params[pi]
+        if pv.id == backend.ir.NONE || pv.idx() >= nvals || body.val_ty[pv.idx()] != m.sigs[dsi].params[pi].ty {
+            return (.Incompatible, 0)
+        }
+    }
+    let ninsts = body.insts.len()
+    let npool = body.pool.len()
+    let nf = m.funcs.len()
+    let snf = sm.funcs.len()
+    let ret_len = m.sigs[dsi].rets.len()
+    let spans = sh_span_cache_new(npool, ninsts)
+    for bi in 0..body.blocks.len() {
+        let ni = body.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = body.blocks[bi].insts[ii]
+            if iid.id == backend.ir.NONE || iid.idx() >= ninsts { return (.Incompatible, spans.checked) }
+            let inst = body.insts[iid.idx()]
+            match inst.op {
+                .Ret => {
+                    let start = inst.a.to_u64()
+                    let count = inst.b.to_u64()
+                    if count != ret_len { return (.Incompatible, spans.checked) }
+                    if count > 0 {
+                        if start > npool || count > npool - start { return (.Incompatible, spans.checked) }
+                        let rkey = ShPoolSpan { sig_id: dsig.id, start: inst.a, count: inst.b, kind: 1 }
+                        if !sh_span_has(spans, rkey) {
+                            if count > spans.budget - spans.checked { return (.SpanLimit, spans.checked) }
+                            for k in 0..count {
+                                spans.checked += 1
+                                let rv = body.pool[start + k]
+                                if rv == backend.ir.NONE || rv.to_u64() >= nvals || body.val_ty[rv.to_u64()] != m.sigs[dsi].rets[k] {
+                                    return (.Incompatible, spans.checked)
+                                }
+                            }
+                            sh_span_record(mut spans, rkey)
+                        }
+                    }
+                }
+                .Call => {
+                    let cfi = inst.a.to_u64()
+                    if cfi >= nf || cfi >= snf { return (.Incompatible, spans.checked) }
+                    let csig = m.funcs[cfi].sig
+                    if sm.funcs[cfi].sig != csig { return (.Incompatible, spans.checked) }
+                    let csi = csig.idx()
+                    if !sh_sig_entry_eq(m, sm, csi, sigs_by_digest, mut sig_stamp, epoch) { return (.Incompatible, spans.checked) }
+                    let cst = sh_call_sig_check(m, body, inst, csi, inst.b.to_u64(), inst.c.to_u64(), mut spans)
+                    if cst != .Ok { return (cst, spans.checked) }
+                }
+                .CallIndirect => {
+                    if inst.a == backend.ir.NONE || inst.a.to_u64() >= nvals || body.val_ty[inst.a.to_u64()] != .Ptr {
+                        return (.Incompatible, spans.checked)
+                    }
+                    let pidx = inst.b.to_u64()
+                    if pidx >= npool { return (.Incompatible, spans.checked) }
+                    let csi = body.pool[pidx].to_u64()
+                    if !sh_sig_entry_eq(m, sm, csi, sigs_by_digest, mut sig_stamp, epoch) { return (.Incompatible, spans.checked) }
+                    let cst = sh_call_sig_check(m, body, inst, csi, pidx + 1, inst.c.to_u64(), mut spans)
+                    if cst != .Ok { return (cst, spans.checked) }
+                }
+                .FuncAddr => {
+                    let cfi = inst.a.to_u64()
+                    if cfi >= nf || cfi >= snf { return (.Incompatible, spans.checked) }
+                    let csig = m.funcs[cfi].sig
+                    if sm.funcs[cfi].sig != csig { return (.Incompatible, spans.checked) }
+                    if !sh_sig_entry_eq(m, sm, csig.idx(), sigs_by_digest, mut sig_stamp, epoch) { return (.Incompatible, spans.checked) }
+                }
+                _ => {}
+            }
+        }
+    }
+    (.Ok, spans.checked)
+}
+
+priv fn sh_rollback_early_seen(mut seen: Vec<u32>, fis: [u32], count: u64) {
+    for j in 0..count { seen[fis[j].to_u64()] = backend.ir.NONE }
+}
+
+priv fn sh_validate_early_out(m: backend.ir.Module, mut acc: ShEarlyMerge, taken: [bool], item: str, out: EarlyShardOut) fails { Error } {
+    sh_check_early_out_triple(m, out.module)?
+    let nf = m.funcs.len()
+    if acc.seen.len() != nf {
+        fail .Internal { item: item.clone(), what: "shard seen mask length mismatch" }
+    }
+    if acc.sig_stamp.len() != m.sigs.len() {
+        fail .Internal { item: item.clone(), what: "shard sig stamp length mismatch" }
+    }
+    if !taken.is_empty() && taken.len() != nf {
+        fail .Malformed { item: item.clone(), at: 0, what: "shard taken mask length mismatch" }
+    }
+    if out.states.len() != out.fis.len() { fail sh_malformed(0, "early shard state count mismatch") }
+    // Validate every FuncId, eligibility, returned body, and owned/referenced
+    // signature compatibility against the unmutated parent entry (guaranteed by
+    // `acc.seen[fi] == ir.NONE`) before recording IDs or staging, rolling back
+    // this shard's marks on failure.
+    let sigs_by_digest = false
+    if out.module.sigs.is_empty() {
+        if out.sig_digest is .Some(sd) {
+            if acc.parent_sig_digest is .None {
+                acc.parent_sig_digest = .Some(sh_sig_table_digest(m))
+            }
+            if acc.parent_sig_digest is .Some(pd) {
+                sigs_by_digest = drv_digest_eq(sd, pd)
+            }
+        }
+        if out.fis.is_empty() && !m.sigs.is_empty() && !sigs_by_digest {
+            fail .Malformed { item: item.clone(), at: 0, what: "incompatible early shard signature table digest" }
+        }
+    }
+    let prev_epoch = acc.sig_epoch
+    let epoch = sh_next_sig_epoch(mut acc.sig_stamp, prev_epoch)
+    acc.sig_epoch = epoch
+    for i in 0..out.fis.len() {
+        let fi = out.fis[i].to_u64()
+        if fi >= nf || fi >= out.module.funcs.len() {
+            sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+            fail sh_malformed(0, "early shard FuncId $fi out of range")
+        }
+        if acc.seen[fi] != backend.ir.NONE {
+            sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+            fail sh_malformed(0, "duplicate early shard FuncId $fi")
+        }
+        if !sh_func_eligible(m, fi, taken, .Early) {
+            sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+            fail .Malformed { item: item.clone(), at: 0, what: "unexpected shard output for FuncId $fi" }
+        }
+        let .Some(body) = out.module.funcs[fi].body else {
+            sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+            fail .Malformed { item: item.clone(), at: 0, what: "missing early shard body for FuncId $fi" }
+        }
+        let (sig_st, _) = sh_early_body_sig_check(m, out.module, fi, body, sigs_by_digest, mut acc.sig_stamp, epoch)
+        match sig_st {
+            .Ok => {}
+            .Incompatible => {
+                sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+                fail .Malformed { item: item.clone(), at: 0, what: "incompatible early shard body signature for FuncId $fi" }
+            }
+            .SpanLimit => {
+                sh_rollback_early_seen(mut acc.seen, out.fis.view_of(), i)
+                fail .Malformed { item: item.clone(), at: 0, what: "early shard pool span validation limit exceeded for FuncId $fi" }
+            }
+        }
+        acc.seen[fi] = 0
+    }
+}
+
+/// Validate one early shard output and move only its owned bodies, attrs, early
+/// states, stats, and ABI requirement into `acc`, dropping the shard `ir.Module`
+/// before returning so callers never retain multiple decoded shard modules at once.
+priv fn sh_stage_early_out(m: backend.ir.Module, mut acc: ShEarlyMerge, taken: [bool], item: str, move out: EarlyShardOut) fails { Error } {
+    sh_validate_early_out(m, mut acc, taken, item, out)?
+    let EarlyShardOut { fis, states, stats, module: sm, sig_digest: _ } = move out
+    if sm.is_abi_bound() && (acc.abi_req is .None) {
+        acc.abi_req = .Some(ShEarlyAbiReq { name: sm.name.clone(), triple: sm.triple.clone() })
+    }
+    acc.stats.merge(stats)
+    acc.staged.reserve(fis.len())
+    for i in 0..fis.len() {
+        let fi_u32 = fis[i]
+        let fi = fi_u32.to_u64()
+        let body_opt = std.mem.replace(mut sm.funcs[fi].body, .None)
+        let .Some(f) = body_opt else {
+            fail .Internal { item: item.clone(), what: "validated early shard body missing for FuncId $fi" }
+        }
+        acc.staged.push(ShEarlyFunc {
+            fi: fi_u32,
+            attrs: sm.funcs[fi].attrs,
+            state: states[i],
+            body: move f,
+        })
+    }
+    sh_release_early_module(move sm, mut acc.retention)
+}
+
+priv fn sh_finish_early_merge(
+    mut m: backend.ir.Module,
+    taken: [bool],
+    item: str,
+    move acc: ShEarlyMerge,
+) -> (Vec<backend.opt.EarlyFuncState>, backend.opt.Stats) fails { Error } {
+    let ShEarlyMerge { early, seen, sig_stamp, sig_epoch: _, parent_sig_digest: _, stats, staged, abi_req, retention: _ } = move acc
+    let _ = sig_stamp
+    sh_check_complete(m, seen.view_of(), taken, .Early, item)?
+    if abi_req is .Some(req) {
+        if !m.bind_abi() {
+            fail .Unsupported {
+                item: req.name.clone(),
+                what: "incompatible shard target triple '${req.triple}' for '${m.triple}'",
+            }
+        }
+    }
+    for rec in move staged {
+        let ShEarlyFunc { fi: fi_u32, attrs, state, body: f } = move rec
+        let fi = fi_u32.to_u64()
+        let es = state
+        if es.valid { es.epoch = f.epoch }
+        m.funcs[fi].body = .Some(move f)
+        m.funcs[fi].attrs = attrs
+        early[fi] = es
+    }
+    (move early, move stats)
+}
+
+priv fn sh_merge_early_outs(
+    mut m: backend.ir.Module,
+    taken: [bool],
+    item: str,
+    move results: Vec<EarlyShardOut>,
+) -> (Vec<backend.opt.EarlyFuncState>, backend.opt.Stats) fails { Error } {
+    let acc = sh_early_merge_new(m)?
+    for out in move results {
+        sh_stage_early_out(m, mut acc, taken, item, move out)?
+    }
+    sh_finish_early_merge(mut m, taken, item, move acc)?
+}
+
+priv fn sh_check_early_out_triple(parent: backend.ir.Module, shard: backend.ir.Module) fails { Error } {
+    validate_known_triple(shard)?
+    if !parent.can_merge_abi(shard) {
+        fail .Unsupported {
+            item: shard.name.clone(),
+            what: "incompatible shard target triple '${shard.triple}' for '${parent.triple}'",
+        }
+    }
+    if parent.triple.is_empty() || shard.triple.is_empty() { return }
+    let .Some(pp) = backend.ir.parse_triple(parent.triple) else { return }
+    let .Some(sp) = backend.ir.parse_triple(shard.triple) else { return }
+    if !backend.ir.triple_parts_compatible(pp, sp) {
+        fail .Unsupported {
+            item: shard.name.clone(),
+            what: "incompatible shard target triple '${shard.triple}' for '${parent.triple}'",
+        }
+    }
+}
+
+priv fn sh_merge_early_bytes(
+    mut m: backend.ir.Module,
+    results: [Vec<u8>],
+) -> (Vec<backend.opt.EarlyFuncState>, backend.opt.Stats, ShEarlyRetention) fails { Error } {
+    let acc = sh_early_merge_new(m)?
+    for ri in 0..results.len() {
+        let out = sh_decode_early_tracked(results[ri].view_of(), mut acc.retention)?
+        sh_stage_early_out(m, mut acc, [], "bbsh", move out)?
+    }
+    let rt = acc.retention
+    if rt.live_modules != 0 || rt.live_decls != 0 || rt.peak_modules > 1 || rt.released_modules != results.len() || rt.peak_decls < rt.live_decls {
+        fail .Internal { item: "bbsh", what: "early shard merge retained decoded module" }
+    }
+    let (early, stats) = sh_finish_early_merge(mut m, [], "bbsh", move acc)?
+    (move early, move stats, rt)
+}
+
+/// Merges `early-out` shard payloads back into `m` and returns per-function early state.
+/// Deduplicates repeated identical pool spans and fails with `.Malformed` if a
+/// function's distinct-span operand checks exceed `4 * (pool.len() + insts.len()) + 256`.
+pub fn merge_early_shards(mut m: backend.ir.Module, results: [Vec<u8>]) -> (Vec<backend.opt.EarlyFuncState>, backend.opt.Stats) fails { Error } {
+    let (early, stats, _) = sh_merge_early_bytes(mut m, results)?
+    (move early, move stats)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 1: Post-IPO parallel partitioning, compilation, and assembly
+// ---------------------------------------------------------------------------
+
+priv fn sh_attach_synth_cpuid(m: backend.ir.Module, mut buckets: Vec<Vec<u32>>, spec: backend.codegen.TargetSpec) {
+    if spec.isa == .Arm64V8 { return }
+    let synth_fis: Vec<u32> = []
+    for fi in 0..m.funcs.len() {
+        if backend.codegen.is_synth_x86_cpuid(m, fi) { synth_fis.push(fi.to_u32()) }
+    }
+    if synth_fis.is_empty() { return }
+    if buckets.is_empty() { buckets.push([]) }
+    let b0 = std.mem.replace(mut buckets[0], [])
+    for i in 0..synth_fis.len() { b0.push(synth_fis[i]) }
+    sh_sort_u32(mut b0)
+    buckets[0] = move b0
+}
+
+priv fn sh_seeds_for(ipo: backend.opt.IpoResult, fis: [u32]) -> Vec<backend.opt.LateFuncSeed> {
+    let out = Vec.with_capacity<backend.opt.LateFuncSeed>(fis.len())
+    for i in 0..fis.len() {
+        let fi = fis[i].to_u64()
+        out.push(if fi < ipo.seeds.len() { ipo.seeds[fi] } else { backend.opt.LateFuncSeed.empty() })
+    }
+    out
+}
+
+priv fn sh_plan_post_ipo_buckets(m: backend.ir.Module, budget: ShBucketBudget, spec: backend.codegen.TargetSpec) -> Vec<Vec<u32>> {
+    let nodes = sh_emitted_func_nodes(m)
+    let items = Vec.with_capacity<ShScc>(nodes.len())
+    let total_insts: u64 = 0
+    for i in 0..nodes.len() {
+        let fi = nodes[i].to_u64()
+        let w = if m.funcs[fi].body is .Some(f) { sh_func_inst_count(f) } else { 0 }
+        items.push(ShScc { start: 0, len: 1, weight: w, min_fi: nodes[i] })
+        total_insts += w
+    }
+    let s = match budget {
+        .TargetInsts(target_insts) => sh_shard_count(total_insts, target_insts, items.len()),
+        .MaxBuckets(max_buckets) => {
+            if items.is_empty() {
+                0
+            } else if max_buckets == 0 {
+                1
+            } else if max_buckets < items.len() {
+                max_buckets
+            } else {
+                items.len()
+            }
+        }
+    }
+    let buckets = sh_lpt_assign(mut items, [], s)
+    sh_attach_synth_cpuid(m, mut buckets, spec)
+    buckets
+}
+
+/// Partitions post-IPO `m` via K-independent function-level LPT (no SCC
+/// grouping, since post-IPO `Late` and fragment emission are strictly per-function).
+pub fn partition_post_ipo(m: backend.ir.Module, ipo: backend.opt.IpoResult, options: Options, target_insts: u64) -> ShardPlan fails { Error } {
+    validate_shard_options(options, "partition_post_ipo")?
+    let cls = validate_shard_triple(m, options.target)?
+    let buckets = sh_plan_post_ipo_buckets(m, .TargetInsts(target_insts), options.spec)
+
+    let defined = sh_defined_mask(m)
+    let dbg = sh_debug_meta(options.spec)
+    let ro_bounds: Vec<backend.opt.RoParamBound> = if options.opt.level != .O0 { backend.opt.collect_ro_param_bounds(m) } else { [] }
+    let cold_split_end_fi = backend.codegen.elf_cold_split_plan(m, options.spec).end_fi_u32()
+    let nb = buckets.len()
+    let shards = Vec.with_capacity<Vec<u8>>(nb)
+    for si in 0..nb {
+        let seeds = sh_seeds_for(ipo, buckets[si].view_of())
+        let sm = sh_clone_skeleton(m, buckets[si].view_of(), defined.view_of(), .Late, dbg)
+        if cls != .Exact { sm.triple = options.target.triple() }
+        let bbbin = sh_encode_bin(sm)?
+        shards.push(sh_encode_late_in(ipo.has_deep_frame_addr, buckets[si].view_of(), seeds.view_of(), ro_bounds.view_of(), cold_split_end_fi, bbbin.view_of())?)
+    }
+    ShardPlan { shards: move shards, orig_fis: move buckets }
+}
+
+priv fn sh_validate_late_job(nf: u64, fis: [u32], seeds: [backend.opt.LateFuncSeed], item: str) fails { Error } {
+    let k = fis.len()
+    if seeds.len() != k {
+        fail .Malformed { item: item.clone(), at: 0, what: "late shard seed count mismatch" }
+    }
+    for i in 0..k {
+        let fi = fis[i].to_u64()
+        if fi >= nf {
+            fail .Malformed { item: item.clone(), at: 0, what: "shard job FuncId $fi out of range" }
+        }
+    }
+    if k <= 1 { return }
+    let ordered = true
+    for i in 1..k {
+        if fis[i] == fis[i - 1] {
+            let fi = fis[i].to_u64()
+            fail .Malformed { item: item.clone(), at: 0, what: "duplicate shard job FuncId $fi" }
+        }
+        if fis[i] < fis[i - 1] { ordered = false }
+    }
+    if ordered { return }
+    let sorted = Vec.with_capacity<u32>(k)
+    for i in 0..k { sorted.push(fis[i]) }
+    sh_sort_u32(mut sorted)
+    for i in 1..k {
+        if sorted[i] == sorted[i - 1] {
+            let fi = sorted[i].to_u64()
+            fail .Malformed { item: item.clone(), at: 0, what: "duplicate shard job FuncId $fi" }
+        }
+    }
+}
+
+priv fn sh_run_late_outs(
+    mut m: backend.ir.Module, fis: [u32], seeds: [backend.opt.LateFuncSeed],
+    has_deep_frame_addr: bool, move ro_bounds: Vec<backend.opt.RoParamBound>,
+    base_ng: u64, options: backend.opt.Options,
+) -> (Vec<backend.opt.LateFuncOut>, bool) fails { Error } {
+    sh_validate_late_job(m.funcs.len(), fis, seeds, "shard.late")?
+    if options.level != .O0 {
+        let lres = try backend.opt.run_late_subset_with_bounds(mut m, fis, seeds, has_deep_frame_addr, move ro_bounds, options)
+        let (o, st) = match lres { .Ok(pair) => pair, .Err(e) => fail from_opt_error(e) }
+        if o.len() != fis.len() { fail .Internal { item: "shard.late", what: "late output count mismatch" } }
+        (move o, st.precompacted)
+    } else {
+        let o = Vec.filled<backend.opt.LateFuncOut>(fis.len(), backend.opt.LateFuncOut { lut_start: base_ng.to_u32(), lut_count: 0, icf_hash: 0 })
+        (move o, false)
+    }
+}
+
+priv fn sh_build_lut_starts(fis: [u32], outs: [backend.opt.LateFuncOut], ng_now: u64) -> (Vec<u32>, Map<u32, u32>) fails { Error } {
+    let lut_starts = Vec.with_capacity<u32>(fis.len())
+    let pos_of: Map<u32, u32> = Map.new()
+    for i in 0..fis.len() {
+        pos_of.insert(fis[i], i.to_u32())
+        let out = outs[i]
+        if out.lut_count > 0 {
+            let ls = out.lut_start.to_u64()
+            let lc = out.lut_count.to_u64()
+            if ls > ng_now || lc > ng_now - ls {
+                fail .Internal { item: "shard.late", what: "switch LUT range out of bounds" }
+            }
+            lut_starts.push(out.lut_start)
+        } else {
+            lut_starts.push(ng_now.to_u32())
+        }
+    }
+    (move lut_starts, move pos_of)
+}
+
+priv fn sh_attach_frag_outs(
+    mut m: backend.ir.Module, pos_of: Map<u32, u32>, outs: [backend.opt.LateFuncOut], mut frags: Vec<backend.codegen.FuncFragment>,
+) fails { Error } {
+    for k in 0..frags.len() {
+        let orig_fi = frags[k].orig_fi
+        let .Some(pi) = pos_of.lookup(orig_fi) else {
+            fail .Internal { item: "shard.late", what: "unexpected fragment orig_fi $orig_fi" }
+        }
+        let p = pi.to_u64()
+        if p >= outs.len() {
+            fail .Internal { item: "shard.late", what: "fragment output index $p out of range" }
+        }
+        let out = outs[p]
+        frags[k].icf_hash = out.icf_hash
+        if out.lut_count == 0 { continue }
+        let ls = out.lut_start.to_u64()
+        let lc = out.lut_count.to_u64()
+        let luts = Vec.with_capacity<backend.ir.Global>(lc)
+        for j in 0..lc {
+            let g = std.mem.replace(mut m.globals[ls + j], backend.ir.Global.new("", .Private, 1, true, .Extern))
+            luts.push(move g)
+        }
+        frags[k].luts = move luts
+    }
+}
+
+@derive(Copy)
+priv struct ShLateEmit { base_ng: u64, base_nf: u64, cold_split_end_fi: u32, precompacted: bool }
+
+priv fn sh_emit_late_frags(
+    mut m: backend.ir.Module, fis: [u32], lut_starts: [u32], pos_of: Map<u32, u32>,
+    outs: [backend.opt.LateFuncOut], spec: backend.codegen.TargetSpec, emit: ShLateEmit,
+) -> Vec<backend.codegen.FuncFragment> fails { Error } {
+    let emit_spec = spec
+    emit_spec.precompacted = emit.precompacted
+    if emit.cold_split_end_fi < emit_spec.cold_split_end_fi { emit_spec.cold_split_end_fi = emit.cold_split_end_fi }
+    sh_mark_late_emit_dso_local(mut m, emit.base_nf, emit_spec)
+    let frags = emit_shard_fragments_checked(m, fis, lut_starts, emit.base_ng, emit.base_nf, emit_spec, emit.cold_split_end_fi)?
+    sh_attach_frag_outs(mut m, pos_of, outs, mut frags)?
+    frags
+}
+
+/// Runs `Late`, legalization, and fragment emission on one `late-in` shard payload.
+pub fn compile_shard_bytes(shard_bin: [u8], options: Options) -> Vec<u8> fails { Error } {
+    validate_shard_options(options, "compile_shard_bytes")?
+    let inp = sh_decode_late_in(shard_bin)?
+    let LateShardJob { module: m, fis, seeds, has_deep_frame_addr, ro_bounds, cold_split_end_fi } = move inp
+    prepare_shard_module(mut m, options.target)?
+    let base_ng = m.globals.len()
+    let base_nf = m.funcs.len()
+
+    let (outs, late_precompacted) = sh_run_late_outs(mut m, fis.view_of(), seeds.view_of(), has_deep_frame_addr, move ro_bounds, base_ng, options.opt)?
+    let (lut_starts, pos_of) = sh_build_lut_starts(fis.view_of(), outs.view_of(), m.globals.len())?
+
+    let leg_changed = legalize_module_changed(mut m, options.spec)?
+    let emit = ShLateEmit { base_ng, base_nf, cold_split_end_fi, precompacted: late_precompacted && !leg_changed }
+    let frags = sh_emit_late_frags(mut m, fis.view_of(), lut_starts.view_of(), pos_of, outs.view_of(), options.spec, emit)?
+    let bbfrag = match try backend.codegen.encode_fragments(frags.view_of()) {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail from_codegen_error(e),
+    }
+    sh_encode_late_out(options.target.abi(), bbfrag.view_of())?
+}
+
+priv fn sh_collect_addr_taken(m: backend.ir.Module, frags: [backend.codegen.FuncFragment]) -> Vec<bool> {
+    let nf = m.funcs.len()
+    let out = backend.opt.addr_taken_static(m)
+    // Match serial lto_addr_taken for non-emitted bodies (e.g. AvailableExternally).
+    for fi in 0..nf {
+        if m.funcs[fi].linkage.is_emitted() { continue }
+        let .Some(f) = m.funcs[fi].body else { continue }
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                let inst = f.insts[f.blocks[bi].insts[ii].idx()]
+                if inst.op == .FuncAddr && inst.a.to_u64() < nf { out[inst.a.to_u64()] = true }
+            }
+        }
+    }
+    for k in 0..frags.len() {
+        for si in 0..frags[k].addr_sig_syms.len() {
+            if frags[k].addr_sig_syms[si] is .Func(fid) {
+                if fid.to_u64() < nf { out[fid.to_u64()] = true }
+            }
+        }
+    }
+    out
+}
+
+priv fn sh_find_icf_cands(nf: u64, frag_idx: [u32], frags: [backend.codegen.FuncFragment]) -> Vec<u32> {
+    let counts: Map<u64, u32> = Map.new()
+    for fi in 0..nf {
+        let idx = frag_idx[fi]
+        if idx == backend.ir.NONE { continue }
+        let h = frags[idx.to_u64()].icf_hash
+        if h != 0 { counts.insert(h, (counts.lookup(h) ?? 0) + 1) }
+    }
+    let cands: Vec<u32> = []
+    for fi in 0..nf {
+        let idx = frag_idx[fi]
+        if idx == backend.ir.NONE { continue }
+        let h = frags[idx.to_u64()].icf_hash
+        if h != 0 && (counts.lookup(h) ?? 0) >= 2 { cands.push(fi.to_u32()) }
+    }
+    cands
+}
+
+priv fn sh_reemit_merged_kept(
+    m: backend.ir.Module, func_remap: [u32], frag_idx: [u32],
+    mut all_frags: Vec<backend.codegen.FuncFragment>, ng_after_luts: u64, spec: backend.codegen.TargetSpec,
+) fails { Error } {
+    let nf = m.funcs.len()
+    let absorbed = sh_bool_vec(nf)
+    for fi in 0..nf {
+        let dst = func_remap[fi].to_u64()
+        if dst != fi && dst < nf { absorbed[dst] = true }
+    }
+    let reemit_fis: Vec<u32> = []
+    let lut_starts: Vec<u32> = []
+    for fi in 0..nf {
+        if absorbed[fi] {
+            reemit_fis.push(fi.to_u32())
+            lut_starts.push(ng_after_luts.to_u32())
+        }
+    }
+    if reemit_fis.is_empty() { return }
+    let defined = sh_bool_vec(nf)
+    for fi in 0..nf {
+        let has_frag = frag_idx[fi] != backend.ir.NONE && all_frags[frag_idx[fi].to_u64()].kind == .Normal
+        defined[fi] = (m.funcs[fi].body is .Some(_)) || has_frag
+    }
+    let rm_mod = sh_clone_skeleton(m, reemit_fis.view_of(), defined.view_of(), .Late, sh_debug_meta(spec))
+    sh_rebuild_global_map(mut rm_mod, "")
+    sh_rebuild_func_map(mut rm_mod)
+    // Re-emitted ICF bodies come from pre-legalization snapshots (or a late
+    // re-run whose stats are not retained), so clear precompacted before
+    // legalizing and lowering instead of trusting an incoming caller flag.
+    let re_spec = spec
+    re_spec.precompacted = false
+    legalize_module(mut rm_mod, re_spec)?
+    let re_cold_end_fi = backend.codegen.elf_cold_split_plan(m, re_spec).end_fi_u32()
+    sh_mark_late_emit_dso_local(mut rm_mod, nf, re_spec)
+    let fresh = emit_shard_fragments_checked(rm_mod, reemit_fis.view_of(), lut_starts.view_of(), ng_after_luts, nf, re_spec, re_cold_end_fi)?
+    loop {
+        let .Some(rf) = fresh.try_pop() else { break }
+        let fi = rf.orig_fi.to_u64()
+        if fi < nf && frag_idx[fi] != backend.ir.NONE { all_frags[frag_idx[fi].to_u64()] = move rf }
+    }
+}
+
+@derive(Copy)
+priv struct ShIcfLut {
+    old_base: u32,
+    start: u32,
+    count: u32,
+}
+
+@derive(Copy)
+priv struct ShIcfLutSpan {
+    base_ng: u64,
+    max_end: u64,
+}
+
+/// Shared post-IPO cleanup gate (rodata LUT dedup and ICF) matching `opt`.
+@inline(always)
+priv fn sh_do_cleanup(level: backend.opt.Level) -> bool {
+    level != .O0 && level != .O1
+}
+
+/// Remap a post-`Late` ICF candidate body's global references, including any
+/// switch LUT slice `[lut.start, lut.start + lut.count)` appended inside
+/// `[span.base_ng, span.max_end)`, through `global_remap`. Reuses `scratch` across calls.
+priv fn sh_remap_icf_body(
+    mut f: backend.ir.Func,
+    span: ShIcfLutSpan,
+    lut: ShIcfLut,
+    global_remap: [u32],
+    mut scratch: Vec<u32>,
+) fails { Error } {
+    if lut.count == 0 {
+        backend.opt.apply_global_remap_func(mut f, global_remap)
+        return
+    }
+    if lut.old_base == backend.ir.NONE {
+        fail .Internal { item: "shard.icf", what: "ICF body has unexpected switch LUT" }
+    }
+    let base_ng = span.base_ng
+    let max_end = span.max_end
+    let ng_after_luts = global_remap.len()
+    let old_base = lut.old_base.to_u64()
+    let ws = lut.start.to_u64()
+    let wc = lut.count.to_u64()
+    if ws < base_ng || ws > max_end || wc > max_end - ws || old_base > ng_after_luts || wc > ng_after_luts - old_base {
+        fail .Internal { item: "shard.icf", what: "ICF switch LUT out of bounds" }
+    }
+    let rlen = ws + wc
+    if scratch.len() < base_ng {
+        scratch.clear()
+        scratch.reserve(rlen)
+        for gi in 0..base_ng { scratch.push(global_remap[gi]) }
+    }
+    while scratch.len() < rlen {
+        let gi = scratch.len()
+        scratch.push(gi.to_u32())
+    }
+    for k in 0..wc { scratch[ws + k] = global_remap[old_base + k] }
+    backend.opt.apply_global_remap_func(mut f, scratch.view_of())
+    for k in 0..wc { scratch[ws + k] = (ws + k).to_u32() }
+}
+
+/// Re-run `Late` on colliding ICF candidates for serialized Mode 1, extract their
+/// bodies, and drop any temporary switch LUT globals appended during the re-run.
+priv fn sh_rerun_icf_late(
+    mut m: backend.ir.Module, ipo: backend.opt.IpoResult, cand_fis: [u32], opt_options: backend.opt.Options,
+) -> (Vec<IcfBody>, ShIcfLutSpan) fails { Error } {
+    let ng_after_luts = m.globals.len()
+    let cand_seeds = sh_seeds_for(ipo, cand_fis)
+    let lres = try backend.opt.run_late_subset(mut m, cand_fis, cand_seeds.view_of(), ipo.has_deep_frame_addr, opt_options)
+    let (cand_outs, _) = match lres { .Ok(pair) => pair, .Err(e) => fail from_opt_error(e) }
+    if cand_outs.len() != cand_fis.len() {
+        fail .Internal { item: "shard.icf", what: "ICF late output count mismatch" }
+    }
+    let ng_tmp = m.globals.len()
+    let bodies = Vec.with_capacity<IcfBody>(cand_fis.len())
+    for ci in 0..cand_fis.len() {
+        let fi_u = cand_fis[ci]
+        let fi = fi_u.to_u64()
+        let out = cand_outs[ci]
+        let bopt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = bopt else { continue }
+        bodies.push(IcfBody {
+            fi: fi_u, attrs: m.funcs[fi].attrs,
+            lut_start: out.lut_start, lut_count: out.lut_count, body: move f,
+        })
+    }
+    for gi in ng_after_luts..ng_tmp {
+        let nm = m.globals[gi].name.clone()
+        let _ = m.global_by_name.remove(nm)
+    }
+    if m.globals.len() > ng_after_luts { m.globals.truncate(ng_after_luts) }
+    (move bodies, ShIcfLutSpan { base_ng: ng_after_luts, max_end: ng_tmp })
+}
+
+/// Shared ICF resolution for serialized and in-memory post-IPO shard assembly.
+priv fn sh_resolve_icf_bodies(
+    mut m: backend.ir.Module,
+    cand_fis: [u32],
+    move icf_bodies: Vec<IcfBody>,
+    span: ShIcfLutSpan,
+    lut_bases: [u32],
+    global_remap: [u32],
+    frag_idx: [u32],
+    mut all_frags: Vec<backend.codegen.FuncFragment>,
+    spec: backend.codegen.TargetSpec,
+) -> Vec<u32> fails { Error } {
+    let nf = m.funcs.len()
+    let ng_after_luts = m.globals.len()
+    let addr_taken = sh_collect_addr_taken(m, all_frags.view_of())
+    let scratch: Vec<u32> = []
+    for item in move icf_bodies {
+        let IcfBody { fi: fi_u, attrs, lut_start, lut_count, body: f } = move item
+        let fi = fi_u.to_u64()
+        if fi >= nf || addr_taken[fi] { continue }
+        let lut = ShIcfLut { old_base: lut_bases[fi], start: lut_start, count: lut_count }
+        sh_remap_icf_body(mut f, span, lut, global_remap, mut scratch)?
+        m.funcs[fi].attrs = attrs
+        m.funcs[fi].body = .Some(move f)
+    }
+    let (merged, func_remap) = backend.opt.merge_funcs_remap(mut m, cand_fis, addr_taken.view_of())
+    if merged > 0 && spec.emit_debug_line {
+        sh_reemit_merged_kept(m, func_remap.view_of(), frag_idx, mut all_frags, ng_after_luts, spec)?
+    }
+    // Release restored ICF candidate bodies before object assembly.
+    for ci in 0..cand_fis.len() {
+        let fi = cand_fis[ci].to_u64()
+        if fi < nf { m.funcs[fi].body = .None }
+    }
+    func_remap
+}
+
+priv fn sh_index_frag(
+    move frag: backend.codegen.FuncFragment, item: str,
+    mut frag_idx: Vec<u32>, mut all_frags: Vec<backend.codegen.FuncFragment>,
+) fails { Error } {
+    let fi = frag.orig_fi.to_u64()
+    if fi >= frag_idx.len() { fail .Malformed { item: item.clone(), at: 0, what: "fragment FuncId $fi out of range" } }
+    if frag_idx[fi] != backend.ir.NONE { fail .Malformed { item: item.clone(), at: 0, what: "duplicate fragment for FuncId $fi" } }
+    frag_idx[fi] = all_frags.len().to_u32()
+    all_frags.push(move frag)
+}
+
+priv fn sh_append_dedup_luts(
+    mut m: backend.ir.Module, frag_idx: [u32], mut all_frags: Vec<backend.codegen.FuncFragment>, do_cleanup: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let base_ng = m.globals.len()
+    let nf = frag_idx.len()
+    let lut_bases = Vec.with_capacity<u32>(nf)
+    for fi in 0..nf {
+        let idx = frag_idx[fi]
+        if idx == backend.ir.NONE || all_frags[idx.to_u64()].luts.is_empty() {
+            lut_bases.push(backend.ir.NONE)
+            continue
+        }
+        let luts = std.mem.replace(mut all_frags[idx.to_u64()].luts, [])
+        lut_bases.push(m.globals.len().to_u32())
+        for slot in mut luts {
+            let lut = std.mem.replace(mut slot, backend.ir.Global.new("", .Private, 1, true, .Extern))
+            lut.name = backend.opt.fresh_switch_lut_name(m)
+            let _ = m.add_global(move lut)
+        }
+    }
+    let global_remap = if do_cleanup {
+        let (_, gr) = backend.opt.dedup_rodata_luts_remap(mut m, base_ng)
+        gr
+    } else {
+        sh_identity_u32(m.globals.len())
+    }
+    (move lut_bases, move global_remap)
+}
+
+priv fn sh_assemble_object(
+    m: backend.ir.Module,
+    move all_frags: Vec<backend.codegen.FuncFragment>,
+    lut_bases: [u32],
+    global_remap: [u32],
+    func_remap: [u32],
+    spec: backend.codegen.TargetSpec,
+) -> (Vec<u8>, backend.codegen.CompileStats) fails { Error } {
+    let ares = try backend.codegen.assemble_fragments(m, move all_frags, lut_bases, global_remap, func_remap, spec)
+    let (img, stats) = match ares { .Ok(pair) => pair, .Err(e) => fail from_codegen_error(e) }
+    let bytes = write_image(img)?
+    (move bytes, stats)
+}
+
+/// Assembles all compiled `.bbfrag` shard outputs into final relocatable object bytes.
+pub fn finish_post_ipo(
+    mut m: backend.ir.Module,
+    ipo: backend.opt.IpoResult,
+    frag_blobs: [Vec<u8>],
+    options: Options,
+) -> (Vec<u8>, backend.codegen.CompileStats) fails { Error } {
+    validate_shard_options(options, "finish_post_ipo")?
+    prepare_shard_module(mut m, options.target)?
+    let nf = m.funcs.len()
+    let all_frags: Vec<backend.codegen.FuncFragment> = []
+    let frag_idx = sh_none_vec(nf)
+    let want_abi = options.target.abi()
+    for bi in 0..frag_blobs.len() {
+        let decoded = sh_decode_late_out(frag_blobs[bi].view_of(), want_abi)?
+        loop {
+            let .Some(frag) = decoded.try_pop() else { break }
+            sh_index_frag(move frag, "bbfrag", mut frag_idx, mut all_frags)?
+        }
+    }
+    sh_check_complete(m, frag_idx.view_of(), [], .Late(options.spec.isa), "bbfrag")?
+
+    let do_cleanup = sh_do_cleanup(options.opt.level)
+    let (lut_bases, global_remap) = sh_append_dedup_luts(mut m, frag_idx.view_of(), mut all_frags, do_cleanup)
+    let cand_fis: Vec<u32> = if do_cleanup { sh_find_icf_cands(nf, frag_idx.view_of(), all_frags.view_of()) } else { [] }
+    let func_remap = if !cand_fis.is_empty() {
+        let (icf_bodies, span) = sh_rerun_icf_late(mut m, ipo, cand_fis.view_of(), options.opt)?
+        sh_resolve_icf_bodies(
+            mut m, cand_fis.view_of(), move icf_bodies, span,
+            lut_bases.view_of(), global_remap.view_of(), frag_idx.view_of(),
+            mut all_frags, options.spec,
+        )?
+    } else {
+        sh_identity_u32(nf)
+    }
+
+    sh_assemble_object(m, move all_frags, lut_bases.view_of(), global_remap.view_of(), func_remap.view_of(), options.spec)?
+}

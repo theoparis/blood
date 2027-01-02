@@ -365,7 +365,11 @@ for app changes, including clears. Positions are UTF-8 byte offsets. Replacing
 the model directly can let late composing updates overwrite an app change.
 
 On a tick call `surface.step(model, handle)`, then `surface.overlay(id)` for
-the focused editor, then `surface.show(handle)`. Pass a non-zero editor budget
+the focused editor, then `surface.show(handle)`. While focus is staged on an
+unshown frame, `focused()` returns none, so pass the intended field ID to
+`surface.overlay` during the handoff; if `surface.show` is declined and a field
+stays overlaid, call `surface.overlay` again before retrying `surface.show`.
+Pass a non-zero editor budget
 (for example `1`) to `surface.requests` when `overlay` returns `true`, or while
 `Editor.hold_ime` is set (even if `overlay` returns `false`), so
 `REQ_WANTS_KEYBOARD` stays set. Skip `surface.overlay` while `hold_ime` is set

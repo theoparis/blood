@@ -53,10 +53,48 @@ version_of() {
 
 # manifest <tool> <channel> <version>: the channel's published manifest, checked to be <version>.
 manifest() {
-  local m
-  m=$(curl -fsS "https://anoma.ly/release/$1/cli/$2.json") || die "Could not read the $2 manifest of $1."
-  [ "$(jq -r .release.version <<< "$m")" = "$3" ] || die "The $2 channel of $1 does not serve $3."
+  local m got LC_ALL=C
+  is_tool_name "$1" || die "Invalid tool name '$1'."
+  is_channel "$2" || die "Invalid channel '$2'."
+  is_semver "$3" || die "Invalid version '$3'."
+  m=$(curl -q --proto '=https' --proto-redir '=https' -fsS "https://anoma.ly/release/$1/cli/$2.json" |
+    jq -esc 'select(length == 1 and (.[0] | type == "object")) | .[0]') ||
+    die "Could not read the $2 manifest of $1."
+  got=$(jq -esr 'select(length == 1 and (.[0] | type == "object")) | .[0].release.version | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$m") ||
+    die "The $2 manifest of $1 has no valid release.version."
+  [ "$got" = "$3" ] || die "The $2 channel of $1 does not serve $3."
   printf '%s' "$m"
+}
+
+# read_manifest_file <path> <version>: read a local manifest file, checked to be <version>.
+read_manifest_file() {
+  local path=$1 version=$2 m got
+  is_semver "$version" || die "Invalid version '$version'."
+  [ -f "$path" ] && [ ! -L "$path" ] || die "Manifest file is missing or not a regular file: $path."
+  m=$(jq -esc 'select(length == 1 and (.[0] | type == "object")) | .[0]' < "$path") ||
+    die "Manifest file $path is not a single valid JSON object."
+  got=$(jq -esr 'select(length == 1 and (.[0] | type == "object")) | .[0].release.version | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$m") ||
+    die "Manifest file $path has no valid release.version."
+  [ "$got" = "$version" ] || die "Manifest file $path is version $got, expected $version."
+  printf '%s' "$m"
+}
+
+# manifest_target_url <manifest-json> <target>: validated leading-'/' asset path for <target>.
+manifest_target_url() {
+  local url
+  url=$(jq -esr --arg t "$2" 'select(length == 1 and (.[0] | type == "object")) | .[0].release.targets[$t].url | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$1") ||
+    die "Manifest is missing a valid url for target $2."
+  is_release_url_path "$url" || die "Manifest has invalid url for target $2."
+  printf '%s' "$url"
+}
+
+# manifest_target_sha256 <manifest-json> <target>: validated 64-hex SHA-256 for <target>.
+manifest_target_sha256() {
+  local sha
+  sha=$(jq -esr --arg t "$2" 'select(length == 1 and (.[0] | type == "object")) | .[0].release.targets[$t].sha256 | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$1") ||
+    die "Manifest is missing a valid sha256 for target $2."
+  is_sha256 "$sha" || die "Manifest has invalid sha256 for target $2."
+  printf '%s' "$sha"
 }
 
 # sha256_of <file>: lowercase hex SHA-256 (Linux sha256sum or macOS shasum).
@@ -107,6 +145,7 @@ file_size() {
 
 # is_semver <value>: true for canonical X.Y.Z without leading zeros or suffixes.
 is_semver() {
+  local LC_ALL=C
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 }
 
@@ -145,12 +184,46 @@ semver_cmp() {
 
 # is_git_sha <value>: true for 40 lowercase hex characters.
 is_git_sha() {
+  local LC_ALL=C
   [[ "$1" =~ ^[0-9a-f]{40}$ ]]
 }
 
 # is_sha256 <value>: true for 64 lowercase hex characters.
 is_sha256() {
+  local LC_ALL=C
   [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
+# is_channel <value>: true for lowercase hyphenated release channel names (e.g. stable, dev).
+is_channel() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]
+}
+
+# is_tool_name <value>: true for lowercase hyphenated tool identifiers (e.g. bgrep, blood-tools).
+is_tool_name() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]]
+}
+
+# is_repo_slug <value>: true for owner/repo without '.' or '..' segments.
+is_repo_slug() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+    && [[ "${1%%/*}" != "." && "${1%%/*}" != ".." ]] \
+    && [[ "${1#*/}" != "." && "${1#*/}" != ".." ]]
+}
+
+# is_release_url_path <value>: true for a leading-'/' asset path with safe characters and no
+# '//', '..', or '/./' segments.
+is_release_url_path() {
+  local LC_ALL=C
+  [[ "$1" =~ ^/[A-Za-z0-9._/+-]+$ ]] \
+    && [[ "$1" != *//* ]] \
+    && [[ "$1" != *..* ]] \
+    && [[ "$1" != */./* ]] \
+    && [[ "$1" != */. ]] \
+    && [[ "$1" != */ ]]
 }
 
 # verify_commit_ancestor <repo> <ancestor-sha> <head-sha>: require ancestor-sha to be equal to or
@@ -204,10 +277,7 @@ verify_workflows_unchanged() {
 # landing during the build or release-environment approval window).
 verify_workflows_match_main() {
   local repo=$1 target=$2 default_branch live_main
-  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
-    && [[ "${repo%%/*}" != "." && "${repo%%/*}" != ".." ]] \
-    && [[ "${repo#*/}" != "." && "${repo#*/}" != ".." ]] \
-    || die "Invalid repository '$repo'."
+  is_repo_slug "$repo" || die "Invalid repository '$repo'."
   is_git_sha "$target" || die "Invalid target SHA '$target'."
   [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required to resolve the live default branch."
   default_branch=$(gh api "repos/$repo" --jq '.default_branch // empty') || die "Could not resolve default branch for $repo."
@@ -567,3 +637,70 @@ check_tag_and_release_absent() {
     die "Release $tag already exists in $repo (draft or published); compiler releases are immutable. Bump compiler/ir/version.blood for a new release."
   fi
 }
+
+# tag_and_release_checksums <repo> <tool> <version> <sha> <sums-file> <sums-sha256>:
+# verifies <sums-file> matches <sums-sha256>, ensures tag <tool>-v<version> exists at commit <sha>
+# (peeling up to 4 annotated tag layers; failing closed on mismatch or non-404 API errors), and
+# either verifies an existing published (non-draft) GitHub Release carries exactly one uploaded
+# SHA256SUMS.txt whose downloaded bytes match <sums-sha256>, or creates it with --verify-tag
+# --latest=false. Runs in a subshell so its EXIT trap never replaces a caller's trap.
+tag_and_release_checksums() (
+  set -euo pipefail
+  [ $# -eq 6 ] || die "usage: tag_and_release_checksums <repo> <tool> <version> <sha> <sums-file> <sums-sha256>"
+  repo=$1 tool=$2 version=$3 sha=$4 sums=$5 sums_sha=$6
+  LC_ALL=C
+  [ -n "$repo" ] || die "Missing repository."
+  is_tool_name "$tool" || die "Invalid tool name '$tool'."
+  is_semver "$version" || die "Invalid version '$version'."
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "Invalid commit SHA '$sha'."
+  [ -f "$sums" ] && [ ! -L "$sums" ] || die "Missing SHA256SUMS.txt artifact."
+  is_sha256 "$sums_sha" || die "Missing or invalid SHA256SUMS_SHA256 output."
+  [ "$(sha256_of "$sums")" = "$sums_sha" ] || die "SHA256SUMS.txt digest mismatch."
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  tag="$tool-v$version"
+  if ref_json=$(gh api "repos/$repo/git/ref/tags/$tag" 2>"$work/tag.err"); then
+    obj_type=$(jq -er '.object.type' <<< "$ref_json")
+    obj_sha=$(jq -er '.object.sha' <<< "$ref_json")
+    for _ in 1 2 3 4; do
+      [ "$obj_type" = tag ] || break
+      [[ "$obj_sha" =~ ^[0-9a-f]{40}$ ]] || die "Invalid tag object SHA '$obj_sha' for $tag."
+      tag_json=$(gh api "repos/$repo/git/tags/$obj_sha")
+      obj_type=$(jq -er '.object.type' <<< "$tag_json")
+      obj_sha=$(jq -er '.object.sha' <<< "$tag_json")
+    done
+    [ "$obj_type" = commit ] && [ "$obj_sha" = "$sha" ] ||
+      die "Existing tag $tag points to $obj_type $obj_sha, expected commit $sha."
+    echo "$tag already exists at $sha."
+  else
+    grep -q 'HTTP 404' "$work/tag.err" || { cat "$work/tag.err" >&2; die "Failed to inspect tag $tag."; }
+    gh api "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" > /dev/null
+    echo "Tagged $tag at $sha."
+  fi
+
+  if rel_json=$(gh release view "$tag" --repo "$repo" --json isDraft,assets 2>"$work/rel.err"); then
+    is_draft=$(jq -er '.isDraft | tostring' <<< "$rel_json")
+    [ "$is_draft" = false ] ||
+      die "Existing release $tag is a draft; inspect and delete it before retrying."
+    jq -e '([.assets[] | select(.name == "SHA256SUMS.txt")]) as $m | ($m | length) == 1 and $m[0].state == "uploaded"'       <<< "$rel_json" > /dev/null ||
+      die "Existing release $tag must have exactly 1 uploaded SHA256SUMS.txt asset."
+    mkdir -p "$work/existing"
+    gh release download "$tag" --repo "$repo" --pattern "SHA256SUMS.txt" --dir "$work/existing" --clobber
+    got_file="$work/existing/SHA256SUMS.txt"
+    [ -f "$got_file" ] && [ ! -L "$got_file" ] ||
+      die "Downloaded SHA256SUMS.txt for $tag is missing or not a regular file."
+    got_sha=$(sha256_of "$got_file")
+    [ "$got_sha" = "$sums_sha" ] ||
+      die "Existing release $tag SHA256SUMS.txt digest $got_sha does not match $sums_sha."
+    echo "Release $tag already exists with matching SHA256SUMS.txt."
+  else
+    grep -qE 'release not found|HTTP 404' "$work/rel.err" || { cat "$work/rel.err" >&2; die "Failed to inspect release $tag."; }
+    gh release create "$tag" "$sums" \
+      --repo "$repo" \
+      --verify-tag \
+      --latest=false \
+      --title "$tool $version" \
+      --notes "Checksums for $tool $version published via Anomaly Releases."
+  fi
+)

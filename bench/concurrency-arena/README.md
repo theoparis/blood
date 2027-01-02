@@ -6,7 +6,7 @@ For cgroup v2 CPU-quota scheduler sweeps (`w1..w16`), use `blood-dev bench-sched
 
 ## Suites
 
-1. **Normal bounded apps (`normal`)** — 10–200 concurrent HTTP/1.1 GET requests using `std.tasks.for_n_unordered` and `http.Client.Reactor` on `std.tasks.PoolTasks` (capped at `PAR_MAX_RUNS = 64`).
+1. **Normal bounded apps (`normal`)** — 10–200 concurrent HTTP/1.1 GET requests using `std.tasks.for_n_unordered` and `http.Client.Reactor` on `std.tasks.Tasks.Live` (capped at `PAR_MAX_RUNS = 64`).
 2. **10k–100k HTTP/1.1 and RFC 6455 WebSockets (`http-server` / `http-client`, `ws-server` / `ws-client`)** — sharded multi-loopback (`127.0.0.1..127.0.0.N`, clamped to `1..63` shards so the coordinator stays in `POOL_SLOTS = 64`) non-blocking `std.sys.Poll` servers and clients with server-verified overlap barriers (held server-side for HTTP `barrier`/`active`, held client-side after `101` upgrade and verified server-side via `peak_open`/`barrier_met` for `ws`):
    - `barrier`: holds all connections open until `peak_open == target`, proving genuine concurrency on both server and client, then replies and closes. Supports `--driver poll` (raw `std.sys.Poll`) and `--driver core` (`http.ClientReactorCore`).
    - `active`: holds all connections open until `peak_open == target`, then runs `--rounds` sequential HTTP/1.1 keep-alive requests per connection (`--driver poll` only).
@@ -14,7 +14,7 @@ For cgroup v2 CPU-quota scheduler sweeps (`w1..w16`), use `blood-dev bench-sched
    - `ws`: RFC 6455 upgrade handshake (server via `http.websocket_accept_key` + `http.ws_decode_frame` / `http.ws_encode_frame_into`; client via sans-I/O `http.WsClient`), holds all `target` upgraded sockets open simultaneously, then echoes `--rounds` verified text frames per connection. After sending its close frame, the client closes the socket without waiting for the server's close reply. Uses deterministic `mix64` nonces and masking keys strictly for benchmark repeatability (not for production security).
 3. **Multi-step workflows (`workflows`)** — `bsqlite` in-memory `INSERT` -> sleep -> HTTP GET (with deterministic first-attempt `503` retry on `id % 10 == 0`) -> branch (`INSERT INTO audit` on even `id`) -> `Mutex` ledger commit + `UPDATE wf SET state='done'`. Compares:
    - `sm`: explicit single-thread state machine over `std.sys.TimerHeap` + `std.sys.Poll` holding all `count` workflows waiting simultaneously.
-   - `tasks`: bounded `std.tasks.for_n_unordered` on `PoolTasks` (`--concurrency`, clamped to `64`) with a dedicated `bsqlite` actor task over `std.sync.Channel`.
+   - `tasks`: bounded `std.tasks.for_n_unordered` on `Tasks.Live` (`--concurrency`, clamped to `64`) with a dedicated `bsqlite` actor task over `std.sync.Channel`.
    - `--cancel-at-ms N`: cancels mid-flight and verifies every started workflow either completes or runs cleanup (`UPDATE wf SET state='cancelled'`), reporting `cancel_delay_us`.
 
 Note: `bytes_per_conn` is `null` for `--driver core` because `http.ClientReactorCore` exposes response bodies rather than raw wire byte counts. Internal `/__stop` control requests are excluded from `http-server`'s `completed` count.

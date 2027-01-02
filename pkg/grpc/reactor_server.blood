@@ -28,6 +28,8 @@ priv const RC_READ_BATCH_MAX: u64 = 262_144
 priv const RC_WRITE_BUF_CAP: u64 = 524_288
 priv const RC_INPUT_CAP: u64 = 65_536
 priv const RC_OUTPUT_CAP: u64 = 65_536
+priv const RC_COMPACT_SHRINK_CAP: u64 = 16_384u64
+priv const RC_UNARY_OUTPUT_RETAIN_CAP: u64 = 4_096u64
 /// Read-suppression threshold (not a hard allocation cap): once queued outbound bytes reach
 /// this mark, `InterestFlag.Readable` interest is cleared until writes drain below it.
 priv const RC_OUT_HIGH_WATER: u64 = 1_048_576u64
@@ -35,6 +37,41 @@ priv const RC_OUT_HIGH_WATER: u64 = 1_048_576u64
 priv const RC_CLOSE_DRAIN_NS: u64 = 5_000_000_000u64
 /// Maximum time a read-paused (high-water) connection may go without write progress before close.
 priv const RC_WRITE_STALL_NS: u64 = 30_000_000_000u64
+/// Default idle timeout in nanoseconds for a reactor connection with no I/O progress (5 min).
+priv const RC_DEFAULT_IDLE_NS: u64 = 300_000_000_000u64
+/// Default maximum live connections tracked by one reactor worker.
+priv const RC_MAX_CONNS_PER_WORKER: u64 = 1024u64
+/// Aggregate retained request metadata (plus `:path`) byte budget across all connections on one worker.
+priv const RC_WORKER_MAX_METADATA_BYTES: u64 = 16_777_216u64
+
+/// Connection-cap and idle-timeout options for [[serve_reactor]].
+///
+/// `max_conns` caps live connections per worker and must be at least `1`.
+/// `idle_timeout` closes a connection (call-free or holding open streams) after that duration
+/// without I/O progress; `.None` disables it, and `.Some(d)` must be positive.
+@derive(Copy, Eq, Show)
+pub struct ReactorOptions {
+    pub max_conns: u64 = RC_MAX_CONNS_PER_WORKER,
+    pub idle_timeout: Option<std.time.Duration> = .Some(std.time.seconds(300)),
+}
+
+priv fn rc_validate_options(options: ReactorOptions) -> (u64, u64) fails { std.sys.IoError } {
+    if options.max_conns == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "ReactorOptions.max_conns must be at least 1") }
+    let idle_ns: u64 = match options.idle_timeout {
+        .None => 0u64,
+        .Some(d) => {
+            if d.ns <= 0 { fail std.sys.io(std.sys.IoKind.Invalid, "ReactorOptions.idle_timeout must be positive") }
+            d.ns.to_u64()
+        },
+    }
+    (options.max_conns, idle_ns)
+}
+
+/// Returns `true` when a worker may admit a new connection, either by reusing a free slot or by
+/// appending below `max_conns`. Shared by `ReactorWorker`, `UnaryWorker`, and `io_uring` accept.
+priv fn rc_can_admit_conn(has_free_slot: bool, slots_len: u64, max_conns: u64) -> bool {
+    has_free_slot || slots_len < max_conns
+}
 /// Bytes reserved ahead of an inline gRPC reply payload (9-byte DATA header + 5-byte envelope).
 priv const RC_GRPC_FRAME_PREFIX: u64 = 14u64
 
@@ -237,31 +274,40 @@ priv fn rc_min_timeout(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-priv fn rc_take<T>(mut cell: Option<T>) -> Option<T> {
+priv fn rc_take<T: ?Discard>(mut cell: Option<T>) -> Option<T> {
     let out: Option<T> = move cell
     cell = Option.None
-    out
+    move out
 }
 
-priv fn rc_inboxes_new(count: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>> {
-    let boxes: Vec<Vec<i32>> = Vec.with_capacity(count)
+priv fn rc_replace<T: ?Discard>(mut place: T, move val: T) -> T {
+    let old: T = move place
+    place = move val
+    move old
+}
+
+priv fn rc_inboxes_new(count: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>> {
+    let boxes: Vec<Vec<std.os.Fd>> = Vec.with_capacity(count)
     for _i in 0..count {
-        let empty: Vec<i32> = []
-        boxes.push(move empty)
+        let empty: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        boxes.push_linear(move empty)
     }
-    std.sync.Shared.new_mutex<Vec<Vec<i32>>>(move boxes)
+    std.sync.Shared.new_mutex<Vec<Vec<std.os.Fd>>>(move boxes)
 }
 
-priv fn rc_recv(fd: i32, mut into: std.bytes.Bytes, spare: u64) -> std.Result<u64, std.sys.IoError>
-    needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(fd)
-    let out: std.Result<u64, std.sys.IoError> = try {
-        std.Result.Ok { value: std.sys.Net.recv_upto(f, mut into, spare)? }
-    } catch {
-        err => std.Result.Err { error: err }
+priv fn rc_recv(
+    fd: Option<std.os.Fd>,
+    mut into: std.bytes.Bytes,
+    spare: u64,
+) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    match fd {
+        .Some { value: f } => try {
+            .Ok(std.sys.Net.recv_upto(f, mut into, spare)?)
+        } catch {
+            err => .Err(err),
+        },
+        .None => .Err(std.sys.io_of(std.os.EBADF, "closed socket")),
     }
-    let _ = std.os.into_raw(move f)
-    out
 }
 
 /// Spare read size: a fresh/empty buffer asks for one full 64 KiB chunk without growing the
@@ -277,52 +323,76 @@ priv fn rc_read_spare(input: std.bytes.Bytes, fresh: bool) -> u64 {
     else { 4096u64 }
 }
 
-priv fn rc_send(fd: i32, tx: std.bytes.Bytes, from: u64) -> std.Result<u64, std.sys.IoError>
-    needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(fd)
-    let out: std.Result<u64, std.sys.IoError> = try {
-        std.Result.Ok { value: std.sys.Net.send_from(f, tx, from)? }
+priv fn rc_send(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    from: u64,
+) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    try {
+        .Ok(std.sys.Net.send_from(fd, tx, from)?)
     } catch {
-        err => std.Result.Err { error: err }
+        err => .Err(err),
     }
-    let _ = std.os.into_raw(move f)
-    out
 }
 
-priv fn flush_slot_output(fd: i32, mut output: std.bytes.Bytes, mut out_at: u64) -> RcFlush
-    needs { std.sys.Net } {
-    while out_at < output.len() {
-        match rc_send(fd, output, out_at) {
-            .Ok(n) => {
-                if n == 0 { return .Failed }
-                out_at += n
-            },
-            .Err(error) => match rc_step_of(error) {
-                .Blocked => return .Blocked,
-                .Failed => return .Failed,
-            },
-        }
+priv fn flush_slot_output(
+    fd: Option<std.os.Fd>,
+    mut output: std.bytes.Bytes,
+    mut out_at: u64,
+    shrink: Option<u64>,
+) -> RcFlush needs { std.sys.Net } {
+    if out_at >= output.len() {
+        rc_compact_buf(mut output, mut out_at, shrink)
+        return .Drained
     }
-    output.clear()
-    out_at = 0
-    .Drained
+    match fd {
+        .None => .Failed,
+        .Some { value: f } => {
+            while out_at < output.len() {
+                match rc_send(f, output, out_at) {
+                    .Ok(n) => {
+                        if n == 0 { return .Failed }
+                        out_at += n
+                    },
+                    .Err(error) => match rc_step_of(error) {
+                        .Blocked => {
+                            rc_compact_buf(mut output, mut out_at, shrink)
+                            return .Blocked
+                        },
+                        .Failed => return .Failed,
+                    },
+                }
+            }
+            rc_compact_buf(mut output, mut out_at, shrink)
+            .Drained
+        },
+    }
 }
 
-priv fn rc_accept(listener: i32) -> std.Result<i32, std.sys.IoError> needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(listener)
-    let out: std.Result<i32, std.sys.IoError> = try {
-        let client: std.os.Fd = std.sys.Net.accept_nonblocking(f)?
-        std.Result.Ok { value: std.os.into_raw(move client) }
+priv fn rc_accept(
+    listener: std.os.BorrowedFd,
+) -> std.Result<std.os.Fd, std.sys.IoError> needs { std.sys.Net } {
+    try {
+        .Ok(std.sys.Net.accept_nonblocking_borrowed(listener)?)
     } catch {
-        err => std.Result.Err { error: err }
+        err => .Err(err),
     }
-    let _ = std.os.into_raw(move f)
-    out
 }
 
-priv fn rc_close(fd: i32) needs { std.sys.Net } {
-    if fd >= 0 {
-        std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+priv fn rc_close(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn rc_close_opt(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move fd is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn rc_fd_raw(fd: Option<std.os.Fd>) -> Option<i32> {
+    match std.os.borrow_fd_opt(fd) {
+        .Some(bfd) => .Some(bfd.raw_fd()),
+        .None => .None,
     }
 }
 
@@ -362,22 +432,38 @@ priv fn rc_queued_len(out_at: u64, output: std.bytes.Bytes) -> u64 {
     if out_at < output.len() { output.len() - out_at } else { 0u64 }
 }
 
-/// Compacts `input[in_at..]` to index 0 only when drained (`in_at >= total`) or at least half
-/// consumed (`in_at >= total - in_at`), keeping repeated partial-frame parsing amortized O(1)
-/// while bounding retained consumed prefix bytes strictly below the unread tail.
+/// Compacts `buf[at..]` to index 0 only when drained (`at >= total`) or at least half
+/// consumed (`at >= total - at`), keeping repeated partial reads and writes amortized O(1)
+/// while bounding retained consumed prefix bytes strictly below the remaining tail.
+/// When `shrink` is `.Some(limit)`, a drained buffer above `limit` is released, and a
+/// compacted non-empty buffer above both `limit` and [[RC_OUTPUT_CAP]] with `rem <= cap / 4`
+/// is copied into a buffer sized for `rem`.
 @inline
-priv fn rc_compact_input(mut input: std.bytes.Bytes, mut in_at: u64, shrink_empty: bool) {
-    let total: u64 = input.len()
-    if in_at >= total {
-        input.clear()
-        in_at = 0u64
-        if shrink_empty && input.cap() > 16_384u64 { input = std.bytes.Bytes.new() }
-    } else if in_at > 0u64 {
-        let rem: u64 = total - in_at
-        if in_at >= rem {
-            input.copy_within(0u64, in_at, rem)
-            input.truncate(rem)
-            in_at = 0u64
+priv fn rc_compact_buf(mut buf: std.bytes.Bytes, mut at: u64, shrink: Option<u64>) {
+    let total: u64 = buf.len()
+    if at >= total {
+        buf.clear()
+        at = 0u64
+        if shrink is .Some(limit) && buf.cap() > limit {
+            buf = std.bytes.Bytes.new()
+        }
+    } else if at > 0u64 {
+        let rem: u64 = total - at
+        if at >= rem {
+            let cap: u64 = buf.cap()
+            let sparse: bool = match shrink {
+                .Some(limit) => cap > limit && cap > RC_OUTPUT_CAP && rem <= cap / 4u64,
+                .None => false,
+            }
+            if sparse {
+                let next = std.bytes.Bytes.with_capacity(rem)
+                next.push_bytes(buf.view_range(at, total))
+                buf = move next
+            } else {
+                buf.copy_within(0u64, at, rem)
+                buf.truncate(rem)
+            }
+            at = 0u64
         }
     }
 }
@@ -398,21 +484,20 @@ priv fn rc_register_flushed(
     queued0: u64,
     mut want_write: bool,
     mut read_paused: bool,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Poll } {
     match flushed {
-        .Failed => { rc_close(fd); return false },
+        .Failed => return false,
         .Blocked => want_write = true,
         .Drained => (),
     }
     read_paused = queued0 >= RC_OUT_HIGH_WATER
     let interest: std.sys.Interest = rc_interest(!read_paused, want_write)
     let token: u64 = (gen << 32) | (idx & 0xffff_ffffu64)
-    if !rc_register(mut poll, fd, token, interest) { rc_close(fd); return false }
-    true
+    rc_register(mut poll, fd, token, interest)
 }
 
 priv fn rc_prepare_and_wait(
-    listener: i32,
+    listener: Option<std.os.BorrowedFd>,
     mut accept: RcAcceptState,
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
@@ -422,9 +507,9 @@ priv fn rc_prepare_and_wait(
 ) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let wait_timeout = timeout
     try {
-        if listener >= 0 && rc_accept_needs_prepare(accept) {
+        if listener is .Some(lfd) && rc_accept_needs_prepare(accept) {
             let now_acc: u64 = if has_now { now_ns } else { std.sys.Clock.now() }
-            let wait_ns = rc_accept_prepare(mut accept, mut poll, listener, now_acc)?
+            let wait_ns = rc_accept_prepare(mut accept, mut poll, lfd.raw_fd(), now_acc)?
             wait_timeout = rc_min_timeout(wait_timeout, wait_ns)
         }
         std.Result.Ok { value: std.sys.Poll.wait(mut poll, mut events, wait_timeout)? }
@@ -515,7 +600,7 @@ priv fn rc_worker_fail(
 
 priv fn rc_open_worker_poll(
     worker_id: u64,
-    listener: i32,
+    listener: Option<std.os.BorrowedFd>,
     wakers: std.sync.Channel<RcWorkerWake>,
     stop: std.sync.WaitFlag,
     root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
@@ -533,8 +618,9 @@ priv fn rc_open_worker_poll(
             fail err
         },
     }
-    if listener >= 0 {
-        if !rc_register(mut poll, listener, RC_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+    if listener is .Some(lfd) {
+        let readable = std.sys.Interest.of(.Readable)
+        if !rc_register(mut poll, lfd.raw_fd(), RC_LISTENER_TOKEN, readable) {
             let err: std.sys.IoError = std.sys.io(std.sys.IoKind.Invalid, "listener register")
             if publish {
                 if !stop.is_set() { rc_record_root_err(root_err, err) }
@@ -605,55 +691,92 @@ priv fn rc_stop_workers(
 }
 
 priv fn rc_inbox_push(
-    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     target: u64,
-    fd: i32,
-) -> bool {
-    std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
-        if target < boxes.len() {
-            boxes[target].push(fd)
-            true
-        } else {
-            false
-        }
-    })
+    move fd: std.os.Fd,
+) -> Option<std.os.Fd> {
+    std.sync.Shared.with_mutex<Vec<Vec<std.os.Fd>>, Option<std.os.Fd>>(
+        inboxes,
+        |mut boxes: Vec<Vec<std.os.Fd>>| -> Option<std.os.Fd> {
+            if target < boxes.len() {
+                boxes[target].push_linear(move fd)
+                .None
+            } else {
+                .Some(move fd)
+            }
+        },
+    )
 }
 
 priv fn rc_inbox_drain(
-    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     wid: u64,
-) -> Vec<i32> {
-    std.sync.Shared.with_mutex<Vec<Vec<i32>>, Vec<i32>>(inboxes, |mut boxes: Vec<Vec<i32>>| -> Vec<i32> {
-        let fds: Vec<i32> = if wid < boxes.len() {
-            Vec.with_capacity(boxes[wid].len())
-        } else {
-            []
-        }
-        if wid < boxes.len() {
-            while boxes[wid].len() > 0 {
-                let fd: i32 = boxes[wid].pop() ?? -1
-                if fd < 0 { break }
-                fds.push(fd)
+) -> Vec<std.os.Fd> {
+    std.sync.Shared.with_mutex<Vec<Vec<std.os.Fd>>, Vec<std.os.Fd>>(
+        inboxes,
+        |mut boxes: Vec<Vec<std.os.Fd>>| -> Vec<std.os.Fd> {
+            let fds: Vec<std.os.Fd> = if wid < boxes.len() {
+                Vec.with_capacity(boxes[wid].len())
+            } else {
+                Vec.new_linear<std.os.Fd>()
             }
-        }
-        fds
-    })
+            if wid < boxes.len() {
+                while boxes[wid].len() > 0 {
+                    let popped: Option<std.os.Fd> = try {
+                        .Some(boxes[wid].pop()?)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    match move popped {
+                        .Some(fd) => fds.push_linear(move fd),
+                        .None => break,
+                    }
+                }
+            }
+            fds
+        },
+    )
 }
 
-priv fn rc_close_inboxes(inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>) needs { std.sys.Net } {
-    let leftovers: Vec<i32> = []
-    std.sync.Shared.with_mutex<Vec<Vec<i32>>, ()>(inboxes, |mut boxes: Vec<Vec<i32>>| {
-        for i in 0..boxes.len() {
-            for j in 0..boxes[i].len() {
-                let fd: i32 = boxes[i][j]
-                if fd >= 0 { leftovers.push(fd) }
-            }
-            boxes[i].clear()
-        }
-    })
+priv fn rc_close_inboxes(
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
+) needs { std.sys.Net } {
+    let leftovers: Vec<std.os.Fd> =
+        std.sync.Shared.with_mutex<Vec<Vec<std.os.Fd>>, Vec<std.os.Fd>>(
+            inboxes,
+            |mut boxes: Vec<Vec<std.os.Fd>>| -> Vec<std.os.Fd> {
+                let out: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                for i in 0..boxes.len() {
+                    let slot_fds = rc_replace<Vec<std.os.Fd>>(
+                        mut boxes[i],
+                        Vec.new_linear<std.os.Fd>(),
+                    )
+                    for fd in move slot_fds {
+                        out.push_linear(move fd)
+                    }
+                }
+                out
+            },
+        )
     for fd in move leftovers {
-        rc_close(fd)
+        rc_close(move fd)
     }
+}
+
+priv fn rc_release_inboxes(
+    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
+) needs { std.sys.Net } {
+    rc_close_inboxes(inboxes)
+    std.sync.Shared.release_mutex_with<Vec<Vec<std.os.Fd>>>(
+        move inboxes,
+        |move boxes: Vec<Vec<std.os.Fd>>| {
+            for slot_fds in move boxes {
+                for fd in move slot_fds {
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        },
+    )
 }
 
 @inline(always)
@@ -685,13 +808,12 @@ priv fn rc_accept_handle_err(
 }
 
 priv fn rc_finish_single_inbox(
-    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     move no_wake: Vec<std.sys.Waker>,
     move outcome: std.Result<(), std.sys.IoError>,
 ) needs { std.sys.Net } fails { std.sys.IoError } {
     std.Vec.drain_with<std.sys.Waker>(move no_wake, |move w: std.sys.Waker| { w.release() })
-    rc_close_inboxes(inboxes)
-    std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+    rc_release_inboxes(move inboxes)
     match move outcome {
         .Ok { .. } => (),
         .Err { error } => fail error,
@@ -751,16 +873,12 @@ priv fn rc_finish_shards(
     }
 }
 
-priv fn rc_shard_fds(shards: http.ListenerShards, count: u64) -> Vec<i32> {
-    let borrowed: Vec<std.os.BorrowedFd> = shards.borrowed()
-    [borrowed[i].raw_fd() for i in 0..count]
-}
-
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
 
-priv fn rc_single_setup(addr: u32, port: u16) -> (std.os.Fd, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn rc_single_setup(addr: u32, port: u16) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), std.sys.ListenOptions { backlog: 1024 })?
     let nb: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -775,15 +893,15 @@ priv fn rc_single_setup(addr: u32, port: u16) -> (std.os.Fd, i32) needs { std.sy
         },
         .None => (),
     }
-    let raw: i32 = fd.borrow().raw_fd()
-    (fd, raw)
+    fd
 }
 
 /// Binds the acceptor-plus-workers listener and opens its acceptor poller and waker, closing
 /// everything opened so far before failing. Shared by [[serve_reactor]] and [[serve_unary_reactor]].
-priv fn rc_acceptor_open(addr: u32, port: u16) -> (std.os.Fd, i32, std.sys.Poller, Vec<std.sys.Waker>)
+priv fn rc_acceptor_open(addr: u32, port: u16) -> (std.os.Fd, std.sys.Poller, Vec<std.sys.Waker>)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let (lfd, lraw) = rc_single_setup(addr, port)?
+    let lfd = rc_single_setup(addr, port)?
+    let lraw: i32 = lfd.borrow().raw_fd()
     let opened: std.Result<std.sys.Poller, std.sys.IoError> = try {
         std.Result.Ok { value: (std.sys.Poll.open()?) }
     } catch {
@@ -816,7 +934,7 @@ priv fn rc_acceptor_open(addr: u32, port: u16) -> (std.os.Fd, i32, std.sys.Polle
             fail error
         },
     }
-    (lfd, lraw, acceptor, acc_wake)
+    (lfd, acceptor, acc_wake)
 }
 
 /// Acceptor loop for the acceptor-plus-workers path: waits for every worker's waker indexed by
@@ -825,13 +943,14 @@ priv fn rc_acceptor_open(addr: u32, port: u16) -> (std.os.Fd, i32, std.sys.Polle
 /// [[rc_stopping]] or a fatal error occurs. Returns the error that ended the loop, if any.
 priv fn rc_acceptor_loop(
     mut acceptor: std.sys.Poller,
-    lraw: i32,
+    listener: std.os.BorrowedFd,
     count: u64,
-    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     ready_ch: std.sync.Channel<RcWorkerWake>,
     stop: std.sync.WaitFlag,
     root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
 ) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lraw: i32 = listener.raw_fd()
     let wake_handles: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
     let wake_by_worker: Vec<Option<u64>> = Vec.with_capacity(count)
     for _i in 0..count {
@@ -911,21 +1030,22 @@ priv fn rc_acceptor_loop(
         let retries: u64 = 0
         let fatal: Option<std.sys.IoError> = Option.None
         while accepted < RC_ACCEPT_BUDGET {
-            let res = rc_accept(lraw)
-            match res {
+            let res = rc_accept(listener)
+            match move res {
                 .Ok { value: fd } => {
                     retries = 0
                     accept_state.rearm_failures = 0
                     let target: u64 = next_worker
                     next_worker = (next_worker + 1u64) % count
-                    if rc_inbox_push(inboxes, target, fd) {
-                        if target < wake_by_worker.len() {
-                            if wake_by_worker[target] is .Some(wi) {
-                                wake_handles[wi].wake()
+                    match rc_inbox_push(inboxes, target, move fd) {
+                        .None => {
+                            if target < wake_by_worker.len() {
+                                if wake_by_worker[target] is .Some(wi) {
+                                    wake_handles[wi].wake()
+                                }
                             }
-                        }
-                    } else {
-                        rc_close(fd)
+                        },
+                        .Some(unpushed) => rc_close(move unpushed),
                     }
                     accepted += 1
                 },
@@ -977,15 +1097,14 @@ priv fn rc_acceptor_close(
     move lfd: std.os.Fd,
     move acc_wake: Vec<std.sys.Waker>,
     move ready_ch: std.sync.Channel<RcWorkerWake>,
-    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     move stop: std.sync.WaitFlag,
     move root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
     move result: std.Result<(), std.sys.IoError>,
 ) needs { std.sys.Net } fails { std.sys.IoError } {
     std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
     rc_close_wakers(move ready_ch)
-    rc_close_inboxes(inboxes)
-    std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+    rc_release_inboxes(move inboxes)
     std.sync.WaitFlag.close(move stop)
     std.sys.Net.close_quiet(move lfd)
     let orig_err: Option<std.sys.IoError> = rc_take_root_err(move root_err)
@@ -1006,29 +1125,36 @@ priv fn rc_acceptor_close(
 /// Before sending headers, handlers can use [[ServerCall.enable_response_encoding]] to select
 /// any codec the peer accepts. Payloads of 20 bytes or fewer, or those that do not shrink,
 /// still use uncompressed frames. For `workers > 1`, prefer
-/// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
+/// [[std.tasks.Tasks.Live]] (with `width >= workers` on Linux
 /// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+/// Retained request metadata (plus `:path`) is capped at 1 MiB per connection and 16 MiB per
+/// worker (excess calls fail with `ResourceExhausted`). `options` configures the per-worker live
+/// connection cap (default `1024`, must be `>= 1`) and connection idle timeout (default 300 s;
+/// `.None` disables; `.Some` must be positive), failing with `IoKind.Invalid` otherwise.
 pub fn serve_reactor<H: ServerHandler + std.Storable>(
     addr: u32,
     port: u16,
     workers: u64,
+    options: ReactorOptions = ReactorOptions {},
     make_handler: |u64| -> H from {},
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let _ = rc_validate_options(options)?
     let count: u64 = if workers < 1 { 1 } else { workers }
     if count <= 1 {
-        let (lfd, lraw) = rc_single_setup(addr, port)?
+        let lfd = rc_single_setup(addr, port)?
         defer std.sys.Net.close_quiet(move lfd)
-        reactor_worker_in_place<H>(0, lraw, make_handler)?
+        reactor_worker_in_place<H>(0, lfd.borrow(), make_handler, options)?
         return
     }
     if std.os.SO_REUSEPORT == 15 {
-        let shards: http.ListenerShards = http.listen_shards(addr, port, count)?
-        let fds = rc_shard_fds(shards, count)
+        let shards: http.server.ListenerShards = http.server.listen_shards(addr, port, count)?
         defer shards.close()
-        serve_reactor_shards<H>(fds, make_handler)?
+        let fds: Vec<std.os.BorrowedFd> = shards.borrowed()
+        fds.truncate(count)
+        serve_reactor_shards<H>(fds, make_handler, options)?
         return
     }
-    let (lfd, lraw, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
+    let (lfd, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
     let inboxes = rc_inboxes_new(count)
     let ready_ch: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
     let stop = std.sync.WaitFlag.new()
@@ -1037,11 +1163,15 @@ pub fn serve_reactor<H: ServerHandler + std.Storable>(
         let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
         for i in 0..count {
             let job: std.tasks.Task<(), std.sys.IoError> = fork {
-                run_reactor_worker<H>(i, -1, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler)?
+                run_reactor_worker<H>(
+                    i, .None, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler, options,
+                )?
             }
             jobs.push_linear(move job)
         }
-        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(mut acceptor, lraw, count, inboxes, ready_ch, stop, root_err)
+        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(
+            mut acceptor, lfd.borrow(), count, inboxes, ready_ch, stop, root_err,
+        )
         match rc_join_io_jobs(move jobs, move acc_err) {
             .None => std.Result.Ok { value: () },
             .Some { value: error } => std.Result.Err { error: error },
@@ -1052,8 +1182,10 @@ pub fn serve_reactor<H: ServerHandler + std.Storable>(
 
 /// Serves unary gRPC connections over `workers` fast-path workers (`io_uring` when available on
 /// Linux, falling back to [[std.sys.Poll]]), as long as [[serve_reactor]] does. For `workers > 1`, prefer
-/// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
+/// [[std.tasks.Tasks.Live]] (with `width >= workers` on Linux
 /// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+/// Caps live connections at 1024 per worker and closes connections (call-free or holding open
+/// calls) after 5 minutes without I/O progress on both the `io_uring` and [[std.sys.Poll]] paths.
 pub fn serve_unary_reactor<H: FastUnaryHandler + std.Storable>(
     addr: u32,
     port: u16,
@@ -1062,19 +1194,20 @@ pub fn serve_unary_reactor<H: FastUnaryHandler + std.Storable>(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let count: u64 = if workers < 1 { 1 } else { workers }
     if count <= 1 {
-        let (lfd, lraw) = rc_single_setup(addr, port)?
+        let lfd = rc_single_setup(addr, port)?
         defer std.sys.Net.close_quiet(move lfd)
-        unary_worker_in_place<H>(0, lraw, make_handler)?
+        unary_worker_in_place<H>(0, lfd.borrow(), make_handler)?
         return
     }
     if std.os.SO_REUSEPORT == 15 {
-        let shards: http.ListenerShards = http.listen_shards(addr, port, count)?
-        let fds = rc_shard_fds(shards, count)
+        let shards: http.server.ListenerShards = http.server.listen_shards(addr, port, count)?
         defer shards.close()
+        let fds: Vec<std.os.BorrowedFd> = shards.borrowed()
+        fds.truncate(count)
         serve_unary_shards<H>(fds, make_handler)?
         return
     }
-    let (lfd, lraw, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
+    let (lfd, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
     let inboxes = rc_inboxes_new(count)
     let ready_ch: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
     let stop = std.sync.WaitFlag.new()
@@ -1083,11 +1216,15 @@ pub fn serve_unary_reactor<H: FastUnaryHandler + std.Storable>(
         let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
         for i in 0..count {
             let job: std.tasks.Task<(), std.sys.IoError> = fork {
-                run_unary_worker<H>(i, -1, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler)?
+                run_unary_worker<H>(
+                    i, .None, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler,
+                )?
             }
             jobs.push_linear(move job)
         }
-        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(mut acceptor, lraw, count, inboxes, ready_ch, stop, root_err)
+        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(
+            mut acceptor, lfd.borrow(), count, inboxes, ready_ch, stop, root_err,
+        )
         match rc_join_io_jobs(move jobs, move acc_err) {
             .None => std.Result.Ok { value: () },
             .Some { value: error } => std.Result.Err { error: error },

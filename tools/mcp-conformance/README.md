@@ -25,7 +25,7 @@ cp -R pkg "$WORK/pkg"
 cp -R tools/mcp-conformance "$WORK/tools/mcp-conformance"
 printf 'Workspace { members: ["std", "pkg/**", "tools/mcp-conformance"] }\n' > "$WORK/workspace.blood"
 
-(cd "$WORK" && blood load --stage-only . && blood check tools/mcp-conformance/ && blood lint tools/mcp-conformance/)
+(cd "$WORK" && blood load --stage-only . && blood check tools/mcp-conformance/ && blood lint tools/mcp-conformance/ && blood test tools/mcp-conformance/)
 (cd "$WORK" && blood build --dev mcp_conformance.main -o "$WORK/mcp-conformance")
 ```
 

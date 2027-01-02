@@ -1,0 +1,1832 @@
+namespace backend.x64
+
+// Base/pointer, integer binary, unary, and overflow instruction lowering.
+
+priv fn x64_lo_global_needs_got(m: backend.ir.Module, gi: u64, spec: backend.codegen.TargetSpec) -> bool {
+    let has_init = match m.globals[gi].init { .Extern => false, _ => true }
+    let defined = m.globals[gi].linkage.is_emitted() && has_init
+    backend.codegen.needs_got(m.globals[gi].linkage, defined, backend.codegen.global_sym_locality(m.globals[gi]), spec)
+}
+
+/// Return true when TLS global `gi` may use direct Local-Exec `R_X86_64_TPOFF32` addressing.
+priv fn x64_lo_tls_is_local_exec(m: backend.ir.Module, gi: u64, spec: backend.codegen.TargetSpec) -> bool {
+    if spec.os != .LinuxGnu { return false }
+    match spec.tls_model_for(m.globals[gi]) {
+        .LocalExec => true,
+        .InitialExec => {
+            if spec.pic { return false }
+            let lk = m.globals[gi].linkage
+            lk != .ExternWeak && (lk.is_local() || m.globals[gi].hidden || m.globals[gi].dso_local)
+        }
+        _ => false,
+    }
+}
+
+priv fn x64_lo_emit_global_addr(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    dst: backend.codegen.VReg,
+    gi: u64,
+    off: i32,
+    got: bool,
+) fails { backend.codegen.Error } {
+    let sym = mctx.global_syms[gi]
+    mctx.mark_global_addr_sig(m, gi)?
+    lc.ra.vreg_remat[dst.idx()] = .Some(.SymAddr { sym: sym.id, addend: off.to_i64(), got })
+    let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+    x64_lo_emit(mut lc, .SymAddr { sym, off, got }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+}
+
+/// Return true when masked `bits` of type `ty` lower to `IconstI32Neg` (leaving bits
+/// `[32..64)` unspecified rather than zero-extended). Shared with `zbf` planning so
+/// `ZExt` never aliases over set upper bits of `push imm8; pop r64`.
+@inline(always)
+priv fn x64_lo_uses_i32_neg_push(min_size: bool, ty: backend.ir.Ty, bits: u64) -> bool {
+    min_size && ty == .I32 && fits_i32_neg_push_i8(bits)
+}
+
+priv fn x64_lo_emit_iconst_ty(mut lc: X64LowerState, dst: backend.codegen.VReg, ty: backend.ir.Ty, raw: u64, signext: bool) {
+    let imm = if signext && (ty == .I1 || ty == .I8 || ty == .I16) {
+        ty.sext64(raw).to_u64()
+    } else {
+        raw & ty.mask64()
+    }
+    let min_size = (lc.fn_attrs & backend.ir.FATTR_MIN_SIZE) != 0
+    if x64_lo_uses_i32_neg_push(min_size, ty, imm) {
+        // Keep zero-extended remat info: zero upper bits stay valid because zbf is 0.
+        lc.ra.vreg_remat[dst.idx()] = .Some(.IConst(imm))
+        let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+        x64_lo_emit(mut lc, .IconstI32Neg { imm: imm.to_u8().to_i8() }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+        return
+    }
+    x64_lo_emit_iconst(mut lc, dst, imm)
+}
+
+/// Fold a constant-offset `PtrAdd` chain rooted at `StackAddr` or a non-GOT `GlobalAddr`
+/// directly into a rematerializable `StackAddr` / `SymAddr`.
+priv fn x64_lo_emit_ptradd_const_remat(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    dst: backend.codegen.VReg,
+    base_v: backend.ir.Val,
+    add_off: i64,
+) -> bool fails { backend.codegen.Error } {
+    let cur = base_v
+    let tot = add_off
+    for _ in 0..8 {
+        let .Some(bid) = x64_lo_def_inst(f, cur) else { return false }
+        let bi = f.insts[bid.idx()]
+        if bi.op == .PtrAdd && bi.b == backend.ir.NONE {
+            let next = tot + bi.c.to_i32().to_i64()
+            if !fits_i32(next) { return false }
+            tot = next
+            cur = backend.ir.Val { id: bi.a }
+            continue
+        }
+        if bi.op == .StackAddr {
+            let next = tot + bi.b.to_i32().to_i64()
+            if !x64_lo_fits_slot_disp(next) { return false }
+            let slot = bi.a
+            let off = next.to_i32()
+            lc.ra.vreg_remat[dst.idx()] = .Some(.StackAddr { slot, off: off.to_i64() })
+            let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+            x64_lo_emit(mut lc, .StackAddr { slot, off }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+            return true
+        }
+        if bi.op == .GlobalAddr {
+            let gi = bi.a.to_u64()
+            if x64_lo_global_needs_got(m, gi, lc.spec) { return false }
+            let next = tot + bi.b.to_i32().to_i64()
+            if !fits_i32(next) { return false }
+            x64_lo_emit_global_addr(m, mut mctx, mut lc, dst, gi, next.to_i32(), false)?
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Emit `dst = base_v + add_off` (`add_off` fits `i32`), folding constant `PtrAdd` chains and
+/// a single-use same-block indexed `PtrAdd` into one `StackAddr`/`SymAddr`/`LeaIdx`/`Add3RI`.
+priv fn x64_lo_emit_ptradd_const(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    dst: backend.codegen.VReg,
+    base_v: backend.ir.Val,
+    add_off: i64,
+) fails { backend.codegen.Error } {
+    if x64_lo_emit_ptradd_const_remat(m, mut mctx, mut lc, f, dst, base_v, add_off)? {
+        return
+    }
+    let cur_v = base_v
+    let cur_off = add_off
+    if lc.use_cnt[cur_v.idx()] == 1 {
+        let (pb, poff) = x64_lo_peel_ptr_off(lc, f, cur_v)
+        let next = cur_off + poff.to_i64()
+        if fits_i32(next) {
+            cur_v = pb
+            cur_off = next
+        }
+    }
+    if lc.use_cnt[cur_v.idx()] == 1 && x64_lo_val_in_cur_blk(f, lc, cur_v) {
+        if x64_lo_def_inst(f, cur_v) is .Some(pid) {
+            let pi = f.insts[pid.idx()]
+            if pi.op == .PtrAdd && pi.a != backend.ir.NONE && pi.b != backend.ir.NONE && !lc.fold.skip_inst[pid.idx()] {
+                let pbv = backend.ir.Val { id: pi.b }
+                if f.as_iconst(pbv) is .None {
+                    let (iv0, sc0, idisp) = x64_lo_match_scaled_idx(lc, f, pbv)
+                    let cand = cur_off + pi.c.to_i32().to_i64() + idisp
+                    let pbase = lc.val_vreg[pi.a.to_u64()]
+                    let pidx = lc.val_vreg[iv0.idx()]
+                    if fits_i32(cand) && !pbase.is_none() && !pidx.is_none() {
+                        let ops: [backend.codegen.Operand; 3] = [
+                            backend.codegen.Operand.def_reg(dst),
+                            backend.codegen.Operand.use_reg(pbase),
+                            backend.codegen.Operand.use_reg(pidx),
+                        ]
+                        if sc0 == 1 && cand == 0 {
+                            x64_lo_emit0(mut lc, .Add3RR { sz: .Q64 }, ops[0..3])
+                        } else {
+                            x64_lo_emit0(mut lc, .LeaIdx { sz: .Q64, scale: sc0, disp: cand.to_i32() }, ops[0..3])
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let cur_vr = x64_lo_vr(lc, cur_v)
+    if cur_off == 0 {
+        x64_lo_emit_copy(mut lc, dst, cur_vr, .Ptr)
+    } else {
+        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(cur_vr)]
+        x64_lo_emit0(mut lc, .Add3RI { sz: .Q64, imm: cur_off.to_i32() }, ops[0..2])
+    }
+}
+
+priv fn x64_lo_emit_narrow_folded_load(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    flid: u32,
+    side: FoldLoadSide,
+    dst: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let nty: backend.ir.Ty = .I8
+    let k: u8 = 0
+    match side {
+        .NarrowI8(off) => {
+            nty = .I8
+            k = off
+        }
+        .NarrowI16(off) => {
+            nty = .I16
+            k = off
+        }
+        .Unfolded | .Lhs | .Rhs | .Addend | .TestMask | .TestBit0 | .ZextLhs | .ZextRhs => {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: unexpected narrow fold_load_side" }
+        }
+    }
+    let linst = f.insts[flid.to_u64()]
+    let notrap = x64_lo_load_notrap(linst)
+    let disp = (linst.b.to_i32().to_i64() + k.to_i64()).to_i32()
+    let (addr, base_vr, idx_vr) = x64_lo_match_addr_lea(m, mut mctx, mut lc, f, backend.ir.Val { id: linst.a }, disp)?
+    let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+    x64_lo_emit_addr0(mut lc, .Load { ty: nty, addr, notrap }, ops[0..1], base_vr, idx_vr)
+}
+
+priv fn x64_lo_lower_inst_base_ptr(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+) fails { backend.codegen.Error } {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    match inst.op {
+        .Copy | .Trunc | .PtrToInt | .IntToPtr | .CompilerBarrier => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            if inst.op == .Trunc {
+                let flid = x64_fold_consume(mut lc.fold, iid.idx())
+                if flid != backend.ir.NONE {
+                    x64_lo_emit_narrow_folded_load(m, mut mctx, mut lc, f, flid, lc.fold.fold_load_side[iid.idx()], dst)?
+                    return
+                }
+            }
+            let src = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            x64_lo_emit_copy(mut lc, dst, src, ty)
+        }
+
+        .Iconst => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            x64_lo_emit_iconst_ty(mut lc, dst, ty, inst.imm64(), false)
+        }
+
+        .Fconst => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let is_f64 = ty == .F64
+            let bits = inst.imm64() & ty.mask64()
+            if bits == 0 {
+                lc.ra.vreg_remat[dst.idx()] = .Some(.FZero)
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+                x64_lo_emit(mut lc, .FconstZero, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+            } else {
+                let sym = if is_f64 { mctx.intern_cst8(bits) } else { mctx.intern_cst4(bits.to_u32()) }
+                lc.ra.vreg_remat[dst.idx()] = .Some(.FConstPool { sym: sym.id, is_f64 })
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+                x64_lo_emit(mut lc, .FconstSym { is_f64, sym }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+            }
+        }
+
+        .I128Const => {
+            fail .Unsupported { item: f.name.clone(), what: "x64 lower: i128const is not yet supported" }
+        }
+
+        .Vconst => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let ymm = ty_is_ymm(ty)
+            let bs = f.consts[inst.a.to_u64()].bytes.view_of()
+            let all_zero = true
+            for b in bs { if b != 0 { all_zero = false } }
+            if all_zero {
+                x64_lo_emit_vzero_into(mut lc, dst, ymm)
+            } else {
+                let sym = if ymm { mctx.intern_cst32(bs) } else { mctx.intern_cst16(bs) }
+                x64_lo_emit_vsym_into(mut lc, dst, ymm, sym)
+            }
+        }
+
+        .StackAddr => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let slot = inst.a
+            let off = inst.b.to_i32()
+            lc.ra.vreg_remat[dst.idx()] = .Some(.StackAddr { slot, off: off.to_i64() })
+            let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+            x64_lo_emit(mut lc, .StackAddr { slot, off }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+        }
+
+        .GlobalAddr => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let gi = inst.a.to_u64()
+            let got = x64_lo_global_needs_got(m, gi, lc.spec)
+            x64_lo_emit_global_addr(m, mut mctx, mut lc, dst, gi, inst.b.to_i32(), got)?
+        }
+
+        .FuncAddr => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let fi = inst.a.to_u64()
+            let sym = mctx.func_syms[fi]
+            if sym.is_none() {
+                fail .Unsupported { item: f.name.clone(), what: "x64 lower: cannot take address of inline intrinsic" }
+            }
+            mctx.mark_addr_sig(sym)?
+            let defined = m.funcs[fi].linkage.is_emitted() && (m.funcs[fi].body is .Some(_))
+            let got = backend.codegen.needs_got(m.funcs[fi].linkage, defined, backend.codegen.func_locality(m.funcs[fi].attrs), lc.spec)
+            lc.ra.vreg_remat[dst.idx()] = .Some(.SymAddr { sym: sym.id, addend: 0, got })
+            let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+            x64_lo_emit(mut lc, .SymAddr { sym, off: 0, got }, ops[0..1], backend.codegen.RA_INST_SAFE_REMAT, 0)
+        }
+
+        .TlsAddr => {
+            let rv = backend.ir.Val { id: inst.res }
+            let dst = x64_lo_vr(lc, rv)
+            let gi = inst.a.to_u64()
+            let sym = mctx.global_syms[gi]
+            mctx.mark_addr_sig(sym)?
+            let off = inst.b.to_i32()
+            if lc.spec.tls_model_for(m.globals[gi]) == .GeneralDynamic {
+                let get_addr = mctx.intern_libcall("__tls_get_addr")
+                lc.has_calls = true
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_fixed(dst, gpr_preg(RAX))]
+                x64_lo_emit(mut lc, .TlsAddrGd { sym, get_addr, off }, ops[0..1], backend.codegen.RA_INST_CALL, lc.call_clobber)
+            } else {
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+                if x64_lo_is_tls_off(lc, rv) {
+                    x64_lo_emit0(mut lc, .TlsOff { sym, off }, ops[0..1])
+                } else {
+                    x64_lo_emit0(mut lc, .TlsAddr { sym, off }, ops[0..1])
+                }
+            }
+        }
+
+        .FrameAddr => {
+            lc.has_frame_addr = true
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+            x64_lo_emit0(mut lc, .FrameAddr { depth: inst.a }, ops[0..1])
+        }
+
+        .PtrAdd => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let base_v = backend.ir.Val { id: inst.a }
+            let base = x64_lo_vr(lc, base_v)
+            let off = inst.c.to_i32()
+            if inst.b == backend.ir.NONE {
+                x64_lo_emit_ptradd_const(m, mut mctx, mut lc, f, dst, base_v, off.to_i64())?
+            } else {
+                let bv = backend.ir.Val { id: inst.b }
+                if f.as_iconst(bv) is .Some(c) {
+                    let ci = c.to_i64()
+                    if fits_i32(ci) && fits_i32(ci + off.to_i64()) {
+                        x64_lo_emit_ptradd_const(m, mut mctx, mut lc, f, dst, base_v, ci + off.to_i64())?
+                        return
+                    }
+                }
+                let (iv0, sc0, idisp) = x64_lo_match_scaled_idx(lc, f, bv)
+                let iv = bv
+                let scale: u8 = 1
+                let disp = off
+                if fits_i32(off.to_i64() + idisp) {
+                    iv = iv0
+                    scale = sc0
+                    disp = (off.to_i64() + idisp).to_i32()
+                }
+                if lc.use_cnt[base_v.idx()] == 1 {
+                    let (pb, poff) = x64_lo_peel_ptr_off(lc, f, base_v)
+                    let next = disp.to_i64() + poff.to_i64()
+                    if pb.id != base_v.id && fits_i32(next) {
+                        base = x64_lo_vr(lc, pb)
+                        disp = next.to_i32()
+                    }
+                }
+                if scale == 1 && (iv.id == bv.id || lc.use_cnt[bv.idx()] == 1) {
+                    if x64_lo_emit_lea_mul_add(mut lc, f, .I64, dst, base, iv, disp) {
+                        return
+                    }
+                }
+                if scale == 1 && disp == 0 && lc.use_cnt[iv.idx()] == 1 {
+                    if x64_lo_def_inst(f, iv) is .Some(nid) {
+                        let ni = f.insts[nid.idx()]
+                        if ni.op == .INeg && ni.ty == .I64 && ni.a != backend.ir.NONE {
+                            let nvr = x64_lo_vr(lc, backend.ir.Val { id: ni.a })
+                            if !nvr.is_none() {
+                                let ops: [backend.codegen.Operand; 3] = [
+                                    backend.codegen.Operand.def_reuse(dst, 1),
+                                    backend.codegen.Operand.use_reg(base),
+                                    backend.codegen.Operand.use_reg(nvr),
+                                ]
+                                x64_lo_emit0(mut lc, .AluRR { sz: .Q64, op: .Sub }, ops[0..3])
+                                return
+                            }
+                        }
+                    }
+                }
+                let ivr = x64_lo_vr(lc, iv)
+                if scale == 1 && disp == 0 {
+                    let ops: [backend.codegen.Operand; 3] = [
+                        backend.codegen.Operand.def_reg(dst),
+                        backend.codegen.Operand.use_reg(base),
+                        backend.codegen.Operand.use_reg(ivr),
+                    ]
+                    x64_lo_emit0(mut lc, .Add3RR { sz: .Q64 }, ops[0..3])
+                } else {
+                    let ops: [backend.codegen.Operand; 3] = [
+                        backend.codegen.Operand.def_reg(dst),
+                        backend.codegen.Operand.use_reg(base),
+                        backend.codegen.Operand.use_reg(ivr),
+                    ]
+                    x64_lo_emit0(mut lc, .LeaIdx { sz: .Q64, scale, disp }, ops[0..3])
+                }
+            }
+        }
+        _ => {
+            let nm = inst.op.name()
+            fail .Internal { item: f.name.clone(), what: "x64 lower: unexpected base/ptr op $nm" }
+        }
+    }
+}
+
+priv fn x64_lo_lower_inst_int_bin_vec(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    dst: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    if inst.op == .IAdd && lc.fold.vpmaddwd_map.len() > 0 {
+        if lc.fold.vpmaddwd_map.lookup(iid.id.to_u64()) is .Some(pf) {
+            let ops: [backend.codegen.Operand; 3] = [
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(x64_lo_vr(lc, pf.a)),
+                backend.codegen.Operand.use_reg(x64_lo_vr(lc, pf.b)),
+            ]
+            x64_lo_emit0(mut lc, .VPmaddwd { ymm: pf.ymm }, ops[0..3])
+            return
+        }
+    }
+    let flid = x64_fold_consume(mut lc.fold, iid.idx())
+    if flid != backend.ir.NONE {
+        let .Some(kp) = x64_lo_vintbin_fold_kind(inst.op, ty) else {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: unexpected folded vector int binop" }
+        }
+        let (kind, _) = kp
+        let av = backend.ir.Val { id: inst.a }
+        let bv = backend.ir.Val { id: inst.b }
+        let reg_v = x64_lo_folded_bin_reg(f, lc.fold.fold_load_side[iid.idx()], av, bv)?
+        let linst = f.insts[flid.to_u64()]
+        let notrap = x64_lo_load_notrap(linst)
+        let (addr, base_vr, idx_vr) = x64_lo_match_addr(m, mut mctx, lc, f, backend.ir.Val { id: linst.a }, linst.b.to_i32())?
+        let ops: [backend.codegen.Operand; 2] = [
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(x64_lo_vr(lc, reg_v)),
+        ]
+        x64_lo_emit_addr0(mut lc, .VIntBinRM { ty, kind, addr, notrap }, ops[0..2], base_vr, idx_vr)
+        return
+    }
+    if x64_lo_emit_vintbin_vconst_rm(mut lc, mut mctx, f, inst, dst) {
+        return
+    }
+    x64_lo_lower_vec_int_bin(mut lc, mut mctx, f, inst, dst)?
+}
+
+priv fn x64_lo_emit_vintbin_vconst_rm(
+    mut lc: X64LowerState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    inst: backend.ir.Inst,
+    dst: backend.codegen.VReg,
+) -> bool {
+    if inst.a == backend.ir.NONE || inst.b == backend.ir.NONE { return false }
+    let ty = inst.ty
+    let .Some(kp) = x64_lo_vintbin_fold_kind(inst.op, ty) else { return false }
+    let (kind, comm) = kp
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    if av == bv { return false }
+    // Keep `And(Not(x), k)` on the `vpandn` path.
+    if inst.op == .And &&
+       ((x64_lo_match_vec_not(f, av) is .Some(_)) || (x64_lo_match_vec_not(f, bv) is .Some(_))) {
+        return false
+    }
+    let reg_v = av
+    let ci: u64 = 0
+    if x64_lo_foldable_vconst(lc, f, bv, ty) is .Some(cb) {
+        ci = cb
+    } else if comm {
+        let .Some(ca) = x64_lo_foldable_vconst(lc, f, av, ty) else { return false }
+        reg_v = bv
+        ci = ca
+    } else {
+        return false
+    }
+    let addr = x64_lo_intern_vconst_addr(mut mctx, f, ci, ty)
+    let ops: [backend.codegen.Operand; 2] = [
+        backend.codegen.Operand.def_reg(dst),
+        backend.codegen.Operand.use_reg(x64_lo_vr(lc, reg_v)),
+    ]
+    x64_lo_emit_addr0(mut lc, .VIntBinRM { ty, kind, addr, notrap: true }, ops[0..2], backend.codegen.VReg.none(), backend.codegen.VReg.none())
+    true
+}
+
+priv fn x64_lo_shift_cnt_mask(ty: backend.ir.Ty) -> u64 {
+    match ty {
+        .I8 => 7,
+        .I16 => 15,
+        .I32 => 31,
+        .I64 => 63,
+        _ => 0,
+    }
+}
+
+/// Peel redundant `ZExt`/`SExt` and `And(_, k)` (when `(k & need_mask) == need_mask`)
+/// from a variable shift, rotate, or register `bt` count operand.
+priv fn x64_lo_peel_shift_cnt_mask(lc: X64LowerState, f: backend.ir.Func, v: backend.ir.Val, need_mask: u64) -> backend.ir.Val {
+    let cur = x64_lo_peel_shift_cnt(lc, f, v)
+    if need_mask == 0 { return cur }
+    let steps: u64 = 0
+    while steps < 4 {
+        steps += 1
+        if cur.is_none() { break }
+        let .Some(aid) = x64_lo_def_inst(f, cur) else { break }
+        let ai = aid.idx()
+        if lc.fold.skip_inst[ai] || lc.fold.fold_load_for[ai] != backend.ir.NONE { break }
+        if (lc.use_cnt[cur.idx()] != 1 || lc.use_cnt[v.idx()] != 1) && lc.inst_blk[ai] != lc.cur_blk { break }
+        let inst = f.insts[ai]
+        if inst.op != .And || inst.a == backend.ir.NONE || inst.b == backend.ir.NONE || inst.res != cur.id || inst.res2 != backend.ir.NONE {
+            break
+        }
+        let av = backend.ir.Val { id: inst.a }
+        let bv = backend.ir.Val { id: inst.b }
+        let inner = backend.ir.Val.none()
+        if f.as_iconst(bv) is .Some(k) {
+            if (k & need_mask) == need_mask { inner = av }
+        } else if f.as_iconst(av) is .Some(k) {
+            if (k & need_mask) == need_mask { inner = bv }
+        }
+        if inner.is_none() || lc.val_vreg[inner.idx()].is_none() { break }
+        cur = x64_lo_peel_shift_cnt(lc, f, inner)
+    }
+    cur
+}
+
+/// Peel redundant extensions and width masks from a register-register `bt` bit index.
+/// Only valid for `bt r, r` (never memory-operand `bt`, which does not mask the index).
+priv fn x64_lo_peel_bt_bit(lc: X64LowerState, f: backend.ir.Func, sz: Size, bit: backend.ir.Val) -> backend.ir.Val {
+    let bt_mask: u64 = match sz {
+        .Q64 => 63,
+        .D32 => 31,
+        .W16 => 15,
+        _ => 0,
+    }
+    x64_lo_peel_shift_cnt_mask(lc, f, bit, bt_mask)
+}
+
+/// Resolve a variable shift/rotate count `VReg`, peeling redundant extensions and masks.
+/// For `I32`/`I64` only (hardware masks counts by 31/63), also folds a single-use same-block
+/// `Shl(And(x, k), 1..=3)` whose mask preserves `need_mask >> s` into a `D32` `LeaIdx`/`LeaScale`.
+priv fn x64_lo_lower_shift_cnt(mut lc: X64LowerState, f: backend.ir.Func, ty: backend.ir.Ty, v: backend.ir.Val) -> backend.codegen.VReg {
+    let need_mask = x64_lo_shift_cnt_mask(ty)
+    let cur = x64_lo_peel_shift_cnt_mask(lc, f, v, need_mask)
+    let fallback = x64_lo_vr(lc, cur)
+    if (ty != .I32 && ty != .I64) || cur.is_none() || lc.use_cnt[cur.idx()] != 1 { return fallback }
+    if cur.id != v.id && lc.use_cnt[v.idx()] != 1 { return fallback }
+    let sty = f.ty_of(cur)
+    if sty != .I32 && sty != .I64 { return fallback }
+    let .Some(sid) = x64_lo_materialized_def(lc, f, cur) else { return fallback }
+    if lc.inst_blk[sid.idx()] != lc.cur_blk { return fallback }
+    let .Some(sp) = x64_lo_match_shl_scale(f, cur, sty) else { return fallback }
+    let (and_v, scale) = sp
+    let s: u64 = if scale == 2 { 1 } else if scale == 4 { 2 } else { 3 }
+    let .Some(aid) = x64_lo_materialized_def(lc, f, and_v) else { return fallback }
+    if lc.use_cnt[and_v.idx()] != 1 && lc.inst_blk[aid.idx()] != lc.cur_blk { return fallback }
+    let ai = f.insts[aid.idx()]
+    if ai.op != .And || ai.ty != sty || ai.a == backend.ir.NONE || ai.b == backend.ir.NONE || ai.res != and_v.id || ai.res2 != backend.ir.NONE {
+        return fallback
+    }
+    let sub_mask = need_mask >> s
+    let aa = backend.ir.Val { id: ai.a }
+    let ab = backend.ir.Val { id: ai.b }
+    let xv = backend.ir.Val.none()
+    if f.as_iconst(ab) is .Some(k) {
+        if (k & sub_mask) == sub_mask { xv = aa }
+    } else if f.as_iconst(aa) is .Some(k) {
+        if (k & sub_mask) == sub_mask { xv = ab }
+    }
+    if xv.is_none() { return fallback }
+    let xvr = x64_lo_vr(lc, xv)
+    if xvr.is_none() { return fallback }
+    let tmp = lc.ra.new_vreg(.Int, 1)
+    if scale == 2 {
+        let ops: [backend.codegen.Operand; 3] = [backend.codegen.Operand.def_reg(tmp), backend.codegen.Operand.use_reg(xvr), backend.codegen.Operand.use_reg(xvr)]
+        x64_lo_emit0(mut lc, .LeaIdx { sz: .D32, scale: 1, disp: 0 }, ops[0..3])
+    } else {
+        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(tmp), backend.codegen.Operand.use_reg(xvr)]
+        x64_lo_emit0(mut lc, .LeaScale { sz: .D32, scale, disp: 0 }, ops[0..2])
+    }
+    tmp
+}
+
+/// True when swapping `(av, bv)` puts a dying (or, if neither dies, loop-variant) operand first.
+priv fn x64_lo_prefer_swap_comm(lc: X64LowerState, f: backend.ir.Func, av: backend.ir.Val, bv: backend.ir.Val) -> bool {
+    if x64_lo_val_is_dying(lc, f, av) { return false }
+    if x64_lo_val_is_dying(lc, f, bv) { return true }
+    x64_lo_val_is_loop_inv(lc, f, av) && !x64_lo_val_is_loop_inv(lc, f, bv)
+}
+
+/// Order `(av, bv)` for a commutative destructive op so a dying or loop-variant operand lands in the tied slot.
+priv fn x64_lo_order_comm_dying(lc: X64LowerState, f: backend.ir.Func, av: backend.ir.Val, bv: backend.ir.Val) -> (backend.codegen.VReg, backend.codegen.VReg) {
+    let a = x64_lo_vr(lc, av)
+    let b = x64_lo_vr(lc, bv)
+    if a.id != b.id && x64_lo_prefer_swap_comm(lc, f, av, bv) {
+        return (b, a)
+    }
+    (a, b)
+}
+
+priv fn x64_lo_lower_inst_int_bin_folded(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    dst: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    let flid = x64_fold_consume(mut lc.fold, iid.idx())
+    let side = lc.fold.fold_load_side[iid.idx()]
+    let reg_v = av
+    match side {
+        .NarrowI8(_) | .NarrowI16(_) => {
+            if inst.op != .And {
+                fail .Internal { item: f.name.clone(), what: "x64 lower: narrow fold_load_side on non-And" }
+            }
+            x64_lo_emit_narrow_folded_load(m, mut mctx, mut lc, f, flid, side, dst)?
+            return
+        }
+        .Lhs => { reg_v = bv }
+        .Rhs => { reg_v = av }
+        .Unfolded | .Addend | .TestMask | .TestBit0 | .ZextLhs | .ZextRhs => {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: unexpected int binop fold_load_side" }
+        }
+    }
+    let linst = f.insts[flid.to_u64()]
+    let notrap = x64_lo_load_notrap(linst)
+    let (addr, base_vr, idx_vr) = x64_lo_match_addr(m, mut mctx, lc, f, backend.ir.Val { id: linst.a }, linst.b.to_i32())?
+    let sz = ty_size(ty)
+    if inst.op == .Shl || inst.op == .LShr || inst.op == .AShr {
+        let sop: ShiftOp = match inst.op {
+            .Shl => .Shl,
+            .LShr => .Shr,
+            _ => .Sar,
+        }
+        let cnt_vr = x64_lo_lower_shift_cnt(mut lc, f, ty, bv)
+        let ops: [backend.codegen.Operand; 2] = [
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(cnt_vr),
+        ]
+        x64_lo_emit_addr0(mut lc, .ShiftXRM { sz, op: sop, addr, notrap }, ops[0..2], base_vr, idx_vr)
+        return
+    }
+    if inst.op == .RotL || inst.op == .RotR {
+        let .Some(raw) = f.as_iconst(bv) else {
+            fail .Internal { item: f.name.clone(), what: "x64 lower: folded rotate requires constant count" }
+        }
+        let w = ty.bits().to_u64()
+        let mask = w - 1
+        let k = (raw & mask).to_u8()
+        let rk: u8 = if inst.op == .RotR { k } else { ((w - k.to_u64()) & mask).to_u8() }
+        let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+        x64_lo_emit_addr0(mut lc, .RorxRIM { sz, imm: rk, addr, notrap }, ops[0..1], base_vr, idx_vr)
+        return
+    }
+    let ops: [backend.codegen.Operand; 2] = [
+        backend.codegen.Operand.def_reuse(dst, 1),
+        backend.codegen.Operand.use_reg(x64_lo_vr(lc, reg_v)),
+    ]
+    if inst.op == .IMul {
+        x64_lo_emit_addr0(mut lc, .IMulRM { sz, addr, notrap }, ops[0..2], base_vr, idx_vr)
+    } else {
+        let aop: AluOp = match inst.op {
+            .IAdd => .Add,
+            .ISub => .Sub,
+            .And => .And,
+            .Or => .Or,
+            _ => .Xor,
+        }
+        x64_lo_emit_addr0(mut lc, .AluRM { sz, op: aop, addr, notrap }, ops[0..2], base_vr, idx_vr)
+    }
+}
+
+priv fn x64_lo_emit_bzhi(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    dst: backend.codegen.VReg,
+    x: backend.ir.Val,
+    n: backend.ir.Val,
+    ty: backend.ir.Ty,
+    shl_ty: backend.ir.Ty,
+    require_bare: bool,
+) -> bool {
+    let xvr = x64_lo_vr(lc, x)
+    let nvr = x64_lo_vr(lc, n)
+    if xvr.is_none() || nvr.is_none() { return false }
+    let width = shl_ty.bits().to_u64()
+    let budget: u32 = 64
+    let vis: Vec<u32> = []
+    let umax = x64_lo_scalar_umax(f, lc.flow, n, 0, mut budget, mut vis)
+    // `bzhi` reads `n & 0xFF` and saturates at `>= width`, while IR `Shl` masks by `width - 1`.
+    // For `Trunc(I64 -> I32, mask64)`, `width == 64` so `32..=63` saturates `bzhi.D32` to `x`.
+    if umax >= width && require_bare { return false }
+    let idx_vr = if umax < width {
+        nvr
+    } else {
+        let masked = lc.ra.new_vreg(.Int, 1)
+        let mops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(masked, 1), backend.codegen.Operand.use_reg(nvr)]
+        x64_lo_emit0(mut lc, .AluRI { sz: .D32, op: .And, imm: (width - 1).to_i32() }, mops[0..2])
+        masked
+    }
+    let sz: Size = if ty == .I32 || shl_ty == .I32 { .D32 } else { .Q64 }
+    let ops: [backend.codegen.Operand; 3] = [
+        backend.codegen.Operand.def_reg(dst),
+        backend.codegen.Operand.use_reg(xvr),
+        backend.codegen.Operand.use_reg(idx_vr),
+    ]
+    x64_lo_emit0(mut lc, .Bzhi { sz }, ops[0..3])
+    true
+}
+
+priv fn x64_lo_emit_bzhi_sat(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    dst: backend.codegen.VReg,
+    x: backend.ir.Val,
+    n: backend.ir.Val,
+    ty: backend.ir.Ty,
+    max_n: u64,
+) -> bool {
+    let xvr = x64_lo_vr(lc, x)
+    let nvr = x64_lo_vr(lc, n)
+    if xvr.is_none() || nvr.is_none() { return false }
+    let budget: u32 = 64
+    let vis: Vec<u32> = []
+    let umax = x64_lo_scalar_umax(f, lc.flow, n, 0, mut budget, mut vis)
+    if umax > max_n { return false }
+    let ops: [backend.codegen.Operand; 3] = [
+        backend.codegen.Operand.def_reg(dst),
+        backend.codegen.Operand.use_reg(xvr),
+        backend.codegen.Operand.use_reg(nvr),
+    ]
+    x64_lo_emit0(mut lc, .Bzhi { sz: ty_size(ty) }, ops[0..3])
+    true
+}
+
+priv fn x64_lo_emit_funnel_shift(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    dst: backend.codegen.VReg,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+    ty: backend.ir.Ty,
+) -> bool {
+    if lc.use_cnt[av.idx()] != 1 && lc.use_cnt[bv.idx()] != 1 { return false }
+    let .Some(fs) = x64_lo_match_funnel_shift(f, av, bv, ty) else { return false }
+    let (a, b, rc) = fs
+    let avr = x64_lo_vr(lc, a)
+    let bvr = x64_lo_vr(lc, b)
+    if avr.is_none() || bvr.is_none() { return false }
+    let sz = ty_size(ty)
+    if a == b {
+        if ty == .I32 || ty == .I64 {
+            let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(avr)]
+            x64_lo_emit0(mut lc, .RorxRI { sz, imm: rc }, ops[0..2])
+        } else {
+            let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(avr)]
+            x64_lo_emit0(mut lc, .ShiftRI { sz, op: .Ror, imm: rc }, ops[0..2])
+        }
+        return true
+    }
+    let a_dying = x64_lo_val_is_dying(lc, f, a)
+    let b_dying = x64_lo_val_is_dying(lc, f, b)
+    if !a_dying && b_dying {
+        let lsh = (ty.bits() - rc.to_u32()).to_u8()
+        let ops: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_reuse(dst, 1),
+            backend.codegen.Operand.use_reg(bvr),
+            backend.codegen.Operand.use_reg(avr),
+        ]
+        x64_lo_emit0(mut lc, .ShdRI { sz, is_left: true, imm: lsh }, ops[0..3])
+    } else {
+        let ops: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_reuse(dst, 1),
+            backend.codegen.Operand.use_reg(avr),
+            backend.codegen.Operand.use_reg(bvr),
+        ]
+        x64_lo_emit0(mut lc, .ShdRI { sz, is_left: false, imm: rc }, ops[0..3])
+    }
+    true
+}
+
+priv fn x64_lo_emit_and_zext(mut lc: X64LowerState, dst: backend.codegen.VReg, src_v: backend.ir.Val, ty: backend.ir.Ty, src_ty: backend.ir.Ty) {
+    let svr = x64_lo_vr(lc, src_v)
+    let z = lc.val_zbf[src_v.idx()]
+    if z != 0 && z.to_u32() <= src_ty.bits() {
+        x64_lo_emit_copy(mut lc, dst, svr, ty)
+        return
+    }
+    let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(svr)]
+    x64_lo_emit0(mut lc, .Ext { src_ty, signed: false, is_64: true }, ops[0..2])
+}
+
+// When both operands of `And` are `Not`, prefer folding a same-block single-use
+// `Not` (so `pre_ra_dce` eliminates it), then smaller `use_cnt`, then same-block.
+priv fn x64_lo_not_fold_prefer_b(lc: X64LowerState, f: backend.ir.Func, av: backend.ir.Val, bv: backend.ir.Val) -> bool {
+    let ua = lc.use_cnt[av.idx()]
+    let ub = lc.use_cnt[bv.idx()]
+    let a_same = x64_lo_val_in_cur_blk(f, lc, av)
+    let b_same = x64_lo_val_in_cur_blk(f, lc, bv)
+    let a_one_same = ua == 1 && a_same
+    let b_one_same = ub == 1 && b_same
+    if a_one_same != b_one_same { return b_one_same }
+    if ua != ub { return ub < ua }
+    b_same && !a_same
+}
+
+priv fn x64_lo_is_sub_one(lc: X64LowerState, f: backend.ir.Func, cand: backend.ir.Val, base: backend.ir.Val, ty: backend.ir.Ty) -> bool {
+    let rc = cand
+    if rc.is_none() || lc.use_cnt[rc.idx()] != 1 { return false }
+    let .Some(cid) = x64_lo_def_inst(f, rc) else { return false }
+    let ci = f.insts[cid.idx()]
+    if ci.ty != ty { return false }
+    let rb = base
+    if ci.op == .IAdd {
+        let ca = backend.ir.Val { id: ci.a }
+        let cb = backend.ir.Val { id: ci.b }
+        if ca.id == rb.id {
+            if x64_lo_as_imm32(f, cb, ty) is .Some(k) { return k == -1 }
+        }
+        if cb.id == rb.id {
+            if x64_lo_as_imm32(f, ca, ty) is .Some(k) { return k == -1 }
+        }
+    } else if ci.op == .ISub {
+        let ca = backend.ir.Val { id: ci.a }
+        let cb = backend.ir.Val { id: ci.b }
+        if ca.id == rb.id {
+            if x64_lo_as_imm32(f, cb, ty) is .Some(k) { return k == 1 }
+        }
+    }
+    false
+}
+
+priv fn x64_lo_is_neg_of(lc: X64LowerState, f: backend.ir.Func, cand: backend.ir.Val, base: backend.ir.Val, ty: backend.ir.Ty) -> bool {
+    let rc = cand
+    if rc.is_none() || lc.use_cnt[rc.idx()] != 1 { return false }
+    let .Some(cid) = x64_lo_def_inst(f, rc) else { return false }
+    let ci = f.insts[cid.idx()]
+    if ci.ty != ty { return false }
+    let rb = base
+    if ci.op == .INeg {
+        return ci.a == rb.id
+    }
+    if ci.op == .ISub {
+        if ci.b == rb.id {
+            if x64_lo_as_imm32(f, backend.ir.Val { id: ci.a }, ty) is .Some(k) { return k == 0 }
+        }
+    }
+    false
+}
+
+priv fn x64_lo_emit_bls(mut lc: X64LowerState, dst: backend.codegen.VReg, src_v: backend.ir.Val, ty: backend.ir.Ty, op: BlsOp) {
+    let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x64_lo_vr(lc, src_v))]
+    x64_lo_emit0(mut lc, .Bls { sz: ty_size(ty), op }, ops[0..2])
+}
+
+/// Match a single-use same-block `IAdd(z, imm)` or `ISub(z, imm)` with nonzero `i32` displacement.
+priv fn x64_lo_match_add_imm_single(lc: X64LowerState, f: backend.ir.Func, v: backend.ir.Val, ty: backend.ir.Ty) -> Option<(backend.ir.Val, i32)> {
+    let rv = v
+    if rv.is_none() || lc.use_cnt[rv.idx()] != 1 { return .None }
+    let .Some(vid) = x64_lo_materialized_def(lc, f, rv) else { return .None }
+    let vi_idx = vid.idx()
+    if vi_idx >= lc.inst_blk.len() || lc.inst_blk[vi_idx] != lc.cur_blk { return .None }
+    let vi = f.insts[vi_idx]
+    if vi.ty != ty { return .None }
+    let va = backend.ir.Val { id: vi.a }
+    let vb = backend.ir.Val { id: vi.b }
+    if vi.op == .IAdd {
+        if x64_lo_as_imm32(f, vb, ty) is .Some(imm) {
+            if imm != 0 { return .Some((va, imm)) }
+        }
+        if x64_lo_as_imm32(f, va, ty) is .Some(imm) {
+            if imm != 0 { return .Some((vb, imm)) }
+        }
+    } else if vi.op == .ISub {
+        if x64_lo_as_imm32(f, vb, ty) is .Some(imm) {
+            let im64 = imm.to_i64()
+            if imm != 0 && im64 > -2147483648 {
+                return .Some((va, (0 - im64).to_i32()))
+            }
+        }
+    }
+    .None
+}
+
+/// Fold `IAdd(IAdd(x, y), imm)` (and optional single-use `Shl(y, 1..3)`) into one `LeaIdx`.
+priv fn x64_lo_emit_iadd_imm_lea(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    u: backend.ir.Val,
+    imm: i32,
+) -> bool {
+    if imm == 0 { return false }
+    let ru = u
+    if ru.is_none() || lc.use_cnt[ru.idx()] != 1 { return false }
+    let .Some(uid) = x64_lo_materialized_def(lc, f, ru) else { return false }
+    let ui_idx = uid.idx()
+    if ui_idx >= lc.inst_blk.len() || lc.inst_blk[ui_idx] != lc.cur_blk { return false }
+    let ui = f.insts[ui_idx]
+    if ui.op != .IAdd || ui.ty != ty { return false }
+    let ux = backend.ir.Val { id: ui.a }
+    let uy = backend.ir.Val { id: ui.b }
+    if (x64_lo_as_imm32(f, ux, ty) is .Some(_)) || (x64_lo_as_imm32(f, uy, ty) is .Some(_)) { return false }
+    if (x64_lo_match_zext_single_icmp(lc, f, ux) is .Some(_)) ||
+       (x64_lo_match_zext_single_icmp(lc, f, uy) is .Some(_)) {
+        return false
+    }
+    let base_v = ux
+    let idx_v = uy
+    let scale: u8 = 1
+    if lc.use_cnt[uy.idx()] == 1 {
+        if x64_lo_match_shl_scale(f, uy, ty) is .Some(sp) {
+            let (yx, sc) = sp
+            idx_v = yx
+            scale = sc
+        }
+    }
+    if scale == 1 && lc.use_cnt[ux.idx()] == 1 {
+        if x64_lo_match_shl_scale(f, ux, ty) is .Some(sp) {
+            let (xx, sc) = sp
+            base_v = uy
+            idx_v = xx
+            scale = sc
+        }
+    }
+    let bvr = x64_lo_vr(lc, base_v)
+    let ivr = x64_lo_vr(lc, idx_v)
+    if bvr.is_none() || ivr.is_none() { return false }
+    let ops: [backend.codegen.Operand; 3] = [
+        backend.codegen.Operand.def_reg(dst),
+        backend.codegen.Operand.use_reg(bvr),
+        backend.codegen.Operand.use_reg(ivr),
+    ]
+    x64_lo_emit0(mut lc, .LeaIdx { sz: ty_size(ty), scale, disp: imm }, ops[0..3])
+    true
+}
+
+/// Fold `Shl(x, 1..3) + disp` (single-use, non-skipped `Shl`) into `LeaScale`,
+/// or `LeaIdx` `disp(x, x, 1)` when `scale == 2` and `disp` fits signed `i8`.
+priv fn x64_lo_emit_shl_imm_lea(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    u: backend.ir.Val,
+    disp: i32,
+) -> bool {
+    if disp == 0 || u.is_none() || lc.use_cnt[u.idx()] != 1 { return false }
+    let .Some(uid) = x64_lo_def_inst(f, u) else { return false }
+    let ui_idx = uid.idx()
+    if lc.fold.skip_inst[ui_idx] || lc.fold.fold_load_for[ui_idx] != backend.ir.NONE { return false }
+    let .Some(sp) = x64_lo_match_shl_scale(f, u, ty) else { return false }
+    let (xv, scale) = sp
+    let ivr = x64_lo_vr(lc, xv)
+    if ivr.is_none() { return false }
+    let sz = ty_size(ty)
+    if scale == 2 && disp >= -128 && disp <= 127 {
+        let ops: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(ivr),
+            backend.codegen.Operand.use_reg(ivr),
+        ]
+        x64_lo_emit0(mut lc, .LeaIdx { sz, scale: 1, disp }, ops[0..3])
+    } else {
+        let ops: [backend.codegen.Operand; 2] = [
+            backend.codegen.Operand.def_reg(dst),
+            backend.codegen.Operand.use_reg(ivr),
+        ]
+        x64_lo_emit0(mut lc, .LeaScale { sz, scale, disp }, ops[0..2])
+    }
+    true
+}
+
+/// Fold `Shl([ZExt(]And(LShr(x, s1), m)[)], s2)` on concrete `I32`/`I64` registers into a single
+/// shift-and-mask (`ShrAndRI` when `s1 > s2`, `And` when `s1 == s2`, `ShiftRI` + `And` when
+/// `s1 < s2`, or `0` when `new_m == 0`). `opt/` keeps byte-aligned `s1` with non-byte-aligned `s2`
+/// unfolded for byte-level uninit soundness; post-IR lowering is bit-exact for all concrete values.
+/// Producers stay unskipped so `pre_ra_dce` drops them unless a downstream user folds `Shl` into SIB.
+priv fn x64_lo_emit_shl_and_lshr(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    av: backend.ir.Val,
+    s2: u64,
+) -> bool {
+    let and_v = av
+    let src_ty = ty
+    if ty == .I64 {
+        if x64_lo_def_inst(f, av) is .Some(zid) {
+            let zi = f.insts[zid.idx()]
+            if zi.op == .ZExt && zi.a != backend.ir.NONE && zi.res == av.id && zi.res2 == backend.ir.NONE {
+                let zv = backend.ir.Val { id: zi.a }
+                if f.ty_of(zv) != .I32 || lc.use_cnt[zv.idx()] != 1 || lc.inst_blk[zid.idx()] != lc.cur_blk {
+                    return false
+                }
+                and_v = zv
+                src_ty = .I32
+            }
+        }
+    }
+    let .Some(aid) = x64_lo_materialized_def(lc, f, and_v) else { return false }
+    if lc.inst_blk[aid.idx()] != lc.cur_blk { return false }
+    let ai = f.insts[aid.idx()]
+    if ai.op != .And || ai.ty != src_ty || ai.res != and_v.id || ai.res2 != backend.ir.NONE ||
+       ai.a == backend.ir.NONE || ai.b == backend.ir.NONE {
+        return false
+    }
+    let aa = backend.ir.Val { id: ai.a }
+    let ab = backend.ir.Val { id: ai.b }
+    let shr_v = backend.ir.Val.none()
+    let raw_m: u64 = 0
+    if f.as_iconst(ab) is .Some(rm) {
+        shr_v = aa
+        raw_m = rm
+    } else if f.as_iconst(aa) is .Some(rm) {
+        shr_v = ab
+        raw_m = rm
+    } else {
+        return false
+    }
+    let .Some(sid) = x64_lo_materialized_def(lc, f, shr_v) else { return false }
+    if lc.inst_blk[sid.idx()] != lc.cur_blk { return false }
+    let si = f.insts[sid.idx()]
+    if si.op != .LShr || si.ty != src_ty || si.res != shr_v.id || si.res2 != backend.ir.NONE ||
+       si.a == backend.ir.NONE || si.b == backend.ir.NONE {
+        return false
+    }
+    let .Some(raw_s1) = f.as_iconst(backend.ir.Val { id: si.b }) else { return false }
+    let s1 = raw_s1 & (src_ty.bits().to_u64() - 1)
+    if s1 == 0 || (s1 != s2 && lc.use_cnt[shr_v.idx()] != 1) { return false }
+    let xvr = x64_lo_vr(lc, backend.ir.Val { id: si.a })
+    if xvr.is_none() { return false }
+    let m_eff = raw_m & (src_ty.mask64() >> s1)
+    let new_m = (m_eff & (ty.mask64() >> s2)) << s2
+    if new_m == 0 {
+        x64_lo_emit_iconst(mut lc, dst, 0)
+        return true
+    }
+    if s1 > s2 {
+        if new_m > 0xFFFF_FFFF { return false }
+        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(xvr)]
+        x64_lo_emit0(mut lc, .ShrAndRI { sz: ty_size(src_ty), sh: (s1 - s2).to_u8(), mask: new_m.to_u32() }, ops[0..2])
+        return true
+    }
+    let asz: Size = .D32
+    let imm: i32 = 0
+    if new_m <= 0xFFFF_FFFF {
+        imm = new_m.to_u32().to_i32()
+    } else if src_ty == .I64 && fits_i32(ty.sext64(new_m)) {
+        asz = .Q64
+        imm = ty.sext64(new_m).to_i32()
+    } else {
+        return false
+    }
+    let src = xvr
+    if s1 < s2 {
+        let tmp = lc.ra.new_vreg(.Int, 1)
+        let sops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(tmp, 1), backend.codegen.Operand.use_reg(xvr)]
+        x64_lo_emit0(mut lc, .ShiftRI { sz: asz, op: .Shl, imm: (s2 - s1).to_u8() }, sops[0..2])
+        src = tmp
+    }
+    let aops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(src)]
+    x64_lo_emit0(mut lc, .AluRI { sz: asz, op: .And, imm }, aops[0..2])
+    true
+}
+
+priv fn x64_lo_lower_inst_int_bin_special(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    dst: backend.codegen.VReg,
+) -> bool {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    if lc.fold.mulx_partner.len() > 0 && (inst.op == .IMul || inst.op == .UMulHi) && (ty == .I32 || ty == .I64) {
+        if lc.fold.mulx_partner.lookup(iid.id.to_u64()) is .Some(pid) {
+            let p_inst = f.insts[pid.to_u64()]
+            let p_vr = x64_lo_vr(lc, backend.ir.Val { id: p_inst.res })
+            let (hi_vr, lo_vr) = if inst.op == .UMulHi { (dst, p_vr) } else { (p_vr, dst) }
+            let avr = x64_lo_vr(lc, av)
+            let bvr = x64_lo_vr(lc, bv)
+            let (rdx_vr, other_vr) = if lc.use_cnt[bv.idx()] > lc.use_cnt[av.idx()] {
+                (bvr, avr)
+            } else {
+                (avr, bvr)
+            }
+            let ops: [backend.codegen.Operand; 4] = [
+                backend.codegen.Operand.def_reg(hi_vr),
+                backend.codegen.Operand.def_reg(lo_vr),
+                backend.codegen.Operand.use_fixed(rdx_vr, gpr_preg(RDX)),
+                backend.codegen.Operand.use_reg(other_vr),
+            ]
+            x64_lo_emit0(mut lc, .Mulx2 { sz: ty_size(ty) }, ops[0..4])
+            return true
+        }
+    }
+    if lc.fold.divrem_partner.len() > 0 &&
+       (inst.op == .UDiv || inst.op == .URem || inst.op == .SDiv || inst.op == .SRem) &&
+       (ty == .I16 || ty == .I32 || ty == .I64) {
+        if lc.fold.divrem_partner.lookup(iid.id.to_u64()) is .Some(pid) {
+            let p_inst = f.insts[pid.to_u64()]
+            let p_vr = x64_lo_vr(lc, backend.ir.Val { id: p_inst.res })
+            let is_rem = inst.op == .URem || inst.op == .SRem
+            let signed = inst.op == .SDiv || inst.op == .SRem
+            let (q_vr, r_vr) = if is_rem { (p_vr, dst) } else { (dst, p_vr) }
+            let div_safe = (inst.flags & backend.ir.FLAG_DIV_SAFE) != 0
+            let ops: [backend.codegen.Operand; 4] = [
+                backend.codegen.Operand.def_fixed(q_vr, gpr_preg(RAX)),
+                backend.codegen.Operand.def_fixed(r_vr, gpr_preg(RDX)),
+                backend.codegen.Operand.use_fixed(x64_lo_vr(lc, av), gpr_preg(RAX)),
+                backend.codegen.Operand.use_reg(x64_lo_vr(lc, bv)),
+            ]
+            x64_lo_emit(mut lc, .DivRem2 { ty, signed, div_safe }, ops[0..4], 0, lc.rax_rdx_clobber)
+            return true
+        }
+    }
+    if inst.op == .Or && (ty == .I16 || ty == .I32 || ty == .I64) {
+        if x64_lo_emit_funnel_shift(mut lc, f, dst, av, bv, ty) { return true }
+    }
+    let and_wide = ty == .I32 || ty == .I64
+    if inst.op == .And && (and_wide || ty == .I8 || ty == .I16) {
+        let na_opt = x64_lo_match_not(f, av, ty)
+        let nb_opt = x64_lo_match_not(f, bv, ty)
+        if and_wide {
+            // Prefer `bzhi` over `andn` for `And(x, Not(Shl(-1, n)))` unless the mask or shift is
+            // shared (or the mask is loop-invariant) and `n` would need an extra `and (width - 1)` mask.
+            if x64_lo_match_bzhi_mask(f, bv, ty) is .Some(bm) {
+                let (n, shl_ty) = bm
+                let bare = if lc.use_cnt[bv.idx()] > 1 || x64_lo_val_is_loop_inv(lc, f, bv) { true } else { match nb_opt { .Some(nb) => lc.use_cnt[nb.idx()] > 1, .None => false } }
+                if x64_lo_emit_bzhi(mut lc, f, dst, av, n, ty, shl_ty, bare) { return true }
+            }
+            if x64_lo_match_bzhi_mask(f, av, ty) is .Some(bm) {
+                let (n, shl_ty) = bm
+                let bare = if lc.use_cnt[av.idx()] > 1 || x64_lo_val_is_loop_inv(lc, f, av) { true } else { match na_opt { .Some(na) => lc.use_cnt[na.idx()] > 1, .None => false } }
+                if x64_lo_emit_bzhi(mut lc, f, dst, bv, n, ty, shl_ty, bare) { return true }
+            }
+            if x64_lo_match_bzhi_sat_mask(f, bv, ty) is .Some(sm) {
+                let (n, max_n) = sm
+                if x64_lo_emit_bzhi_sat(mut lc, f, dst, av, n, ty, max_n) { return true }
+            }
+            if x64_lo_match_bzhi_sat_mask(f, av, ty) is .Some(sm) {
+                let (n, max_n) = sm
+                if x64_lo_emit_bzhi_sat(mut lc, f, dst, bv, n, ty, max_n) { return true }
+            }
+            if x64_lo_is_sub_one(lc, f, bv, av, ty) {
+                x64_lo_emit_bls(mut lc, dst, av, ty, .Reset)
+                return true
+            }
+            if x64_lo_is_sub_one(lc, f, av, bv, ty) {
+                x64_lo_emit_bls(mut lc, dst, bv, ty, .Reset)
+                return true
+            }
+            if x64_lo_is_neg_of(lc, f, bv, av, ty) {
+                x64_lo_emit_bls(mut lc, dst, av, ty, .Isolate)
+                return true
+            }
+            if x64_lo_is_neg_of(lc, f, av, bv, ty) {
+                x64_lo_emit_bls(mut lc, dst, bv, ty, .Isolate)
+                return true
+            }
+        }
+        let pick: Option<(backend.ir.Val, backend.ir.Val)> = match na_opt {
+            .Some(na) => match nb_opt {
+                .Some(nb) => if x64_lo_not_fold_prefer_b(lc, f, av, bv) {
+                    .Some((nb, av))
+                } else {
+                    .Some((na, bv))
+                },
+                .None => .Some((na, bv)),
+            },
+            .None => match nb_opt {
+                .Some(nb) => .Some((nb, av)),
+                .None => .None,
+            },
+        }
+        if pick is .Some(pair) {
+            let (inv_v, keep_v) = pair
+            let ops: [backend.codegen.Operand; 3] = [
+                backend.codegen.Operand.def_reg(dst),
+                backend.codegen.Operand.use_reg(x64_lo_vr(lc, inv_v)),
+                backend.codegen.Operand.use_reg(x64_lo_vr(lc, keep_v)),
+            ]
+            x64_lo_emit0(mut lc, .Andn { sz: ty_alu_size(ty) }, ops[0..3])
+            return true
+        }
+        if and_wide {
+            // Leave the producer shift unskipped so `TestImm*` can still read it;
+            // `codegen.pre_ra_dce` drops whichever of `ShiftRI` / `ShrAndRI` is unused.
+            if x64_lo_match_shr_and(lc, f, av, bv, ty) is .Some(sa) {
+                let (sx, ssz, sh, mask) = sa
+                // At minsize, keep a single-use 32-bit source on tied ShiftRI + And
+                // so RA can coalesce `d == x` into a 2-3 B `shr` instead of a 6 B `rorx`.
+                let skip_min = (lc.fn_attrs & backend.ir.FATTR_MIN_SIZE) != 0 && ssz == .D32 && lc.use_cnt[sx.idx()] == 1
+                if !skip_min {
+                    let ops: [backend.codegen.Operand; 2] = [
+                        backend.codegen.Operand.def_reg(dst),
+                        backend.codegen.Operand.use_reg(x64_lo_vr(lc, sx)),
+                    ]
+                    x64_lo_emit0(mut lc, .ShrAndRI { sz: ssz, sh, mask }, ops[0..2])
+                    return true
+                }
+            }
+        }
+    }
+    if inst.op == .Xor && (ty == .I32 || ty == .I64) {
+        if x64_lo_is_sub_one(lc, f, bv, av, ty) {
+            x64_lo_emit_bls(mut lc, dst, av, ty, .Mask)
+            return true
+        }
+        if x64_lo_is_sub_one(lc, f, av, bv, ty) {
+            x64_lo_emit_bls(mut lc, dst, bv, ty, .Mask)
+            return true
+        }
+    }
+    if inst.op == .And && (ty == .I16 || ty == .I32 || ty == .I64) {
+        if f.as_iconst(bv) is .Some(raw) {
+            if x64_lo_and_zext_src(ty, raw) is .Some(src_ty) {
+                x64_lo_emit_and_zext(mut lc, dst, av, ty, src_ty)
+                return true
+            }
+        }
+        if f.as_iconst(av) is .Some(raw) {
+            if x64_lo_and_zext_src(ty, raw) is .Some(src_ty) {
+                x64_lo_emit_and_zext(mut lc, dst, bv, ty, src_ty)
+                return true
+            }
+        }
+    }
+    if inst.op == .UMulHi && ty == .I32 {
+        if f.as_iconst(bv) is .Some(raw) {
+            let za = lc.val_zbf[av.idx()]
+            let src_zext = za != 0 && za <= 32
+            let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x64_lo_vr(lc, av))]
+            x64_lo_emit0(mut lc, .UMulHi32Imm { imm: (raw & 0xFFFF_FFFF).to_u32(), src_zext, extra_shr: 0 }, ops[0..2])
+            return true
+        }
+        if f.as_iconst(av) is .Some(raw) {
+            let zb = lc.val_zbf[bv.idx()]
+            let src_zext = zb != 0 && zb <= 32
+            let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x64_lo_vr(lc, bv))]
+            x64_lo_emit0(mut lc, .UMulHi32Imm { imm: (raw & 0xFFFF_FFFF).to_u32(), src_zext, extra_shr: 0 }, ops[0..2])
+            return true
+        }
+    }
+    if inst.op == .LShr && ty == .I32 && lc.use_cnt[av.idx()] == 1 {
+        if f.as_iconst(bv) is .Some(kraw) {
+            if x64_lo_def_inst(f, av) is .Some(uid) {
+                let uinst = f.insts[uid.idx()]
+                if uinst.op == .UMulHi && uinst.ty == .I32 {
+                    let ua = backend.ir.Val { id: uinst.a }
+                    let ub = backend.ir.Val { id: uinst.b }
+                    let k = (kraw & 31).to_u8()
+                    if f.as_iconst(ub) is .Some(raw) {
+                        let za = lc.val_zbf[ua.idx()]
+                        let src_zext = za != 0 && za <= 32
+                        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x64_lo_vr(lc, ua))]
+                        x64_lo_emit0(mut lc, .UMulHi32Imm { imm: (raw & 0xFFFF_FFFF).to_u32(), src_zext, extra_shr: k }, ops[0..2])
+                        return true
+                    }
+                    if f.as_iconst(ua) is .Some(raw) {
+                        let zb = lc.val_zbf[ub.idx()]
+                        let src_zext = zb != 0 && zb <= 32
+                        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(x64_lo_vr(lc, ub))]
+                        x64_lo_emit0(mut lc, .UMulHi32Imm { imm: (raw & 0xFFFF_FFFF).to_u32(), src_zext, extra_shr: k }, ops[0..2])
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Match an `I64` `Or`/`Xor`/`And` constant outside sign-extended `i32` that sets,
+/// toggles, or clears a single bit `k` in `31..=63`.
+@overflow(wrap)
+priv fn x64_lo_match_bit_mod_i64(op: backend.ir.Op, raw: u64) -> Option<(BitModOp, u8)> {
+    let (bop, mask): (BitModOp, u64) = match op {
+        .Or => (.Set, raw),
+        .Xor => (.Toggle, raw),
+        .And => (.Reset, raw ^ 0xFFFF_FFFF_FFFF_FFFF),
+        _ => return .None,
+    }
+    let .Some(k) = x64_single_bit_idx(mask) else { return .None }
+    if k >= 31 { .Some((bop, k)) } else { .None }
+}
+
+priv fn x64_lo_emit_bit_mod_i64(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    op: backend.ir.Op,
+    dst: backend.codegen.VReg,
+    av: backend.ir.Val,
+    bv: backend.ir.Val,
+) -> bool {
+    let pick: Option<(u64, backend.ir.Val)> = if f.as_iconst(bv) is .Some(raw) {
+        if x64_lo_match_bit_mod_i64(op, raw) is .Some(_) { .Some((raw, av)) } else { .None }
+    } else { .None }
+    let pair: Option<(u64, backend.ir.Val)> = if pick is .Some(_) {
+        pick
+    } else if f.as_iconst(av) is .Some(raw) {
+        .Some((raw, bv))
+    } else { .None }
+    let .Some((raw, other)) = pair else { return false }
+    let .Some(bm) = x64_lo_match_bit_mod_i64(op, raw) else { return false }
+    let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(x64_lo_vr(lc, other))]
+    x64_lo_emit0(mut lc, .BitModRI { op: bm.0, bit: bm.1 }, ops[0..2])
+    true
+}
+
+priv fn x64_lo_lower_inst_int_bin(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+) fails { backend.codegen.Error } {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+    if ty.is_vec() {
+        x64_lo_lower_inst_int_bin_vec(m, mut mctx, mut lc, f, iid, dst)?
+        return
+    }
+    if lc.fold.fold_load_for[iid.idx()] != backend.ir.NONE {
+        x64_lo_lower_inst_int_bin_folded(m, mut mctx, mut lc, f, iid, dst)?
+        return
+    }
+    if inst.op != .IAdd && inst.op != .ISub && inst.op != .Shl && inst.op != .AShr {
+        if x64_lo_lower_inst_int_bin_special(mut lc, f, iid, dst) {
+            return
+        }
+    }
+    let av = backend.ir.Val { id: inst.a }
+    let bv = backend.ir.Val { id: inst.b }
+    let a = x64_lo_vr(lc, av)
+    let b = x64_lo_vr(lc, bv)
+    let a_imm = x64_lo_as_imm32(f, av, ty)
+    let b_raw = f.as_iconst(bv)
+    let b_imm: Option<i32> = match b_raw {
+        .Some(raw) => {
+            let s = ty.sext64(raw)
+            if fits_i32(s) { .Some(s.to_i32()) } else { .None }
+        }
+        .None => .None,
+    }
+    if inst.op == .IAdd && (ty == .I32 || ty == .I64) && (a_imm is .None) && (b_imm is .None) {
+        if x64_lo_match_zext_single_icmp(lc, f, bv) is .Some(cv) {
+            if x64_lo_emit_cmp_add_carry(mut lc, f, ty, dst, a, cv, false)? { return }
+        }
+        if x64_lo_match_zext_single_icmp(lc, f, av) is .Some(cv) {
+            if x64_lo_emit_cmp_add_carry(mut lc, f, ty, dst, b, cv, false)? { return }
+        }
+        if lc.use_cnt[bv.idx()] == 1 {
+            if x64_lo_match_shl_scale(f, bv, ty) is .Some(sp) {
+                let (bx, sc) = sp
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(a),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, bx)),
+                ]
+                x64_lo_emit0(mut lc, .LeaIdx { sz: ty_size(ty), scale: sc, disp: 0 }, ops[0..3])
+                return
+            }
+            if x64_lo_emit_lea_mul_add(mut lc, f, ty, dst, a, bv, 0) {
+                return
+            }
+        }
+        if lc.use_cnt[av.idx()] == 1 {
+            if x64_lo_match_shl_scale(f, av, ty) is .Some(sp) {
+                let (ax, sc) = sp
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(b),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, ax)),
+                ]
+                x64_lo_emit0(mut lc, .LeaIdx { sz: ty_size(ty), scale: sc, disp: 0 }, ops[0..3])
+                return
+            }
+            if x64_lo_emit_lea_mul_add(mut lc, f, ty, dst, b, av, 0) {
+                return
+            }
+        }
+        if x64_lo_match_add_imm_single(lc, f, bv, ty) is .Some(am) {
+            let (z, disp) = am
+            let zvr = x64_lo_vr(lc, z)
+            if !zvr.is_none() {
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(a),
+                    backend.codegen.Operand.use_reg(zvr),
+                ]
+                x64_lo_emit0(mut lc, .LeaIdx { sz: ty_size(ty), scale: 1, disp }, ops[0..3])
+                return
+            }
+        }
+        if x64_lo_match_add_imm_single(lc, f, av, ty) is .Some(am) {
+            let (z, disp) = am
+            let zvr = x64_lo_vr(lc, z)
+            if !zvr.is_none() {
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(b),
+                    backend.codegen.Operand.use_reg(zvr),
+                ]
+                x64_lo_emit0(mut lc, .LeaIdx { sz: ty_size(ty), scale: 1, disp }, ops[0..3])
+                return
+            }
+        }
+    } else if inst.op == .IAdd && (ty == .I32 || ty == .I64) {
+        if b_imm is .Some(imm) {
+            if a_imm is .None {
+                if x64_lo_emit_iadd_imm_lea(mut lc, f, ty, dst, av, imm) { return }
+                if x64_lo_emit_shl_imm_lea(mut lc, f, ty, dst, av, imm) { return }
+            }
+        } else if a_imm is .Some(imm) {
+            if x64_lo_emit_iadd_imm_lea(mut lc, f, ty, dst, bv, imm) { return }
+            if x64_lo_emit_shl_imm_lea(mut lc, f, ty, dst, bv, imm) { return }
+        }
+    } else if inst.op == .ISub && (ty == .I32 || ty == .I64) {
+        if b_imm is .Some(imm) {
+            let im64 = imm.to_i64()
+            if (a_imm is .None) && im64 > -2147483648 {
+                if x64_lo_emit_shl_imm_lea(mut lc, f, ty, dst, av, (0 - im64).to_i32()) { return }
+            }
+        }
+    }
+    if inst.op == .Shl && (ty == .I32 || ty == .I64) && lc.use_cnt[av.idx()] == 1 {
+        if b_raw is .Some(raw) {
+            let sh = raw & (ty.bits().to_u64() - 1)
+            if sh > 0 && x64_lo_emit_shl_and_lshr(mut lc, f, ty, dst, av, sh) { return }
+        }
+    }
+    if inst.op == .Shl && (ty == .I32 || ty == .I64) && lc.use_cnt[av.idx()] > 1 {
+        if b_raw is .Some(raw) {
+            let sh = raw & (ty.bits().to_u64() - 1)
+            if sh == 1 {
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reg(dst),
+                    backend.codegen.Operand.use_reg(a),
+                    backend.codegen.Operand.use_reg(a),
+                ]
+                x64_lo_emit0(mut lc, .Add3RR { sz: ty_size(ty) }, ops[0..3])
+                return
+            }
+            if sh == 2 || sh == 3 {
+                let one: u8 = 1
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .LeaScale { sz: ty_size(ty), scale: one << sh.to_u8(), disp: 0 }, ops[0..2])
+                return
+            }
+        }
+    }
+    if ty == .I64 && (inst.op == .And || inst.op == .Or || inst.op == .Xor) &&
+       (a_imm is .None) && (b_imm is .None) {
+        if x64_lo_emit_bit_mod_i64(mut lc, f, inst.op, dst, av, bv) { return }
+    }
+    if (inst.op == .And || inst.op == .Or || inst.op == .Xor || inst.op == .IMul ||
+        inst.op == .UMin || inst.op == .UMax || inst.op == .SMin || inst.op == .SMax) &&
+       (a_imm is .None) && (b_imm is .None) && a.id != b.id &&
+       x64_lo_prefer_swap_comm(lc, f, av, bv) {
+        // Put the dying (or loop-variant) operand in the 2-address Reuse(1) slot.
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if inst.op == .UMulHi && (ty == .I32 || ty == .I64) && a.id != b.id {
+        if lc.use_cnt[bv.idx()] > lc.use_cnt[av.idx()] {
+            let tmp = a
+            a = b
+            b = tmp
+        }
+    }
+    if (inst.op == .Shl || inst.op == .LShr || inst.op == .AShr || inst.op == .RotL || inst.op == .RotR) &&
+       (b_raw is .None) {
+        b = x64_lo_lower_shift_cnt(mut lc, f, ty, bv)
+    }
+    let div_safe = (inst.flags & backend.ir.FLAG_DIV_SAFE) != 0
+    x64_lo_emit_scalar_int_bin(mut lc, inst.op, ty, dst, a, b, a_imm, b_imm, b_raw, div_safe)?
+}
+
+/// Build a per-128-bit-lane `vpshufb` mask reversing bytes within each 16/32/64-bit lane.
+priv fn x64_bswap_mask_bytes(ty: backend.ir.Ty) -> Option<Vec<u8>> {
+    let lb: u64 = match ty.lane_ty() {
+        .I16 => 2,
+        .I32 => 4,
+        .I64 => 8,
+        _ => return .None,
+    }
+    let nh: u64 = if ty_is_ymm(ty) { 2 } else { 1 }
+    let bs = Vec.with_capacity<u8>(nh * 16)
+    for _ in 0..nh {
+        for j in 0..16 {
+            let base = (j / lb) * lb
+            let idx = base + (lb - 1 - (j % lb))
+            bs.push(idx.to_u8())
+        }
+    }
+    .Some(move bs)
+}
+
+priv fn x64_lo_lower_vec_bswap(
+    mut lc: X64LowerState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    a: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let .Some(bs) = x64_bswap_mask_bytes(ty) else {
+        fail .Unsupported { item: f.name.clone(), what: "x64 lower: unsupported bswap type" }
+    }
+    let ymm = ty_is_ymm(ty)
+    if ymm { lc.uses_ymm = true }
+    let bty: backend.ir.Ty = if ymm { .I8x32 } else { .I8x16 }
+    let mask = x64_lo_emit_vconst_bytes(mut lc, mut mctx, bty, bs.view_of())
+    let ops: [backend.codegen.Operand; 3] = [
+        backend.codegen.Operand.def_reg(dst),
+        backend.codegen.Operand.use_reg(a),
+        backend.codegen.Operand.use_reg(mask),
+    ]
+    x64_lo_emit0(mut lc, .VPshufb { ymm }, ops[0..3])
+}
+
+priv fn x64_lo_lower_vec_bitcount(
+    mut lc: X64LowerState,
+    mut mctx: backend.codegen.ModuleState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    kind: BitCountOp,
+    dst: backend.codegen.VReg,
+    a: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let lty = ty.lane_ty()
+    if lty != .I8 && lty != .I16 && lty != .I32 && lty != .I64 {
+        fail .Unsupported { item: f.name.clone(), what: "x64 lower: unsupported vector bitcount type" }
+    }
+    let ymm = ty_is_ymm(ty)
+    if ymm { lc.uses_ymm = true }
+    // Fast AVX2 nibble-LUT popcount for i8 and i64 lanes (vpsadbw sums 8 bytes per u64 lane).
+    if kind == .Popcnt && (lty == .I8 || lty == .I64) {
+        let bty: backend.ir.Ty = if ymm { .I8x32 } else { .I8x16 }
+        let wty: backend.ir.Ty = if ymm { .I16x16 } else { .I16x8 }
+        let nib: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4]
+        let nh: u64 = if ymm { 2 } else { 1 }
+        let bs: Vec<u8> = Vec.with_capacity<u8>(nh * 16)
+        for _ in 0..nh {
+            for j in 0..16 { bs.push(nib[j]) }
+        }
+        let lut = x64_lo_emit_vconst_bytes(mut lc, mut mctx, bty, bs.view_of())
+        let mask = x64_lo_emit_vsplat_u8(mut lc, mut mctx, bty, 0x0F)
+        let lo = x64_lo_emit_vbin(mut lc, bty, .And, a, mask)
+        let sh = x64_lo_emit_vshift_i(mut lc, wty, .Srl, a, 4)
+        let hi = x64_lo_emit_vbin(mut lc, bty, .And, sh, mask)
+        let clo = x64_lo_new_vr(mut lc, bty)
+        let ops_lo: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_reg(clo),
+            backend.codegen.Operand.use_reg(lut),
+            backend.codegen.Operand.use_reg(lo),
+        ]
+        x64_lo_emit0(mut lc, .VPshufb { ymm }, ops_lo[0..3])
+        let chi = x64_lo_new_vr(mut lc, bty)
+        let ops_hi: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_reg(chi),
+            backend.codegen.Operand.use_reg(lut),
+            backend.codegen.Operand.use_reg(hi),
+        ]
+        x64_lo_emit0(mut lc, .VPshufb { ymm }, ops_hi[0..3])
+        if lty == .I8 {
+            x64_lo_emit_vbin_into(mut lc, bty, .Add, dst, clo, chi)
+        } else {
+            let cnt = x64_lo_emit_vbin(mut lc, bty, .Add, clo, chi)
+            let z = x64_lo_emit_vzero(mut lc, ty)
+            x64_lo_emit_vbin_into(mut lc, ty, .Sadbw, dst, cnt, z)
+        }
+        return
+    }
+    let lanes = ty.lanes().to_u64()
+    let acc = x64_lo_emit_vzero(mut lc, ty)
+    for i in 0..lanes {
+        let la = x64_lo_emit_vextract(mut lc, ty, a, i.to_u8())
+        let lr = x64_lo_new_vr(mut lc, lty)
+        let bops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(lr), backend.codegen.Operand.use_reg(la)]
+        x64_lo_emit0(mut lc, .BitCount { ty: lty, kind }, bops[0..2])
+        acc = x64_lo_accum_lane(mut lc, ty, dst, acc, lr, i, lanes)
+    }
+}
+
+priv fn x64_lo_emit_scalar_bitrev(mut lc: X64LowerState, ty: backend.ir.Ty, dst: backend.codegen.VReg, a: backend.codegen.VReg) {
+    if ty == .I64 {
+        let tmp = lc.ra.new_vreg(.Int, 1)
+        let ops: [backend.codegen.Operand; 3] = [
+            backend.codegen.Operand.def_early(dst),
+            backend.codegen.Operand.def_early(tmp),
+            backend.codegen.Operand.use_reg(a),
+        ]
+        x64_lo_emit0(mut lc, .Bitrev64, ops[0..3])
+    } else {
+        let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a)]
+        x64_lo_emit0(mut lc, .Bitrev32 { ty }, ops[0..2])
+    }
+}
+
+priv fn x64_lo_lower_vec_bitrev(
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    ty: backend.ir.Ty,
+    dst: backend.codegen.VReg,
+    a: backend.codegen.VReg,
+) fails { backend.codegen.Error } {
+    let lty = ty.lane_ty()
+    if lty != .I8 && lty != .I16 && lty != .I32 && lty != .I64 {
+        fail .Unsupported { item: f.name.clone(), what: "x64 lower: unsupported vector bitrev type" }
+    }
+    if ty_is_ymm(ty) { lc.uses_ymm = true }
+    let lanes = ty.lanes().to_u64()
+    let acc = x64_lo_emit_vzero(mut lc, ty)
+    for i in 0..lanes {
+        let la = x64_lo_emit_vextract(mut lc, ty, a, i.to_u8())
+        let lr = x64_lo_new_vr(mut lc, lty)
+        x64_lo_emit_scalar_bitrev(mut lc, lty, lr, la)
+        acc = x64_lo_accum_lane(mut lc, ty, dst, acc, lr, i, lanes)
+    }
+}
+
+priv fn x64_lo_lower_inst_unary_ovf(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+) fails { backend.codegen.Error } {
+    let inst = f.insts[iid.idx()]
+    let ty = inst.ty
+    match inst.op {
+        .INeg | .Not => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let a = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            if ty.is_vec() {
+                let kind: VIntUnaryOp = if inst.op == .INeg { .Neg } else { .Not }
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .VIntUnary { ty, kind }, ops[0..2])
+            } else {
+                let kind: UnaryOp = if inst.op == .INeg { .Neg } else { .Not }
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .UnaryR { sz: ty_alu_size(ty), kind }, ops[0..2])
+            }
+        }
+
+        .Bswap => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let flid = x64_fold_consume(mut lc.fold, iid.idx())
+            if flid != backend.ir.NONE {
+                let linst = f.insts[flid.to_u64()]
+                let notrap = x64_lo_load_notrap(linst)
+                let (addr, base_vr, idx_vr) = x64_lo_match_addr(m, mut mctx, lc, f, backend.ir.Val { id: linst.a }, linst.b.to_i32())?
+                let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(dst)]
+                x64_lo_emit_addr0(mut lc, .MovbeRM { sz: ty_size(ty), addr, notrap }, ops[0..1], base_vr, idx_vr)
+                return
+            }
+            let a = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            if ty == .I1 || ty == .I8 {
+                x64_lo_emit_copy(mut lc, dst, a, ty)
+            } else if ty == .I16 {
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .ShiftRI { sz: .W16, op: .Rol, imm: 8 }, ops[0..2])
+            } else if ty == .I32 || ty == .I64 {
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reuse(dst, 1), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .UnaryR { sz: ty_size(ty), kind: .Bswap }, ops[0..2])
+            } else if ty.is_vec() {
+                x64_lo_lower_vec_bswap(mut lc, mut mctx, f, ty, dst, a)?
+            } else {
+                fail .Unsupported { item: f.name.clone(), what: "x64 lower: unsupported bswap type" }
+            }
+        }
+
+        .Clz | .Ctz | .Popcnt => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let a = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            let kind: BitCountOp = match inst.op { .Clz => .Clz, .Ctz => .Ctz, _ => .Popcnt }
+            if ty.is_vec() {
+                x64_lo_lower_vec_bitcount(mut lc, mut mctx, f, ty, kind, dst, a)?
+                return
+            }
+            let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a)]
+            x64_lo_emit0(mut lc, .BitCount { ty, kind }, ops[0..2])
+        }
+
+        .Bitrev => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let a = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            if ty.is_vec() {
+                x64_lo_lower_vec_bitrev(mut lc, f, ty, dst, a)?
+                return
+            }
+            x64_lo_emit_scalar_bitrev(mut lc, ty, dst, a)
+        }
+
+        .IAbs => {
+            let dst = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let a = x64_lo_vr(lc, backend.ir.Val { id: inst.a })
+            if ty.is_vec() {
+                if ty_is_ymm(ty) { lc.uses_ymm = true }
+                let dop = if ty.lane_ty() == .I64 { backend.codegen.Operand.def_early(dst) } else { backend.codegen.Operand.def_reg(dst) }
+                let ops: [backend.codegen.Operand; 2] = [dop, backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .VIntUnary { ty, kind: .Abs }, ops[0..2])
+            } else {
+                let ops: [backend.codegen.Operand; 2] = [backend.codegen.Operand.def_reg(dst), backend.codegen.Operand.use_reg(a)]
+                x64_lo_emit0(mut lc, .IAbs { ty }, ops[0..2])
+            }
+        }
+
+        .UAddOvf | .USubOvf | .SAddOvf | .SSubOvf => {
+            let res = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            let is_sub = inst.op == .USubOvf || inst.op == .SSubOvf
+            let signed = inst.op == .SAddOvf || inst.op == .SSubOvf
+            let ovf_v = backend.ir.Val { id: inst.res2 }
+            let ovf = x64_lo_vr(lc, ovf_v)
+            let ovf_only_br = x64_lo_ovf_only_br(lc, f, iid, ovf_v)
+            let imm_rhs = x64_lo_ovf_imm(f, ty, bv)
+            let imm_lhs: Option<i32> = if !is_sub && (imm_rhs is .None) {
+                x64_lo_ovf_imm(f, ty, av)
+            } else {
+                .None
+            }
+            if imm_rhs is .Some(imm) {
+                let a = x64_lo_vr(lc, av)
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reuse(res, 2),
+                    backend.codegen.Operand.def_reg(ovf),
+                    backend.codegen.Operand.use_reg(a),
+                ]
+                x64_lo_emit0(mut lc, .AddSubOvfImm { ty, is_sub, signed, imm, ovf_only_br }, ops[0..3])
+            } else if imm_lhs is .Some(imm) {
+                let b = x64_lo_vr(lc, bv)
+                let ops: [backend.codegen.Operand; 3] = [
+                    backend.codegen.Operand.def_reuse(res, 2),
+                    backend.codegen.Operand.def_reg(ovf),
+                    backend.codegen.Operand.use_reg(b),
+                ]
+                x64_lo_emit0(mut lc, .AddSubOvfImm { ty, is_sub, signed, imm, ovf_only_br }, ops[0..3])
+            } else {
+                let (a, b) = if !is_sub {
+                    x64_lo_order_comm_dying(lc, f, av, bv)
+                } else {
+                    (x64_lo_vr(lc, av), x64_lo_vr(lc, bv))
+                }
+                let ops: [backend.codegen.Operand; 4] = [
+                    backend.codegen.Operand.def_reuse(res, 2),
+                    backend.codegen.Operand.def_reg(ovf),
+                    backend.codegen.Operand.use_reg(a),
+                    backend.codegen.Operand.use_reg(b),
+                ]
+                x64_lo_emit0(mut lc, .AddSubOvf { ty, is_sub, signed, ovf_only_br }, ops[0..4])
+            }
+        }
+
+        .UMulOvf => {
+            let res = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let ovf_v = backend.ir.Val { id: inst.res2 }
+            let ovf = x64_lo_vr(lc, ovf_v)
+            let ovf_only_br = x64_lo_ovf_only_br(lc, f, iid, ovf_v)
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            if ty == .I32 || ty == .I64 {
+                let (a, b) = x64_lo_order_comm_dying(lc, f, av, bv)
+                let ops: [backend.codegen.Operand; 4] = [
+                    backend.codegen.Operand.def_fixed(res, gpr_preg(RAX)),
+                    backend.codegen.Operand.def_reg(ovf),
+                    backend.codegen.Operand.use_fixed(a, gpr_preg(RAX)),
+                    backend.codegen.Operand.use_reg(b),
+                ]
+                x64_lo_emit(mut lc, .UMulOvfWide { sz: ty_size(ty), ovf_only_br }, ops[0..4], 0, lc.rax_rdx_clobber)
+            } else {
+                let ops: [backend.codegen.Operand; 4] = [
+                    backend.codegen.Operand.def_early(res),
+                    backend.codegen.Operand.def_early(ovf),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, av)),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, bv)),
+                ]
+                x64_lo_emit0(mut lc, .MulOvfNarrow { ty, signed: false, ovf_only_br }, ops[0..4])
+            }
+        }
+
+        .SMulOvf => {
+            let res = x64_lo_vr(lc, backend.ir.Val { id: inst.res })
+            let ovf_v = backend.ir.Val { id: inst.res2 }
+            let ovf = x64_lo_vr(lc, ovf_v)
+            let ovf_only_br = x64_lo_ovf_only_br(lc, f, iid, ovf_v)
+            let av = backend.ir.Val { id: inst.a }
+            let bv = backend.ir.Val { id: inst.b }
+            if ty == .I16 || ty == .I32 || ty == .I64 {
+                let (a, b) = x64_lo_order_comm_dying(lc, f, av, bv)
+                let ops: [backend.codegen.Operand; 4] = [
+                    backend.codegen.Operand.def_reuse(res, 2),
+                    backend.codegen.Operand.def_reg(ovf),
+                    backend.codegen.Operand.use_reg(a),
+                    backend.codegen.Operand.use_reg(b),
+                ]
+                x64_lo_emit0(mut lc, .SMulOvfWide { sz: ty_size(ty), ovf_only_br }, ops[0..4])
+            } else {
+                let ops: [backend.codegen.Operand; 4] = [
+                    backend.codegen.Operand.def_early(res),
+                    backend.codegen.Operand.def_early(ovf),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, av)),
+                    backend.codegen.Operand.use_reg(x64_lo_vr(lc, bv)),
+                ]
+                x64_lo_emit0(mut lc, .MulOvfNarrow { ty, signed: true, ovf_only_br }, ops[0..4])
+            }
+        }
+        _ => {
+            let nm = inst.op.name()
+            fail .Internal { item: f.name.clone(), what: "x64 lower: unexpected unary/ovf op $nm" }
+        }
+    }
+}

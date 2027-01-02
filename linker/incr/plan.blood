@@ -1,0 +1,2400 @@
+namespace linker.incr
+
+// Incremental batch planning (`plan_batch_delta_view`, `plan_batch_delta`, `plan_batch`, `plan_replace`),
+// tail overflow slab allocation, reverse-relocation patching, in-place
+// `StateCommit` application, and transactional `apply` / `apply_and_commit`.
+
+priv const SF_UPDATED: u8 = 1
+priv const SF_REMOVED: u8 = 2
+priv const SF_MOVED: u8 = 4
+
+priv const YF_TOUCHED: u8 = 1
+priv const YF_MOVED: u8 = 2
+priv const YF_DROPPED: u8 = 4
+priv const YF_SLOT_CHG: u8 = 8
+
+priv fn slab_alloc(mut s: Slab, len: u64, align: u64) -> Option<(u64, u64)> {
+    if len == 0 || s.used > s.capacity {
+        return .None
+    }
+    let .Some(cur_va) = linker.core.checked_add(s.vaddr, s.used) else { return .None }
+    let .Some(al_va) = linker.core.align_up(cur_va, align) else { return .None }
+    let pad = al_va - cur_va
+    let rem = s.capacity - s.used
+    if pad > rem || len > rem - pad {
+        return .None
+    }
+    let rel = s.used + pad
+    let .Some(foff) = linker.core.checked_add(s.file_off, rel) else { return .None }
+    s.used = rel + len
+    .Some((foff, al_va))
+}
+
+priv fn alloc_from_slabs(mut slabs: Vec<Slab>, target: Target, kind: SlabKind, len: u64, align: u64) -> Option<(u64, u64, u64, u8)> {
+    let raw_len = if len == 0 { 1 } else { len }
+    // Keep ARM64 .Text slab carves 4-byte-aligned and 4-byte-multiple in
+    // capacity; paired with off_va_congruent (file_off == vaddr mod page size)
+    // enforced in codec encode/decode, carved windows match whole ARM64_BRK0 words.
+    let min_gran: u64 = if target.is_arm64() && kind == .Text { 4 } else { 1 }
+    let .Some(want_len) = linker.core.align_up(raw_len, min_gran) else { return .None }
+    let eff_al = if align < min_gran { min_gran } else { align }
+    let step = if eff_al < 16 { 16 } else { eff_al }
+    let pref = linker.core.slot_capacity(want_len, eff_al)
+    let exact = linker.core.align_up(want_len, step)
+    for i in 0..slabs.len() {
+        if slabs[i].kind != kind {
+            continue
+        }
+        if pref is .Some(pc) {
+            if slab_alloc(mut slabs[i], pc, eff_al) is .Some((fo, va)) {
+                return .Some((fo, va, pc, slabs[i].fill))
+            }
+        }
+        if exact is .Some(ec) {
+            if slab_alloc(mut slabs[i], ec, eff_al) is .Some((fo, va)) {
+                return .Some((fo, va, ec, slabs[i].fill))
+            }
+        }
+        if slab_alloc(mut slabs[i], want_len, eff_al) is .Some((fo, va)) {
+            return .Some((fo, va, want_len, slabs[i].fill))
+        }
+    }
+    .None
+}
+
+priv fn is_patchable_kind(k: linker.core.AtomKind) -> bool {
+    k == .Text || k == .ReadOnly || k == .Data || k == .CustomRo
+}
+
+priv const ELF_STB_GLOBAL: u8 = 1
+priv const ELF_STB_WEAK: u8 = 2
+priv const ELF_STT_NOTYPE: u8 = 0
+priv const ELF_STT_OBJECT: u8 = 1
+priv const ELF_STT_FUNC: u8 = 2
+priv const ELF_STV_DEFAULT: u8 = 0
+priv const ELF_STV_PROTECTED: u8 = 3
+
+@inline
+priv fn sorted_u32_has(xs: [u32], v: u32) -> bool {
+    let n = xs.len()
+    if n == 1 { return xs[0] == v }
+    if n == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = xs[mid]
+        if cur == v { return true }
+        if cur < v { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn sort_smeta_edits(move edits: Vec<(u32, ShardCounts)>) -> Vec<(u32, ShardCounts)> {
+    let n = edits.len()
+    if n <= 1 { return edits }
+    let sorted = for i in 1..n {
+        if edits[i].0 < edits[i - 1].0 { break false }
+    } else {
+        true
+    }
+    if sorted { return edits }
+    let keys: Vec<IdxKey> = Vec.with_capacity(n)
+    for i in 0..n { keys.push(IdxKey { key: edits[i].0, pos: i.to_u32() }) }
+    keys.sort()
+    let out: Vec<(u32, ShardCounts)> = Vec.with_capacity(n)
+    for k in keys.view_of() { out.push(edits[k.pos.to_u64()]) }
+    out
+}
+
+priv fn push_str_append(base_len: u64, mut app: Vec<u8>, raw: [u8]) -> Option<(u32, u32)> {
+    if raw.is_empty() {
+        return .Some((0, 0))
+    }
+    if raw.len() > linker.core.MAX_NAME_BYTES || base_len > MAX_STRTAB || app.len() > MAX_STRTAB - base_len {
+        return .None
+    }
+    let cur = base_len + app.len()
+    if raw.len() > MAX_STRTAB - cur {
+        return .None
+    }
+    app.push_bytes(raw)
+    .Some((cur.to_u32(), raw.len().to_u32()))
+}
+
+@derive(Copy, Eq, Ord)
+priv struct IdxKey {
+    key: u32,
+    pos: u32,
+}
+
+priv fn sort_slot_edits(move edits: Vec<(u32, SlotRecord)>) -> Vec<(u32, SlotRecord)> {
+    let n = edits.len()
+    if n <= 1 { return edits }
+    let sorted = for i in 1..n {
+        if edits[i].0 < edits[i - 1].0 { break false }
+    } else {
+        true
+    }
+    if sorted { return edits }
+    let keys: Vec<IdxKey> = Vec.with_capacity(n)
+    for i in 0..n { keys.push(IdxKey { key: edits[i].0, pos: i.to_u32() }) }
+    keys.sort()
+    let pool: Vec<Option<(u32, SlotRecord)>> = Vec.with_capacity(n)
+    for e in move edits { pool.push(.Some(move e)) }
+    let out: Vec<(u32, SlotRecord)> = Vec.with_capacity(n)
+    for k in keys.view_of() {
+        if std.mem.replace(mut pool[k.pos.to_u64()], .None) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    out
+}
+
+priv fn sort_sym_edits(move edits: Vec<(u32, SymRecord)>) -> Vec<(u32, SymRecord)> {
+    let n = edits.len()
+    if n <= 1 { return edits }
+    let sorted = for i in 1..n {
+        if edits[i].0 < edits[i - 1].0 { break false }
+    } else {
+        true
+    }
+    if sorted { return edits }
+    let keys: Vec<IdxKey> = Vec.with_capacity(n)
+    for i in 0..n { keys.push(IdxKey { key: edits[i].0, pos: i.to_u32() }) }
+    keys.sort()
+    let pool: Vec<Option<(u32, SymRecord)>> = Vec.with_capacity(n)
+    for e in move edits { pool.push(.Some(move e)) }
+    let out: Vec<(u32, SymRecord)> = Vec.with_capacity(n)
+    for k in keys.view_of() {
+        if std.mem.replace(mut pool[k.pos.to_u64()], .None) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    out
+}
+
+@inline
+priv fn new_sym_name(sy: SymRecord, old_n_str: u64, app: [u8]) -> [u8] {
+    let lo = sy.name_off.to_u64() - old_n_str
+    app[lo..lo + sy.name_len.to_u64()]
+}
+
+/// Sort `0..new_syms.len()` strictly by name bytes in `app`, returning
+/// `.Err(.SymbolRebound)` on duplicate names. For owned `State` views, also
+/// merges into `sym_order` in O(N + k log k) without cloning `strtab`; for
+/// mapped views, callers already verified absence via `StateView.find_symbol`,
+/// so only the compact `added_sym_order` is returned.
+priv fn build_new_sym_orders(state: StateView, new_syms: [SymRecord], app: [u8]) -> Result<(Vec<u32>, Option<Vec<u32>>), FallbackReason> {
+    let old_n = state.n_syms()
+    let old_str = state.n_str()
+    if view_sym_order_len(state) != old_n {
+        return .Err(.CorruptSidecar)
+    }
+    let k = new_syms.len()
+    let nord: Vec<u32> = Vec.with_capacity(k)
+    for i in 0..k { nord.push(i.to_u32()) }
+    if k > 1 {
+        nord.sort_by { a, b =>
+            let na = new_sym_name(new_syms[a.to_u64()], old_str, app)
+            let nb = new_sym_name(new_syms[b.to_u64()], old_str, app)
+            std.bytes.cmp(na, nb)
+        }
+        for i in 1..k {
+            let na = new_sym_name(new_syms[nord[i - 1].to_u64()], old_str, app)
+            let nb = new_sym_name(new_syms[nord[i].to_u64()], old_str, app)
+            if std.bytes.cmp(na, nb) == .Equal {
+                return .Err(.SymbolRebound)
+            }
+        }
+    }
+    let .Owned { sym_order, .. } = state.backing else {
+        return .Ok((nord, .None))
+    }
+    let out: Vec<u32> = Vec.with_capacity(old_n + k)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_n && j < k {
+        let oi = sym_order[i]
+        if oi.to_u64() >= old_n { return .Err(.CorruptSidecar) }
+        let ni = nord[j]
+        let na = state.sym_name(oi.to_u64())
+        let nb = new_sym_name(new_syms[ni.to_u64()], old_str, app)
+        match std.bytes.cmp(na, nb) {
+            .Less => { out.push(oi); i += 1 }
+            .Greater => { out.push((old_n + ni.to_u64()).to_u32()); j += 1 }
+            .Equal => return .Err(.SymbolRebound),
+        }
+    }
+    while i < old_n {
+        let oi = sym_order[i]
+        if oi.to_u64() >= old_n { return .Err(.CorruptSidecar) }
+        out.push(oi)
+        i += 1
+    }
+    while j < k {
+        out.push((old_n + nord[j].to_u64()).to_u32())
+        j += 1
+    }
+    .Ok((nord, .Some(out)))
+}
+
+@inline(always)
+priv fn edge_same_key(a: DynEdge, b: DynEdge) -> bool {
+    a.shard == b.shard && a.sym_idx == b.sym_idx && a.strong == b.strong && a.imports == b.imports
+}
+
+@inline(always)
+priv fn edge_key_less(a: DynEdge, b: DynEdge) -> bool {
+    if a.shard != b.shard { return a.shard < b.shard }
+    if a.sym_idx != b.sym_idx { return a.sym_idx < b.sym_idx }
+    if a.strong != b.strong { return !a.strong }
+    !a.imports && b.imports
+}
+
+@inline(always)
+priv fn pack_dedge_sub(de: DynEdge) -> u64 {
+    let sub: u32 = (de.sym_idx << 2) | (if de.strong { 2 } else { 0 }) | (if de.imports { 1 } else { 0 })
+    (sub.to_u64() << 32) | de.src_rank.to_u64()
+}
+
+priv fn emit_dedup_shard_bucket(
+    sh: u32, mut buf: [u64], mut scratch: [u64],
+    mut hist: Vec<u32>, mut rpos: Vec<u32>, mut out: Vec<DynEdge>,
+) {
+    let bl = buf.len()
+    if bl == 0 { return }
+    if bl > 32 {
+        radix_sort_u64_hi32(mut buf, mut scratch, mut hist, mut rpos)
+    } else if bl > 1 {
+        for i in 1..bl {
+            let v = buf[i]
+            let j = i
+            while j > 0 && buf[j - 1] > v {
+                buf[j] = buf[j - 1]
+                j -= 1
+            }
+            buf[j] = v
+        }
+    }
+    let cur_sub = (buf[0] >> 32).to_u32()
+    let min_rank = (buf[0] & U32_MAX_U64).to_u32()
+    for i in 1..bl {
+        let v = buf[i]
+        let sub = (v >> 32).to_u32()
+        let rk = (v & U32_MAX_U64).to_u32()
+        if sub == cur_sub {
+            if rk < min_rank { min_rank = rk }
+        } else {
+            out.push(DynEdge {
+                shard: sh, sym_idx: cur_sub >> 2,
+                strong: (cur_sub & 2) != 0, imports: (cur_sub & 1) != 0,
+                src_rank: min_rank,
+            })
+            cur_sub = sub
+            min_rank = rk
+        }
+    }
+    out.push(DynEdge {
+        shard: sh, sym_idx: cur_sub >> 2,
+        strong: (cur_sub & 2) != 0, imports: (cur_sub & 1) != 0,
+        src_rank: min_rank,
+    })
+}
+
+priv fn dedup_dyn_edges_fallback(move raw: Vec<DynEdge>) -> Vec<DynEdge> {
+    if raw.len() > 1 { raw.sort() }
+    let out: Vec<DynEdge> = Vec.with_capacity(raw.len())
+    for de in raw.view_of() {
+        if out.is_empty() || !edge_same_key(out[out.len() - 1], de) {
+            out.push(de)
+        }
+    }
+    out
+}
+
+/// Deterministically sort `raw` by `(shard, sym_idx, strong, imports)` and
+/// deduplicate equal keys keeping the minimum `src_rank`. Uses O(N) shard
+/// bucketing plus per-shard LSD radix sort on packed `u64` keys, matching
+/// `raw.sort()` + dedup identically.
+pub fn dedup_dyn_edges(move raw: Vec<DynEdge>) -> Vec<DynEdge> {
+    let n = raw.len()
+    if n <= 1 { return raw }
+    if n <= 64 || n > U32_MAX_U64 {
+        return dedup_dyn_edges_fallback(move raw)
+    }
+    let min_sh: u32 = linker.core.NIL
+    let max_sh: u32 = 0
+    let has_non_nil = false
+    let has_nil = false
+    let strict_sorted = true
+    let rv = raw.view_of()
+    for i in 0..n {
+        let de = rv[i]
+        if de.sym_idx >= (1u32 << 30) {
+            return dedup_dyn_edges_fallback(move raw)
+        }
+        if i > 0 && strict_sorted && !edge_key_less(rv[i - 1], de) {
+            strict_sorted = false
+        }
+        if de.shard == linker.core.NIL {
+            has_nil = true
+        } else {
+            if !has_non_nil {
+                min_sh = de.shard
+                max_sh = de.shard
+                has_non_nil = true
+            } else {
+                if de.shard < min_sh { min_sh = de.shard }
+                if de.shard > max_sh { max_sh = de.shard }
+            }
+        }
+    }
+    if strict_sorted { return raw }
+    let span: u64 = if has_non_nil { (max_sh - min_sh).to_u64() + 1 } else { 0 }
+    let nb: u64 = span + (if has_nil { 1 } else { 0 })
+    let init_cap = if n <= 4096 { n } else { std.num.min(n / 2, 262_144) }
+    let out: Vec<DynEdge> = Vec.with_capacity(init_cap)
+    let hist: Vec<u32> = Vec.filled(1024, 0)
+    let rpos: Vec<u32> = Vec.filled(256, 0)
+    if nb == 1 {
+        let sh = if has_nil { linker.core.NIL } else { min_sh }
+        let packed: Vec<u64> = Vec.with_capacity(n)
+        for de in rv { packed.push(pack_dedge_sub(de)) }
+        let scratch: Vec<u64> = Vec.filled(n, 0)
+        {
+            let bsl = packed.slice_mut(0, n)
+            let ssl = scratch.slice_mut(0, n)
+            emit_dedup_shard_bucket(sh, mut bsl, mut ssl, mut hist, mut rpos, mut out)
+        }
+        return out
+    }
+    if span <= 65_536 && span <= n * 2 + 256 {
+        let cnt: Vec<u32> = Vec.filled(nb, 0)
+        for de in rv {
+            let b = if de.shard == linker.core.NIL { span } else { (de.shard - min_sh).to_u64() }
+            cnt[b] += 1
+        }
+        let off: Vec<u32> = Vec.filled(nb + 1, 0)
+        let pos: Vec<u32> = Vec.filled(nb, 0)
+        let cur: u32 = 0
+        let max_b: u64 = 0
+        for b in 0..nb {
+            off[b] = cur
+            pos[b] = cur
+            let c = cnt[b]
+            if c.to_u64() > max_b { max_b = c.to_u64() }
+            cur += c
+        }
+        off[nb] = cur
+        let packed: Vec<u64> = Vec.filled(n, 0)
+        for de in rv {
+            let b = if de.shard == linker.core.NIL { span } else { (de.shard - min_sh).to_u64() }
+            packed[pos[b].to_u64()] = pack_dedge_sub(de)
+            pos[b] += 1
+        }
+        let scratch: Vec<u64> = if max_b > 32 { Vec.filled(max_b, 0) } else { [] }
+        for b in 0..nb {
+            let lo = off[b].to_u64()
+            let hi = off[b + 1].to_u64()
+            if lo == hi { continue }
+            let sh = if b == span { linker.core.NIL } else { min_sh + b.to_u32() }
+            let bl = hi - lo
+            let bsl = packed.slice_mut(lo, hi)
+            let ssl = if bl > 32 { scratch.slice_mut(0, bl) } else { scratch.slice_mut(0, 0) }
+            emit_dedup_shard_bucket(sh, mut bsl, mut ssl, mut hist, mut rpos, mut out)
+        }
+        return out
+    }
+    // Sparse shard IDs: radix-sort `(shard << 32) | idx`, then dedup each run.
+    let ord: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { ord.push((rv[i].shard.to_u64() << 32) | i) }
+    let scratch: Vec<u64> = Vec.filled(n, 0)
+    {
+        let osl = ord.slice_mut(0, n)
+        let ssl = scratch.slice_mut(0, n)
+        radix_sort_u64_hi32(mut osl, mut ssl, mut hist, mut rpos)
+    }
+    let packed: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let sh = (ord[i] >> 32).to_u32()
+        let j = i
+        packed.clear()
+        while j < n && (ord[j] >> 32).to_u32() == sh {
+            packed.push(pack_dedge_sub(rv[ord[j] & U32_MAX_U64]))
+            j += 1
+        }
+        let bl = packed.len()
+        let bsl = packed.slice_mut(0, bl)
+        let ssl = scratch.slice_mut(0, bl)
+        emit_dedup_shard_bucket(sh, mut bsl, mut ssl, mut hist, mut rpos, mut out)
+        i = j
+    }
+    out
+}
+
+@inline(always)
+priv fn dedup_sorted_edges(move raw: Vec<DynEdge>) -> Vec<DynEdge> {
+    dedup_dyn_edges(move raw)
+}
+
+priv fn edges_eq(a: [DynEdge], b: [DynEdge]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn delta_is_empty(d: ShardDelta) -> bool {
+    d.atoms.is_empty()
+        && d.removed_slots.is_empty()
+        && d.sym_updates.is_empty()
+        && d.new_syms.is_empty()
+        && d.new_comdats.is_empty()
+        && d.replaced_shards.is_empty()
+        && d.new_dyn_edges.is_empty()
+        && d.shard_counts.is_empty()
+        && d.add_globals == 0
+        && d.add_names == 0
+        && d.add_name_bytes == 0
+}
+
+@derive(Copy, Eq, Ord)
+priv struct WriteKey {
+    file_off: u64,
+    idx: u32,
+}
+
+priv fn finalize_writes(move raw_writes: Vec<ByteWrite>, header_len: u64, image_len: u64) -> Option<(Vec<ByteWrite>, Vec<u32>, u64)> {
+    let n = raw_writes.len()
+    if n == 0 {
+        return .Some(([], [], 0))
+    }
+    let keys: Vec<WriteKey> = Vec.with_capacity(n)
+    for i in 0..n {
+        keys.push(WriteKey { file_off: raw_writes[i].file_off, idx: i.to_u32() })
+    }
+    if n > 1 {
+        keys.sort()
+    }
+    let pool: Vec<Option<ByteWrite>> = Vec.with_capacity(n)
+    for w in move raw_writes {
+        pool.push(.Some(move w))
+    }
+    let sorted: Vec<ByteWrite> = Vec.with_capacity(n)
+    let dirty: Vec<u32> = []
+    let prev_end: u64 = header_len
+    let total_bytes: u64 = 0
+    let last_pg: u64 = std.u64.MAX
+    for k in keys.view_of() {
+        let taken = std.mem.replace(mut pool[k.idx.to_u64()], .None)
+        let .Some(w) = taken else { return .None }
+        let wlen = w.data.len()
+        if wlen == 0 {
+            continue
+        }
+        if !linker.core.range_ok(image_len, w.file_off, wlen) || w.file_off < prev_end {
+            return .None
+        }
+        prev_end = w.file_off + wlen
+        total_bytes += wlen
+        let fp = w.file_off / PAGE_BYTES
+        let lp = (prev_end - 1) / PAGE_BYTES
+        let start_p = if last_pg != std.u64.MAX && fp <= last_pg { last_pg + 1 } else { fp }
+        if start_p <= lp {
+            for pg in start_p..=lp {
+                if pg <= U32_MAX_U64 {
+                    dirty.push(pg.to_u32())
+                }
+            }
+            last_pg = lp
+        }
+        sorted.push(move w)
+    }
+    .Some((sorted, dirty, total_bytes))
+}
+
+priv struct KeptEdgeSets {
+    any: Vec<u32>,
+    strong: Vec<u32>,
+    imp: Vec<u32>,
+    gc_dyn: Vec<u32>,
+    gc_loc: Vec<u32>,
+    symtab: Vec<u32>,
+}
+
+priv fn record_kept_edge(state: StateView, old_n_syms: u64, de: DynEdge, mut ks: KeptEdgeSets) {
+    if de.sym_idx.to_u64() >= old_n_syms { return }
+    let os = state.sym(de.sym_idx.to_u64())
+    if is_dyn_tag(os.tag) {
+        ks.any.push(de.sym_idx)
+        if de.imports { ks.imp.push(de.sym_idx) }
+        if de.strong {
+            ks.strong.push(de.sym_idx)
+            if os.gc_rank != linker.core.NIL && de.src_rank < os.gc_rank {
+                ks.gc_dyn.push(de.sym_idx)
+            }
+        }
+    } else {
+        if os.tracks_symtab_ref() {
+            ks.symtab.push(de.sym_idx)
+        }
+        if os.gc_rank != linker.core.NIL && de.src_rank < os.gc_rank {
+            ks.gc_loc.push(de.sym_idx)
+        }
+    }
+}
+
+priv fn sort_kept_edge_sets(mut ks: KeptEdgeSets) {
+    if ks.any.len() > 1 { ks.any.sort() }
+    if ks.strong.len() > 1 { ks.strong.sort() }
+    if ks.imp.len() > 1 { ks.imp.sort() }
+    if ks.gc_dyn.len() > 1 { ks.gc_dyn.sort() }
+    if ks.gc_loc.len() > 1 { ks.gc_loc.sort() }
+    if ks.symtab.len() > 1 { ks.symtab.sort() }
+}
+
+priv fn push_missing_u32(want: [u32], have_sorted: [u32], mut out: Vec<u32>) {
+    for ds in want {
+        if !sorted_u32_has(have_sorted, ds) { out.push(ds) }
+    }
+}
+
+priv fn collect_unsatisfied_syms(
+    d_any: [u32], d_imp: [u32], d_strong: [u32],
+    d_gc_dyn: [u32], d_gc_loc: [u32], d_symtab: [u32],
+    ks: KeptEdgeSets,
+) -> Vec<u32> {
+    let raw: Vec<u32> = []
+    push_missing_u32(d_any, ks.any.view_of(), mut raw)
+    push_missing_u32(d_imp, ks.imp.view_of(), mut raw)
+    push_missing_u32(d_strong, ks.strong.view_of(), mut raw)
+    push_missing_u32(d_gc_dyn, ks.gc_dyn.view_of(), mut raw)
+    push_missing_u32(d_gc_loc, ks.gc_loc.view_of(), mut raw)
+    push_missing_u32(d_symtab, ks.symtab.view_of(), mut raw)
+    if raw.len() <= 1 { return raw }
+    raw.sort()
+    let out: Vec<u32> = Vec.with_capacity(raw.len())
+    for x in raw.view_of() {
+        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}
+
+priv fn plan_dyn_edges(
+    state: StateView,
+    ov: PlanOverlay,
+    rep_sorted: [u32],
+    new_dyn_edges: [DynEdge],
+    any_sym_dropped: bool,
+) -> Result<DynEdgeCommit, FallbackReason> {
+    let old_n_syms = state.n_syms()
+    let total_syms = ov_sym_len(ov, state)
+    if rep_sorted.is_empty() {
+        if !new_dyn_edges.is_empty() {
+            return .Err(.DynamicSymbolChanged)
+        }
+        if any_sym_dropped && state.n_dedge() > 0 {
+            let cur = state.dedge_cursor()
+            while state.dedge_next(mut cur) is .Some(de) {
+                let si = de.sym_idx.to_u64()
+                if si >= old_n_syms { return .Err(.CorruptSidecar) }
+                if (ov.sym_flags[si] & YF_DROPPED) != 0 {
+                    return .Err(.SymbolRebound)
+                }
+            }
+        }
+        return .Ok(.Unchanged)
+    }
+
+    let new_raw: Vec<DynEdge> = Vec.with_capacity(new_dyn_edges.len())
+    for de in new_dyn_edges {
+        if de.shard == linker.core.NIL || !sorted_u32_has(rep_sorted, de.shard) || de.src_rank >= linker.core.NIL - 1 {
+            return .Err(.DynamicSymbolChanged)
+        }
+        if de.sym_idx.to_u64() >= total_syms {
+            return .Err(.UnknownSymbol)
+        }
+        let ns = ov_get_sym(ov, state, de.sym_idx.to_u64())
+        if !ns.is_live {
+            return .Err(.SymbolRebound)
+        }
+        if ns.tag == .UndefWeakDyn && de.strong {
+            return .Err(.NewSharedImport)
+        }
+        if ns.tag == .UndefWeakStatic && de.strong {
+            return .Err(.UnknownSymbol)
+        }
+        if !valid_edge(ns.tag, EdgeFlags { strong: de.strong, imports: de.imports }) {
+            return .Err(.DynamicSymbolChanged)
+        }
+        new_raw.push(de)
+    }
+    let new_rep = dedup_sorted_edges(move new_raw)
+
+    let old_rep: Vec<DynEdge> = []
+    let was_sorted = true
+    let n_old: u64 = 0
+    let used_idx = false
+    if !any_sym_dropped {
+        if view_dedge_for_shards(state, rep_sorted) is .Some(got) {
+            old_rep = move got
+            n_old = state.n_dedge()
+            used_idx = true
+        } else if state.has_lazy_error() {
+            return .Err(.CorruptSidecar)
+        }
+    }
+    if !used_idx {
+        let have_prev = false
+        let prev = DynEdge { shard: 0, sym_idx: 0, strong: false, imports: false, src_rank: 0 }
+        let cur = state.dedge_cursor()
+        while state.dedge_next(mut cur) is .Some(de) {
+            if have_prev && was_sorted && !edge_key_less(prev, de) {
+                was_sorted = false
+            }
+            have_prev = true
+            prev = de
+            n_old += 1
+            if de.shard != linker.core.NIL && sorted_u32_has(rep_sorted, de.shard) {
+                old_rep.push(de)
+            } else if any_sym_dropped {
+                let si = de.sym_idx.to_u64()
+                if si >= old_n_syms { return .Err(.CorruptSidecar) }
+                if (ov.sym_flags[si] & YF_DROPPED) != 0 {
+                    return .Err(.SymbolRebound)
+                }
+            }
+        }
+        if state.has_lazy_error() { return .Err(.CorruptSidecar) }
+    }
+    // Fast path: replaced shards emit the exact same sorted/deduped edges.
+    if was_sorted && edges_eq(old_rep.view_of(), new_rep.view_of()) {
+        return .Ok(.Unchanged)
+    }
+
+    let dropped_any: Vec<u32> = []
+    let dropped_strong: Vec<u32> = []
+    let dropped_imp: Vec<u32> = []
+    let dropped_gc_dyn: Vec<u32> = []
+    let dropped_gc_loc: Vec<u32> = []
+    let dropped_symtab: Vec<u32> = []
+    for de in old_rep.view_of() {
+        let si = de.sym_idx.to_u64()
+        if si >= old_n_syms { return .Err(.CorruptSidecar) }
+        let os = state.sym(si)
+        if is_dyn_tag(os.tag) {
+            dropped_any.push(de.sym_idx)
+            if de.imports { dropped_imp.push(de.sym_idx) }
+            if de.strong {
+                dropped_strong.push(de.sym_idx)
+                if os.gc_rank != linker.core.NIL && de.src_rank < os.gc_rank {
+                    dropped_gc_dyn.push(de.sym_idx)
+                }
+            }
+        } else {
+            if os.tracks_symtab_ref() && !(os.tag == .Synth && state.entry_sym == de.sym_idx) {
+                dropped_symtab.push(de.sym_idx)
+            }
+            if (os.owner_shard == linker.core.NIL || !sorted_u32_has(rep_sorted, os.owner_shard))
+                && os.gc_rank != linker.core.NIL && de.src_rank < os.gc_rank {
+                dropped_gc_loc.push(de.sym_idx)
+            }
+        }
+    }
+
+    if old_rep.len() > n_old { return .Err(.CorruptSidecar) }
+    let surviving = n_old - old_rep.len()
+    let .Some(new_len) = linker.core.checked_add(surviving, new_rep.len()) else {
+        return .Err(.SlotOverflow)
+    }
+    let full_kept: Vec<DynEdge> = if !was_sorted {
+        let kept_raw: Vec<DynEdge> = Vec.with_capacity(new_len)
+        let c2 = state.dedge_cursor()
+        while state.dedge_next(mut c2) is .Some(de) {
+            if de.shard == linker.core.NIL || !sorted_u32_has(rep_sorted, de.shard) {
+                kept_raw.push(de)
+            }
+        }
+        for de in new_rep.view_of() { kept_raw.push(de) }
+        dedup_sorted_edges(move kept_raw)
+    } else {
+        []
+    }
+
+    if state.has_lazy_error() { return .Err(.CorruptSidecar) }
+    if !dropped_any.is_empty() || !dropped_gc_loc.is_empty() || !dropped_symtab.is_empty() {
+        let ks = KeptEdgeSets { any: [], strong: [], imp: [], gc_dyn: [], gc_loc: [], symtab: [] }
+        // Satisfy obligations from `new_rep` first so replaced shards whose
+        // `src_rank` shifted (without losing any target obligation) avoid
+        // scanning and lazily verifying the rest of `dyn_edges` and `symbols`.
+        if was_sorted {
+            for de in new_rep.view_of() {
+                record_kept_edge(state, old_n_syms, de, mut ks)
+            }
+            if state.has_lazy_error() { return .Err(.CorruptSidecar) }
+            sort_kept_edge_sets(mut ks)
+        }
+        let need = collect_unsatisfied_syms(
+            dropped_any.view_of(), dropped_imp.view_of(), dropped_strong.view_of(),
+            dropped_gc_dyn.view_of(), dropped_gc_loc.view_of(), dropped_symtab.view_of(), ks,
+        )
+        if !need.is_empty() {
+            let nv = need.view_of()
+            let nmin = nv[0]
+            let nmax = nv[nv.len() - 1]
+            if was_sorted {
+                let c3 = state.dedge_cursor()
+                while state.dedge_next(mut c3) is .Some(de) {
+                    if de.sym_idx >= nmin && de.sym_idx <= nmax
+                        && (de.shard == linker.core.NIL || !sorted_u32_has(rep_sorted, de.shard))
+                        && sorted_u32_has(nv, de.sym_idx) {
+                        record_kept_edge(state, old_n_syms, de, mut ks)
+                    }
+                }
+            } else {
+                for de in full_kept.view_of() {
+                    if de.sym_idx >= nmin && de.sym_idx <= nmax && sorted_u32_has(nv, de.sym_idx) {
+                        record_kept_edge(state, old_n_syms, de, mut ks)
+                    }
+                }
+            }
+            if state.has_lazy_error() { return .Err(.CorruptSidecar) }
+            sort_kept_edge_sets(mut ks)
+            for ds in dropped_any.view_of() {
+                if !sorted_u32_has(ks.any.view_of(), ds) { return .Err(.DynamicSymbolChanged) }
+            }
+            for ds in dropped_imp.view_of() {
+                if !sorted_u32_has(ks.imp.view_of(), ds) { return .Err(.DynamicSymbolChanged) }
+            }
+            for ds in dropped_strong.view_of() {
+                if !sorted_u32_has(ks.strong.view_of(), ds) { return .Err(.DynamicSymbolChanged) }
+            }
+            for ds in dropped_gc_dyn.view_of() {
+                if !sorted_u32_has(ks.gc_dyn.view_of(), ds) { return .Err(.DynamicSymbolChanged) }
+            }
+            for ds in dropped_gc_loc.view_of() {
+                if !sorted_u32_has(ks.gc_loc.view_of(), ds) {
+                    return .Err(if state.is_dyn_pie { .DynamicSymbolChanged } else { .SymbolRebound })
+                }
+            }
+            for ds in dropped_symtab.view_of() {
+                if !sorted_u32_has(ks.symtab.view_of(), ds) { return .Err(.SymbolRebound) }
+            }
+        }
+    }
+    if was_sorted {
+        let shards: Vec<u32> = Vec.with_capacity(rep_sorted.len())
+        for sh in rep_sorted {
+            if sh != linker.core.NIL && (shards.is_empty() || shards[shards.len() - 1] != sh) {
+                shards.push(sh)
+            }
+        }
+        .Ok(.ReplaceShards { shards, add: move new_rep, new_len })
+    } else {
+        .Ok(.Full { edges: move full_kept })
+    }
+}
+
+/// Validate `state` header invariants and return `state.generation + 1`.
+pub fn StateView.check_header(state: StateView) -> u64 fails { FallbackReason } {
+    if state.version != STATE_VERSION {
+        fail .StateVersionMismatch
+    }
+    let th = TargetHeader {
+        target: state.target, image_len: state.image_len, header_len: state.header_len, base: state.base,
+        code_limit: state.code_limit, uuid_off: state.uuid_off,
+        ro_align: state.ro_align, rx_align: state.rx_align, rw_align: state.rw_align,
+        x86_isa_needed: state.x86_isa_needed,
+        text_shndx: state.text_shndx, rodata_shndx: state.rodata_shndx, data_shndx: state.data_shndx,
+        is_pie: state.is_pie, is_dyn_pie: state.is_dyn_pie, has_eh_hdr: state.has_eh_hdr,
+    }
+    if state.image_len > MAX_IMAGE_BYTES || state.header_len < MIN_HEADER_LEN || state.header_len > state.image_len || state.header_len > MAX_HEADER_LEN
+        || !valid_target_header(th)
+        || !valid_got_plt_vaddr(state.target, state.base, state.header_len, state.got_plt_vaddr)
+        || !valid_tls_align(state.target, state.has_tls, state.tls_align)
+        || state.next_atom_id > std.u64.MAX - MAX_SLOTS || !valid_totals(state.totals) {
+        fail .CorruptSidecar
+    }
+    if !valid_generation(state.generation) {
+        fail .GenerationMismatch
+    }
+    let .Some(next_gen) = linker.core.checked_add(state.generation, 1) else {
+        fail .GenerationMismatch
+    }
+    if !valid_generation(next_gen) {
+        fail .GenerationMismatch
+    }
+    next_gen
+}
+
+/// Validate `state` header invariants and return `state.generation + 1`.
+pub fn State.check_header(state: State) -> u64 fails { FallbackReason } {
+    state.as_view().check_header()?
+}
+
+/// Plan a relocated, multi-shard incremental patch batch against an owned
+/// `State` without cloning unchanged arenas. Delegates to `plan_batch_delta_view`.
+pub fn plan_batch_delta(state: State, delta: ShardDelta) -> DeltaOutcome {
+    plan_batch_delta_view(state.as_view(), delta)
+}
+
+/// Plan a relocated, multi-shard incremental patch batch against a `StateView`
+/// (owned or mapped v14 sidecar) without cloning unchanged arenas. Returns a
+/// `PatchPlan` plus a `StateCommit` bound to `state`'s representation (apply
+/// owned commits via `State.commit` / `apply_and_commit`; persist mapped
+/// commits via `StateView.encode_delta` / `encode_compact_par`).
+pub fn plan_batch_delta_view(state: StateView, delta: ShardDelta) -> DeltaOutcome {
+    if state.has_lazy_error() {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    let out = plan_batch_delta_view_inner(state, delta)
+    if state.has_lazy_error() {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    out
+}
+
+priv fn plan_batch_delta_view_inner(state: StateView, delta: ShardDelta) -> DeltaOutcome {
+    let next_gen = match try state.check_header() {
+        .Ok(g) => g,
+        .Err(reason) => return .FullRelink { reason },
+    }
+    let is_macho = state.target == .MachArm64
+    let is_arm64 = state.target.is_arm64()
+    if is_macho && !delta.new_comdats.is_empty() {
+        return .FullRelink { reason: .UnsupportedSection }
+    }
+    let old_n_slots = state.n_slots()
+    let old_n_syms = state.n_syms()
+    let old_n_str = state.n_str()
+    let src_is_mapped = state.is_mapped()
+    let rev_sparse = view_n_rev_drops(state) > 0
+
+    // Zero-clone fast path for an empty batch: mapped views reuse their
+    // manifest digest in O(1); owned views hash once to bind `src_digest`.
+    if delta_is_empty(delta) {
+        if state.entry_sym != linker.core.NIL && state.entry_sym.to_u64() < old_n_syms
+            && !state.sym(state.entry_sym.to_u64()).is_live {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        let commit = StateCommit {
+            src_is_mapped, rev_sparse, src_digest: view_commit_digest(state),
+            from_generation: state.generation, to_generation: next_gen,
+            target: state.target, image_len: state.image_len,
+            header_len: state.header_len, header_tag: state.header_tag,
+            code_limit: state.code_limit, uuid_off: state.uuid_off,
+            options_hash: state.options_hash,
+            plan_tag: 0, plan_tag2: 0,
+            old_n_slots, old_n_syms, old_n_revs: state.n_revs(),
+            old_n_revs_phys: view_n_revs_phys(state),
+            old_n_comdats: state.n_comdats(), old_n_dedge: state.n_dedge(),
+            old_n_str, old_n_smeta: state.n_smeta(),
+            old_next_atom_id: state.next_atom_id,
+            next_atom_id: state.next_atom_id,
+            symtab_pool: state.symtab_pool, strtab_pool: state.strtab_pool,
+            totals: state.totals, has_overlap_rev: state.has_overlap_rev,
+            slabs: state.slabs_clone(),
+            slot_edits: [], new_slots: [], sym_edits: [], new_syms: [],
+            added_sym_order: [], new_sym_order: .None, new_comdats: [], smeta_edits: [],
+            next_dyn_edges: .Unchanged, rev_drops: [], rev_slot_updates: [],
+            fresh_revs: [], strtab_append: [],
+        }
+        if !sidecar_fits_commit(state, commit, [], []) {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        let plan = empty_patch_plan(state.generation, next_gen, state.image_len)
+        let (pt1, pt2) = plan_digest(plan)
+        commit.plan_tag = pt1
+        commit.plan_tag2 = pt2
+        return .Patched { plan, commit }
+    }
+
+    let wlim = state.write_limit()
+    let next_slabs = state.slabs_clone()
+    let strtab_append: Vec<u8> = []
+    let next_atom_id = state.next_atom_id
+
+    let ov = PlanOverlay {
+        slot_flags: Vec.filled(old_n_slots, 0),
+        slot_edits: Vec.with_capacity(delta.atoms.len() + delta.removed_slots.len()),
+        new_slots: [],
+        sym_flags: Vec.filled(old_n_syms, 0),
+        sym_edits: Vec.with_capacity(delta.sym_updates.len()),
+        new_syms: Vec.with_capacity(delta.new_syms.len()),
+    }
+    let assigned: Vec<u32> = Vec.with_capacity(delta.atoms.len())
+    let atom_is_new: Vec<bool> = Vec.with_capacity(delta.atoms.len())
+    let atom_moved: Vec<bool> = Vec.with_capacity(delta.atoms.len())
+    let wipes: Vec<(u64, u64, u64, u8, linker.core.AtomKind)> = []
+    let atoms_moved: u64 = 0
+    let atoms_added: u64 = 0
+    let need_full: Vec<u32> = []
+    let eh_touched: Vec<u32> = []
+    let any_resized = false
+    let any_shrunk = false
+
+    // Phase 1: validate and place updated/new atoms, mark removed slots.
+    for di in 0..delta.atoms.len() {
+        let da = delta.atoms[di]
+        if da.kind == .TlsData || da.kind == .TlsBss {
+            return .FullRelink { reason: .TlsLayoutChanged }
+        }
+        if !is_patchable_kind(da.kind) {
+            return .FullRelink { reason: .UnsupportedSection }
+        }
+        let .Some(al) = linker.core.norm_align(da.align, linker.core.MAX_ALIGN) else {
+            return .FullRelink { reason: .AlignmentIncreased }
+        }
+        let alloc_al = if is_arm64 && da.kind == .Text && al < 4 { 4 } else { al }
+        if da.slot_idx != linker.core.NIL {
+            let si = da.slot_idx.to_u64()
+            if si >= old_n_slots || (ov.slot_flags[si] & SF_UPDATED) != 0 {
+                return .FullRelink { reason: .UnknownAtom }
+            }
+            let rec = state.slot(si)
+            if !rec.alive {
+                return .FullRelink { reason: .UnknownAtom }
+            }
+            if rec.kind != da.kind {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+            if !pie_align_ok(state.is_pie, state.target, state.seg_align_for(da.kind), al, rec.align) {
+                return .FullRelink { reason: .AlignmentIncreased }
+            }
+            if !linker.core.range_ok(wlim, rec.file_off, rec.capacity) {
+                return .FullRelink { reason: .ImageSizeMismatch }
+            }
+            ov.slot_flags[si] = ov.slot_flags[si] | SF_UPDATED
+            if da.bytes.len() != rec.used {
+                any_resized = true
+                if da.bytes.len() < rec.used { any_shrunk = true }
+                if !is_macho && state.eh_size > 0 { eh_touched.push(rec.shard) }
+            }
+            let nrec = rec.clone()
+            if da.bytes.len() <= rec.capacity && (rec.vaddr % al) == 0 {
+                if al > nrec.align { nrec.align = al }
+                nrec.used = da.bytes.len()
+                nrec.pinned = rec.pinned
+                ov.slot_edits.push((da.slot_idx, move nrec))
+                assigned.push(da.slot_idx)
+                atom_is_new.push(false)
+                atom_moved.push(false)
+            } else {
+                if rec.pinned {
+                    return .FullRelink {
+                        reason: if da.bytes.len() > rec.capacity { .SlotOverflow } else { .AlignmentIncreased },
+                    }
+                }
+                let .Some(sk) = slab_kind_for_target(state.target, da.kind) else {
+                    return .FullRelink { reason: .SlotOverflow }
+                }
+                let .Some((nfo, nva, ncap, nfill)) = alloc_from_slabs(mut next_slabs, state.target, sk, da.bytes.len(), alloc_al) else {
+                    return .FullRelink { reason: .SlotOverflow }
+                }
+                if !linker.core.range_ok(wlim, nfo, ncap) {
+                    return .FullRelink { reason: .ImageSizeMismatch }
+                }
+                wipes.push((rec.file_off, rec.capacity, rec.tag, rec.fill, rec.kind))
+                nrec.file_off = nfo
+                nrec.vaddr = nva
+                nrec.used = da.bytes.len()
+                nrec.capacity = ncap
+                nrec.align = al
+                nrec.fill = nfill
+                nrec.pinned = false
+                ov.slot_edits.push((da.slot_idx, move nrec))
+                ov.slot_flags[si] = ov.slot_flags[si] | SF_MOVED
+                atoms_moved += 1
+                need_full.push(rec.shard)
+                if !is_macho && state.eh_size > 0 { eh_touched.push(rec.shard) }
+                assigned.push(da.slot_idx)
+                atom_is_new.push(false)
+                atom_moved.push(true)
+            }
+        } else {
+            if !pie_align_ok(state.is_pie, state.target, state.seg_align_for(da.kind), al, 0) {
+                return .FullRelink { reason: .AlignmentIncreased }
+            }
+            if !is_macho && state.eh_size > 0 { eh_touched.push(da.shard) }
+            let .Some(sk) = slab_kind_for_target(state.target, da.kind) else {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            let .Some((nfo, nva, ncap, nfill)) = alloc_from_slabs(mut next_slabs, state.target, sk, da.bytes.len(), alloc_al) else {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            if !linker.core.range_ok(wlim, nfo, ncap) || ov_slot_len(ov, state) >= MAX_SLOTS || next_atom_id >= std.u64.MAX - MAX_SLOTS || da.name.len() > linker.core.MAX_NAME_BYTES {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            let .Some((no, nl)) = push_str_append(old_n_str, mut strtab_append, da.name.view_of()) else {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            let nsi = ov_slot_len(ov, state).to_u32()
+            ov.new_slots.push(SlotRecord {
+                id: StableAtomId { raw: next_atom_id },
+                file_off: nfo, vaddr: nva, used: da.bytes.len(), capacity: ncap,
+                align: al, tag: 0, tag2: 0, shard: da.shard, dup_ord: da.dup_ord,
+                name_off: no, name_len: nl, fill: nfill, kind: da.kind,
+                alive: true, pinned: false,
+            })
+            next_atom_id += 1
+            atoms_added += 1
+            assigned.push(nsi)
+            atom_is_new.push(true)
+            atom_moved.push(false)
+        }
+    }
+
+    let any_removed = !delta.removed_slots.is_empty()
+    for rs in delta.removed_slots.view_of() {
+        let ri = rs.to_u64()
+        if ri >= old_n_slots || (ov.slot_flags[ri] & (SF_UPDATED | SF_REMOVED)) != 0 {
+            return .FullRelink { reason: .UnknownAtom }
+        }
+        let rec = state.slot(ri)
+        if !rec.alive {
+            return .FullRelink { reason: .UnknownAtom }
+        }
+        if rec.pinned {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        ov.slot_flags[ri] = ov.slot_flags[ri] | SF_REMOVED
+        need_full.push(rec.shard)
+        if !is_macho && state.eh_size > 0 { eh_touched.push(rec.shard) }
+        let nrec = rec.clone()
+        nrec.alive = false
+        nrec.pinned = false
+        nrec.used = 0
+        ov.slot_edits.push((rs, move nrec))
+        wipes.push((rec.file_off, rec.capacity, rec.tag, rec.fill, rec.kind))
+    }
+    ov.slot_edits = sort_slot_edits(std.mem.take(mut ov.slot_edits))
+
+    let n_fixed = state.n_fixed()
+    if !eh_touched.is_empty() && n_fixed > 0 {
+        if eh_touched.len() > 1 { eh_touched.sort() }
+        for fi in 0..n_fixed {
+            let fa = state.fixed(fi)
+            if fa.kind == .EhFrame && fa.size > 0 && sorted_u32_has(eh_touched.view_of(), fa.shard) {
+                return .FullRelink { reason: .UnsupportedSection }
+            }
+        }
+    }
+
+    let rep_sorted = delta.replaced_shards.clone()
+    if rep_sorted.len() > 1 { rep_sorted.sort() }
+
+    // Phase 2: update existing symbols and append new symbols.
+    let any_sym_moved = false
+    let any_sym_dropped = false
+    let any_sym_slot_changed = false
+    for su in delta.sym_updates.view_of() {
+        let si = su.sym_idx.to_u64()
+        if si >= old_n_syms {
+            return .FullRelink { reason: .UnknownSymbol }
+        }
+        if (ov.sym_flags[si] & YF_TOUCHED) != 0 {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        ov.sym_flags[si] = ov.sym_flags[si] | YF_TOUCHED
+        let os = state.sym(si)
+        let ns = os.clone()
+        let new_slot = if su.delta_atom != linker.core.NIL {
+            if su.delta_atom.to_u64() >= assigned.len() { return .FullRelink { reason: .UnknownAtom } }
+            assigned[su.delta_atom.to_u64()]
+        } else {
+            su.slot
+        }
+        if su.owner_shard != linker.core.NIL && su.owner_shard != os.owner_shard {
+            let onm = state.str_at(os.name_off, os.name_len)
+            if os.owner_shard == linker.core.NIL || os.tag != .DefGlobal || os.vis != .Default || os.from_archive || os.pinned
+                || state.may_match_dso_dyn(onm) || state.may_match_dead_sym(onm) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if !sorted_u32_has(rep_sorted.view_of(), os.owner_shard) || !sorted_u32_has(rep_sorted.view_of(), su.owner_shard) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            ns.owner_shard = su.owner_shard
+        }
+        if su.is_live {
+            if su.gc_rank == linker.core.NIL - 1 {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+            if !os.is_live && os.pinned {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if os.is_live && (os.slot == linker.core.NIL) != (new_slot == linker.core.NIL) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if !os.is_live && (new_slot == linker.core.NIL || (os.tag != .DefGlobal && os.tag != .DefWeak)) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if new_slot != linker.core.NIL && os.tag != .DefGlobal && os.tag != .DefWeak && os.tag != .Common {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            ns.is_live = true
+            ns.gc_rank = su.gc_rank
+            ns.size = su.size
+            ns.slot = new_slot
+            ns.slot_off = su.slot_off
+            if new_slot != linker.core.NIL {
+                if new_slot.to_u64() >= ov_slot_len(ov, state) {
+                    return .FullRelink { reason: .UnknownAtom }
+                }
+                let nsl = ov_get_slot(ov, state, new_slot.to_u64())
+                if !nsl.alive {
+                    return .FullRelink { reason: .UnknownAtom }
+                }
+                if su.slot_off > nsl.used {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                let .Some(nva) = linker.core.checked_add(nsl.vaddr, su.slot_off) else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                ns.vaddr = nva
+            }
+        } else {
+            if os.is_live && (os.slot == linker.core.NIL || os.pinned || os.is_tls || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL || os.tpgot_slot != linker.core.NIL) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            ns.is_live = false
+            ns.gc_rank = linker.core.NIL
+            ns.size = 0
+            ns.slot = linker.core.NIL
+            ns.slot_off = 0
+            ns.vaddr = 0
+        }
+        ov.sym_edits.push((su.sym_idx, move ns))
+    }
+    if atoms_moved > 0 || any_removed || any_shrunk {
+        for si in 0..old_n_syms {
+            if (ov.sym_flags[si] & YF_TOUCHED) != 0 { continue }
+            let (os_live, os_slot, os_soff) = view_sym_live_slot_off(state, si)
+            if !os_live || os_slot == linker.core.NIL || os_slot.to_u64() >= old_n_slots { continue }
+            let slu = os_slot.to_u64()
+            let sf = ov.slot_flags[slu]
+            if sf == 0 { continue }
+            if (sf & SF_REMOVED) != 0 {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            let nsl = ov_get_slot(ov, state, slu)
+            if os_soff > nsl.used {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if (sf & SF_MOVED) != 0 {
+                let .Some(nva) = linker.core.checked_add(nsl.vaddr, os_soff) else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                let ns = state.sym(si)
+                ns.vaddr = nva
+                ov.sym_flags[si] = ov.sym_flags[si] | YF_TOUCHED
+                ov.sym_edits.push((si.to_u32(), move ns))
+            }
+        }
+    }
+    ov.sym_edits = sort_sym_edits(std.mem.take(mut ov.sym_edits))
+
+    if state.entry_sym != linker.core.NIL && state.entry_sym.to_u64() < old_n_syms
+        && ov.sym_flags[state.entry_sym.to_u64()] == 0
+        && !state.sym(state.entry_sym.to_u64()).is_live {
+        return .FullRelink { reason: .SymbolRebound }
+    }
+
+    let has_symtab = state.symtab_pool.cap > 0
+    let raw_writes: Vec<ByteWrite> = []
+    for ei in 0..ov.sym_edits.len() {
+        let si_u = ov.sym_edits[ei].0
+        let si = si_u.to_u64()
+        let os = state.sym(si)
+        let ns = ov.sym_edits[ei].1
+        if ns.owner_shard != os.owner_shard {
+            if os.owner_shard != linker.core.NIL { need_full.push(os.owner_shard) }
+            if ns.owner_shard != linker.core.NIL { need_full.push(ns.owner_shard) }
+        }
+        if os.is_live && (!ns.is_live || ns.slot != os.slot || ns.vaddr != os.vaddr || ns.owner_shard != os.owner_shard) {
+            if os.slot != linker.core.NIL && os.slot.to_u64() < old_n_slots {
+                need_full.push(state.slot_shard(os.slot.to_u64()))
+            }
+            if os.owner_shard != linker.core.NIL {
+                need_full.push(os.owner_shard)
+            }
+        }
+        if ns.vaddr != os.vaddr {
+            ov.sym_flags[si] = ov.sym_flags[si] | YF_MOVED
+            any_sym_moved = true
+        }
+        if os.is_live && !ns.is_live {
+            ov.sym_flags[si] = ov.sym_flags[si] | YF_DROPPED
+            any_sym_dropped = true
+        }
+        if ns.slot != os.slot {
+            ov.sym_flags[si] = ov.sym_flags[si] | YF_SLOT_CHG
+            any_sym_slot_changed = true
+        }
+        if is_macho {
+            if (os.export_dyn || os.vis == .Default) && (ns.is_live != os.is_live || ns.vaddr != os.vaddr || ns.slot != os.slot) {
+                return .FullRelink { reason: .DynamicSymbolChanged }
+            }
+            if os.kind == .Func && (ns.vaddr != os.vaddr || ns.is_live != os.is_live) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if os.is_live && ns.is_live
+                && (os.pinned || os.got_slot != linker.core.NIL || os.plt_stub != linker.core.NIL)
+                && (ns.vaddr != os.vaddr || ns.slot != os.slot) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if !os.is_live && ns.is_live && has_symtab {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+        } else {
+            if os.export_dyn && (!ns.is_live || ns.slot != os.slot || ns.vaddr != os.vaddr || ns.size != os.size) {
+                return .FullRelink { reason: .DynamicSymbolChanged }
+            }
+            // On ElfArm64, `pinned` also marks targets of unpatchable ARM64
+            // relocations (such as ADR_PREL_PG_HI21_NC or mismatched
+            // opcode/alignment/shift). Block moves of pinned live
+            // symbols (including in-slot offset shifts); GOT-bearing unpinned
+            // symbols remain movable via .got / .rela.dyn RevRelocs.
+            if state.target == .ElfArm64 && os.is_live && ns.is_live && os.pinned
+                && (ns.vaddr != os.vaddr || ns.slot != os.slot) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+        }
+        if state.entry_sym == si_u && (!ns.is_live || ns.vaddr != os.vaddr) {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        if os.is_live && !ns.is_live && os.symtab_off != 0 {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        if !os.is_live && ns.is_live && has_symtab && os.symtab_off == 0 {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        if os.symtab_off != 0 && os.is_live && ns.is_live && os.slot != linker.core.NIL && ns.slot != linker.core.NIL {
+            let ok = state.slot(os.slot.to_u64()).kind
+            let nk = ov_get_slot(ov, state, ns.slot.to_u64()).kind
+            let shared_shndx = ok == .Text || ok == .ReadOnly || ok == .Data
+            let omoved = (ov.slot_flags[os.slot.to_u64()] & SF_MOVED) != 0
+            if ok != nk || (!shared_shndx && (os.slot != ns.slot || omoved)) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+        }
+        if is_macho {
+            if os.symtab_off != 0 && os.is_live && ns.is_live && ns.vaddr != os.vaddr {
+                if os.is_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+                if os.vis != .Hidden || os.export_dyn || os.kind == .Func || os.slot == linker.core.NIL || ns.slot == linker.core.NIL {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                let ok = state.slot(os.slot.to_u64()).kind
+                let nk = ov_get_slot(ov, state, ns.slot.to_u64()).kind
+                if ok != nk || (ok != .ReadOnly && ok != .Data) {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                if os.symtab_off < state.header_len || !linker.core.range_ok(wlim, os.symtab_off, MACHO_SYM_BYTES) {
+                    return .FullRelink { reason: .CorruptSidecar }
+                }
+                raw_writes.push(u64_write(os.symtab_off + 8, os.vaddr, ns.vaddr))
+            }
+        } else if os.symtab_off != 0 && os.is_live && ns.is_live && (ns.vaddr != os.vaddr || ns.size != os.size) {
+            if os.is_tls { return .FullRelink { reason: .TlsLayoutChanged } }
+            if os.symtab_off < state.header_len || !linker.core.range_ok(wlim, os.symtab_off, ELF_SYM_BYTES) {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+            let old_b: Vec<u8> = Vec.with_capacity(16)
+            old_b.push_u64_le(os.vaddr)
+            old_b.push_u64_le(os.size)
+            let new_b: Vec<u8> = Vec.with_capacity(16)
+            new_b.push_u64_le(ns.vaddr)
+            new_b.push_u64_le(ns.size)
+            raw_writes.push(ByteWrite { file_off: os.symtab_off + 8, expected_tag: window_tag(old_b.view_of()), data: move new_b })
+        }
+    }
+
+    if !need_full.is_empty() {
+        if need_full.len() > 1 { need_full.sort() }
+        let cand = state.shard_slots(need_full.view_of())
+        if state.has_lazy_error() {
+            return .FullRelink { reason: .CorruptSidecar }
+        }
+        for si_u in cand.view_of() {
+            let si = si_u.to_u64()
+            if (ov.slot_flags[si] & (SF_UPDATED | SF_REMOVED)) == 0
+                && state.slot_shard_alive(si).1 {
+                return .FullRelink { reason: .InputsChanged }
+            }
+        }
+    }
+
+    let next_symtab_pool = state.symtab_pool
+    let next_strtab_pool = state.strtab_pool
+    let sym_app: Vec<u8> = []
+    let str_app: Vec<u8> = []
+    let added_sym_order: Vec<u32> = []
+    let new_sym_order: Option<Vec<u32>> = .None
+    if !delta.new_syms.is_empty() {
+        for ns in delta.new_syms.view_of() {
+            if ns.kind == .Tls {
+                return .FullRelink { reason: .TlsLayoutChanged }
+            }
+            if (ns.tag != .DefGlobal && ns.tag != .DefWeak) || ns.name.is_empty() {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if ns.gc_rank == linker.core.NIL - 1 {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+            if ns.name.len() > linker.core.MAX_NAME_BYTES {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            if std.bytes.find_byte_opt(ns.name.view_of(), 0) is .Some(_) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if is_macho {
+                if ns.vis == .Default {
+                    return .FullRelink { reason: .DynamicSymbolChanged }
+                }
+                if ns.vis != .Hidden || ns.kind == .Func || (ns.is_live && has_symtab) || is_macho_reserved_name(ns.name.view_of()) {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            }
+            if state.find_symbol(ns.name.view_of()) != linker.core.NIL
+                || linker.core.is_reserved_def_name(ns.name.view_of(), state.is_pie)
+                || state.may_match_dead_sym(ns.name.view_of()) {
+                return .FullRelink { reason: .SymbolRebound }
+            }
+            if state.may_match_dso_dyn(ns.name.view_of()) {
+                return .FullRelink { reason: .DynamicSymbolChanged }
+            }
+            if ov_sym_len(ov, state) >= MAX_SYMS {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            let sl = if ns.is_live && ns.delta_atom != linker.core.NIL {
+                if ns.delta_atom.to_u64() >= assigned.len() { return .FullRelink { reason: .UnknownAtom } }
+                assigned[ns.delta_atom.to_u64()]
+            } else {
+                linker.core.NIL
+            }
+            let soff: u64 = if ns.is_live { ns.slot_off } else { 0 }
+            let va: u64 = if ns.is_live {
+                if sl == linker.core.NIL { return .FullRelink { reason: .UnknownAtom } }
+                let srec = ov_get_slot(ov, state, sl.to_u64())
+                if !srec.alive { return .FullRelink { reason: .UnknownAtom } }
+                if soff > srec.used { return .FullRelink { reason: .SymbolRebound } }
+                let .Some(v) = linker.core.checked_add(srec.vaddr, soff) else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                v
+            } else {
+                0
+            }
+            let new_st_off: u64 = 0
+            if ns.is_live && has_symtab {
+                if (ns.vis != .Default && ns.vis != .Protected) || (ns.tag != .DefGlobal && ns.tag != .DefWeak) {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                let shndx: u16 = match ov_get_slot(ov, state, sl.to_u64()).kind {
+                    .Text => state.text_shndx,
+                    .ReadOnly => state.rodata_shndx,
+                    .Data => state.data_shndx,
+                    _ => 0,
+                }
+                if shndx == 0 {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+                let need_str = ns.name.len() + 1
+                if next_symtab_pool.used > next_symtab_pool.cap
+                    || next_strtab_pool.used > next_strtab_pool.cap
+                    || next_symtab_pool.cap - next_symtab_pool.used < ELF_SYM_BYTES
+                    || next_strtab_pool.cap - next_strtab_pool.used < need_str
+                    || next_strtab_pool.used > U32_MAX_U64 {
+                    return .FullRelink { reason: .SlotOverflow }
+                }
+                let bind: u8 = if ns.tag == .DefWeak { ELF_STB_WEAK } else { ELF_STB_GLOBAL }
+                let st_type: u8 = match ns.kind {
+                    .Data => ELF_STT_OBJECT,
+                    .Func => ELF_STT_FUNC,
+                    _ => ELF_STT_NOTYPE,
+                }
+                let st_other: u8 = if ns.vis == .Protected { ELF_STV_PROTECTED } else { ELF_STV_DEFAULT }
+                new_st_off = next_symtab_pool.off + next_symtab_pool.used
+                sym_app.push_u32_le(next_strtab_pool.used.to_u32())
+                sym_app.push((bind << 4) | (st_type & 0x0F))
+                sym_app.push(st_other)
+                sym_app.push_u16_le(shndx)
+                sym_app.push_u64_le(va)
+                sym_app.push_u64_le(ns.size)
+                str_app.push_bytes(ns.name.view_of())
+                str_app.push(0)
+                next_symtab_pool.used += ELF_SYM_BYTES
+                next_strtab_pool.used += need_str
+            }
+            let .Some((no, nl)) = push_str_append(old_n_str, mut strtab_append, ns.name.view_of()) else {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            ov.new_syms.push(SymRecord {
+                vaddr: va, size: ns.size, slot_off: soff, symtab_off: new_st_off,
+                name_off: no, name_len: nl, slot: sl, owner_shard: ns.owner_shard,
+                got_slot: linker.core.NIL, tpgot_slot: linker.core.NIL, plt_stub: linker.core.NIL,
+                tag: ns.tag, vis: ns.vis, kind: ns.kind,
+                is_tls: false, export_dyn: false, is_live: ns.is_live,
+                from_archive: false, pinned: false,
+                gc_rank: if ns.is_live { ns.gc_rank } else { linker.core.NIL },
+            })
+        }
+        match build_new_sym_orders(state, ov.new_syms.view_of(), strtab_append.view_of()) {
+            .Ok((aord, mord)) => { added_sym_order = move aord; new_sym_order = move mord }
+            .Err(reason) => return .FullRelink { reason },
+        }
+        if !sym_app.is_empty() {
+            let sym_tag = fill_window_tag(sym_app.len(), 0)
+            let str_tag = fill_window_tag(str_app.len(), 0)
+            raw_writes.push(ByteWrite { file_off: state.symtab_pool.off + state.symtab_pool.used, expected_tag: sym_tag, data: move sym_app })
+            raw_writes.push(ByteWrite { file_off: state.strtab_pool.off + state.strtab_pool.used, expected_tag: str_tag, data: move str_app })
+            raw_writes.push(u64_write(state.symtab_pool.sh_size_off, state.symtab_pool.used, next_symtab_pool.used))
+            raw_writes.push(u64_write(state.strtab_pool.sh_size_off, state.strtab_pool.used, next_strtab_pool.used))
+        }
+    }
+
+    // Phase 3: relocate `delta.atoms` and elide writes for byte-identical slots.
+    let plan_alloc: u64 = 0
+    let fresh_revs: Vec<RevReloc> = []
+    let next_has_overlap_rev = state.has_overlap_rev
+    let atoms_written: u64 = 0
+    for di in 0..delta.atoms.len() {
+        let fr_before = fresh_revs.len()
+        let da = delta.atoms[di]
+        let si = assigned[di].to_u64()
+        let rec = ov_get_slot(ov, state, si).clone()
+        if rec.capacity > wlim {
+            return .FullRelink { reason: .CorruptSidecar }
+        }
+        if rec.capacity > MAX_PLAN_WRITE_BYTES - plan_alloc {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        plan_alloc += rec.capacity
+        let buf = make_fill_buf(state.target, rec.kind, rec.file_off, rec.capacity, rec.fill)
+        if !da.bytes.is_empty() {
+            buf.copy_from_slice(0, da.bytes.view_of(), 0, da.bytes.len())
+        }
+        for or in da.relocs.view_of() {
+            let is_sub = or.kind == .Sub32 || or.kind == .Sub64
+            if !rev_kind_ok_for_target(state.target, or.kind) || or.kind == .RelaAddend64 || is_sub != (or.sub is .Some(_)) {
+                return .FullRelink { reason: .UnsupportedReloc }
+            }
+            if !linker.core.range_ok(da.bytes.len(), or.off, or.kind.width()) {
+                return .FullRelink { reason: .RelocOverflow }
+            }
+            let (s_va, t_slot, t_sym, t_off, t_img) = match try resolve_target_ov(or.target, state, ov, assigned.view_of(), or.kind == .Abs64) {
+                .Ok(v) => v,
+                .Err(reason) => return .FullRelink { reason },
+            }
+            let (sub_va, sub_slot, sub_off, sub_img): (u64, u32, u64, bool) = match or.sub {
+                .None => (0, linker.core.NIL, 0, false),
+                .Some(st) => {
+                    if (st is .Sym) || (st is .NewSym) {
+                        return .FullRelink { reason: .UnsupportedReloc }
+                    }
+                    match try resolve_target_ov(st, state, ov, assigned.view_of(), false) {
+                        .Ok((sv, ss, _, so, si_img)) => (sv, ss, so, si_img),
+                        .Err(reason) => return .FullRelink { reason },
+                    }
+                }
+            }
+            if state.is_pie {
+                match or.kind {
+                    .Abs64 => if t_img { return .FullRelink { reason: .DynRelocChanged } },
+                    .Abs32 | .Abs32S => if t_img { return .FullRelink { reason: .UnsupportedReloc } },
+                    .Pc32 | .Pc64 | .Arm64Branch26 | .Arm64Adrp | .Arm64PageOff12 | .Arm64Adr | .Arm64CondBr19 | .Arm64TstBr14 => if !t_img { return .FullRelink { reason: .UnsupportedReloc } },
+                    .Sub32 | .Sub64 => if t_img != sub_img { return .FullRelink { reason: .UnsupportedReloc } },
+                    .RelaAddend64 => return .FullRelink { reason: .UnsupportedReloc },
+                }
+            }
+            let .Some(p_va) = linker.core.checked_add(rec.vaddr, or.off) else {
+                return .FullRelink { reason: .RelocOverflow }
+            }
+            let tmpl: u32 = if is_arm64_rev_kind(or.kind) {
+                if ((rec.file_off + or.off) & 3) != 0 || (p_va & 3) != 0 {
+                    return .FullRelink { reason: if (rec.file_off & 3) != 0 { .AlignmentIncreased } else { .RelocOverflow } }
+                }
+                let raw_insn = std.bytes.load_u32_le(buf.view_of(), or.off)
+                let .Some(t) = arm64_insn_template(or.kind, raw_insn) else {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                t
+            } else {
+                0
+            }
+            if !write_reloc_into(mut buf, or.off, state.target, or.kind, tmpl, s_va, or.addend, p_va, sub_va) {
+                return .FullRelink { reason: .RelocOverflow }
+            }
+            let whole_shard = sorted_u32_has(rep_sorted.view_of(), rec.shard)
+            let t_same = t_slot == linker.core.NIL || ov_get_slot(ov, state, t_slot.to_u64()).shard == rec.shard
+            let s_same = sub_slot == linker.core.NIL || ov_get_slot(ov, state, sub_slot.to_u64()).shard == rec.shard
+            if (t_slot != linker.core.NIL || sub_slot != linker.core.NIL) && !(whole_shard && t_same && s_same) {
+                let t_base = if t_sym != linker.core.NIL { 0 } else if t_slot != linker.core.NIL { t_off } else { s_va }
+                let sub_base = if sub_slot != linker.core.NIL { sub_off } else { sub_va }
+                let .Some(eff_add) = linker.core.WideDelta.eval(t_base, or.addend, sub_base).to_i64() else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                fresh_revs.push(RevReloc {
+                    file_off: rec.file_off + or.off, vaddr: p_va, addend: eff_add,
+                    src_slot: assigned[di], target_slot: t_slot, target_sym: t_sym,
+                    sub_slot, insn: tmpl, kind: or.kind,
+                })
+            }
+        }
+        if !next_has_overlap_rev && fresh_revs.len() > fr_before && da.relocs.len() > 1 {
+            next_has_overlap_rev = out_relocs_overlap(da.relocs.view_of())
+        }
+        let t1 = window_tag(buf.view_of())
+        let t2 = window_tag2(buf.view_of())
+        let is_new = atom_is_new[di]
+        let moved = atom_moved[di]
+        let old_tag: u64 = 0
+        if !is_new && !moved {
+            let old_rec = state.slot(si)
+            if da.bytes.len() == old_rec.used && t1 == old_rec.tag && t2 == old_rec.tag2 {
+                continue
+            }
+            old_tag = old_rec.tag
+        }
+        let exp_tag = if is_new || moved {
+            fill_window_tag_for(state.target, rec.kind, rec.file_off, rec.capacity, rec.fill)
+        } else {
+            old_tag
+        }
+        if is_new {
+            let ni = si - old_n_slots
+            ov.new_slots[ni].used = da.bytes.len()
+            ov.new_slots[ni].tag = t1
+            ov.new_slots[ni].tag2 = t2
+        } else if find_slot_edit(ov.slot_edits.view_of(), si.to_u32()) is .Some(ei) {
+            ov.slot_edits[ei].1.used = da.bytes.len()
+            ov.slot_edits[ei].1.tag = t1
+            ov.slot_edits[ei].1.tag2 = t2
+        }
+        raw_writes.push(ByteWrite { file_off: rec.file_off, expected_tag: exp_tag, data: move buf })
+        atoms_written += 1
+    }
+
+    for wp in wipes.view_of() {
+        if wp.1 > wlim {
+            return .FullRelink { reason: .CorruptSidecar }
+        }
+        if wp.1 > MAX_PLAN_WRITE_BYTES - plan_alloc {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        plan_alloc += wp.1
+        let wbuf = make_fill_buf(state.target, wp.4, wp.0, wp.1, wp.3)
+        raw_writes.push(ByteWrite { file_off: wp.0, expected_tag: wp.2, data: move wbuf })
+    }
+
+    // Phase 4: scan reverse relocations read-only; record drops, target_slot
+    // updates, and caller patch writes without cloning `state.rev_relocs`.
+    let need_rev_check = atoms_moved > 0 || any_sym_moved || any_removed || any_sym_dropped || any_sym_slot_changed || (any_resized && state.eh_size > 0)
+    let has_slot_edits = !ov.slot_edits.is_empty()
+    let rev_drops: Vec<u32> = []
+    let rev_slot_updates: Vec<(u32, u32)> = []
+    let retag_seen: Vec<bool> = if atoms_moved > 0 || any_sym_moved { Vec.filled(old_n_slots, false) } else { [] }
+    let retag_slots: Vec<u32> = []
+    let rev_patched: u64 = 0
+
+    let npd = view_n_rev_drops(state)
+    let n_revs_phys = view_n_revs_phys(state)
+    if has_slot_edits && !need_rev_check {
+        let sf = ov.slot_flags.view_of()
+        let mask = SF_UPDATED | SF_REMOVED
+        if !view_collect_rev_drops_indexed(state, ov.slot_edits.view_of(), sf, mask, mut rev_drops) {
+            let pdi: u64 = 0
+            let next_pd: u64 = if npd > 0 { view_rev_drop_at(state, 0).to_u64() } else { std.u64.MAX }
+            for ri in 0..n_revs_phys {
+                if ri == next_pd {
+                    pdi += 1
+                    next_pd = if pdi < npd { view_rev_drop_at(state, pdi).to_u64() } else { std.u64.MAX }
+                    continue
+                }
+                let ss = view_rev_src_slot_phys(state, ri).to_u64()
+                if ss < old_n_slots && (sf[ss] & mask) != 0 {
+                    rev_drops.push(ri.to_u32())
+                }
+                if state.has_lazy_error() {
+                    return .FullRelink { reason: .CorruptSidecar }
+                }
+            }
+        }
+        if state.has_lazy_error() {
+            return .FullRelink { reason: .CorruptSidecar }
+        }
+    } else if need_rev_check {
+        let pdi: u64 = 0
+        let next_pd: u64 = if npd > 0 { view_rev_drop_at(state, 0).to_u64() } else { std.u64.MAX }
+        for ri in 0..n_revs_phys {
+            if ri == next_pd {
+                pdi += 1
+                next_pd = if pdi < npd { view_rev_drop_at(state, pdi).to_u64() } else { std.u64.MAX }
+                continue
+            }
+            let rr = view_rev_phys(state, ri)
+            if state.has_lazy_error() { return .FullRelink { reason: .CorruptSidecar } }
+            if has_slot_edits && rr.src_slot != linker.core.NIL {
+                let ss = rr.src_slot.to_u64()
+                if ss < old_n_slots && (ov.slot_flags[ss] & (SF_UPDATED | SF_REMOVED)) != 0 {
+                    rev_drops.push(ri.to_u32())
+                    continue
+                }
+            }
+            if !need_rev_check { continue }
+            if rr.target_sym != linker.core.NIL {
+                let ts = rr.target_sym.to_u64()
+                if ts >= old_n_syms { return .FullRelink { reason: .CorruptSidecar } }
+                if (ov.sym_flags[ts] & YF_DROPPED) != 0 {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            } else if rr.target_slot != linker.core.NIL {
+                let tsl = rr.target_slot.to_u64()
+                if tsl >= old_n_slots { return .FullRelink { reason: .CorruptSidecar } }
+                if (ov.slot_flags[tsl] & SF_REMOVED) != 0 {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            }
+            if rr.sub_slot != linker.core.NIL {
+                let sbl = rr.sub_slot.to_u64()
+                if sbl >= old_n_slots { return .FullRelink { reason: .CorruptSidecar } }
+                if (ov.slot_flags[sbl] & SF_REMOVED) != 0 {
+                    return .FullRelink { reason: .SymbolRebound }
+                }
+            }
+            let t_chg = if rr.target_sym != linker.core.NIL {
+                (ov.sym_flags[rr.target_sym.to_u64()] & YF_MOVED) != 0
+            } else {
+                rr.target_slot != linker.core.NIL && (ov.slot_flags[rr.target_slot.to_u64()] & SF_MOVED) != 0
+            }
+            let s_chg = rr.sub_slot != linker.core.NIL && (ov.slot_flags[rr.sub_slot.to_u64()] & SF_MOVED) != 0
+            if any_resized && state.eh_size > 0 && ranges_overlap(rr.file_off, rr.kind.width(), state.eh_off, state.eh_size) {
+                let eh_sl = if rr.target_sym != linker.core.NIL { state.sym(rr.target_sym.to_u64()).slot } else { rr.target_slot }
+                if eh_sl != linker.core.NIL && eh_sl.to_u64() < old_n_slots && ov.slot_flags[eh_sl.to_u64()] != 0 {
+                    if ov_get_slot(ov, state, eh_sl.to_u64()).used != state.slot(eh_sl.to_u64()).used {
+                        return .FullRelink { reason: .UnsupportedSection }
+                    }
+                }
+            }
+            if t_chg || s_chg {
+                if state.has_overlap_rev {
+                    return .FullRelink { reason: .UnsupportedReloc }
+                }
+                if state.eh_size > 0 && ranges_overlap(rr.file_off, rr.kind.width(), state.eh_off, state.eh_size) {
+                    return .FullRelink { reason: .UnsupportedSection }
+                }
+                let (os, osub) = rev_addrs(rr, state)
+                let (ns, nsub) = rev_addrs_ov(rr, state, ov)
+                let .Some(old_b) = eval_reloc_bytes(state.target, rr.kind, rr.insn, os, rr.addend, rr.vaddr, osub) else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                let .Some(new_b) = eval_reloc_bytes(state.target, rr.kind, rr.insn, ns, rr.addend, rr.vaddr, nsub) else {
+                    return .FullRelink { reason: .RelocOverflow }
+                }
+                raw_writes.push(ByteWrite { file_off: rr.file_off, expected_tag: window_tag(old_b.view_of()), data: move new_b })
+                rev_patched += 1
+                if rr.src_slot != linker.core.NIL && rr.src_slot.to_u64() < old_n_slots && !retag_seen[rr.src_slot.to_u64()] {
+                    retag_seen[rr.src_slot.to_u64()] = true
+                    retag_slots.push(rr.src_slot)
+                }
+            }
+            if rr.target_sym != linker.core.NIL && (ov.sym_flags[rr.target_sym.to_u64()] & YF_SLOT_CHG) != 0 {
+                let nsl = ov_get_sym(ov, state, rr.target_sym.to_u64()).slot
+                rev_slot_updates.push((ri.to_u32(), nsl))
+            }
+        }
+    }
+
+    let new_comdats: Vec<ComdatRecord> = Vec.with_capacity(delta.new_comdats.len())
+    for nc in delta.new_comdats.view_of() {
+        let .Some((no, nl)) = push_str_append(old_n_str, mut strtab_append, nc.name.view_of()) else {
+            return .FullRelink { reason: .SlotOverflow }
+        }
+        new_comdats.push(ComdatRecord { name_off: no, name_len: nl, owner_shard: nc.owner_shard })
+    }
+    if !new_comdats.is_empty() {
+        let .Some(cd_ord) = build_comdat_order(new_comdats.view_of(), strtab_append.view_of(), old_n_str) else {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+        if view_has_any_new_comdat(state, new_comdats.view_of(), cd_ord.view_of(), strtab_append.view_of(), old_n_str) {
+            return .FullRelink { reason: .SymbolRebound }
+        }
+    }
+
+    let next_dyn_edges = match plan_dyn_edges(state, ov, rep_sorted.view_of(), delta.new_dyn_edges.view_of(), any_sym_dropped) {
+        .Ok(v) => v,
+        .Err(reason) => return .FullRelink { reason },
+    }
+
+    // Update per-shard input counts and whole-link totals.
+    let smeta_edits: Vec<(u32, ShardCounts)> = Vec.with_capacity(delta.shard_counts.len())
+    let next_totals = state.totals
+    let old_n_smeta = state.n_smeta()
+    if !delta.shard_counts.is_empty() {
+        if !src_is_mapped {
+            for k in 0..old_n_smeta {
+                let sh = state.smeta_shard(k)
+                if sh == linker.core.NIL || (k > 0 && sh <= state.smeta_shard(k - 1)) {
+                    return .FullRelink { reason: .CorruptSidecar }
+                }
+            }
+        }
+        let sm_seen: Vec<bool> = Vec.filled(old_n_smeta, false)
+        let sc_idx: Vec<u64> = Vec.with_capacity(delta.shard_counts.len())
+        for sc in delta.shard_counts.view_of() {
+            if sc.shard == linker.core.NIL || !sorted_u32_has(rep_sorted.view_of(), sc.shard)
+                || sc.atoms == linker.core.NIL || sc.symbols == linker.core.NIL || sc.relocs >= linker.core.NIL.to_u64() || sc.group_members == linker.core.NIL {
+                return .FullRelink { reason: .InputsChanged }
+            }
+            let .Some(mi) = state.find_smeta(sc.shard) else {
+                return .FullRelink { reason: .InputsChanged }
+            }
+            if sm_seen[mi] { return .FullRelink { reason: .InputsChanged } }
+            sm_seen[mi] = true
+            let om = state.smeta(mi)
+            if om.in_atoms.to_u64() > next_totals.atoms
+                || om.in_symbols.to_u64() > next_totals.symbols
+                || om.in_relocs > next_totals.relocs
+                || om.in_group_members.to_u64() > next_totals.group_members {
+                return .FullRelink { reason: .CorruptSidecar }
+            }
+            next_totals.atoms -= om.in_atoms.to_u64()
+            next_totals.symbols -= om.in_symbols.to_u64()
+            next_totals.relocs -= om.in_relocs
+            next_totals.group_members -= om.in_group_members.to_u64()
+            sc_idx.push(mi)
+        }
+        let nil_u = linker.core.NIL.to_u64()
+        for i in 0..delta.shard_counts.len() {
+            let sc = delta.shard_counts[i]
+            if sc.atoms.to_u64() >= nil_u - next_totals.atoms
+                || sc.symbols.to_u64() >= nil_u - next_totals.symbols
+                || sc.relocs >= nil_u - next_totals.relocs
+                || sc.group_members.to_u64() >= nil_u - next_totals.group_members {
+                return .FullRelink { reason: .SlotOverflow }
+            }
+            next_totals.atoms += sc.atoms.to_u64()
+            next_totals.symbols += sc.symbols.to_u64()
+            next_totals.relocs += sc.relocs
+            next_totals.group_members += sc.group_members.to_u64()
+            smeta_edits.push((sc_idx[i].to_u32(), sc))
+        }
+        smeta_edits = sort_smeta_edits(move smeta_edits)
+    }
+    if delta.add_globals >= linker.core.NIL.to_u64() - next_totals.globals
+        || delta.add_names > linker.core.MAX_NAMES - next_totals.names
+        || delta.add_name_bytes > linker.core.MAX_POOL_BYTES - next_totals.name_bytes {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+    next_totals.globals += delta.add_globals
+    next_totals.names += delta.add_names
+    next_totals.name_bytes += delta.add_name_bytes
+
+    // Phase 5: sort writes, reject header/overlap/code_limit hits, compute dirty 4 KiB pages.
+    let .Some((writes, dirty_pages, bytes_written)) = finalize_writes(move raw_writes, state.header_len, wlim) else {
+        return .FullRelink { reason: .UnsupportedReloc }
+    }
+
+    let PlanOverlay { slot_flags, slot_edits, new_slots, sym_flags, sym_edits, new_syms } = move ov
+    let commit = StateCommit {
+        src_is_mapped,
+        rev_sparse,
+        src_digest: view_commit_digest(state),
+        from_generation: state.generation,
+        to_generation: next_gen,
+        target: state.target,
+        image_len: state.image_len,
+        header_len: state.header_len,
+        header_tag: state.header_tag,
+        code_limit: state.code_limit,
+        uuid_off: state.uuid_off,
+        options_hash: state.options_hash,
+        plan_tag: 0,
+        plan_tag2: 0,
+        old_n_slots,
+        old_n_syms,
+        old_n_revs: state.n_revs(),
+        old_n_revs_phys: n_revs_phys,
+        old_n_comdats: state.n_comdats(),
+        old_n_dedge: state.n_dedge(),
+        old_n_str,
+        old_n_smeta,
+        old_next_atom_id: state.next_atom_id,
+        next_atom_id,
+        symtab_pool: next_symtab_pool,
+        strtab_pool: next_strtab_pool,
+        totals: next_totals,
+        has_overlap_rev: next_has_overlap_rev,
+        slabs: next_slabs,
+        slot_edits,
+        new_slots,
+        sym_edits,
+        new_syms,
+        added_sym_order,
+        new_sym_order,
+        new_comdats,
+        smeta_edits,
+        next_dyn_edges,
+        rev_drops,
+        rev_slot_updates,
+        fresh_revs,
+        strtab_append,
+    }
+    if !sidecar_fits_commit(state, commit, slot_flags.view_of(), sym_flags.view_of()) {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+    let plan = PatchPlan {
+        from_generation: state.generation,
+        to_generation: next_gen,
+        image_len: state.image_len,
+        writes,
+        dirty_pages,
+        retag_slots,
+        atoms_written,
+        atoms_moved,
+        atoms_added,
+        rev_patched,
+        bytes_written,
+        binding: .None,
+    }
+    let (pt1, pt2) = plan_digest(plan)
+    commit.plan_tag = pt1
+    commit.plan_tag2 = pt2
+    .Patched { plan, commit }
+}
+
+/// Deterministic 128-bit digest binding a `StateCommit` to its exact `PatchPlan`
+/// (writes, payload tags, `dirty_pages`, `retag_slots`, and summary counts) so
+/// pairing `planA` with `commitB` from the same generation fails closed.
+priv fn plan_digest(plan: PatchPlan) -> (u64, u64) {
+    let hdr: Vec<u8> = Vec.filled(88, 0)
+    hdr.put_u64_le(0, plan.from_generation)
+    hdr.put_u64_le(8, plan.to_generation)
+    hdr.put_u64_le(16, plan.image_len)
+    hdr.put_u64_le(24, plan.writes.len())
+    hdr.put_u64_le(32, plan.dirty_pages.len())
+    hdr.put_u64_le(40, plan.retag_slots.len())
+    hdr.put_u64_le(48, plan.atoms_written)
+    hdr.put_u64_le(56, plan.atoms_moved)
+    hdr.put_u64_le(64, plan.atoms_added)
+    hdr.put_u64_le(72, plan.rev_patched)
+    hdr.put_u64_le(80, plan.bytes_written)
+    let t1 = window_tag(hdr.view_of())
+    let t2 = window_tag2(hdr.view_of())
+    for w in plan.writes.view_of() {
+        let dv = w.data.view_of()
+        hdr.put_u64_le(0, w.file_off)
+        hdr.put_u64_le(8, w.expected_tag)
+        hdr.put_u64_le(16, dv.len())
+        hdr.put_u64_le(24, window_tag(dv))
+        hdr.put_u64_le(32, window_tag2(dv))
+        let nt1 = std.crypto.siphash13(t1, t2, hdr[0..40])
+        let nt2 = std.hash.xxh64(hdr[0..40], t2 ^ nt1)
+        t1 = nt1
+        t2 = nt2
+    }
+    if !plan.dirty_pages.is_empty() {
+        let n = plan.dirty_pages.len()
+        let i: u64 = 0
+        while i < n {
+            let k = std.num.min(n - i, 16u64)
+            for j in 0..k { hdr.put_u32_le(j * 4, plan.dirty_pages[i + j]) }
+            let nt1 = std.crypto.siphash13(t1, t2, hdr[0..k * 4])
+            let nt2 = std.hash.xxh64(hdr[0..k * 4], t2 ^ nt1)
+            t1 = nt1; t2 = nt2; i += k
+        }
+    }
+    if !plan.retag_slots.is_empty() {
+        let n = plan.retag_slots.len()
+        let i: u64 = 0
+        while i < n {
+            let k = std.num.min(n - i, 16u64)
+            for j in 0..k { hdr.put_u32_le(j * 4, plan.retag_slots[i + j]) }
+            let nt1 = std.crypto.siphash13(t1, t2, hdr[0..k * 4])
+            let nt2 = std.hash.xxh64(hdr[0..k * 4], t2 ^ nt1)
+            t1 = nt1; t2 = nt2; i += k
+        }
+    }
+    (t1, t2)
+}
+
+priv fn validate_commit_view(c: StateCommit, state: StateView, known_src: Option<[u8; 32]>) -> () fails { FallbackReason } {
+    if state.version != STATE_VERSION {
+        fail .StateVersionMismatch
+    }
+    if !valid_generation(c.from_generation) || !valid_generation(c.to_generation)
+        || state.generation != c.from_generation
+        || linker.core.checked_add(c.from_generation, 1) != .Some(c.to_generation) {
+        fail .GenerationMismatch
+    }
+    if state.image_len != c.image_len || state.header_len != c.header_len {
+        fail .ImageSizeMismatch
+    }
+    if state.header_tag != c.header_tag {
+        fail .PreimageMismatch
+    }
+    if c.src_is_mapped != state.is_mapped()
+        || c.rev_sparse != (view_n_rev_drops(state) > 0)
+        || !valid_target_bounds(state.target, state.image_len, state.header_len, state.code_limit, state.uuid_off)
+        || state.target != c.target
+        || state.code_limit != c.code_limit
+        || state.uuid_off != c.uuid_off
+        || !std.bytes.eq(state.options_hash[0..32], c.options_hash[0..32])
+        || state.next_atom_id != c.old_next_atom_id
+        || state.n_slots() != c.old_n_slots
+        || state.n_syms() != c.old_n_syms
+        || state.n_revs() != c.old_n_revs
+        || view_n_revs_phys(state) != c.old_n_revs_phys
+        || state.n_comdats() != c.old_n_comdats
+        || state.n_dedge() != c.old_n_dedge
+        || state.n_str() != c.old_n_str
+        || state.n_smeta() != c.old_n_smeta {
+        fail .CorruptSidecar
+    }
+    let src_dig = match known_src {
+        .Some(d) => d,
+        .None => view_commit_digest(state),
+    }
+    if !std.bytes.eq(src_dig[0..32], c.src_digest[0..32]) {
+        fail .CorruptSidecar
+    }
+}
+
+/// Verify that `c` matches both `state` and `plan` (including source backing,
+/// manifest digest, sparse-rev flag, and every `retag_slots` entry remaining
+/// alive at the same `(file_off, capacity)` within `write_limit`) before
+/// mutating any image byte or persisting `c`.
+pub fn StateCommit.validate_for_view(c: StateCommit, state: StateView, plan: PatchPlan) -> () fails { FallbackReason } {
+    validate_commit_for_view(c, state, plan, .None)?
+}
+
+priv fn validate_commit_for_view(c: StateCommit, state: StateView, plan: PatchPlan, known_src: Option<[u8; 32]>) -> () fails { FallbackReason } {
+    state.check_verified()?
+    validate_commit_view(c, state, known_src)?
+    if plan.from_generation != c.from_generation || plan.to_generation != c.to_generation {
+        fail .GenerationMismatch
+    }
+    if plan.image_len != c.image_len {
+        fail .ImageSizeMismatch
+    }
+    let (pt1, pt2) = plan_digest(plan)
+    if pt1 != c.plan_tag || pt2 != c.plan_tag2 {
+        fail .CorruptSidecar
+    }
+    let wlim = state.write_limit()
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        if ri >= c.old_n_slots {
+            fail .UnknownAtom
+        }
+        let crec = state.slot(ri)
+        state.check_verified()?
+        let nrec = if find_slot_edit(c.slot_edits.view_of(), rs) is .Some(ei) {
+            c.slot_edits[ei].1.clone()
+        } else {
+            crec.clone()
+        }
+        if !nrec.alive || nrec.file_off != crec.file_off || nrec.capacity != crec.capacity
+            || crec.file_off < state.header_len
+            || !linker.core.range_ok(wlim, crec.file_off, crec.capacity) {
+            fail .ImageSizeMismatch
+        }
+    }
+}
+
+/// Verify that an owned-state `StateCommit` matches both `state` and `plan`.
+/// Rejects commits planned against a mapped `StateView`.
+pub fn StateCommit.validate_for(c: StateCommit, state: State, plan: PatchPlan) -> () fails { FallbackReason } {
+    if c.src_is_mapped || c.rev_sparse {
+        fail .CorruptSidecar
+    }
+    c.validate_for_view(state.as_view(), plan)?
+}
+
+/// Apply a `StateCommit` produced by `plan_batch_delta` to `state` in place
+/// without cloning unchanged arenas. Validates identity and generation before
+/// mutating a single field. Clears `has_out_id` so the caller re-stamps the
+/// output file identity after writing and syncing.
+pub fn State.commit(mut state: State, move c: StateCommit) -> () fails { FallbackReason } {
+    if c.src_is_mapped || c.rev_sparse {
+        fail .CorruptSidecar
+    }
+    validate_commit_view(c, state.as_view(), .None)?
+    commit_validated(mut state, move c)
+}
+
+/// Apply an already-validated owned `StateCommit` to `state` in place.
+priv fn commit_validated(mut state: State, move c: StateCommit) {
+    let StateCommit {
+        src_is_mapped: _, rev_sparse: _, src_digest: _,
+        from_generation: _, to_generation, target: _, image_len: _, header_len: _,
+        header_tag: _, code_limit: _, uuid_off: _, options_hash: _, plan_tag: _, plan_tag2: _,
+        old_n_slots: _, old_n_syms: _, old_n_revs: _, old_n_revs_phys: _,
+        old_n_comdats: _, old_n_dedge: _, old_n_str: _, old_n_smeta: _, old_next_atom_id: _,
+        next_atom_id, symtab_pool, strtab_pool, totals, has_overlap_rev,
+        slabs, slot_edits, new_slots, sym_edits, new_syms, added_sym_order: _, new_sym_order,
+        new_comdats, smeta_edits, next_dyn_edges, rev_drops, rev_slot_updates,
+        fresh_revs, strtab_append,
+    } = move c
+    for se in move slot_edits {
+        let (idx, rec) = move se
+        state.slots[idx.to_u64()] = move rec
+    }
+    if !new_slots.is_empty() {
+        state.slots.reserve(new_slots.len())
+        for rec in move new_slots { state.slots.push(move rec) }
+    }
+    for ye in move sym_edits {
+        let (idx, rec) = move ye
+        state.symbols[idx.to_u64()] = move rec
+    }
+    if !new_syms.is_empty() {
+        state.symbols.reserve(new_syms.len())
+        for rec in move new_syms { state.symbols.push(move rec) }
+    }
+    if new_sym_order is .Some(ord) {
+        state.sym_order = move ord
+    }
+    if !new_comdats.is_empty() {
+        state.comdats.reserve(new_comdats.len())
+        for nc in new_comdats.view_of() { state.comdats.push(nc) }
+    }
+    for me in smeta_edits.view_of() {
+        let mi = me.0.to_u64()
+        let sc = me.1
+        state.shard_meta[mi].in_atoms = sc.atoms
+        state.shard_meta[mi].in_symbols = sc.symbols
+        state.shard_meta[mi].in_relocs = sc.relocs
+        state.shard_meta[mi].in_group_members = sc.group_members
+    }
+    match move next_dyn_edges {
+        .Unchanged => {}
+        .Full { edges } => { state.dyn_edges = move edges }
+        .ReplaceShards { shards, add, new_len } => {
+            let sv = shards.view_of()
+            let merged: Vec<DynEdge> = Vec.with_capacity(new_len)
+            let ni: u64 = 0
+            for de in state.dyn_edges.view_of() {
+                if de.shard != linker.core.NIL && sorted_u32_has(sv, de.shard) { continue }
+                while ni < add.len() && edge_key_less(add[ni], de) {
+                    merged.push(add[ni])
+                    ni += 1
+                }
+                merged.push(de)
+            }
+            while ni < add.len() {
+                merged.push(add[ni])
+                ni += 1
+            }
+            state.dyn_edges = move merged
+        }
+    }
+    for ru in rev_slot_updates.view_of() {
+        state.rev_relocs[ru.0.to_u64()].target_slot = ru.1
+    }
+    // Deterministic O(|drops| + |fresh|) update: overwrite dropped slots with
+    // fresh entries first, then swap-remove excess drops in descending order.
+    let nd = rev_drops.len()
+    let nf = fresh_revs.len()
+    let k = if nd < nf { nd } else { nf }
+    for i in 0..k {
+        state.rev_relocs[rev_drops[i].to_u64()] = fresh_revs[i]
+    }
+    if nd > k {
+        let j = nd
+        while j > k {
+            j -= 1
+            let di = rev_drops[j].to_u64()
+            let last = state.rev_relocs.len() - 1
+            if di < last {
+                state.rev_relocs[di] = state.rev_relocs[last]
+            }
+            state.rev_relocs.truncate(last)
+        }
+    } else if nf > k {
+        state.rev_relocs.reserve(nf - k)
+        for i in k..nf {
+            state.rev_relocs.push(fresh_revs[i])
+        }
+    }
+    if !strtab_append.is_empty() {
+        state.strtab.push_bytes(strtab_append.view_of())
+    }
+    state.slabs = move slabs
+    state.next_atom_id = next_atom_id
+    state.symtab_pool = symtab_pool
+    state.strtab_pool = strtab_pool
+    state.totals = totals
+    state.has_overlap_rev = has_overlap_rev
+    state.generation = to_generation
+    state.out_dev = 0
+    state.out_ino = 0
+    state.out_mtime_ns = 0
+    state.out_ctime_ns = 0
+    state.has_out_id = false
+}
+
+/// Transactionally apply `plan` to `image`, commit `commit` into `state` in
+/// place, and refresh `tag`/`tag2` on every slot in `plan.retag_slots`.
+/// On failure, neither `image` nor `state` is modified.
+pub fn apply_and_commit(
+    plan: PatchPlan,
+    move commit: StateCommit,
+    mut state: State,
+    mut image: Vec<u8>,
+) -> () fails { FallbackReason } {
+    commit.validate_for(state, plan)?
+    apply(plan, state, mut image)?
+    commit_validated(mut state, move commit)
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        let rec = state.slots[ri]
+        let win = image[rec.file_off..rec.file_off + rec.capacity]
+        state.slots[ri].tag = window_tag(win)
+        state.slots[ri].tag2 = window_tag2(win)
+    }
+}
+
+priv fn bind_owned_outcome(move plan: PatchPlan, move commit: StateCommit, state: State, known_src: Option<[u8; 32]>) -> Outcome {
+    if commit.src_is_mapped || commit.rev_sparse {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    match try validate_commit_for_view(commit, state.as_view(), plan, known_src) {
+        .Err(reason) => .FullRelink { reason },
+        .Ok(_) => {
+            let src_digest = commit.src_digest
+            let plan_tag = commit.plan_tag
+            let plan_tag2 = commit.plan_tag2
+            let next_state = state.clone()
+            commit_validated(mut next_state, move commit)
+            let bound = move plan
+            bound.binding = .Some(OwnedPlanBinding {
+                src_digest,
+                next_digest: view_commit_digest(next_state.as_view()),
+                plan_tag,
+                plan_tag2,
+            })
+            .Patched { plan: move bound, next_state }
+        }
+    }
+}
+
+/// Materialize an owning `Outcome` from a `DeltaOutcome` (cloning `state` only
+/// on `.Patched`) and bind the returned `PatchPlan` to `state`, `next_state`,
+/// and its exact `plan_digest` for `apply` / `apply_and_retag`.
+pub fn DeltaOutcome.into_outcome(move d: DeltaOutcome, state: State) -> Outcome {
+    match move d {
+        .FullRelink { reason } => .FullRelink { reason },
+        .Patched { plan, commit } => bind_owned_outcome(move plan, move commit, state, .None),
+    }
+}
+
+/// Plan a relocated, multi-shard incremental patch batch against `state`,
+/// returning an owned `next_state` without mutating `state`. Delegates directly
+/// to `plan_batch_delta` (prefer `plan_batch_delta` + `State.commit` /
+/// `apply_and_commit` for resident in-process reuse).
+pub fn plan_batch(state: State, delta: ShardDelta) -> Outcome {
+    match plan_batch_delta(state, delta) {
+        .FullRelink { reason } => .FullRelink { reason },
+        .Patched { plan, commit } => {
+            // Reuse the digest `plan_batch_delta` just computed on this unmutated `state`.
+            let src_digest = commit.src_digest
+            bind_owned_outcome(move plan, move commit, state, .Some(src_digest))
+        }
+    }
+}
+
+/// Plan a strict in-place replacement of `slot_idx` with already-relocated `new_bytes`.
+/// Never spills to a tail overflow slab and refuses slots that have outgoing tracked
+/// `RevReloc` entries (since opaque bytes carry no updated relocation metadata).
+pub fn plan_replace(state: State, slot_idx: u64, new_bytes: [u8], new_align: u64) -> Outcome {
+    if state.version != STATE_VERSION {
+        return .FullRelink { reason: .StateVersionMismatch }
+    }
+    if slot_idx >= linker.core.NIL.to_u64() || slot_idx >= state.slots.len() || !state.slots[slot_idx].alive {
+        return .FullRelink { reason: .UnknownAtom }
+    }
+    let rec = state.slots[slot_idx]
+    if rec.kind == .TlsData || rec.kind == .TlsBss {
+        return .FullRelink { reason: .TlsLayoutChanged }
+    }
+    if rec.kind != .Text {
+        return .FullRelink { reason: .OptionsChanged }
+    }
+    let .Some(al) = linker.core.norm_align(new_align, linker.core.MAX_ALIGN) else {
+        return .FullRelink { reason: .AlignmentIncreased }
+    }
+    if !valid_target_seg_aligns(state.target, state.ro_align, state.rx_align, state.rw_align) {
+        return .FullRelink { reason: .CorruptSidecar }
+    }
+    if !pie_align_ok(state.is_pie, state.target, state.seg_align_for(rec.kind), al, rec.align) || (rec.vaddr % al) != 0 {
+        return .FullRelink { reason: .AlignmentIncreased }
+    }
+    if new_bytes.len() > rec.capacity {
+        return .FullRelink { reason: .SlotOverflow }
+    }
+    let su = slot_idx.to_u32()
+    for rr in state.rev_relocs.view_of() {
+        if rr.src_slot == su {
+            return .FullRelink { reason: .UnsupportedReloc }
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(new_bytes.len())
+    data.push_bytes(new_bytes)
+    let delta = ShardDelta.empty()
+    delta.atoms.push(AtomDelta {
+        slot_idx: su,
+        shard: rec.shard,
+        dup_ord: rec.dup_ord,
+        name: [],
+        kind: rec.kind,
+        align: al,
+        bytes: move data,
+        relocs: [],
+    })
+    plan_batch(state, delta)
+}
+
+/// Transactionally apply `plan` to `image` against `current_state`.
+/// Version, generation, image length, header bounds and tag, disjoint non-header
+/// write bounds, every write's preimage tag, and every `retag_slots` preimage tag
+/// are checked before any byte of `image` is modified. Delegates to `apply_view`
+/// (same bound-vs-unbound `PatchPlan` contract).
+pub fn apply(plan: PatchPlan, current_state: State, mut image: Vec<u8>) -> () fails { FallbackReason } {
+    apply_view(plan, current_state.as_view(), mut image)?
+}
+
+/// Transactionally apply `plan` to `image` against a `StateView`.
+/// A bound owning `PatchPlan` carries the owned logical `src_digest`, so it
+/// applies to an owned `State`/`StateView`, not an independently reopened
+/// mapped view (whose digest is the manifest digest). Unbound delta plans from
+/// `plan_batch_delta*` are checked for preimage and bounds here; pair them with
+/// `StateCommit` validation or `apply_and_commit` for payload binding.
+pub fn apply_view(plan: PatchPlan, current_state: StateView, mut image: Vec<u8>) -> () fails { FallbackReason } {
+    current_state.check_verified()?
+    if current_state.version != STATE_VERSION {
+        fail .StateVersionMismatch
+    }
+    if !valid_generation(plan.from_generation) || !valid_generation(plan.to_generation)
+        || current_state.generation != plan.from_generation || linker.core.checked_add(plan.from_generation, 1) != .Some(plan.to_generation) {
+        fail .GenerationMismatch
+    }
+    if image.len() != plan.image_len || current_state.image_len != plan.image_len {
+        fail .ImageSizeMismatch
+    }
+    if current_state.header_len < MIN_HEADER_LEN || current_state.header_len > image.len() || current_state.header_len > MAX_HEADER_LEN
+        || !valid_target_bounds(current_state.target, image.len(), current_state.header_len, current_state.code_limit, current_state.uuid_off) {
+        fail .CorruptSidecar
+    }
+    if window_tag(image[0..current_state.header_len]) != current_state.header_tag {
+        fail .PreimageMismatch
+    }
+    if plan.binding is .Some(b) {
+        let want_src = b.src_digest
+        let want_pt1 = b.plan_tag
+        let want_pt2 = b.plan_tag2
+        let (pt1, pt2) = plan_digest(plan)
+        if pt1 != want_pt1 || pt2 != want_pt2 {
+            fail .CorruptSidecar
+        }
+        let src_dig = view_commit_digest(current_state)
+        if !std.bytes.eq(src_dig[0..32], want_src[0..32]) {
+            fail .CorruptSidecar
+        }
+    }
+    let wlim = current_state.write_limit()
+    let prev_end: u64 = current_state.header_len
+    for w in plan.writes.view_of() {
+        if w.file_off < prev_end || !linker.core.range_ok(wlim, w.file_off, w.data.len()) {
+            fail .ImageSizeMismatch
+        }
+        prev_end = w.file_off + w.data.len()
+        let actual = window_tag(image[w.file_off..w.file_off + w.data.len()])
+        if actual != w.expected_tag {
+            fail .PreimageMismatch
+        }
+    }
+    let n_slots = current_state.n_slots()
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        if ri >= n_slots {
+            fail .UnknownAtom
+        }
+        let rec = current_state.slot(ri)
+        current_state.check_verified()?
+        if rec.file_off < current_state.header_len || !linker.core.range_ok(wlim, rec.file_off, rec.capacity) {
+            fail .ImageSizeMismatch
+        }
+        if window_tag(image[rec.file_off..rec.file_off + rec.capacity]) != rec.tag {
+            fail .PreimageMismatch
+        }
+    }
+    for w in plan.writes.view_of() {
+        if !w.data.is_empty() {
+            image.copy_from_slice(w.file_off, w.data.view_of(), 0, w.data.len())
+        }
+    }
+}
+
+/// Apply `plan` transactionally and refresh `tag`/`tag2` on `next_state` for any
+/// caller slots patched by reverse relocations (required before chaining another
+/// `plan_batch` or persisting `next_state`). Requires a bound plan (from
+/// `DeltaOutcome.into_outcome`, `plan_batch`, or `plan_replace`); all
+/// `next_state` identity, retag range, and bound content-digest checks run
+/// before `image` is mutated.
+pub fn apply_and_retag(plan: PatchPlan, current_state: State, mut next_state: State, mut image: Vec<u8>) -> () fails { FallbackReason } {
+    if next_state.version != STATE_VERSION {
+        fail .StateVersionMismatch
+    }
+    if next_state.generation != plan.to_generation {
+        fail .GenerationMismatch
+    }
+    if next_state.image_len != plan.image_len || next_state.header_len != current_state.header_len {
+        fail .ImageSizeMismatch
+    }
+    if next_state.header_tag != current_state.header_tag {
+        fail .PreimageMismatch
+    }
+    if !valid_target_bounds(current_state.target, current_state.image_len, current_state.header_len, current_state.code_limit, current_state.uuid_off)
+        || next_state.target != current_state.target
+        || next_state.code_limit != current_state.code_limit
+        || next_state.uuid_off != current_state.uuid_off
+        || !std.bytes.eq(next_state.options_hash[0..32], current_state.options_hash[0..32]) {
+        fail .CorruptSidecar
+    }
+    let wlim = current_state.write_limit()
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        if ri >= current_state.slots.len() || ri >= next_state.slots.len() {
+            fail .UnknownAtom
+        }
+        let crec = current_state.slots[ri]
+        let rec = next_state.slots[ri]
+        if !rec.alive || rec.file_off != crec.file_off || rec.capacity != crec.capacity
+            || rec.file_off < current_state.header_len
+            || !linker.core.range_ok(wlim, rec.file_off, rec.capacity) {
+            fail .ImageSizeMismatch
+        }
+    }
+    match plan.binding {
+        .Some(b) => {
+            let want_next = b.next_digest
+            let got_next = view_commit_digest(next_state.as_view())
+            if !std.bytes.eq(got_next[0..32], want_next[0..32]) {
+                fail .CorruptSidecar
+            }
+        }
+        .None => { fail .CorruptSidecar }
+    }
+    // apply_view verifies plan_tag/plan_tag2 and src_digest before mutating image.
+    apply(plan, current_state, mut image)?
+    for rs in plan.retag_slots.view_of() {
+        let ri = rs.to_u64()
+        let rec = next_state.slots[ri]
+        let win = image[rec.file_off..rec.file_off + rec.capacity]
+        next_state.slots[ri].tag = window_tag(win)
+        next_state.slots[ri].tag2 = window_tag2(win)
+    }
+}

@@ -221,15 +221,18 @@ static int exec_with_path(char *const *argv, char *const *envp) {
     for (;;) {
         const char *colon = strchr(seg, ':');
         size_t seg_len = colon != NULL ? (size_t)(colon - seg) : strlen(seg);
-        const char *dir = seg_len == 0 ? "." : seg;
-        size_t dlen = seg_len == 0 ? 1 : seg_len;
-        size_t slash = dir[dlen - 1] == '/' ? 0 : 1;
+        if (seg_len == 0) {
+            if (colon == NULL) break;
+            seg = colon + 1;
+            continue;
+        }
+        size_t slash = seg[seg_len - 1] == '/' ? 0 : 1;
         char cand[4096];
-        if (dlen + slash + prog_len + 1 <= sizeof(cand)) {
-            memcpy(cand, dir, dlen);
-            if (slash) cand[dlen] = '/';
-            memcpy(cand + dlen + slash, prog, prog_len);
-            cand[dlen + slash + prog_len] = '\0';
+        if (seg_len + slash + prog_len + 1 <= sizeof(cand)) {
+            memcpy(cand, seg, seg_len);
+            if (slash) cand[seg_len] = '/';
+            memcpy(cand + seg_len + slash, prog, prog_len);
+            cand[seg_len + slash + prog_len] = '\0';
             execve(cand, argv, envp);
             int e = errno;
             if (e == EACCES || e == EISDIR || e == EPERM) {

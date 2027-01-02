@@ -1,0 +1,2209 @@
+namespace backend.opt
+
+@inline(always)
+priv fn olib_pass_disabled_for_arch(arch: Option<backend.ir.Arch>, p: Pass) -> bool {
+    if arch != .Some(.Nvptx64) { return false }
+    match p {
+        .LoopVectorize | .Slp | .SwitchTable | .LoopUnswitch => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn olib_needs_vec128_legalize(arch: Option<backend.ir.Arch>) -> bool {
+    arch == .Some(.Arm64) || arch == .Some(.Nvptx64)
+}
+
+priv fn olib_module_insts(m: backend.ir.Module) -> u64 {
+    let total: u64 = 0
+    let nf = m.funcs.len()
+    for fi in 0..nf {
+        if m.funcs[fi].body is .Some(body) {
+            total += body.live_inst_count()
+        }
+    }
+    total
+}
+
+priv fn olib_check_module(m: backend.ir.Module, pass_name: str) -> Option<Error> {
+    let nf = m.funcs.len()
+    for fi in 0..nf {
+        if m.funcs[fi].body is .Some(body) {
+            let res = try backend.ir.verify_func(m, body)
+            if res is .Err(e) {
+                return .Some(Error { pass: pass_name.clone(), func: e.func.clone(), msg: e.msg.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn olib_exec_module_pass(mut m: backend.ir.Module, p: Pass, options: Options) -> bool fails { Error } {
+    if olib_pass_disabled_for_arch(m.arch(), p) { return false }
+    match p {
+        .FnAttr => run_fnattr(mut m, options.whole_program),
+        .Inline => run_inline(mut m, options.level, false),
+        .PruneDeadFuncs => prune_dead_funcs(mut m),
+        .GlobalDce => {
+            let (df, dg) = run_global_dce(mut m, options.whole_program)
+            df > 0 || dg > 0
+        }
+        .DedupRodata => run_dedup_rodata(mut m) > 0,
+        .MergeFuncs => run_merge_funcs(mut m) > 0,
+        .Ipcp => run_ipcp_with_spec(mut m, if options.level == .O3 { 300 } else { 0 }) > 0,
+        .ArgPromote => {
+            let ch_ap = run_arg_promote(mut m)
+            let ch_cc = if options.allow_custom_cc && cc_select_enabled(options.level) { run_callconv_select(mut m, options.level) } else { false }
+            ch_ap || ch_cc
+        }
+        .SwitchTable => run_switch_table_module(mut m, options),
+        .CfgSimplify | .Sroa | .MemcpyOpt | .InstCombine | .Sccp | .Prove | .Tre |
+        .LoopRotate | .LoopUnswitch | .LoopIdiom | .InlineMemcmp | .VecCombine | .IvSimplify | .Lsr |
+        .Licm | .LoopUnroll | .LoopVectorize | .Slp | .LoopRunroll |
+        .MulDiv | .Cse | .Dse | .IfConv | .JumpThread | .Dce | .StripAssume |
+        .FmaContract | .Sink | .Layout | .Compact | .LegalizeVec128 => {
+            fail Error { pass: p.name(), func: "", msg: "expected module optimization pass" }
+        }
+    }
+}
+
+priv const OLIB_NO_FUNC: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Snapshot of a function after `.Early` (or before `.O0Inline`), 56 bytes (<= 64).
+@derive(Copy, Eq, Show)
+pub struct EarlyFuncState {
+    pub epoch: u64,
+    pub insts: u64,
+    pub blocks: u64,
+    pub done: u64,
+    pub absent: u32,
+    pub attrs: u64,
+    pub sig: u32,
+    pub full_simplify_clean: bool,
+    pub valid: bool,
+}
+
+pub fn EarlyFuncState.empty() -> EarlyFuncState {
+    EarlyFuncState {
+        epoch: 0,
+        insts: 0,
+        blocks: 0,
+        done: 0,
+        absent: 0,
+        attrs: 0,
+        sig: 0,
+        full_simplify_clean: false,
+        valid: false,
+    }
+}
+
+pub const EARLY_FUNC_STATE_KEY_LEN: u64 = 45
+
+/// Append the canonical little-endian encoding of `es` to `out` (45 bytes when
+/// `(es.attrs >> 32) == 0`, or 49 bytes with flag bit 2 and trailing high word).
+pub fn EarlyFuncState.write_key(es: EarlyFuncState, mut out: Vec<u8>) {
+    out.push_u64_le(es.epoch)
+    out.push_u64_le(es.insts)
+    out.push_u64_le(es.blocks)
+    out.push_u64_le(es.done)
+    out.push_u32_le(es.absent)
+    let attrs_lo = (es.attrs & 0xFFFF_FFFF).to_u32()
+    let attrs_hi = (es.attrs >> 32).to_u32()
+    out.push_u32_le(attrs_lo)
+    out.push_u32_le(es.sig)
+    let f0: u8 = if es.full_simplify_clean { 1 } else { 0 }
+    let f1: u8 = if es.valid { 2 } else { 0 }
+    let f2: u8 = if attrs_hi != 0 { 4 } else { 0 }
+    out.push(f0 | f1 | f2)
+    if attrs_hi != 0 { out.push_u32_le(attrs_hi) }
+}
+
+/// Decode the canonical 45- or 49-byte encoding written by `write_key`.
+pub fn EarlyFuncState.read_key(mut r: backend.ir.FrameReader) -> EarlyFuncState fails { backend.ir.DecodeError } {
+    let epoch = r.read_u64_le()?
+    let insts = r.read_u64_le()?
+    let blocks = r.read_u64_le()?
+    let done = r.read_u64_le()?
+    let absent = r.read_u32_le()?
+    let attrs_lo = r.read_u32_le()?
+    let sig = r.read_u32_le()?
+    let foff = r.pos()
+    let flags = r.read_u8()?
+    if (flags & 0xF8) != 0 { fail backend.ir.DecodeError { offset: foff, msg: "unknown early state flag bits" } }
+    let attrs_hi: u32 = if (flags & 4) != 0 {
+        let hoff = r.pos()
+        let hi = r.read_u32_le()?
+        if hi == 0 { fail backend.ir.DecodeError { offset: hoff, msg: "non-canonical zero early state attrs high word" } }
+        hi
+    } else {
+        0
+    }
+    let attrs = attrs_lo.to_u64() | (attrs_hi.to_u64() << 32)
+    EarlyFuncState { epoch, insts, blocks, done, absent, attrs, sig, full_simplify_clean: (flags & 1) != 0, valid: (flags & 2) != 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LateFuncSeed {
+    pub init_mask: u64,
+    pub init_absent: u32,
+    pub full_simplify_clean: bool,
+}
+
+pub fn LateFuncSeed.empty() -> LateFuncSeed {
+    LateFuncSeed {
+        init_mask: 0,
+        init_absent: 0,
+        full_simplify_clean: false,
+    }
+}
+
+pub struct IpoResult {
+    pub seeds: Vec<LateFuncSeed>,
+    pub has_deep_frame_addr: bool,
+    pub stats: Stats,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LateFuncOut {
+    pub lut_start: u32,
+    pub lut_count: u32,
+    pub icf_hash: u64,
+}
+
+@derive(Copy, Eq)
+priv enum PipeKind {
+    Early,
+    EarlyLight,
+    LateCold,
+    LateTiny,
+    LateAcyclic,
+    LateLoopy,
+    SwitchCleanup,
+    LateTail,
+}
+
+@derive(Copy, Eq)
+priv enum LatePhase {
+    Legalize,
+    Body,
+    Switch,
+    SwitchCleanup,
+    Tail,
+}
+
+@derive(Copy, Eq)
+priv enum DriverStage {
+    O0Inline,
+    O0Prune,
+    O0Compact,
+    Custom,
+    Prune0,
+    FnAttr0,
+    EarlyInit,
+    Early,
+    FnAttr1,
+    Ipcp,
+    Inline,
+    Prune1,
+    ArgPromote,
+    DedupRodata0,
+    GlobalDce0,
+    LateInit,
+    Late,
+    DedupRodata,
+    MergeFuncs,
+    LegalizeVec128,
+    Done,
+}
+
+@derive(Copy, Eq)
+priv enum LateScope {
+    WholeModule,
+    Subset,
+}
+
+// Late-stage lifecycle and post-Late Arm64 LegalizeVec128 cleanliness state.
+priv struct LateState {
+    nf: u64,
+    base_ng: u64,
+    done: bool,
+    post_lv_changed: bool,
+    lv_clean: bool,
+    lv_clean_funcs: Vec<bool>,
+}
+
+priv fn olib_late_state_new() -> LateState {
+    LateState {
+        nf: 0,
+        base_ng: 0,
+        done: false,
+        post_lv_changed: false,
+        lv_clean: false,
+        lv_clean_funcs: [],
+    }
+}
+
+/// Pure step-driven module optimization pipeline. Keeps `m` whole across every
+/// `next` and `step` call (including on error) so callers can observe or time
+/// each individual pass without duplicating pipeline or skip logic.
+pub struct ModuleDriver {
+    priv options: Options,
+    priv stats: Stats,
+    priv stat_idx: Vec<u32>,
+    priv stage: DriverStage,
+    priv stop_before: DriverStage,
+    priv pending: Option<Pass>,
+    priv pending_step: PipeStep,
+    priv custom: Vec<Pass>,
+    priv early: Vec<PipeStep>,
+    priv early_light: Vec<PipeStep>,
+    priv late_cold: Vec<PipeStep>,
+    priv late_tiny: Vec<PipeStep>,
+    priv late_acyclic: Vec<PipeStep>,
+    priv late: Vec<PipeStep>,
+    priv switch_cleanup: Vec<PipeStep>,
+    priv late_tail: Vec<PipeStep>,
+    priv fi: u64,
+    priv pi: u64,
+    priv func_active: bool,
+    priv late_phase: LatePhase,
+    priv pipe_kind: PipeKind,
+    priv pipe: FuncPipeState,
+    priv early_nf: u64,
+    priv late_state: LateState,
+    priv early_state: Vec<EarlyFuncState>,
+    priv mod_absent: u32,
+    priv attr1_changed: bool,
+    priv attr_drop: [u64; 4],
+    priv fnattr_changed: Vec<bool>,
+    priv libc_str: LibcStrIds,
+    priv has_deep_frame_addr: bool,
+    priv known_unchanged: bool,
+    priv lv_changed: bool,
+    priv custom_cache_fi: u64,
+    priv gate_error: Option<Error>,
+    priv cache: AnalysisCache,
+    priv scratch: PassScratch,
+}
+
+priv fn olib_has_always_inline(m: backend.ir.Module) -> bool {
+    let nfa = m.funcs.len()
+    let n_def: u64 = 0
+    for fi in 0..nfa {
+        let decl_attrs = m.funcs[fi].attrs
+        if m.funcs[fi].body is .Some(ab) {
+            let attrs = decl_attrs | ab.attrs
+            if ab.blocks.len() > 0 && (attrs & (backend.ir.FATTR_NOINLINE | backend.ir.FATTR_SYNTH_INTRINSIC)) == 0 {
+                if (attrs & backend.ir.FATTR_ALWAYS_INLINE) != 0 { return true }
+                n_def += 1
+            }
+        }
+    }
+    if n_def == 0 { return false }
+    let bad_call = inline_block_call_flags()
+    for fi in 0..nfa {
+        let .Some(ab) = m.funcs[fi].body else { continue }
+        if ab.blocks.is_empty() { continue }
+        let ins = ab.insts.view_of()
+        for ii in 0..ins.len() {
+            if ins[ii].op == .Call && (ins[ii].extra & backend.ir.CALL_EX_ALWAYS_INLINE) != 0 && (ins[ii].flags & bad_call) == 0 {
+                let ci = ins[ii].a.to_u64()
+                if ci < nfa && ci != fi && (inline_callee_attrs(m, ci, backend.ir.FATTR_COLD) is .Some(_)) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn ModuleDriver.new(m: backend.ir.Module, options: Options) -> ModuleDriver fails { Error } {
+    olib_driver_new(m, options, .None)?
+}
+
+priv fn olib_driver_new(m: backend.ir.Module, options: Options, deep_override: Option<bool>) -> ModuleDriver fails { Error } {
+    let collect = options.collect_stats
+    let before: u64 = if collect { olib_module_insts(m) } else { 0 }
+    let passes: Vec<PassStat> = if collect { Vec.with_capacity<PassStat>(PASS_COUNT) } else { [] }
+    let stat_idx = olib_new_stat_idx(collect)
+    let stats = Stats {
+        passes: move passes,
+        insts_before: before,
+        insts_after: before,
+    }
+    let custom: Vec<Pass> = []
+    let early: Vec<PipeStep> = []
+    let early_light: Vec<PipeStep> = []
+    let late_cold: Vec<PipeStep> = []
+    let late_tiny: Vec<PipeStep> = []
+    let late_acyclic: Vec<PipeStep> = []
+    let late: Vec<PipeStep> = []
+    let switch_cleanup: Vec<PipeStep> = []
+    let late_tail: Vec<PipeStep> = []
+    let early_state: Vec<EarlyFuncState> = []
+    let early_nf: u64 = 0
+    let known_unchanged = false
+    let has_deep_frame_addr = false
+    let stage: DriverStage = .Prune0
+
+    if options.pass_list is .Some(pl) {
+        let npl = pl.len()
+        custom = Vec.with_capacity<Pass>(npl)
+        let has_tre = false
+        for i in 0..npl {
+            let nm = pl[i]
+            let .Some(p) = Pass.parse(nm) else {
+                fail Error { pass: nm.clone(), func: "", msg: "unknown optimization pass" }
+            }
+            if p == .Tre { has_tre = true }
+            custom.push(p)
+        }
+        has_deep_frame_addr = match deep_override {
+            .Some(v) => v,
+            .None => if has_tre { tre_mod_has_deep_frame_addr(m) } else { false },
+        }
+        stage = .Custom
+    } else if options.level == .O0 {
+        known_unchanged = true
+        if olib_has_always_inline(m) {
+            let nfa = m.funcs.len()
+            early_nf = nfa
+            early_state = Vec.with_capacity<EarlyFuncState>(nfa)
+            for fi in 0..nfa {
+                let es = EarlyFuncState.empty()
+                if m.funcs[fi].body is .Some(fb) {
+                    es.epoch = fb.epoch
+                    es.insts = fb.insts.len()
+                    es.blocks = fb.blocks.len()
+                    es.valid = true
+                }
+                early_state.push(es)
+            }
+            stage = .O0Inline
+        } else {
+            stage = .LegalizeVec128
+        }
+    } else {
+        early = olib_early_steps(options)
+        early_light = olib_early_light_steps(options.level)
+        late_cold = olib_late_cold_steps(options)
+        late_tiny = olib_late_tiny_steps(options, m.arch())
+        late_acyclic = olib_late_acyclic_steps(options, m.arch())
+        late = olib_late_body_steps(options, m.arch())
+        if options.level != .O1 { switch_cleanup = olib_switch_cleanup_steps() }
+        late_tail = olib_late_tail_steps(options)
+        has_deep_frame_addr = match deep_override {
+            .Some(v) => v,
+            .None => if options.enabled(.Tre) { tre_mod_has_deep_frame_addr(m) } else { false },
+        }
+        stage = .Prune0
+    }
+
+    let libc_str = ic_mi_lookup_ids(m)
+    let options_copy = options.clone()
+    ModuleDriver {
+        options: move options_copy,
+        stats: move stats,
+        stat_idx: move stat_idx,
+        stage,
+        stop_before: .Done,
+        pending: .None,
+        pending_step: PipeStep { pass: .Compact, role: .Normal, smode: .Light },
+        custom: move custom,
+        early: move early,
+        early_light: move early_light,
+        late_cold: move late_cold,
+        late_tiny: move late_tiny,
+        late_acyclic: move late_acyclic,
+        late: move late,
+        switch_cleanup: move switch_cleanup,
+        late_tail: move late_tail,
+        fi: 0,
+        pi: 0,
+        func_active: false,
+        late_phase: .Body,
+        pipe_kind: .Early,
+        pipe: fps_new(),
+        early_nf,
+        late_state: olib_late_state_new(),
+        early_state: move early_state,
+        mod_absent: 0,
+        attr1_changed: false,
+        attr_drop: olib_build_attr_drop_masks(),
+        fnattr_changed: [],
+        libc_str,
+        has_deep_frame_addr,
+        known_unchanged,
+        lv_changed: false,
+        custom_cache_fi: OLIB_NO_FUNC,
+        gate_error: .None,
+        cache: AnalysisCache.new(),
+        scratch: PassScratch.new(),
+    }
+}
+
+@inline
+priv fn olib_driver_pipe_len(d: ModuleDriver) -> u64 {
+    match d.pipe_kind {
+        .Early => d.early.len(),
+        .EarlyLight => d.early_light.len(),
+        .LateCold => d.late_cold.len(),
+        .LateTiny => d.late_tiny.len(),
+        .LateAcyclic => d.late_acyclic.len(),
+        .LateLoopy => d.late.len(),
+        .SwitchCleanup => d.switch_cleanup.len(),
+        .LateTail => d.late_tail.len(),
+    }
+}
+
+@inline
+priv fn olib_driver_pipe_step(d: ModuleDriver, i: u64) -> PipeStep {
+    match d.pipe_kind {
+        .Early => d.early[i],
+        .EarlyLight => d.early_light[i],
+        .LateCold => d.late_cold[i],
+        .LateTiny => d.late_tiny[i],
+        .LateAcyclic => d.late_acyclic[i],
+        .LateLoopy => d.late[i],
+        .SwitchCleanup => d.switch_cleanup[i],
+        .LateTail => d.late_tail[i],
+    }
+}
+
+priv struct GateSnap {
+    body: [u8; 32],
+    emit_order: Vec<backend.ir.BlockId>,
+    insts_len: u64,
+    vals_len: u64,
+    val_def_len: u64,
+    pool_len: u64,
+    edges_len: u64,
+    switches_len: u64,
+    consts_len: u64,
+    slots_len: u64,
+    arena_hash: u64,
+    had_alias: bool,
+}
+
+priv fn olib_emit_order_eq(a: [backend.ir.BlockId], b: [backend.ir.BlockId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id { return false }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn olib_gate_mix(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0x9E37_79B9_7F4A_7C15
+    z ^ (z >> 30)
+}
+
+// Raw arena-layout fingerprint for `.Compact`: `ir.hash_func_body` dereferences
+// `InstId`, `EdgeId`, `SwitchId`, and `pool` offsets, so same-length repacking
+// (e.g. swapped `BrIf` edges, reordered `InstId`s, or canonicalized 0-arg pool
+// starts) leaves the semantic digest and arena lengths unchanged.
+@overflow(wrap)
+priv fn olib_gate_arena_hash(f: backend.ir.Func) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for bi in 0..f.blocks.len() {
+        let binsts = f.blocks[bi].insts.view_of()
+        h = olib_gate_mix(h, binsts.len())
+        for k in 0..binsts.len() {
+            h = olib_gate_mix(h, binsts[k].id.to_u64())
+        }
+    }
+    for i in 0..f.insts.len() {
+        let inst = f.insts[i]
+        let hdr = inst.op.tag().to_u64() |
+            (inst.ty.tag().to_u64() << 8) |
+            (inst.flags.to_u64() << 16) |
+            (inst.extra.to_u64() << 24)
+        h = olib_gate_mix(h, hdr)
+        h = olib_gate_mix(h, inst.a.to_u64() | (inst.b.to_u64() << 32))
+        h = olib_gate_mix(h, inst.c.to_u64() | (inst.res.to_u64() << 32))
+        h = olib_gate_mix(h, inst.res2.to_u64())
+    }
+    for i in 0..f.val_ty.len() {
+        h = olib_gate_mix(h, f.val_ty[i].tag().to_u64())
+    }
+    for i in 0..f.val_def.len() {
+        let vd = f.val_def[i]
+        let ktag: u64 = match vd.kind {
+            .Dead => 0,
+            .Inst => 1,
+            .Param => 2,
+            .Alias => 3,
+        }
+        h = olib_gate_mix(h, ktag | (vd.idx.to_u64() << 8) | (vd.owner.to_u64() << 32))
+    }
+    for i in 0..f.pool.len() {
+        h = olib_gate_mix(h, f.pool[i].to_u64())
+    }
+    for i in 0..f.edges.len() {
+        let e = f.edges[i]
+        h = olib_gate_mix(h, e.target.id.to_u64() | (e.args_start.to_u64() << 32))
+        h = olib_gate_mix(h, e.args_len.to_u64())
+    }
+    for i in 0..f.switches.len() {
+        let ex: u64 = if f.switches[i].exhaustive { 1 } else { 0 }
+        h = olib_gate_mix(h, f.switches[i].default_edge.id.to_u64() | (ex << 32))
+        let nc = f.switches[i].cases.len()
+        h = olib_gate_mix(h, nc)
+        for j in 0..nc {
+            let sc = f.switches[i].cases[j]
+            h = olib_gate_mix(h, sc.val)
+            h = olib_gate_mix(h, sc.edge.id.to_u64())
+        }
+    }
+    h
+}
+
+priv fn olib_gate_snap(f: backend.ir.Func, p: Pass) -> GateSnap {
+    let eo = f.emit_order.clone()
+    let arena_hash: u64 = if p == .Compact { olib_gate_arena_hash(f) } else { 0 }
+    GateSnap {
+        body: backend.ir.hash_func_body(f),
+        emit_order: move eo,
+        insts_len: f.insts.len(),
+        vals_len: f.val_ty.len(),
+        val_def_len: f.val_def.len(),
+        pool_len: f.pool.len(),
+        edges_len: f.edges.len(),
+        switches_len: f.switches.len(),
+        consts_len: f.consts.len(),
+        slots_len: f.slots.len(),
+        arena_hash,
+        had_alias: f.has_pending_alias,
+    }
+}
+
+priv fn olib_gate_compact_changed(before: GateSnap, f: backend.ir.Func) -> bool {
+    before.had_alias ||
+        f.insts.len() != before.insts_len ||
+        f.val_ty.len() != before.vals_len ||
+        f.val_def.len() != before.val_def_len ||
+        f.pool.len() != before.pool_len ||
+        f.edges.len() != before.edges_len ||
+        f.switches.len() != before.switches_len ||
+        f.consts.len() != before.consts_len ||
+        f.slots.len() != before.slots_len ||
+        olib_gate_arena_hash(f) != before.arena_hash
+}
+
+priv fn olib_gate_check_changed(p: Pass, f: backend.ir.Func, before: GateSnap, ch: bool) fails { Error } {
+    let h1 = backend.ir.hash_func_body(f)
+    let same = pgo_digest_eq(before.body, h1) &&
+        olib_emit_order_eq(before.emit_order.view_of(), f.emit_order.view_of())
+    if !ch && !same {
+        fail Error {
+            pass: p.name(),
+            func: f.name.clone(),
+            msg: "verify-gates: false-negative changed=false (function body changed)",
+        }
+    }
+    if ch && same {
+        if p == .Compact && olib_gate_compact_changed(before, f) { return }
+        fail Error {
+            pass: p.name(),
+            func: f.name.clone(),
+            msg: "verify-gates: false-positive changed=true (function body unchanged)",
+        }
+    }
+}
+
+priv fn olib_gate_skip_error(p: Pass, f: backend.ir.Func, reason: SkipReason) -> Error {
+    let rname = olib_skip_reason_name(reason)
+    Error {
+        pass: p.name(),
+        func: f.name.clone(),
+        msg: "verify-gates: skipped ($rname) but pass modified function body",
+    }
+}
+
+// Keep skipped-SwitchTable verification out of `olib_gate_verify_skip` and
+// `olib_driver_pick_late_step` so `olib_gate_verify_skip` stays single-caller
+// and avoids pulling scratch-module cloning into the hot step-picker functions.
+priv fn olib_gate_verify_switch_skip(m: backend.ir.Module, f: backend.ir.Func, reason: SkipReason) -> Option<Error> {
+    let h0 = backend.ir.hash_func_body(f)
+    let fc = f.clone()
+    swt_verify_run_isolated(m, mut fc)
+    let h1 = backend.ir.hash_func_body(fc)
+    if !pgo_digest_eq(h0, h1) {
+        return .Some(olib_gate_skip_error(.SwitchTable, f, reason))
+    }
+    .None
+}
+
+priv fn olib_driver_verify_switch_skip(mut d: ModuleDriver, m: backend.ir.Module, f: backend.ir.Func) -> bool {
+    if olib_gate_verify_switch_skip(m, f, .ExactGate) is .Some(e) {
+        d.gate_error = .Some(e.clone())
+        return true
+    }
+    false
+}
+
+priv fn olib_gate_verify_skip(
+    d: ModuleDriver,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    fid: backend.ir.FuncId,
+    ps: PipeStep,
+    smode: SimplifyMode,
+    reason: SkipReason,
+) -> Option<Error> {
+    if ps.pass == .SwitchTable {
+        return olib_gate_verify_switch_skip(m, f, reason)
+    }
+    let h0 = backend.ir.hash_func_body(f)
+    let fc = f.clone()
+    let fresh_ac = AnalysisCache.new()
+    if ps.pass == .MemcpyOpt && d.cache.ro_bounds_ready {
+        let copied = d.cache.ro_bounds.clone()
+        fresh_ac.set_ro_bounds(move copied)
+    }
+    let fresh_ps = PassScratch.new()
+    if ps.pass == .Sroa {
+        if fc.slots.len() > 0 {
+            let _ = run_sroa_cached(m, mut fc, mut fresh_ac, mut fresh_ps.sroa)
+        }
+    } else {
+        let r = try olib_run_func_pass_mode(m, fid, mut fc, ps.pass, smode, d.libc_str, .Some(d.has_deep_frame_addr), d.options, mut fresh_ac, mut fresh_ps)
+        if r is .Err(e) {
+            return .Some(e.clone())
+        }
+    }
+    let h1 = backend.ir.hash_func_body(fc)
+    if !pgo_digest_eq(h0, h1) {
+        return .Some(olib_gate_skip_error(ps.pass, f, reason))
+    }
+    .None
+}
+
+@inline
+priv fn olib_driver_take_gate_error(mut d: ModuleDriver) -> Option<Error> {
+    if d.gate_error is .None { return .None }
+    std.mem.replace(mut d.gate_error, .None)
+}
+
+priv fn olib_driver_pick_step(mut d: ModuleDriver, m: backend.ir.Module, f: backend.ir.Func, fid: backend.ir.FuncId) -> Option<PipeStep> {
+    d.cache.libc_str = d.libc_str
+    let env = PipeEnv {
+        level: d.options.level,
+        has_memcmp: d.stage != .Early && !ic_mi_ids_empty(d.libc_str),
+        has_deep_frame_addr: d.has_deep_frame_addr,
+    }
+    let vg = d.options.verify_gates
+    let n = olib_driver_pipe_len(d)
+    while d.pi < n {
+        let ps = olib_driver_pipe_step(d, d.pi)
+        if olib_pass_disabled_for_arch(m.arch(), ps.pass) {
+            olib_driver_stat(mut d, ps.pass, .Skipped)
+            d.pi += 1
+            continue
+        }
+        let smode = if vg { olib_select_simplify_mode(d.pipe, ps) } else { ps.smode }
+        if ps.pass == .Tre { env.tre_decl_ok = tre_decl_eligible(m, f, fid, d.options.whole_program) }
+        let reason = olib_pipe_check_skip(mut d.pipe, mut d.cache, ps, f, fid, env)
+        if reason != .Run {
+            // Verify only exact no-op claims (Idempotent, ExactGate). AfterPrev
+            // and Heuristic are intentional schedule/heuristic skips, not exact
+            // no-op claims, so they are deliberately excluded from verify_gates.
+            if vg && (reason == .Idempotent || reason == .ExactGate) {
+                if olib_gate_verify_skip(d, m, f, fid, ps, smode, reason) is .Some(e) {
+                    d.gate_error = .Some(e.clone())
+                    return .Some(ps)
+                }
+            }
+            olib_driver_stat(mut d, ps.pass, .Skipped)
+            d.pi += 1
+            continue
+        }
+        return .Some(ps)
+    }
+    .None
+}
+
+priv fn olib_capture_early_state(d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func) -> EarlyFuncState {
+    let done = d.pipe.clean_mask
+    if d.pipe.flow_dirty != .Full {
+        done = done | OLIB_SEED_UNTOUCHED | OLIB_SEED_ATTR_CLEAN
+    }
+    if fps_ran(d.pipe, .Cse) {
+        done = done | olib_pass_info(.Cse).seed_bit
+    }
+    if fps_ran(d.pipe, .MemcpyOpt) {
+        done = done | olib_pass_info(.MemcpyOpt).seed_bit
+    }
+    if fps_ran(d.pipe, .InstCombine) && !fps_changed_since(d.pipe, .Cse, .InstCombine) {
+        done = done | olib_pass_info(.InstCombine).seed_bit
+    }
+    EarlyFuncState {
+        epoch: f.epoch,
+        insts: f.insts.len(),
+        blocks: f.blocks.len(),
+        done,
+        absent: olib_cache_pack_absent(d.cache),
+        attrs: m.funcs[fi].attrs,
+        sig: m.funcs[fi].sig.id,
+        full_simplify_clean: d.pipe.full_simplify_clean,
+        valid: true,
+    }
+}
+
+priv fn olib_driver_finish_early_func(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func) {
+    d.early_state[fi] = olib_capture_early_state(d, m, fi, f)
+}
+
+priv fn olib_is_late_cold(attrs: u64, pgo_cold: bool) -> bool {
+    let pgo_hot = (attrs & backend.ir.FATTR_PGO_HOT) != 0 && (attrs & backend.ir.FATTR_NORETURN) == 0
+    (attrs & (backend.ir.FATTR_PGO_ZERO | backend.ir.FATTR_NORETURN)) != 0 || (!pgo_hot && pgo_cold)
+}
+
+priv fn olib_select_late_kind(mut ac: AnalysisCache, m: backend.ir.Module, fi: u64, f: backend.ir.Func) -> PipeKind {
+    let pgo_cold = f.entry.is_some() && f.entry.idx() < f.blocks.len() && f.blocks[f.entry.idx()].weight.or_zero() == backend.ir.PGO_WEIGHT_ZERO
+    let attrs = m.funcs[fi].attrs | f.attrs
+    if olib_is_late_cold(attrs, pgo_cold) {
+        return .LateCold
+    }
+    if f.blocks.len() <= 1 {
+        if !licm_has_backward_block_edge(f) { return .LateTiny }
+        return .LateLoopy
+    }
+    if !licm_has_backward_block_edge(f) {
+        return .LateAcyclic
+    }
+    ac.ensure_flow(f)
+    if !ac.flow.has_backedge { .LateAcyclic } else { .LateLoopy }
+}
+
+priv fn olib_calls_changed_fnattr(f: backend.ir.Func, changed: Vec<bool>) -> bool {
+    let nc = changed.len()
+    let nb = f.blocks.len()
+    let ninst = f.insts.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            let iid = f.blocks[bi].insts[ii]
+            if iid.is_none() || iid.idx() >= ninst { continue }
+            let inst = f.insts[iid.idx()]
+            if inst.op == .Call {
+                let ci = inst.a.to_u64()
+                if ci >= nc || changed[ci] { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn olib_compute_late_seed(d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func) -> LateFuncSeed {
+    let seed = LateFuncSeed.empty()
+    // IPO passes between Early and Late never remove or reorder `m.funcs`
+    // (prune_dead_funcs clears `body` in place), so `FuncId` indices in
+    // `0..early_nf` stay aligned even if new functions are appended.
+    if d.late_state.nf >= d.early_nf && fi < d.early_nf && fi < d.early_state.len() {
+        let es = d.early_state[fi]
+        if es.valid && f.epoch == es.epoch && f.insts.len() == es.insts && f.blocks.len() == es.blocks {
+            seed.init_mask = es.done
+            seed.full_simplify_clean = es.full_simplify_clean
+            seed.init_absent = es.absent
+            if d.attr1_changed {
+                // fnattr only mutates `m.funcs[i].attrs` and appends new
+                // `SigId`s for `m.funcs[i].sig` (adding PATTR_NOCAPTURE and
+                // PATTR_READONLY). It never infers PATTR_NONNULL,
+                // FATTR_RET_NONNULL, or ABI attrs, so Sroa, Tre, InlineMemcmp,
+                // CfgSimplify, Sccp, InstCombine, and Prove stay clean.
+                // Dce only reads direct-callee attrs; Cse and MemcpyOpt also
+                // read self's sig (PATTR_READONLY) and FATTR_NOFREE | FATTR_NOSYNC
+                // via AliasInfo.is_notrap (and Cse/Licm read callee FATTR_NOSYNC).
+                let cur_attrs = m.funcs[fi].attrs
+                let old_attrs = es.attrs
+                let self_sig_ch = m.funcs[fi].sig.id != es.sig
+                let nf_ns = backend.ir.FATTR_NOFREE | backend.ir.FATTR_NOSYNC
+                let self_nofree_ch = ((cur_attrs ^ old_attrs) & backend.ir.FATTR_NOFREE) != 0 ||
+                    ((cur_attrs & nf_ns) == nf_ns) != ((old_attrs & nf_ns) == nf_ns)
+                let self_ch = cur_attrs != old_attrs || self_sig_ch ||
+                    (fi < d.fnattr_changed.len() && d.fnattr_changed[fi])
+                let drop: u64 = if self_ch {
+                    let kind: AttrDirtyKind = if self_sig_ch || self_nofree_ch { .SelfMemory } else { .SelfOther }
+                    d.attr_drop[olib_attr_dirty_idx(kind)]
+                } else {
+                    0
+                }
+                let callee_drop = d.attr_drop[olib_attr_dirty_idx(.Callee)]
+                let all: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                let rem = seed.init_mask & (all ^ drop)
+                let need_callee = (rem & callee_drop) != 0
+                let no_call = (es.absent & OLIB_FEAT_CALL) != 0
+                if need_callee && !no_call && olib_calls_changed_fnattr(f, d.fnattr_changed) {
+                    drop = drop | callee_drop
+                }
+                if drop != 0 {
+                    seed.init_mask = seed.init_mask & (all ^ drop)
+                }
+            }
+        }
+    }
+    seed.init_absent = seed.init_absent | d.mod_absent
+    seed
+}
+
+priv fn olib_driver_init_late_with_seed(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func, seed: LateFuncSeed) {
+    let untouched = (seed.init_mask & OLIB_SEED_UNTOUCHED) != 0
+    let attr_clean = (seed.init_mask & OLIB_SEED_ATTR_CLEAN) != 0
+    let clean_mask = seed.init_mask & OLIB_SEED_PASS_MASK
+    // Late refreshes `ro_bounds` after Early/IPO may have simplified callee
+    // bodies without changing callee attrs. Drop the `MemcpyOpt` clean bit for
+    // callers that can query the refreshed snapshot (identical across serial,
+    // staged, and ThinLTO runs, so `--verify-gates` stays exact and serial
+    // matches staged without carrying the pre-Early snapshot).
+    let mco_bit = olib_pass_bit(.MemcpyOpt)
+    let may_mco = (clean_mask & mco_bit) != 0 && !d.cache.ro_bounds.is_empty() &&
+        (seed.init_absent & (OLIB_FEAT_MEMOP | OLIB_FEAT_CALL)) == 0
+    if may_mco && olib_has_live_slot(f) && mco_may_use_ro_bounds(f, d.cache.ro_bounds.view_of()) {
+        clean_mask = clean_mask & (0xFFFF_FFFF_FFFF_FFFF ^ mco_bit)
+    }
+    fps_reset(mut d.pipe, clean_mask, seed.full_simplify_clean)
+    d.pipe.early_untouched = untouched
+    d.pipe.early_ic_clean = attr_clean && (seed.init_mask & olib_pass_info(.InstCombine).seed_bit) != 0
+    d.pipe.early_memcpy_clean = attr_clean && (seed.init_mask & olib_pass_info(.MemcpyOpt).seed_bit) != 0
+    // Require `.Dce` in `clean_mask` for Cse's seed bit so ThinLTO
+    // `run_post_early_module` attribute-dirty drops also clear `early_cse_clean`.
+    let cse_seed = (clean_mask & olib_pass_bit(.Cse)) != 0 ||
+        ((seed.init_mask & olib_pass_info(.Cse).seed_bit) != 0 && (clean_mask & olib_pass_bit(.Dce)) != 0)
+    d.pipe.early_cse_clean = attr_clean && cse_seed
+    if (clean_mask & olib_pass_bit(.CfgSimplify)) != 0 {
+        d.pipe.flow_dirty = .Clean
+    } else if untouched {
+        d.pipe.flow_dirty = .Branches
+    }
+    d.cache.reset_func()
+    if seed.init_absent != 0 { olib_cache_restore_absent(mut d.cache, seed.init_absent) }
+    d.pipe_kind = olib_select_late_kind(mut d.cache, m, fi, f)
+    match d.pipe_kind {
+        .LateTiny | .LateAcyclic => { d.pipe.has_backedge = .Some(false) }
+        .LateLoopy => { d.pipe.has_backedge = .Some(true) }
+        _ => {}
+    }
+    d.late_phase = if olib_needs_vec128_legalize(m.arch()) && d.options.level != .O0 { .Legalize } else { .Body }
+    d.late_state.lv_clean = false
+    d.pi = 0
+    d.func_active = true
+}
+
+priv fn olib_driver_init_late_func(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, f: backend.ir.Func) {
+    let seed = olib_compute_late_seed(d, m, fi, f)
+    olib_driver_init_late_with_seed(mut d, m, fi, f, seed)
+}
+
+@inline(always)
+priv fn olib_should_run_ipcp(options: Options) -> bool {
+    ipcp_level_enabled(options.level) && !options.skip_ipo_global
+}
+
+@inline(always)
+priv fn olib_should_run_arg_promote(options: Options) -> bool {
+    !options.skip_ipo_global && options.level != .O0 && options.level != .O1
+}
+
+@inline(always)
+priv fn olib_should_run_dedup_rodata(options: Options) -> bool {
+    options.level != .O0 && options.level != .O1
+}
+
+@inline(always)
+priv fn olib_should_run_global_dce0(options: Options) -> bool {
+    !options.skip_ipo_global && olib_should_run_dedup_rodata(options)
+}
+
+priv fn olib_driver_next_o0_compact(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    let nf = m.funcs.len()
+    while d.fi < nf {
+        let fi = d.fi
+        if fi < d.early_nf {
+            let es = d.early_state[fi]
+            let untouched = if m.funcs[fi].body is .Some(fb) {
+                es.valid && fb.epoch == es.epoch && fb.insts.len() == es.insts && fb.blocks.len() == es.blocks
+            } else {
+                true
+            }
+            if untouched {
+                d.fi += 1
+                continue
+            }
+        } else if m.funcs[fi].body is .None {
+            d.fi += 1
+            continue
+        }
+        d.pending = .Some(.Compact)
+        return .Some(.Compact)
+    }
+    d.stage = .LegalizeVec128
+    d.fi = 0
+    .None
+}
+
+priv fn olib_driver_next_custom(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    let nc = d.custom.len()
+    while d.pi < nc {
+        let p = d.custom[d.pi]
+        if olib_pass_disabled_for_arch(m.arch(), p) {
+            olib_driver_stat(mut d, p, .Skipped)
+            d.pi += 1
+            d.fi = 0
+            continue
+        }
+        if p.is_module() {
+            d.pending = .Some(p)
+            return .Some(p)
+        }
+        let nf = m.funcs.len()
+        while d.fi < nf {
+            let fi = d.fi
+            if (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) != 0 || m.funcs[fi].body is .None {
+                d.fi += 1
+                continue
+            }
+            if p == .Tre && d.has_deep_frame_addr {
+                olib_driver_stat(mut d, .Tre, .Skipped)
+                d.fi += 1
+                continue
+            }
+            d.pending = .Some(p)
+            return .Some(p)
+        }
+        d.pi += 1
+        d.fi = 0
+    }
+    d.stage = .LegalizeVec128
+    d.fi = 0
+    .None
+}
+
+@inline(always)
+priv fn olib_is_early_eligible(m: backend.ir.Module, fi: u64) -> bool {
+    (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) == 0 && m.funcs[fi].body is .Some(_)
+}
+
+@inline(always)
+priv fn olib_is_late_eligible(m: backend.ir.Module, fi: u64) -> bool {
+    (m.funcs[fi].attrs & backend.ir.FATTR_OPT_NONE) == 0 && m.funcs[fi].linkage.is_emitted() && m.funcs[fi].body is .Some(_)
+}
+
+@inline(always)
+priv fn olib_driver_init_early_func(mut d: ModuleDriver, m: backend.ir.Module, fi: u64) {
+    d.fi = fi
+    d.pipe_kind = if m.funcs[fi].linkage == .AvailableExternally { .EarlyLight } else { .Early }
+    fps_reset(mut d.pipe, 0, false)
+    d.cache.reset_func()
+    d.pi = 0
+    d.func_active = true
+}
+
+priv fn olib_driver_next_early(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    while d.fi < d.early_nf {
+        let fi = d.fi
+        if !d.func_active {
+            if !olib_is_early_eligible(m, fi) {
+                d.fi += 1
+                continue
+            }
+            olib_driver_init_early_func(mut d, m, fi)
+        }
+        let .Some(f) = m.funcs[fi].body else {
+            d.func_active = false
+            d.fi += 1
+            continue
+        }
+        if olib_driver_pick_step(mut d, m, f, backend.ir.FuncId.from_idx(fi)) is .Some(ps) {
+            d.pending = .Some(ps.pass)
+            d.pending_step = ps
+            return .Some(ps.pass)
+        }
+        if d.pipe_kind == .Early {
+            olib_driver_finish_early_func(mut d, m, fi, f)
+        }
+        d.func_active = false
+        d.fi += 1
+    }
+    d.stage = .FnAttr1
+    .None
+}
+
+// Exact necessary condition for `swt_try_brif_chain`: either >= 3 distinct
+// chained equality `BrIf` blocks on the same value with equal hit edges, or
+// >= 4 chained equality `BrIf` blocks on the same value with distinct targets.
+priv fn olib_swt_has_eq_chain3(f: backend.ir.Func, b0: backend.ir.BlockId, tid: backend.ir.InstId) -> bool {
+    let .Some(s0) = swt_match_eq_brif_term(f, tid) else { return false }
+    let .Some(step1) = swt_next_eq_step(f, b0, s0.hit_edge, s0.x.id, s0.miss_edge) else { return false }
+    let (b1, s1) = step1
+    let .Some(step2) = swt_next_eq_step(f, b0, s1.hit_edge, s0.x.id, s1.miss_edge) else { return false }
+    let (b2, s2) = step2
+    if b2.id == b1.id { return false }
+    if swt_edges_equal(f, s0.hit_edge, s1.hit_edge) && swt_edges_equal(f, s0.hit_edge, s2.hit_edge) {
+        return true
+    }
+    let .Some(step3) = swt_next_eq_step(f, b0, s2.hit_edge, s0.x.id, s2.miss_edge) else { return false }
+    step3.0.id != b1.id && step3.0.id != b2.id
+}
+
+priv fn olib_swt_has_cand(f: backend.ir.Func, ac: AnalysisCache) -> bool {
+    let nb = f.blocks.len()
+    let flow_ok = olib_cache_flow_matches(ac, f)
+    let can_sw = !f.switches.is_empty() && (!flow_ok || (ac.flow.term_mask & backend.ir.FLOW_HAS_SWITCH) != 0)
+    let want_br = nb >= 4 && (!flow_ok || (ac.flow.term_mask & backend.ir.FLOW_HAS_BRIF) != 0)
+    if !can_sw && !want_br { return false }
+    let n = if flow_ok { ac.flow.rpo.len() } else { nb }
+    for i in 0..n {
+        let blk = if flow_ok { ac.flow.rpo[i] } else { backend.ir.BlockId.from_idx(i) }
+        let bi = blk.idx()
+        let ni = f.blocks[bi].insts.len()
+        if ni == 0 { continue }
+        let last = f.blocks[bi].insts[ni - 1]
+        let op = f.insts[last.idx()].op
+        if can_sw && op == .Switch { return true }
+        if want_br && op == .BrIf && olib_swt_has_eq_chain3(f, blk, last) { return true }
+    }
+    false
+}
+
+// Advance the fused per-function Late pipeline ([Legalize ->] Body -> Switch
+// [-> SwitchCleanup] -> Tail) while keeping `d.cache` warm. On Arm64/NVPTX above O0,
+// LegalizeVec128 runs first so split 128-bit vectors flow through Late opts.
+// SwitchTable only appends private `.rodata` LUT globals in `fi` order.
+priv fn olib_driver_pick_late_step(mut d: ModuleDriver, m: backend.ir.Module, f: backend.ir.Func, fid: backend.ir.FuncId) -> Option<PipeStep> {
+    loop {
+        match d.late_phase {
+            .Legalize => {
+                d.late_phase = .Body
+                return .Some(PipeStep { pass: .LegalizeVec128, role: .Normal, smode: .Light })
+            }
+            .Body | .SwitchCleanup => {
+                if olib_driver_pick_step(mut d, m, f, fid) is .Some(ps) {
+                    return .Some(ps)
+                }
+                if d.late_phase == .Body && d.options.level != .O1 {
+                    d.late_phase = .Switch
+                } else {
+                    d.late_phase = .Tail
+                    d.pipe_kind = .LateTail
+                    fps_reset(mut d.pipe, 0, false)
+                    d.pi = 0
+                }
+            }
+            .Switch => {
+                d.late_phase = .Tail
+                d.pipe_kind = .LateTail
+                fps_reset(mut d.pipe, 0, false)
+                d.pi = 0
+                if !olib_pass_disabled_for_arch(m.arch(), .SwitchTable) && olib_swt_has_cand(f, d.cache) {
+                    return .Some(PipeStep { pass: .SwitchTable, role: .Normal, smode: .Light })
+                }
+                if d.options.verify_gates {
+                    if olib_driver_verify_switch_skip(mut d, m, f) {
+                        return .Some(PipeStep { pass: .SwitchTable, role: .Normal, smode: .Light })
+                    }
+                }
+                olib_driver_stat(mut d, .SwitchTable, .Skipped)
+            }
+            .Tail => {
+                return olib_driver_pick_step(mut d, m, f, fid)
+            }
+        }
+    }
+}
+
+priv fn olib_driver_next_late(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    while d.fi < d.late_state.nf {
+        let fi = d.fi
+        if !d.func_active {
+            if !olib_is_late_eligible(m, fi) {
+                d.fi += 1
+                continue
+            }
+            let .Some(f0) = m.funcs[fi].body else {
+                d.fi += 1
+                continue
+            }
+            olib_driver_init_late_func(mut d, m, fi, f0)
+        }
+        let .Some(f) = m.funcs[fi].body else {
+            d.func_active = false
+            d.fi += 1
+            continue
+        }
+        if olib_driver_pick_late_step(mut d, m, f, backend.ir.FuncId.from_idx(fi)) is .Some(ps) {
+            d.pending = .Some(ps.pass)
+            d.pending_step = ps
+            return .Some(ps.pass)
+        }
+        d.func_active = false
+        d.fi += 1
+    }
+    d.fi = 0
+    d.pi = 0
+    d.func_active = false
+    olib_driver_finish_late(mut d, m)
+    d.stage = .LegalizeVec128
+    .None
+}
+
+// Shared Late entry for serial and sharded drivers. Only whole-module runs
+// allocate per-function cleanliness tracking because sharded runs execute
+// post-Late LegalizeVec128 immediately after each function's Late pipeline.
+priv fn olib_driver_begin_late(mut d: ModuleDriver, m: backend.ir.Module, move ro_bounds: Vec<RoParamBound>, scope: LateScope) {
+    d.late_state.nf = m.funcs.len()
+    d.late_state.base_ng = m.globals.len()
+    d.late_state.done = false
+    d.late_state.post_lv_changed = false
+    d.late_state.lv_clean = false
+    olib_driver_begin_func_stage(mut d, .Late, move ro_bounds)
+    if scope == .WholeModule && m.arch() == .Some(.Arm64) {
+        d.late_state.lv_clean_funcs = Vec.filled<bool>(d.late_state.nf, false)
+    }
+}
+
+// Mark the Late pass loop complete for the processed scope (whole module or
+// shard subset). Late passes borrow `m` read-only except `SwitchTable`, which
+// only appends `.rodata` LUT globals; checking `m.funcs.len() == late_state.nf`
+// fails closed if a future Late pass ever appends an uncompacted function.
+@inline
+priv fn olib_driver_finish_late(mut d: ModuleDriver, m: backend.ir.Module) {
+    d.late_state.done = m.funcs.len() == d.late_state.nf
+}
+
+@inline
+priv fn olib_driver_is_precompacted(d: ModuleDriver) -> bool {
+    d.late_state.done && d.options.level != .O0 && (d.options.pass_list is .None) && !d.late_state.post_lv_changed
+}
+
+priv fn olib_verify_precompacted_func(m: backend.ir.Module, fi: u64, mut flow: backend.ir.FlowGraph) -> Option<Error> {
+    if !olib_is_late_eligible(m, fi) { return .None }
+    let .Some(f) = m.funcs[fi].body else { return .None }
+    if (f.attrs & backend.ir.FATTR_OPT_NONE) != 0 { return .None }
+    if f.slots.len() > 512 || f.consts.len() > 512 { return .None }
+    flow.compute_into(f)
+    if backend.ir.is_compact_with_flow(f, flow) { return .None }
+    .Some(Error {
+        pass: "compact",
+        func: f.name.clone(),
+        msg: "verify-gates: precompacted function failed is_compact_with_flow",
+    })
+}
+
+priv fn olib_driver_finish_stats(mut d: ModuleDriver, m: backend.ir.Module) {
+    if d.options.collect_stats {
+        if d.known_unchanged && !d.lv_changed {
+            d.stats.insts_after = d.stats.insts_before
+        } else {
+            d.stats.insts_after = olib_module_insts(m)
+        }
+    }
+    d.stats.precompacted = olib_driver_is_precompacted(d)
+}
+
+// Finalize stats and, under `verify_gates`, check `is_compact_with_flow` on
+// every Late-eligible function in the processed scope when `precompacted` holds.
+priv fn olib_driver_finish_and_verify(mut d: ModuleDriver, m: backend.ir.Module, scope: LateScope, fis: [u32]) -> Option<Error> {
+    olib_driver_finish_stats(mut d, m)
+    if !d.options.verify_gates || !d.stats.precompacted { return .None }
+    let flow = backend.ir.FlowGraph.new()
+    let n = if scope == .WholeModule { m.funcs.len() } else { fis.len() }
+    for i in 0..n {
+        let fi = if scope == .WholeModule { i } else { fis[i].to_u64() }
+        if olib_verify_precompacted_func(m, fi, mut flow) is .Some(e) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn olib_driver_set_late_lv_clean(mut d: ModuleDriver, fi: u64, clean: bool) {
+    if d.stage != .Late { return }
+    d.late_state.lv_clean = clean
+    if fi < d.late_state.lv_clean_funcs.len() {
+        d.late_state.lv_clean_funcs[fi] = clean
+    }
+}
+
+// Shared Arm64 post-Late LegalizeVec128 gate for serial and sharded drivers.
+// Skips only bodies where pre-Late LegalizeVec128 ran and no later Late step
+// mutated the body; surfaces any verify_gates failure via d.gate_error.
+priv fn olib_needs_post_late_legalize(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, clean: bool) -> bool {
+    let .Some(f) = m.funcs[fi].body else { return false }
+    if !clean { return true }
+    if d.options.verify_gates {
+        let h0 = backend.ir.hash_func_body(f)
+        let fc = f.clone()
+        let ch = backend.ir.legalize_vec128(mut fc)
+        if ch || !pgo_digest_eq(h0, backend.ir.hash_func_body(fc)) {
+            d.gate_error = .Some(olib_gate_skip_error(.LegalizeVec128, f, .ExactGate))
+            return true
+        }
+    }
+    olib_driver_stat(mut d, .LegalizeVec128, .Skipped)
+    false
+}
+
+priv fn olib_driver_next_legalize(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    if olib_needs_vec128_legalize(m.arch()) {
+        let nf = m.funcs.len()
+        while d.fi < nf {
+            let fi = d.fi
+            let clean = d.late_state.done && fi < d.late_state.lv_clean_funcs.len() && d.late_state.lv_clean_funcs[fi]
+            if olib_needs_post_late_legalize(mut d, m, fi, clean) {
+                d.pending = .Some(.LegalizeVec128)
+                return .Some(.LegalizeVec128)
+            }
+            d.fi += 1
+        }
+    }
+    if d.options.pass_list is .None && olib_should_run_dedup_rodata(d.options) {
+        d.stage = .DedupRodata
+    } else {
+        d.stage = .Done
+        let empty: Vec<u32> = []
+        if olib_driver_finish_and_verify(mut d, m, .WholeModule, empty.view_of()) is .Some(e) {
+            d.gate_error = .Some(e.clone())
+            d.pending = .Some(.Compact)
+            return .Some(.Compact)
+        }
+    }
+    .None
+}
+
+/// Return the function index targeted by the currently pending per-function
+/// pass (after `next` returns `.Some`), or `.None` for module passes.
+pub fn ModuleDriver.current_func(d: ModuleDriver) -> Option<u32> {
+    let .Some(p) = d.pending else { return .None }
+    match d.stage {
+        .O0Compact | .Early | .Late | .LegalizeVec128 => .Some(d.fi.to_u32()),
+        .Custom => if p.is_module() { .None } else { .Some(d.fi.to_u32()) },
+        _ => .None,
+    }
+}
+
+pub fn ModuleDriver.next(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
+    if d.pending is .Some(p) { return .Some(p) }
+    loop {
+        if d.stage == d.stop_before {
+            if d.stage != .Done {
+                olib_driver_finish_stats(mut d, m)
+                d.stage = .Done
+            }
+            return .None
+        }
+        match d.stage {
+            .O0Inline => {
+                d.pending = .Some(.Inline)
+                return .Some(.Inline)
+            }
+            .O0Compact => {
+                if olib_driver_next_o0_compact(mut d, m) is .Some(p) { return .Some(p) }
+            }
+            .Custom => {
+                if olib_driver_next_custom(mut d, m) is .Some(p) { return .Some(p) }
+            }
+            .O0Prune | .Prune0 | .Prune1 => {
+                d.pending = .Some(.PruneDeadFuncs)
+                return .Some(.PruneDeadFuncs)
+            }
+            .FnAttr0 | .FnAttr1 => {
+                d.pending = .Some(.FnAttr)
+                return .Some(.FnAttr)
+            }
+            .EarlyInit => {
+                let nf = m.funcs.len()
+                d.early_nf = nf
+                d.early_state = Vec.with_capacity<EarlyFuncState>(nf)
+                let empty = EarlyFuncState.empty()
+                for _ in 0..nf { d.early_state.push(empty) }
+                let ro_bounds = olib_collect_early_ro_bounds(m, d.early.view_of(), d.early_light.view_of())
+                olib_driver_begin_func_stage(mut d, .Early, move ro_bounds)
+            }
+            .Early => {
+                if olib_driver_next_early(mut d, m) is .Some(p) { return .Some(p) }
+            }
+            .Ipcp => {
+                if !olib_should_run_ipcp(d.options) {
+                    d.stage = .Inline
+                } else {
+                    d.pending = .Some(.Ipcp)
+                    return .Some(.Ipcp)
+                }
+            }
+            .Inline => {
+                if !d.options.enabled(.Inline) {
+                    d.stage = .ArgPromote
+                } else {
+                    d.pending = .Some(.Inline)
+                    return .Some(.Inline)
+                }
+            }
+            .ArgPromote => {
+                if !olib_should_run_arg_promote(d.options) {
+                    d.stage = .DedupRodata0
+                } else {
+                    d.pending = .Some(.ArgPromote)
+                    return .Some(.ArgPromote)
+                }
+            }
+            .DedupRodata0 => {
+                if !olib_should_run_dedup_rodata(d.options) {
+                    d.stage = .GlobalDce0
+                } else {
+                    d.pending = .Some(.DedupRodata)
+                    return .Some(.DedupRodata)
+                }
+            }
+            .GlobalDce0 => {
+                if !olib_should_run_global_dce0(d.options) {
+                    d.stage = .LateInit
+                } else {
+                    d.pending = .Some(.GlobalDce)
+                    return .Some(.GlobalDce)
+                }
+            }
+            .LateInit => {
+                olib_driver_refresh_libc(mut d, m)
+                let ro_bounds = collect_ro_param_bounds(m)
+                olib_driver_begin_late(mut d, m, move ro_bounds, .WholeModule)
+            }
+            .Late => {
+                if olib_driver_next_late(mut d, m) is .Some(p) { return .Some(p) }
+            }
+            .DedupRodata => {
+                if m.globals.len() <= d.late_state.base_ng {
+                    d.stage = .MergeFuncs
+                } else {
+                    d.pending = .Some(.DedupRodata)
+                    return .Some(.DedupRodata)
+                }
+            }
+            .MergeFuncs => {
+                d.pending = .Some(.MergeFuncs)
+                return .Some(.MergeFuncs)
+            }
+            .LegalizeVec128 => {
+                if olib_driver_next_legalize(mut d, m) is .Some(p) { return .Some(p) }
+            }
+            .Done => return .None,
+        }
+    }
+}
+
+priv fn olib_driver_refresh_libc(mut d: ModuleDriver, m: backend.ir.Module) {
+    let next = ic_mi_lookup_ids(m)
+    if next != d.libc_str {
+        d.libc_str = next
+        let keep: u32 = 0xFFFF_FFFF ^ OLIB_FEAT_MEMCMP
+        let n = d.early_state.len()
+        for i in 0..n {
+            d.early_state[i].absent = d.early_state[i].absent & keep
+        }
+    }
+    d.cache.libc_str = d.libc_str
+}
+
+priv fn olib_driver_finish_module(mut d: ModuleDriver, m: backend.ir.Module, p: Pass, ch: bool, next_stage: DriverStage) -> bool fails { Error } {
+    if ch && (olib_pass_info(p).props & PASS_MUTATES_FUNCS) != 0 {
+        olib_driver_refresh_libc(mut d, m)
+    }
+    olib_driver_stat(mut d, p, olib_stat_kind(ch))
+    if ch && d.options.verify_each {
+        if olib_check_module(m, p.name()) is .Some(e) {
+            d.stage = .Done
+            fail e.clone()
+        }
+    }
+    d.stage = next_stage
+    ch
+}
+
+priv fn olib_driver_step_module(mut d: ModuleDriver, mut m: backend.ir.Module, p: Pass, next_stage: DriverStage) -> bool fails { Error } {
+    d.cache.reset_func()
+    d.custom_cache_fi = OLIB_NO_FUNC
+    let ch = olib_exec_module_pass(mut m, p, d.options)?
+    olib_driver_finish_module(mut d, m, p, ch, next_stage)?
+}
+
+// Pre-Late local global DCE: always pass whole_program = false so single-TU
+// compilation drops only unreachable internal/private and sole-COMDAT
+// linkonce/linkonce_odr globals and functions
+// (preserving -j1 == -jK staged parity) without internalizing external/weak
+// definitions before explicit LTO passes.
+priv fn olib_driver_step_global_dce0(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    d.cache.reset_func()
+    d.custom_cache_fi = OLIB_NO_FUNC
+    let (df, dg) = run_global_dce(mut m, false)
+    olib_driver_finish_module(mut d, m, .GlobalDce, df > 0 || dg > 0, .LateInit)?
+}
+
+priv fn olib_driver_step_dedup_luts(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    d.cache.reset_func()
+    d.custom_cache_fi = OLIB_NO_FUNC
+    let (deduped, _remap) = dedup_rodata_luts_remap(mut m, d.late_state.base_ng)
+    olib_driver_finish_module(mut d, m, .DedupRodata, deduped > 0, .MergeFuncs)?
+}
+
+priv fn olib_drop_avail_extern_bodies(mut m: backend.ir.Module) -> bool {
+    let changed = false
+    let nf = m.funcs.len()
+    for i in 0..nf {
+        if m.funcs[i].linkage == .AvailableExternally && m.funcs[i].body is .Some(_) {
+            let bopt = std.mem.replace(mut m.funcs[i].body, .None)
+            if bopt is .Some(fb) {
+                m.funcs[i].attrs = m.funcs[i].attrs | fb.attrs
+            }
+            changed = true
+        }
+    }
+    changed
+}
+
+// Post-inline prune: drop `available_externally` bodies first (inlining and
+// `FnAttr` are done, and `Late` skips them) so helpers referenced only by
+// those bodies are also reclaimed by `prune_dead_funcs`.
+priv fn olib_driver_step_prune1(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    d.cache.reset_func()
+    d.custom_cache_fi = OLIB_NO_FUNC
+    let dropped = olib_drop_avail_extern_bodies(mut m)
+    let pruned = prune_dead_funcs(mut m)
+    olib_driver_finish_module(mut d, m, .PruneDeadFuncs, dropped || pruned, .ArgPromote)?
+}
+
+priv fn olib_driver_exec_step_on_func(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, mut f: backend.ir.Func, ps: PipeStep) -> bool fails { Error } {
+    let smode = olib_select_simplify_mode(d.pipe, ps)
+    let snap: Option<GateSnap> = if d.options.verify_gates { .Some(olib_gate_snap(f, ps.pass)) } else { .None }
+    let outcome = olib_run_func_pass_mode(m, backend.ir.FuncId.from_idx(fi), mut f, ps.pass, smode, d.libc_str, .Some(d.has_deep_frame_addr), d.options, mut d.cache, mut d.scratch)?
+    let ch = outcome.changed
+    if snap is .Some(before) {
+        olib_gate_check_changed(ps.pass, f, before, ch)?
+    }
+    olib_driver_stat(mut d, ps.pass, olib_stat_kind(ch))
+    olib_pipe_after_run(mut d.pipe, ps, smode, outcome)
+    ch
+}
+
+priv fn olib_driver_begin_func_stage(mut d: ModuleDriver, stage: DriverStage, move ro_bounds: Vec<RoParamBound>) {
+    d.fi = 0
+    d.pi = 0
+    d.func_active = false
+    d.cache.reset_func()
+    d.cache.set_ro_bounds(move ro_bounds)
+    d.stage = stage
+}
+
+priv fn olib_driver_run_legalize(mut d: ModuleDriver, mut f: backend.ir.Func) -> bool fails { Error } {
+    let snap: Option<GateSnap> = if d.options.verify_gates { .Some(olib_gate_snap(f, .LegalizeVec128)) } else { .None }
+    let ch = backend.ir.legalize_vec128(mut f)
+    if ch { d.lv_changed = true }
+    olib_driver_stat(mut d, .LegalizeVec128, olib_stat_kind(ch))
+    if snap is .Some(before) {
+        olib_gate_check_changed(.LegalizeVec128, f, before, ch)?
+    }
+    ch
+}
+
+priv fn olib_driver_exec_early_legalize_on_func(mut d: ModuleDriver, m: backend.ir.Module, fi: u64, mut f: backend.ir.Func) -> bool fails { Error } {
+    let ch = olib_driver_run_legalize(mut d, mut f)?
+    if ch {
+        fps_reset(mut d.pipe, 0, false)
+        d.cache.reset_func()
+        d.pipe_kind = olib_select_late_kind(mut d.cache, m, fi, f)
+        d.pi = 0
+        if d.options.verify_each {
+            let vres = try backend.ir.verify_func(m, f)
+            if vres is .Err(e) {
+                fail Error { pass: "legalize_vec128", func: e.func.clone(), msg: e.msg.clone() }
+            }
+        }
+    }
+    ch
+}
+
+priv fn olib_driver_exec_switch_on_func(mut d: ModuleDriver, mut m: backend.ir.Module, mut f: backend.ir.Func) -> bool fails { Error } {
+    let snap: Option<GateSnap> = if d.options.verify_gates { .Some(olib_gate_snap(f, .SwitchTable)) } else { .None }
+    let ch = swt_run_func_cached(mut m, mut f, true, mut d.cache)
+    if snap is .Some(before) {
+        olib_gate_check_changed(.SwitchTable, f, before, ch)?
+    }
+    // Covers flow/dt populated when unchanged, and surviving feat_absent when changed.
+    if d.options.verify_gates {
+        d.cache.verify_fresh(m, f, "switch_table")?
+    }
+    if ch {
+        if d.options.verify_each {
+            let vres = try backend.ir.verify_func(m, f)
+            if vres is .Err(e) {
+                fail Error { pass: "switch_table", func: e.func.clone(), msg: e.msg.clone() }
+            }
+        }
+        // .Switch already reset d.pipe and d.pi; swt_run_func_cached invalidated d.cache.
+        d.late_phase = .SwitchCleanup
+        d.pipe_kind = .SwitchCleanup
+    }
+    olib_driver_stat(mut d, .SwitchTable, olib_stat_kind(ch))
+    ch
+}
+
+priv fn olib_driver_step_fnattr1(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    let nf = m.funcs.len()
+    // No IPO pass between Early and Late (FnAttr, Ipcp, Inline, PruneDeadFuncs,
+    // ArgPromote) emits Assume, TrapIf, or integer div/rem, so module-wide
+    // absence carries into Late even for inlined-into or cloned functions.
+    let ma: u32 = OLIB_FEAT_ASSUME | OLIB_FEAT_TRAPIF | OLIB_FEAT_DIVREM
+    let nes = d.early_state.len()
+    for i in 0..nf {
+        if m.funcs[i].body is .Some(_) {
+            if i >= nes || !d.early_state[i].valid {
+                ma = 0
+                break
+            }
+            ma = ma & d.early_state[i].absent
+            if ma == 0 { break }
+        }
+    }
+    d.mod_absent = ma
+    let snap: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(nf)
+    for i in 0..nf {
+        snap.push((m.funcs[i].attrs, m.funcs[i].sig.id))
+    }
+    let ch = olib_driver_step_module(mut d, mut m, .FnAttr, .Ipcp)?
+    d.attr1_changed = false
+    d.fnattr_changed.clear()
+    if ch {
+        let nf_after = m.funcs.len()
+        d.fnattr_changed.reserve(nf_after)
+        for i in 0..nf_after {
+            let changed_i = if i < nf {
+                let (sa, ss) = snap[i]
+                m.funcs[i].attrs != sa || m.funcs[i].sig.id != ss
+            } else {
+                true
+            }
+            if changed_i { d.attr1_changed = true }
+            d.fnattr_changed.push(changed_i)
+        }
+    }
+    ch
+}
+
+@inline(always)
+priv fn olib_driver_dispatch_func_step(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, mut f: backend.ir.Func, ps: PipeStep) -> bool fails { Error } {
+    if ps.pass == .LegalizeVec128 {
+        let ch = olib_driver_exec_early_legalize_on_func(mut d, m, fi, mut f)?
+        olib_driver_set_late_lv_clean(mut d, fi, true)
+        return ch
+    }
+    let ep0 = f.epoch
+    let ch = if ps.pass == .SwitchTable {
+        olib_driver_exec_switch_on_func(mut d, mut m, mut f)?
+    } else {
+        d.pi += 1
+        olib_driver_exec_step_on_func(mut d, m, fi, mut f, ps)?
+    }
+    if d.late_state.lv_clean && (ch || f.epoch != ep0) {
+        olib_driver_set_late_lv_clean(mut d, fi, false)
+    }
+    ch
+}
+
+priv fn olib_driver_step_func_pipe(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    let fi = d.fi
+    let ps = d.pending_step
+    let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(f) = body_opt else { return false }
+    let res = try olib_driver_dispatch_func_step(mut d, mut m, fi, mut f, ps)
+    m.funcs[fi].body = .Some(move f)
+    match res {
+        .Ok(ch) => ch,
+        .Err(e) => {
+            d.stage = .Done
+            fail e.clone()
+        }
+    }
+}
+
+priv fn olib_driver_drain_body(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, mut f: backend.ir.Func, first: Option<PipeStep>) -> Option<Error> {
+    let fid = backend.ir.FuncId.from_idx(fi)
+    let cur = first
+    loop {
+        let ps_opt: Option<PipeStep> = if cur is .Some(p0) {
+            cur = .None
+            .Some(p0)
+        } else if d.stage == .Late {
+            olib_driver_pick_late_step(mut d, m, f, fid)
+        } else {
+            olib_driver_pick_step(mut d, m, f, fid)
+        }
+        if olib_driver_take_gate_error(mut d) is .Some(e) {
+            return .Some(e.clone())
+        }
+        let .Some(ps) = ps_opt else { return .None }
+        let res = try olib_driver_dispatch_func_step(mut d, mut m, fi, mut f, ps)
+        if res is .Err(e) {
+            return .Some(e.clone())
+        }
+    }
+}
+
+// Take `m.funcs[d.fi].body` out once and execute every remaining runnable step
+// for that function in `.Early` or the fused `.Late` stage.
+priv fn olib_driver_drain_active_func(mut d: ModuleDriver, mut m: backend.ir.Module) fails { Error } {
+    if olib_driver_take_gate_error(mut d) is .Some(e) {
+        d.pending = .None
+        d.stage = .Done
+        fail e.clone()
+    }
+    let fi = d.fi
+    let ps = d.pending_step
+    d.pending = .None
+    let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(f) = body_opt else {
+        d.func_active = false
+        d.fi += 1
+        return
+    }
+    let failure = olib_driver_drain_body(mut d, mut m, fi, mut f, .Some(ps))
+    if failure is .None && d.pipe_kind == .Early {
+        olib_driver_finish_early_func(mut d, m, fi, f)
+    }
+    m.funcs[fi].body = .Some(move f)
+    if failure is .Some(e) {
+        d.stage = .Done
+        fail e.clone()
+    }
+    d.func_active = false
+    d.fi += 1
+}
+
+priv fn olib_driver_legalize_func(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64) -> bool fails { Error } {
+    d.cache.reset_func()
+    let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(f) = body_opt else { return false }
+    let res = try olib_driver_run_legalize(mut d, mut f)
+    m.funcs[fi].body = .Some(move f)
+    let ch: bool = match res {
+        .Ok(c) => c,
+        .Err(e) => {
+            d.stage = .Done
+            fail e.clone()
+        }
+    }
+    if ch {
+        d.late_state.post_lv_changed = true
+        if d.options.verify_each {
+            if olib_check_module(m, "legalize_vec128") is .Some(e) {
+                d.stage = .Done
+                fail e.clone()
+            }
+        }
+    }
+    ch
+}
+
+// Run the shared post-Late Arm64 LegalizeVec128 gate and pass for one function,
+// propagating any `verify_gates` error before running legalization.
+priv fn olib_driver_post_late_legalize_one(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, clean: bool) fails { Error } {
+    let need = olib_needs_post_late_legalize(mut d, m, fi, clean)
+    if olib_driver_take_gate_error(mut d) is .Some(e) {
+        d.stage = .Done
+        fail e.clone()
+    }
+    if need {
+        let _ = olib_driver_legalize_func(mut d, mut m, fi)?
+    }
+}
+
+pub fn ModuleDriver.step(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
+    if d.pending is .None {
+        let .Some(_) = d.next(m) else { return false }
+    }
+    d.pending = .None
+    if olib_driver_take_gate_error(mut d) is .Some(e) {
+        d.stage = .Done
+        fail e.clone()
+    }
+    if d.stage == .Early || d.stage == .Late || d.stage == .Custom {
+        m.ensure_tbaa_index()
+    }
+    match d.stage {
+        .O0Inline => {
+            d.cache.reset_func()
+            let ch = run_inline(mut m, .O0, true)
+            olib_driver_stat(mut d, .Inline, olib_stat_kind(ch))
+            if ch {
+                d.known_unchanged = false
+                if d.options.verify_each {
+                    if olib_check_module(m, "inline") is .Some(e) {
+                        d.stage = .Done
+                        fail e.clone()
+                    }
+                }
+                d.stage = .O0Prune
+                d.fi = 0
+            } else {
+                d.stage = .LegalizeVec128
+                d.fi = 0
+            }
+            ch
+        }
+        .O0Prune => olib_driver_step_module(mut d, mut m, .PruneDeadFuncs, .O0Compact)?,
+        .O0Compact => {
+            let fi = d.fi
+            d.fi += 1
+            d.cache.reset_func()
+            let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+            let .Some(f) = body_opt else { return false }
+            let c = olib_compact_cached(mut f, d.cache, mut d.scratch.compact)
+            olib_driver_stat(mut d, .Compact, olib_stat_kind(c))
+            if c && d.options.verify_each {
+                let vres = try backend.ir.verify_func(m, f)
+                m.funcs[fi].body = .Some(move f)
+                if vres is .Err(e) {
+                    d.stage = .Done
+                    fail Error { pass: "compact", func: e.func.clone(), msg: e.msg.clone() }
+                }
+            } else {
+                m.funcs[fi].body = .Some(move f)
+            }
+            c
+        }
+        .Custom => {
+            let p = d.custom[d.pi]
+            if p.is_module() {
+                d.pi += 1
+                d.fi = 0
+                return olib_driver_step_module(mut d, mut m, p, .Custom)?
+            }
+            let fi = d.fi
+            d.fi += 1
+            if d.custom_cache_fi != fi {
+                d.cache.reset_func()
+                d.custom_cache_fi = fi
+            }
+            let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+            let .Some(f) = body_opt else { return false }
+            let snap: Option<GateSnap> = if d.options.verify_gates { .Some(olib_gate_snap(f, p)) } else { .None }
+            let r = try olib_run_func_pass_mode(m, backend.ir.FuncId.from_idx(fi), mut f, p, .Full, d.libc_str, .Some(d.has_deep_frame_addr), d.options, mut d.cache, mut d.scratch)
+            let gate_fail: Option<Error> = if r is .Ok(out0) {
+                if snap is .Some(before) {
+                    let gr = try olib_gate_check_changed(p, f, before, out0.changed)
+                    match gr { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            m.funcs[fi].body = .Some(move f)
+            if gate_fail is .Some(e) {
+                d.stage = .Done
+                fail e.clone()
+            }
+            match r {
+                .Ok(out) => {
+                    olib_driver_stat(mut d, p, olib_stat_kind(out.changed))
+                    out.changed
+                }
+                .Err(e) => {
+                    d.stage = .Done
+                    fail e.clone()
+                }
+            }
+        }
+        .Prune0 => olib_driver_step_module(mut d, mut m, .PruneDeadFuncs, .FnAttr0)?,
+        .FnAttr0 => olib_driver_step_module(mut d, mut m, .FnAttr, .EarlyInit)?,
+        .Early | .Late => olib_driver_step_func_pipe(mut d, mut m)?,
+        .FnAttr1 => olib_driver_step_fnattr1(mut d, mut m)?,
+        .Ipcp => olib_driver_step_module(mut d, mut m, .Ipcp, .Inline)?,
+        .Inline => olib_driver_step_module(mut d, mut m, .Inline, .Prune1)?,
+        .Prune1 => olib_driver_step_prune1(mut d, mut m)?,
+        .ArgPromote => olib_driver_step_module(mut d, mut m, .ArgPromote, .DedupRodata0)?,
+        .DedupRodata0 => olib_driver_step_module(mut d, mut m, .DedupRodata, .GlobalDce0)?,
+        .GlobalDce0 => olib_driver_step_global_dce0(mut d, mut m)?,
+        .DedupRodata => olib_driver_step_dedup_luts(mut d, mut m)?,
+        .MergeFuncs => {
+            let ch = olib_driver_step_module(mut d, mut m, .MergeFuncs, .Done)?
+            let empty: Vec<u32> = []
+            if olib_driver_finish_and_verify(mut d, m, .WholeModule, empty.view_of()) is .Some(e) {
+                fail e.clone()
+            }
+            ch
+        }
+        .LegalizeVec128 => {
+            let fi = d.fi
+            d.fi += 1
+            olib_driver_legalize_func(mut d, mut m, fi)?
+        }
+        .EarlyInit | .LateInit | .Done => false,
+    }
+}
+
+priv fn olib_driver_run_all(mut d: ModuleDriver, mut m: backend.ir.Module) fails { Error } {
+    loop {
+        let .Some(_) = d.next(m) else { break }
+        if d.stage == .Early || d.stage == .Late {
+            olib_driver_drain_active_func(mut d, mut m)?
+        } else {
+            let _ = d.step(mut m)?
+        }
+    }
+}
+
+pub fn ModuleDriver.finish(move d: ModuleDriver) -> Stats {
+    d.stats
+}
+
+pub fn optimize_module(mut m: backend.ir.Module, options: Options) -> Stats fails { Error } {
+    let d = ModuleDriver.new(m, options)?
+    if d.options.level != .O0 || !d.custom.is_empty() {
+        m.ensure_tbaa_index()
+    }
+    olib_driver_run_all(mut d, mut m)?
+    d.finish()
+}
+
+priv fn olib_require_staged_options(options: Options, stage: str) fails { Error } {
+    if options.level == .O0 {
+        fail Error { pass: stage.clone(), func: "", msg: "staged pipeline requires optimization level above O0" }
+    }
+    if options.pass_list is .Some(_) {
+        fail Error { pass: stage.clone(), func: "", msg: "staged pipeline does not support custom pass_list" }
+    }
+}
+
+priv fn olib_driver_finish_staged(move d: ModuleDriver, m: backend.ir.Module) -> Stats {
+    let collect = d.options.collect_stats
+    let st = d.stats
+    if collect {
+        st.insts_after = olib_module_insts(m)
+    }
+    st
+}
+
+/// Stage 1a: run `PruneDeadFuncs -> FnAttr` and return `(has_deep_frame_addr, stats)`.
+pub fn run_pre_early(mut m: backend.ir.Module, options: Options) -> (bool, Stats) fails { Error } {
+    olib_require_staged_options(options, "run_pre_early")?
+    let d = ModuleDriver.new(m, options)?
+    let deep = d.has_deep_frame_addr
+    let _ = olib_driver_step_module(mut d, mut m, .PruneDeadFuncs, .FnAttr0)?
+    let _ = olib_driver_step_module(mut d, mut m, .FnAttr, .EarlyInit)?
+    let st = olib_driver_finish_staged(move d, m)
+    (deep, st)
+}
+
+priv fn olib_steps_has_pass(steps: [PipeStep], target: Pass) -> bool {
+    for i in 0..steps.len() {
+        if steps[i].pass == target { return true }
+    }
+    false
+}
+
+priv fn olib_collect_early_ro_bounds(m: backend.ir.Module, early: [PipeStep], early_light: [PipeStep]) -> Vec<RoParamBound> {
+    if olib_steps_has_pass(early, .MemcpyOpt) { return collect_ro_param_bounds(m) }
+    if !olib_steps_has_pass(early_light, .MemcpyOpt) { return [] }
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].linkage == .AvailableExternally && olib_is_early_eligible(m, fi) {
+            return collect_ro_param_bounds(m)
+        }
+    }
+    []
+}
+
+/// Stage 1b: run the `Early` function pipeline on each `fi` in `fis`, returning
+/// `EarlyFuncState` entries parallel to `fis`.
+pub fn run_early_subset(mut m: backend.ir.Module, fis: [u32], has_deep_frame_addr: bool, options: Options) -> (Vec<EarlyFuncState>, Stats) fails { Error } {
+    olib_require_staged_options(options, "run_early_subset")?
+    let early = olib_early_steps(options)
+    let early_light = olib_early_light_steps(options.level)
+    let ro_bounds = olib_collect_early_ro_bounds(m, early.view_of(), early_light.view_of())
+    run_early_subset_with_bounds(mut m, fis, has_deep_frame_addr, move ro_bounds, options)?
+}
+
+/// Stage 1b with a precomputed whole-module `RoParamBound` snapshot for sharded workers.
+pub fn run_early_subset_with_bounds(
+    mut m: backend.ir.Module,
+    fis: [u32],
+    has_deep_frame_addr: bool,
+    move ro_bounds: Vec<RoParamBound>,
+    options: Options,
+) -> (Vec<EarlyFuncState>, Stats) fails { Error } {
+    olib_require_staged_options(options, "run_early_subset")?
+    m.ensure_tbaa_index()
+    let d = olib_driver_new(m, options, .Some(has_deep_frame_addr))?
+    olib_driver_begin_func_stage(mut d, .Early, move ro_bounds)
+    let nf = m.funcs.len()
+    let out: Vec<EarlyFuncState> = Vec.with_capacity<EarlyFuncState>(fis.len())
+    for i in 0..fis.len() {
+        let fi = fis[i].to_u64()
+        if fi >= nf {
+            fail Error { pass: "run_early_subset", func: "", msg: "function index out of range" }
+        }
+        if !olib_is_early_eligible(m, fi) {
+            out.push(EarlyFuncState.empty())
+            continue
+        }
+        let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+        let .Some(f) = body_opt else {
+            out.push(EarlyFuncState.empty())
+            continue
+        }
+        olib_driver_init_early_func(mut d, m, fi)
+        let failure = olib_driver_drain_body(mut d, mut m, fi, mut f, .None)
+        let es = if failure is .None && d.pipe_kind == .Early {
+            olib_capture_early_state(d, m, fi, f)
+        } else {
+            EarlyFuncState.empty()
+        }
+        m.funcs[fi].body = .Some(move f)
+        d.func_active = false
+        if failure is .Some(e) {
+            fail e.clone()
+        }
+        out.push(es)
+    }
+    let st = olib_driver_finish_staged(move d, m)
+    (out, st)
+}
+
+/// Stage 2: run `FnAttr -> Ipcp -> Inline -> PruneDeadFuncs -> ArgPromote -> DedupRodata -> GlobalDce`
+/// and compute `LateFuncSeed` for every function in `m`.
+pub fn run_ipo_stage(mut m: backend.ir.Module, early: [EarlyFuncState], options: Options) -> IpoResult fails { Error } {
+    olib_require_staged_options(options, "run_ipo_stage")?
+    let nf0 = m.funcs.len()
+    if early.len() != nf0 {
+        fail Error { pass: "run_ipo_stage", func: "", msg: "early state length does not match module function count" }
+    }
+    let d = ModuleDriver.new(m, options)?
+    let deep = d.has_deep_frame_addr
+    d.early_nf = nf0
+    d.early_state = Vec.with_capacity<EarlyFuncState>(nf0)
+    for i in 0..nf0 { d.early_state.push(early[i]) }
+    d.stage = .FnAttr1
+    d.stop_before = .LateInit
+    olib_driver_run_all(mut d, mut m)?
+    olib_driver_refresh_libc(mut d, m)
+    let late_nf = m.funcs.len()
+    d.late_state.nf = late_nf
+    let seeds: Vec<LateFuncSeed> = Vec.with_capacity<LateFuncSeed>(late_nf)
+    for fi in 0..late_nf {
+        let seed = if olib_is_late_eligible(m, fi) {
+            if m.funcs[fi].body is .Some(f) {
+                olib_compute_late_seed(d, m, fi, f)
+            } else {
+                LateFuncSeed.empty()
+            }
+        } else {
+            LateFuncSeed.empty()
+        }
+        seeds.push(seed)
+    }
+    let st = d.finish()
+    IpoResult {
+        seeds: move seeds,
+        has_deep_frame_addr: deep,
+        stats: move st,
+    }
+}
+
+/// Pre-inline whole-module IPO for standalone shard compilation:
+/// `PruneDeadFuncs -> FnAttr -> Ipcp`.
+pub fn run_pre_inline_ipo(mut m: backend.ir.Module, options: Options) -> Stats fails { Error } {
+    olib_require_staged_options(options, "run_pre_inline_ipo")?
+    let d = olib_driver_new(m, options, .Some(false))?
+    let _ = olib_driver_step_module(mut d, mut m, .PruneDeadFuncs, .FnAttr0)?
+    let _ = olib_driver_step_module(mut d, mut m, .FnAttr, .Ipcp)?
+    if olib_should_run_ipcp(d.options) {
+        let _ = olib_driver_step_module(mut d, mut m, .Ipcp, .Inline)?
+    }
+    olib_driver_finish_staged(move d, m)
+}
+
+priv fn olib_driver_run_late_one(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, seed: LateFuncSeed) fails { Error } {
+    d.late_state.lv_clean = false
+    if !olib_is_late_eligible(m, fi) { return }
+    let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
+    let .Some(f) = body_opt else { return }
+    d.fi = fi
+    olib_driver_init_late_with_seed(mut d, m, fi, f, seed)
+    let failure = olib_driver_drain_body(mut d, mut m, fi, mut f, .None)
+    m.funcs[fi].body = .Some(move f)
+    d.func_active = false
+    if failure is .Some(e) {
+        d.stage = .Done
+        fail e.clone()
+    }
+}
+
+/// Stage 3: run `Late (Body -> SwitchTable -> Tail)` and (on Arm64)
+/// `LegalizeVec128` on each `fi` in `fis` (with `seeds` parallel to `fis`),
+/// reusing one `AnalysisCache`. `icf_hash` is computed after `LegalizeVec128` (matching serial `ModuleDriver`).
+pub fn run_late_subset(
+    mut m: backend.ir.Module,
+    fis: [u32],
+    seeds: [LateFuncSeed],
+    has_deep_frame_addr: bool,
+    options: Options,
+) -> (Vec<LateFuncOut>, Stats) fails { Error } {
+    olib_require_staged_options(options, "run_late_subset")?
+    let ro_bounds = collect_ro_param_bounds(m)
+    run_late_subset_with_bounds(mut m, fis, seeds, has_deep_frame_addr, move ro_bounds, options)?
+}
+
+/// Stage 3 with a precomputed whole-module `RoParamBound` snapshot for sharded workers.
+pub fn run_late_subset_with_bounds(
+    mut m: backend.ir.Module,
+    fis: [u32],
+    seeds: [LateFuncSeed],
+    has_deep_frame_addr: bool,
+    move ro_bounds: Vec<RoParamBound>,
+    options: Options,
+) -> (Vec<LateFuncOut>, Stats) fails { Error } {
+    olib_require_staged_options(options, "run_late_subset")?
+    if seeds.len() != fis.len() {
+        fail Error { pass: "run_late_subset", func: "", msg: "seeds length does not match fis length" }
+    }
+    m.ensure_tbaa_index()
+    let d = olib_driver_new(m, options, .Some(has_deep_frame_addr))?
+    olib_driver_begin_late(mut d, m, move ro_bounds, .Subset)
+    let nf = d.late_state.nf
+    let legalize_vec128 = olib_needs_vec128_legalize(m.arch())
+    let out: Vec<LateFuncOut> = Vec.with_capacity<LateFuncOut>(fis.len())
+    for i in 0..fis.len() {
+        let fi = fis[i].to_u64()
+        if fi >= nf {
+            fail Error { pass: "run_late_subset", func: "", msg: "function index out of range" }
+        }
+        let lut_start = m.globals.len()
+        olib_driver_run_late_one(mut d, mut m, fi, seeds[i])?
+        let lut_count = m.globals.len() - lut_start
+        if legalize_vec128 {
+            let clean = d.late_state.lv_clean
+            olib_driver_post_late_legalize_one(mut d, mut m, fi, clean)?
+        }
+        let icf_hash = lto_icf_coarse_hash(m, fi)
+        out.push(LateFuncOut {
+            lut_start: lut_start.to_u32(),
+            lut_count: lut_count.to_u32(),
+            icf_hash,
+        })
+    }
+    olib_driver_finish_late(mut d, m)
+    if olib_driver_finish_and_verify(mut d, m, .Subset, fis) is .Some(e) {
+        fail e.clone()
+    }
+    (out, d.finish())
+}
+
+/// Step-driven Stage 1 (`PruneDeadFuncs -> FnAttr -> Early`) stopping before `FnAttr1`.
+pub fn ModuleDriver.new_early(m: backend.ir.Module, options: Options) -> ModuleDriver fails { Error } {
+    olib_require_staged_options(options, "ModuleDriver.new_early")?
+    let d = ModuleDriver.new(m, options)?
+    d.stop_before = .FnAttr1
+    d
+}
+
+/// Consume a completed `ModuleDriver.new_early` and return `(early_state, has_deep_frame_addr, stats)`.
+pub fn ModuleDriver.finish_early(move d: ModuleDriver) -> (Vec<EarlyFuncState>, bool, Stats) {
+    let ModuleDriver { early_state, has_deep_frame_addr, stats, .. } = move d
+    (move early_state, has_deep_frame_addr, move stats)
+}
+
+/// Run Stage 1 (`PruneDeadFuncs -> FnAttr -> Early`) on the whole module.
+pub fn run_early_module(mut m: backend.ir.Module, options: Options) -> (Vec<EarlyFuncState>, bool, Stats) fails { Error } {
+    let d = ModuleDriver.new_early(m, options)?
+    m.ensure_tbaa_index()
+    olib_driver_run_all(mut d, mut m)?
+    d.finish_early()
+}
+
+// True when `f` contains any instruction referencing a module global or
+// function symbol (matching `ir.OpIdShape.GlobalA` and `FuncA`).
+priv fn olib_func_refs_symbol(f: backend.ir.Func) -> bool {
+    let insts = f.insts.view_of()
+    let ninst = insts.len()
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let binsts = f.blocks[bi].insts.view_of()
+        let ni = binsts.len()
+        for ii in 0..ni {
+            let iid = binsts[ii]
+            if iid.is_none() || iid.idx() >= ninst { continue }
+            match insts[iid.idx()].op.id_shape() {
+                .GlobalA | .FuncA => { return true }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Step-driven post-Early pipeline (`FnAttr -> IPO -> Late -> LegalizeVec128 -> cleanup`)
+/// for a module whose original functions have already completed Stage 1 (e.g. after
+/// ThinLTO cross-shard import, attribute propagation, or whole-program internalization),
+/// skipping duplicate `Early` passes. When `attr_state` is `.Dirty`, attr- and
+/// linkage-derived `Early` skip bits are dropped on functions whose own `attrs`/`sig`
+/// changed, that may contain calls, or that reference any global, TLS, or function
+/// symbol; symbol-free call-free functions keep their bits. Newly appended
+/// declarations/imports are padded with `EarlyFuncState.empty()`.
+pub fn ModuleDriver.new_post_early(
+    m: backend.ir.Module,
+    mut early: Vec<EarlyFuncState>,
+    has_dfa: bool,
+    attr_state: EarlyAttrState,
+    options: Options,
+) -> ModuleDriver fails { Error } {
+    olib_require_staged_options(options, "run_post_early_module")?
+    let nf0 = m.funcs.len()
+    if early.len() > nf0 {
+        fail Error { pass: "run_post_early_module", func: "", msg: "early state length exceeds module function count" }
+    }
+    // Keep OLIB_SEED_UNTOUCHED for flow/SROA state while clearing attr- and
+    // linkage-derived Early-to-Late skip bits alongside the dropped pass clean
+    // bits. Call-free bodies that reference a global/TLS/function symbol can
+    // still observe internalized weak linkage or exact constant initializers.
+    let drop_mask = olib_attr_dirty_drop_mask(.PostEarly)
+    let keep_mask: u64 = 0xFFFF_FFFF_FFFF_FFFF ^ drop_mask
+    let dirty = attr_state == .Dirty
+    for fi in 0..early.len() {
+        let es = early[fi]
+        if !es.valid || (es.done & drop_mask) == 0 { continue }
+        let self_ch = m.funcs[fi].attrs != es.attrs || m.funcs[fi].sig.id != es.sig
+        let may_call = (es.absent & OLIB_FEAT_CALL) == 0
+        let dirty_sym = if dirty && !self_ch && !may_call {
+            if m.funcs[fi].body is .Some(fb) { olib_func_refs_symbol(fb) } else { false }
+        } else {
+            false
+        }
+        if self_ch || (dirty && may_call) || dirty_sym {
+            es.done = es.done & keep_mask
+            early[fi] = es
+        }
+    }
+    while early.len() < nf0 {
+        early.push(EarlyFuncState.empty())
+    }
+    let deep_ov: Option<bool> = if has_dfa { .Some(true) } else { .None }
+    let d = olib_driver_new(m, options, deep_ov)?
+    d.early_nf = nf0
+    d.early_state = Vec.with_capacity<EarlyFuncState>(nf0)
+    for i in 0..nf0 { d.early_state.push(early[i]) }
+    d.stage = .FnAttr1
+    d
+}
+
+/// Finish optimizing a module whose original functions have already completed Stage 1.
+pub fn run_post_early_module(
+    mut m: backend.ir.Module,
+    mut early: Vec<EarlyFuncState>,
+    has_dfa: bool,
+    attr_state: EarlyAttrState,
+    options: Options,
+) -> Stats fails { Error } {
+    let d = ModuleDriver.new_post_early(m, mut early, has_dfa, attr_state, options)?
+    m.ensure_tbaa_index()
+    olib_driver_run_all(mut d, mut m)?
+    d.finish()
+}

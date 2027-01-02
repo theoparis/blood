@@ -86,9 +86,13 @@ bytes between `<` and `>` form a valid CommonMark §6.5 URI or email autolink bo
 A one-pass renderer can release complete top-level blocks until a possible forward reference.
 From then on it retains the affected block and following events. For replayable input:
 
-1. Save `let point = md.begin_index(mut renderer)`. Feed the bytes once to collect definitions.
-2. Call `md.rewind(mut renderer, move point)` and replay exactly those bytes.
-3. Call `renderer.finish_into(mut out)`. The first definition of each folded label wins.
+1. Call `renderer.begin_index()` (a no-op keeping the first bookmark if already indexing). Feed the
+   bytes once to collect definitions.
+2. Call `renderer.rewind()` (returns `bool`, `false` with no state change when no index pass is
+   active) and replay exactly those bytes.
+3. Call `renderer.finish_into(mut out)`. The first definition of each folded label wins. Calling
+   `finish_into` (or `EventStream.finish`) during an active index pass without `rewind` clears the
+   bookmark and discards any unemitted deferred and index-pass blocks; call `reset` before reusing.
 
 When deferred data reaches 64 KiB, `bmd` indexes and replays the remaining input. For large
 regular files it reads from the same open file descriptor. For stdin it saves the remaining

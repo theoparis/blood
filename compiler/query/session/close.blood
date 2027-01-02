@@ -10,16 +10,10 @@ priv fn close_link_inputs_cached(
     // The wave travels as its own value for this pass, so an admission can extend the input memo it
     // carries without borrowing the pinned reader twice; every exit puts it back.
     let wave = r.wave
-    let closed = match plan {
-        .Bypass => try close_link_cached(
-            mut r.owner, mut r.cache, pin, mut wave, link, inputs,
-            "", false, index_kind, replayed_from, .Eager, drop_resident_checked,
-        )
-        .Store { disk_dir, writable } => try close_link_cached(
-            mut r.owner, mut r.cache, pin, mut wave, link, inputs,
-            disk_dir, writable, index_kind, replayed_from, body_mode, drop_resident_checked,
-        )
-    }
+    let closed = try close_link_cached(
+        mut r.owner, mut r.cache, pin, mut wave, link, inputs,
+        plan, index_kind, replayed_from, body_mode, drop_resident_checked,
+    )
     r.wave = wave
     match closed {
         .Ok(value) => value
@@ -300,22 +294,27 @@ priv fn predecode_close_unit(
 }
 
 /// Decode each of `keys`' bodies and call lists for one close pass from the rows that pass is about
-/// to lend its recorder, across `PoolTasks` from `CLOSE_PREDECODE_PAR_MIN` units. Each slot belongs
-/// to one unit, so the result does not depend on which worker filled it.
+/// to lend its recorder, across `Tasks.Live` from `CLOSE_PREDECODE_PAR_MIN` units. Each slot
+/// belongs to one unit, so the result does not depend on which worker filled it.
 priv fn predecode_close_at(
     job: CloseDecodeJob,
     idx: u64,
     mut scratch: std.compress.zstd.DecompressScratch,
     mut decomp_buf: Vec<u8>,
 ) -> Option<PredecodedUnit> {
-    let decoded: Option<PredecodedUnit> = .None
-    std.rt.shared_with_at<CloseDecodeRows, ()>(job.rows, |s: CloseDecodeRows| {
-        decoded = match job.source {
-            .Resident { keys } => predecode_close_unit(s.computed, s.cold_blobs, keys[idx], mut scratch, mut decomp_buf)
-            .Lazy { items } => predecode_lazy_close_unit(s.computed, items[idx].key, items[idx].bytes.view_of())
-        }
-    })
-    decoded
+    std.rt.shared_with_at<CloseDecodeRows, Option<PredecodedUnit>>(
+        job.rows,
+        |s: CloseDecodeRows| -> Option<PredecodedUnit> {
+            match job.source {
+                .Resident { keys } => predecode_close_unit(
+                    s.computed, s.cold_blobs, keys[idx], mut scratch, mut decomp_buf,
+                )
+                .Lazy { items } => predecode_lazy_close_unit(
+                    s.computed, items[idx].key, items[idx].bytes.view_of(),
+                )
+            }
+        },
+    )
 }
 
 priv fn predecode_close_chunk(job: CloseDecodeJob, chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]) {
@@ -336,7 +335,7 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
     wave.cold_blobs = Map.new()
     let job = CloseDecodeJob { rows: std.rt.shared_raw_ptr<CloseDecodeRows>(sh), source }
     let batch = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, 0, count)
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(mut batch, CLOSE_PREDECODE_CHUNK, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
             predecode_close_chunk(job, chunk_idx, mut chunk)
         })
@@ -354,17 +353,70 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
     slots
 }
 
-/// `keys[i]`'s body stays in `slots[i]`: only the slot number enters the index, never the body. A
-/// key listed twice names its last decoded slot; both slots decode the same rows.
-priv fn predecode_close_units(mut wave: Wave, keys: [DevKey]) -> ClosePredecoded fails { QueryFault } {
+priv fn predecode_close_slots(
+    mut wave: Wave, keys: [DevKey],
+) -> Vec<Option<PredecodedUnit>> fails { QueryFault } {
     if keys.len() < CLOSE_PREDECODE_PAR_MIN {
         let serial: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
         let scratch = std.compress.zstd.DecompressScratch.new()
         let decomp_buf: Vec<u8> = []
         for key in keys { serial.push(predecode_close_unit(wave.computed, wave.cold_blobs, key, mut scratch, mut decomp_buf)) }
-        return index_close_slots(keys, move serial)
+        return serial
     }
-    let slots = predecode_close_parallel(mut wave, keys.len(), .Resident { keys })?
+    predecode_close_parallel(mut wave, keys.len(), .Resident { keys })?
+}
+
+/// `keys[i]`'s body stays in `slots[i]`: only the slot number enters the index, never the body. A
+/// key listed twice names its last decoded slot; both slots decode the same rows.
+priv fn predecode_close_units(
+    mut wave: Wave, keys: [DevKey],
+) -> ClosePredecoded fails { QueryFault } {
+    let slots = predecode_close_slots(mut wave, keys)?
+    index_close_slots(keys, move slots)
+}
+
+/// Decode distinct resident `Instance` keys, demoting each decoded `Instance.CheckedUnit` into
+/// `wave.lazy_facets` after every `CLOSE_DECODE_BATCH` once `resident_bytes` exceeds
+/// `cache.cache_cap_bytes` and `cache` holds a clean, pinned installed seal. Avoids holding packed
+/// `wave.computed` bodies and decoded `PredecodedUnit`s at once without re-reading answer blocks,
+/// resolving only decoded keys via `read_memo_slot` so repeated closes stay linear in `keys.len()`.
+/// If the optional memo-slot lookup misses or faults, the resident output is kept.
+priv fn predecode_resident_close_units(
+    mut cache: Cache, mut wave: Wave, keys: [DevKey], resident_bytes: u64,
+) -> ClosePredecoded needs { std.sys.Fs } fails { QueryFault } {
+    if !can_demote_installed(cache, wave) || resident_bytes <= cache.cache_cap_bytes {
+        return predecode_close_units(mut wave, keys)?
+    }
+    let blocks = cache.graph.blocks.len()
+    let inst_domain = wave.domains.at(.Instance)
+    let slots: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
+    let freed: u64 = 0
+    let lo: u64 = 0
+    while lo < keys.len() {
+        let hi = std.num.min<u64>(lo + CLOSE_DECODE_BATCH, keys.len())
+        let chunk = keys[lo..hi]
+        let decoded = predecode_close_slots(mut wave, chunk)?
+        let j: u64 = 0
+        for slot in move decoded {
+            let ok = slot is .Some(_)
+            slots.push(move slot)
+            if ok {
+                let p = chunk[j].instance()
+                let probe = blood_core.Probe { product: p, domain: inst_domain }
+                if (try read_memo_slot(mut cache, probe)) is .Ok(.Some((r, m))) &&
+                    wave.computed.index_of_opt(p) is .Some(idx)
+                {
+                    let n = demote_row_facets(
+                        mut wave, idx, p, cache.rows[r].memos[m], blocks, .InstanceChecked,
+                    )
+                    freed = std.u64.saturating_add(freed, n)
+                }
+            }
+            j += 1
+        }
+        lo = hi
+    }
+    if freed != 0 { dag_trim_heap() }
     index_close_slots(keys, move slots)
 }
 
@@ -460,7 +512,7 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
             let sh = std.sync.Shared.new<CloseDrainRows>(CloseDrainRows { rows: move batch_rows, cold: move batch_cold })
             let raw_rows = std.rt.shared_raw_ptr<CloseDrainRows>(sh)
             let batch_slots = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, lo, hi)
-            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(mut batch_slots, CLOSE_PREDECODE_CHUNK, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
                     let base = chunk_idx * CLOSE_PREDECODE_CHUNK
                     let scratch = std.compress.zstd.DecompressScratch.new()
@@ -507,7 +559,7 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
                 let all_cold: [Option<ColdBlob>] = batch_cold.view_of_mut()
                 let chunk = release_chunk(all.len, width)
                 if chunk != 0 {
-                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                         std.tasks.par_for_chunks_mut<Option<Vec<blood_core.Output>>>(mut all, chunk, |_c: u64, mut part: [Option<Vec<blood_core.Output>>]| -> () {
                             for item in mut part { item = .None }
                         })
@@ -556,6 +608,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
     let seen = Set.with_capacity<blood_core.Product>(n)
     let resident_indices: Vec<u64> = Vec.with_capacity(n)
     let resident_keys: Vec<DevKey> = Vec.with_capacity(n)
+    let resident_checked_bytes: u64 = 0
     let lazy_jobs: Vec<LazyCheckedJob> = []
     let raw_batch: Vec<RawLazyChecked> = []
     let slots: Vec<Option<PredecodedUnit>> = []
@@ -581,6 +634,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         let found_checked = false
         let checked_ready = false
         let calls_ready = false
+        let checked_len: u64 = 0
         let checked_digest = blood_core.ContentDigest.zero()
         let calls_digest = blood_core.ContentDigest.zero()
         let rows = wave.computed.get_view(p) ?? fail QueryFault.MissingMemo
@@ -589,8 +643,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
             if out.facet is .CheckedUnit {
                 if !found_checked {
                     found_checked = true
-                    if out.answer is .Ready(_) {
+                    if out.answer is .Ready(bytes) {
                         checked_ready = true
+                        checked_len = bytes.len()
                         if track_reads { checked_digest = close_output_digest(wave, checked_key, out) }
                     }
                 }
@@ -616,6 +671,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                 }
                 resident_indices.push(i)
                 resident_keys.push(row.key)
+                resident_checked_bytes = std.u64.saturating_add(resident_checked_bytes, checked_len)
             }
             continue
         }
@@ -658,10 +714,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                 open_for_close(mut cache, mut wave, checked_key)?
                 if wave.computed.get_view(p) is .Some(after) {
                     for out in after.view_of() {
-                        if out.facet is .CheckedUnit && out.answer is .Ready(_) {
+                        if out.facet is .CheckedUnit && out.answer is .Ready(bytes) {
                             if track_reads { reads.checked[i] = close_output_digest(wave, checked_key, out) }
                             resident_indices.push(i)
                             resident_keys.push(row.key)
+                            resident_checked_bytes = std.u64.saturating_add(
+                                resident_checked_bytes, bytes.len(),
+                            )
                             break
                         }
                     }
@@ -673,7 +732,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         let pre = if drop_resident_checked {
             predecode_close_units_draining(mut wave, resident_keys.view_of())?
         } else {
-            predecode_close_units(mut wave, resident_keys.view_of())?
+            predecode_resident_close_units(
+                mut cache, mut wave, resident_keys.view_of(), resident_checked_bytes,
+            )?
         }
         pre.track_reads = track_reads
         return (move pre, move reads)
@@ -684,7 +745,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         let res_pre = if drop_resident_checked {
             predecode_close_units_draining(mut wave, resident_keys.view_of())?
         } else {
-            predecode_close_units(mut wave, resident_keys.view_of())?
+            predecode_resident_close_units(
+                mut cache, mut wave, resident_keys.view_of(), resident_checked_bytes,
+            )?
         }
         let ri: u64 = 0
         for slot in move res_pre.slots {
@@ -748,19 +811,32 @@ priv fn close_replay_predecoded_reads(mut recorder: WaveRecorder, pre: ClosePred
         }
     }
 }
+/// Outcome of `collect_verified_unit_digests`, keeping a corrupt `prior_units` manifest distinct
+/// from a valid manifest that carried zero reusable digests (and preventing a corrupt return from
+/// carrying any entries).
+priv enum VerifiedDigests {
+    Clean(Map<blood.Hash, VerifiedUnitDigest>)
+    Corrupt
+}
+
 /// Collect verified `raw_unit_content_digest` entries from a structurally valid prior close
 /// manifest for units present in both `inputs_units` and `pre` whose `.CheckedUnit` digest,
-/// `DevKey`, `row_id`, and `content` (`answer.id`) match unchanged. Sets `saw_corrupt` and
-/// returns an empty map if `prior_units` holds duplicate keys or content hashes; excludes
-/// ambiguous `inputs_units` memos without marking `saw_corrupt`.
-priv fn collect_verified_unit_digests(prior_units: [CloseUnitMeta], inputs_units: [DevRow], pre: ClosePredecoded, pre_reads: ClosePredecodedReads, mut saw_corrupt: bool) -> Map<blood.Hash, VerifiedUnitDigest> {
-    if prior_units.is_empty() || inputs_units.is_empty() || pre.index.is_empty() { return Map.new() }
+/// `DevKey`, `row_id`, and `content` (`answer.id`) match unchanged. Returns `.Corrupt` if
+/// `prior_units` holds duplicate keys or content hashes; excludes ambiguous `inputs_units` memos
+/// while still returning `.Clean`.
+priv fn collect_verified_unit_digests(
+    prior_units: [CloseUnitMeta], inputs_units: [DevRow],
+    pre: ClosePredecoded, pre_reads: ClosePredecodedReads,
+) -> VerifiedDigests {
+    if prior_units.is_empty() || inputs_units.is_empty() || pre.index.is_empty() {
+        return .Clean(Map.new())
+    }
     let row_by_key = Map.with_capacity<DevKey, u64>(inputs_units.len())
     let seen_input_memo = Set.with_capacity<blood.Hash>(inputs_units.len())
     let dup_input_memo = Set.new<blood.Hash>()
     for ri in 0..inputs_units.len() {
         let rk = inputs_units[ri].key
-        if row_by_key.contains(rk) { return Map.new() }
+        if row_by_key.contains(rk) { return .Clean(Map.new()) }
         row_by_key.insert(rk, ri)
         let memo = inputs_units[ri].memo
         if !seen_input_memo.insert(memo) { let _ = dup_input_memo.insert(memo) }
@@ -771,10 +847,7 @@ priv fn collect_verified_unit_digests(prior_units: [CloseUnitMeta], inputs_units
     let zero_cd = blood_core.ContentDigest.zero()
     let zero_h = blood.zero_hash()
     for u in prior_units {
-        if !seen_key.insert(u.key) || !seen_content.insert(u.content) {
-            saw_corrupt = true
-            return Map.new()
-        }
+        if !seen_key.insert(u.key) || !seen_content.insert(u.content) { return .Corrupt }
         if dup_input_memo.contains(u.content) { continue }
         if u.checked_digest == zero_cd || u.content_digest.eq(zero_h) { continue }
         let ri = row_by_key.get_cloned(u.key) ?? continue
@@ -787,7 +860,7 @@ priv fn collect_verified_unit_digests(prior_units: [CloseUnitMeta], inputs_units
         if !hit.body.id.eq(u.content) { continue }
         known.insert(u.content, VerifiedUnitDigest { id: u.id, unit_hash: hit.body.unit.hash, content_digest: u.content_digest })
     }
-    known
+    .Clean(known)
 }
 
 priv fn close_merge_opt(prior: Option<blood.drive_core.CloseProfile>, cur: blood.drive_core.CloseProfile) -> Option<blood.drive_core.CloseProfile> {
@@ -812,7 +885,7 @@ priv fn predecode_close_units_compact(
     mut wave: Wave,
     units: [DevRow],
     graph_nodes: Set<CloseNode>,
-    close_mask: u8,
+    close_mask: u16,
     track_reads: bool,
     mut seeds: Vec<blood_core.DefId>,
     mut opened_consts: Set<blood_core.DefId>,
@@ -913,7 +986,7 @@ priv fn predecode_close_units_compact(
             for key in body.nominals {
                 for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
             }
-            if close_mask != 255u8 {
+            if close_mask != blood.TARGET_OS_ALL {
                 for call in calls {
                     if !call_live_on(call.target_mask, close_mask) && dead_seen.insert(call.id) {
                         dead_preopen.push(call.key)
@@ -950,14 +1023,19 @@ priv fn predecode_close_units_compact(
     (ClosePredecoded { compact: move compact, index: move index, track_reads, spill_units: true }, move reads)
 }
 
-priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence, mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>, body_mode: CloseBodyMode = .Eager, drop_resident_checked: bool = false) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
+priv fn close_link_cached(
+    mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence,
+    mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, plan: CloseCachePlan,
+    index_kind: IndexKind, replayed_from: Option<CacheStamp>,
+    body_mode: CloseBodyMode = .Eager, drop_resident_checked: bool = false,
+) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     wave_sync_admitted_fence(mut wave, pin)
     let prior_close = cache.stats.close
     let preopened_before = cache.stats.work.close_preopened
     cache.stats.close = .None
     let saw_corrupt = false
     let prior_units: Vec<CloseUnitMeta> = []
-    if disk_dir != "" {
+    if plan is .Store { disk_dir, writable } {
         if close_try_delta_snapshot_with_prior(mut owner, mut cache, mut wave, inputs, DeltaSnapshotEnv { pin, link, disk_dir, writable, index_kind, replayed_from, body_mode }, mut saw_corrupt, mut prior_units) is .Some(reused) {
             let hit = cache.stats.close ?? blood.drive_core.CloseProfile { route: .Delta }
             hit.route = .Delta
@@ -971,7 +1049,7 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     let attempt = cache.stats.close ?? blood.drive_core.CloseProfile {}
     // Restore prior_close while the full close runs so an early `?` fault never loses earlier stats.
     cache.stats.close = prior_close
-    let miss_reason: blood.drive_core.CloseProfile.Reason = if disk_dir == "" {
+    let miss_reason: blood.drive_core.CloseProfile.Reason = if !(plan is .Store) {
         .Bypass
     } else if saw_corrupt {
         .Corrupt
@@ -983,7 +1061,8 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     // `.CheckedUnit` blobs in block order and pre-decode `PredecodedUnit` slots once; failed
     // passes restore consumed slots so retries do not re-decode.
     let seeds: Vec<blood_core.DefId> = []
-    let track_reads = writable && close_snapshot_eligible(disk_dir, cache, wave, link)
+    let track_reads = plan is .Store { disk_dir, writable } && writable
+        && close_snapshot_eligible(disk_dir, cache, wave, link)
     let record_reads = track_reads || prior_units.len() != 0
     let opened_consts = Set.new<blood_core.DefId>()
     let close_mask = wave_close_target_mask(wave)
@@ -1010,7 +1089,12 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     } else {
         prepare_close_predecoded(mut cache, mut wave, inputs.units.view_of(), mut seeds, record_reads, drop_resident_checked)?
     }
-    let known_digests = collect_verified_unit_digests(prior_units.view_of(), inputs.units.view_of(), pre, pre_reads, mut saw_corrupt)
+    let known_digests = match collect_verified_unit_digests(
+        prior_units.view_of(), inputs.units.view_of(), pre, pre_reads,
+    ) {
+        .Clean(known) => known
+        .Corrupt => { saw_corrupt = true; Map.new() }
+    }
     prior_units = []
     if !track_reads {
         pre.track_reads = false
@@ -1067,7 +1151,7 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                 for key in hit.body.nominals {
                     for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
                 }
-                if close_mask != 255u8 {
+                if close_mask != blood.TARGET_OS_ALL {
                     for call in hit.calls {
                         if !call_live_on(call.target_mask, close_mask) && !pre.index.contains(call.key) && dead_seen.insert(call.id) {
                             dead_preopen.push(call.key)
@@ -1178,7 +1262,7 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                     if big {
                         let width = dag_pool_width()
                         if width >= 2 {
-                            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                                 release_vec<Vec<blood_core.Output>>(mut dropped_computed, width)
                                 release_map<blood_core.OutputKey, ColdBlob>(mut wave.cold_blobs, width)
                                 release_map<blood_core.DefId, HotSignature>(mut wave.memo.signatures, width)
@@ -1203,7 +1287,9 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                     error => fail QueryFault.Producer { product: link, fault: error }
                 }
                 known_digests = Map.new()
-                let pending: Option<PendingCloseWrite> = if track_reads {
+                let pending: Option<PendingCloseWrite> = if track_reads
+                    && plan is .Store { disk_dir, .. }
+                {
                     close_replay_predecoded_reads(mut recorder, pre, pre_reads)
                     pre = ClosePredecoded {}
                     pre_reads = ClosePredecodedReads {}
@@ -1234,9 +1320,17 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     }
 }
 
+/// Close-cache policy for one link closure. `.Memory` keeps the in-session `closed_full` memo
+/// without touching disk when `cache_dir` is empty; `.Store` holds a non-empty `disk_dir`.
 priv enum CloseCachePlan {
     Bypass
+    Memory
     Store { disk_dir: str, writable: bool }
+}
+
+priv fn CloseCachePlan.for_session(cs: QuerySession) -> CloseCachePlan {
+    if cs.cache_dir == "" { return .Memory }
+    .Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable }
 }
 
 priv enum ClosedLookup {
@@ -1303,7 +1397,7 @@ priv fn closed_lookup(
         live_fence(cs)?
         return .Hit(cached)
     }
-    .Miss(.Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable })
+    .Miss(CloseCachePlan.for_session(cs))
 }
 
 /// Minimum `ClosedBundle.units.len()` for unloading a freshly committed cold bundle into a
@@ -1356,7 +1450,7 @@ priv fn close_unload_committed_bundle(
             hdr_bytes.view_of(), bref.digest, bref.hdr_len, bref.file_len, bref.count,
             mut scratch, mut plain,
         ) ?? return
-        let CloseBucketHeader { heads, chunks } = move hdr
+        let CloseBucketHeader { heads, chunks, ref_dict } = move hdr
         let b8 = b.to_u8()
         for h in move heads {
             let uidx = h.unit_index
@@ -1367,9 +1461,9 @@ priv fn close_unload_committed_bundle(
             }
             seen[uidx] = true
             let handle = close_lazy_ref_of(b8, h)
-            staged.push((uidx, LazyUnitBody { handle, quote_refs: move h.quote_refs }))
+            staged.push((uidx, LazyUnitBody { handle, refs_digest: h.refs_digest, quote_refs: move h.quote_refs }))
         }
-        close_body_store_insert(mut store, disk_dir, key, b, bref, chunks.view_of())
+        close_body_store_insert(mut store, disk_dir, key, b, bref, chunks.view_of(), ref_dict)
     }
     if staged.is_empty() { return }
     for pair in move staged {
@@ -1405,7 +1499,8 @@ priv fn closed_finish(
     } else if !saved_spilled.is_empty() {
         close_restore_spilled_units(mut program, move saved_spilled)
     }
-    if plan is .Store && !program.has_body_store() && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
+    if !(plan is .Bypass) && !program.has_body_store()
+        && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
         cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_full.insert(link, program.clone())
     }
@@ -1577,11 +1672,7 @@ pub fn QuerySession.closed_test_batch(mut cs: QuerySession, batch: SelectedTestB
             return cached
         }
     }
-    let plan: CloseCachePlan = if bypass {
-        .Bypass
-    } else {
-        .Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable }
-    }
+    let plan = if bypass { CloseCachePlan.Bypass } else { CloseCachePlan.for_session(cs) }
     let got = try close_link_inputs_cached(
         mut cs.reader, link, batch.link, plan, cs.index_kind, cs.result.replayed_from,
     )
