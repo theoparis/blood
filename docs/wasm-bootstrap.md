@@ -45,24 +45,32 @@ matching `clang`.
 ### Running it
 
 ```sh
-# 1. Emit host LLVM IR with stage0.wasm
+# 1. Emit host LLVM IR for the full compiler (blood.drive.main) with stage0.wasm
 mkdir -p /tmp/stage0-db
 wasmtime run --dir=/ \
   tools/stage0-wasm/stage0.wasm \
-  /path/to/blood-repo compiler/drive/stage0_main.blood \
+  /path/to/blood-repo \
+  blood.drive.main \
   aarch64-unknown-linux-gnu \
   /tmp/stage0-ir \
   --db /tmp/stage0-db
 
-# 2. Compile and link the emitted shards with the host clang
-sh /tmp/stage0-ir/bootstrap.sh -o /tmp/blood-stage1
+# 2. Compile and link the emitted shards with the host clang.
+#    bootstrap.sh always writes `blood0` into its own directory and ignores flags.
+sh /tmp/stage0-ir/bootstrap.sh
 
-# 3. Self-host from stage1
-/tmp/blood-stage1 build blood.drive.main -o /tmp/blood-stage2
+# 3. Self-host from blood0 (full CLI because we emitted blood.drive.main)
+/tmp/stage0-ir/blood0 build blood.drive.main -o /tmp/blood-stage2
 ```
 
-`bootstrap.sh` contains the exact `clang` invocation and flags for the
-requested target (extracted from the emitted manifest).
+`<entry>` is a Blood entry symbol (such as `blood.drive.main` or
+`blood.stage0.main`), not a file path. `bootstrap.sh` contains the exact
+`clang` invocation and flags for the requested target (extracted from the
+emitted manifest) and always links `blood0` into `/tmp/stage0-ir/blood0`.
+
+If you instead emit `blood.stage0.main`, then `/tmp/stage0-ir/blood0` is a
+native `stage0` binary that only accepts `<root> <entry> <target> <out-dir>
+[--db <dir>]` — it does not support `build` or other `blood` subcommands.
 
 ## Building `stage0.wasm` from source
 
