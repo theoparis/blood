@@ -74,12 +74,15 @@ The committed build script is `tools/stage0-wasm/build.sh`:
 sh tools/stage0-wasm/build.sh
 ```
 
-It runs `blood build blood.stage0.main --opt z --target wasm32-wasi` with
-`BLOOD_WASM_LD` pointing at a thin wrapper that appends `libc.a` and
-`libclang_rt.builtins.a` to `wasm-ld` (Blood's wasm link path does not pass
-them itself), then strips the module with `wasm-strip`. The result is
-reproducible: repeated builds from the same tree produce byte-identical
-modules.
+It runs `blood build blood.stage0.main --opt z --target wasm32-wasi`, then
+strips the module with `wasm-strip`. Blood's WASI executable link path discovers
+and appends `wasi-libc`'s `libc.a` and Clang's `libclang_rt.builtins.a`
+automatically (see `compiler/drive_core/toolchain/wasi_sysroot.blood`), so no
+linker wrapper is required: `BLOOD_WASI_LIBC`, `BLOOD_WASI_BUILTINS`, and
+`BLOOD_WASI_SYSROOT` override the default locations
+(`/usr/share/wasi-sysroot/lib/wasm32-wasip1/libc.a` and Clang's resource dir).
+The result is reproducible: repeated builds from the same tree produce
+byte-identical modules.
 
 ### Size and build options
 
